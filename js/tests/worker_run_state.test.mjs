@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
+import { gpu } from "./gl_mock.mjs";
 import { RelayForwarder } from "../../dist/host/relay.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
@@ -30,19 +31,6 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /abi\.onTerminal = /);
   assert.match(source, /current\.to\(outcome\)/);
 });
-
-function mockGl(oomOnTiles = false) {
-  // `oomOnTiles`: the driver runs out of memory on any texture taller than the 1-row LUT.
-  let pending = 0;
-  return new Proxy({
-    getShaderParameter: () => true,
-    getProgramParameter: (_, param) => param === "LINK_STATUS",
-    NO_ERROR: 0,
-    OUT_OF_MEMORY: 0x505,
-    getError: () => { const e = pending; pending = 0; return e; },
-    texStorage2D: (...[, , , , h]) => { if (oomOnTiles && h > 1) pending = 0x505; },
-  }, { get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})) });
-}
 
 async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
   const requests = [], events = [];
@@ -77,9 +65,11 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     delete globalThis.requestAnimationFrame;
   });
   // Relay mode: the host owns the GL context; the worker only forwards ops.
+  const driver = gpu();
   if (relay) await send({ type: "init", relay: true, epoch: 1, testHooks: true,
-    capabilities: { maxTextureSize: 4096, gpuBudgetBytes: 64 << 20 } });
-  else await send({ type: "init", canvas: { getContext: () => mockGl(oomOnTiles), addEventListener() {} }, testHooks: true });
+    capabilities: { maxTextureSize: 4096, maxArrayTextureLayers: 256, pagedNative: true, gpuBudgetBytes: 64 << 20 } });
+  else await send({ type: "init", canvas: { getContext: () => driver.gl, addEventListener() {} }, testHooks: true });
+  driver.failPool = oomOnTiles;
   const view = (extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
     irBytes: compileFormula("b0", { b0: 0 }), bounds: [1004, 1976, 1056, 1992], width: 128, height: 128,
@@ -224,4 +214,282 @@ test("Run only takes legal edges: no planning -> streaming before a manifest", (
   assert.match(source, /legal\(state\)/);
   assert.ok(!/gated:\s*(true|false)/.test(source), "backpressure is the gate, never a copied flag");
   assert.match(source, /get gated\(\) \{ return Boolean\(this\.gate\?\.closed\); \}/);
+});
+
+test("series worker serves a warm-only miss, streams each fetched scene once, then reuses it", async t => {
+  const h = await setup(t,{autoAll:true});
+  const args = {type:"inspectSeries", x:1020.5,y:1980.5,level:0,
+    scenes:[{id:"a",inputs:[{url:"https://t/a.tif"}]},{id:"b",inputs:[{url:"https://t/b.tif",scale:2,addOffset:1}]}],
+    irBytes:compileFormula("b0",{b0:0})};
+  const run = async (seq,fetch) => {
+    await h.send({...args,seq,fetch});
+    for(let i=0;i<500;i++) {
+      const event=h.events.find(e=>e.seq===seq && (e.type==="seriesError" || e.type==="inspectedSeries"));
+      if(event) {assert.equal(event.type,"inspectedSeries",event.message);return event.result;}
+      await flush();
+    }
+    assert.fail("No series result");
+  };
+  assert.deepEqual((await run(1,false)).samples.map(s=>s.status),["not-resident","not-resident"]);
+  assert.equal(h.requests.length,0);
+  const fetched=await run(2,true);
+  assert.ok(fetched.httpGets > 0 && fetched.bytesFetched > 0);
+  assert.deepEqual(fetched.samples.map(s=>s.id),["a","b"]);
+  assert.equal(fetched.samples[1].value,2*(1+fetched.samples[0].value));
+  assert.equal(h.events.filter(m=>m.type==="seriesSample" && m.seq===2).length,2);
+  const gets=h.requests.length;
+  const warm=await run(3,false);
+  assert.equal(warm.fromCache,2);
+  assert.equal(warm.httpGets,0);
+  assert.deepEqual(warm.samples,fetched.samples);
+  assert.equal(h.requests.length,gets);
+});
+
+test("worker folds a viewport composite, reads the same texel, and restyles with zero GETs", async t=>{
+  const h=await setup(t,{autoAll:true,relay:true});
+  const bounds=[1016,1952,1048,1984], width=32,height=32;
+  const x=1020.5,y=1980.5;
+  await h.view({type:"nativeMosaic3857",bounds,width,height,
+    scenes:[{inputs:[{url:"https://t/a.tif"}]},{inputs:[{url:"https://t/b.tif",scale:2,addOffset:1}]}],
+    composite:{op:3,grid:1}});
+  for(let i=0;i<1000 && !h.events.some(e=>e.type==="done" || e.type==="error");i++) await flush();
+  const done=h.events.find(e=>e.type==="done");
+  assert.ok(done,JSON.stringify(h.events.filter(e=>e.type==="error")));
+  const ops=h.events.flatMap(e=>e.ops??[]);
+  const init=ops.find(o=>o.op==="viewportComposite");
+  assert.deepEqual(init?.bounds,bounds);
+  assert.ok(done.stats.peakArenaBytes<=1<<24);
+  const col=x-bounds[0]-.5, row=bounds[3]-y-.5;
+  const patch=ops.find(o=>o.op==="compositePatch" && col>=o.rect[0] && row>=o.rect[1] &&
+    col<o.rect[0]+o.rect[2] && row<o.rect[1]+o.rect[3]);
+  assert.ok(patch);
+  const word=patch.values[(row-patch.rect[1])*patch.rect[2]+col-patch.rect[0]];
+  await h.send({type:"inspect",x,y,seq:10});
+  const hit=h.events.find(e=>e.type==="inspected" && e.seq===10)?.exact;
+  assert.ok(hit?.valid);
+  assert.equal(word,(new Uint32Array(Float32Array.of(hit.value).buffer)[0]^0x7f800000)>>>0);
+  const gets=h.requests.length;
+  await h.send({type:"nativeStyle",seq:11,style:{vmin:1,vmax:64}});
+  assert.equal(h.events.find(e=>e.type==="nativeStyled" && e.seq===11)?.applied,true);
+  assert.equal(h.requests.length,gets);
+});
+
+for (const mode of ["first-valid","best"]) test(`calibrated ${mode} publishes one native layer and reads the calibrated winner`, async t=>{
+  const h=await setup(t,{autoAll:true,relay:true});
+  const url="https://t/a.tif", env={b0:0,b1:1};
+  const scenes=[
+    {inputs:[{url,scale:2,addOffset:1},{url,scale:1}]},
+    {inputs:[{url,scale:3,addOffset:2},{url,scale:-1}]},
+  ];
+  await h.view({type:"nativeMosaic3857",scenes,irBytes:compileFormula("b0",env),
+    ...(mode==="best" ? {composite:{op:5,keyIr:compileFormula("b1",env),maximize:true}} : {})});
+  for(let i=0;i<1000&&!h.events.some(e=>e.type==="done"||e.type==="error");i++) await flush();
+  assert.ok(h.events.some(e=>e.type==="done"),JSON.stringify(h.events.filter(e=>e.type==="error")));
+  const ops=h.events.flatMap(e=>e.ops??[]);
+  const manifest=ops.find(o=>o.op==="manifest");
+  assert.ok(manifest);
+  const header=new DataView(manifest.bytes.buffer,manifest.bytes.byteOffset);
+  assert.equal(header.getUint32(8,true)&33,32);
+  assert.equal(header.getUint32(16,true),1);
+  const x=1020.5,y=1980.5;
+  await h.send({type:"inspect",x,y,seq:20});
+  await h.send({type:"inspectSeries",x,y,seq:21,fetch:false,level:0xffffffff,
+    scenes:[{inputs:[{url}]}],irBytes:compileFormula("b0",env)});
+  const raw=h.events.find(e=>e.seq===21&&e.type==="inspectedSeries").result.samples[0].raw;
+  const actual=h.events.find(e=>e.seq===20&&e.type==="inspected").exact;
+  assert.ok(raw>0 && actual?.valid);
+  assert.equal(actual.value,mode==="best" ? (raw+1)*2 : (raw+2)*3);
+  assert.equal(actual.scene,mode==="best" ? 0 : 1);
+});
+
+test("fresh worker native Min, forced viewport, 0-GET restyle, and fetching inspectSeries preserve display readout", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const env = { b0: 0 };
+  const irBytes = compileFormula("b0", env);
+  const bounds = [1016, 1952, 1048, 1984], width = 32, height = 32;
+  const x = 1020.5, y = 1980.5;
+  const waitFor = async (pred) => {
+    for (let i = 0; i < 1000 && !h.events.some(pred); i++) await flush();
+    const hit = h.events.find(pred);
+    assert.ok(hit, JSON.stringify(h.events.filter(e => e.type === "error" || e.type === "seriesError")));
+    return hit;
+  };
+
+  // 1. Native Min composite (grid: 0 = auto/native)
+  const scenes = [
+    { inputs: [{ url: "https://t/min-a.tif", scale: 2 }] },
+    { inputs: [{ url: "https://t/min-b.tif", scale: 1 }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", bounds, width, height, scenes, irBytes, composite: { op: 1, grid: 0 } });
+  await waitFor(e => e.type === "done");
+  await h.send({ type: "inspect", x, y, seq: 100 });
+  const nativeHit = (await waitFor(e => e.type === "inspected" && e.seq === 100)).exact;
+  assert.ok(nativeHit?.valid);
+  assert.equal(nativeHit.value, 59);
+
+  // 2. Forced viewport Min composite (grid: 1 = viewport)
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.view({ type: "nativeMosaic3857", bounds, width, height, scenes, irBytes, composite: { op: 1, grid: 1 } });
+  await waitFor(() => h.events.filter(e => e.type === "done").length > doneBefore);
+  await h.send({ type: "inspect", x, y, seq: 101 });
+  const viewportHit = (await waitFor(e => e.type === "inspected" && e.seq === 101)).exact;
+  assert.ok(viewportHit?.valid);
+  assert.equal(viewportHit.value, 59);
+
+  // 3. Restyle with 0 GETs
+  const getsBeforeStyle = h.requests.length;
+  await h.send({ type: "nativeStyle", seq: 102, style: { vmin: 10, vmax: 120 } });
+  const styled = await waitFor(e => e.type === "nativeStyled" && e.seq === 102);
+  assert.equal(styled.applied, true);
+  assert.equal(h.requests.length, getsBeforeStyle);
+
+  // 4. Fetching inspectSeries on a different scene/URL with different calibration
+  await h.send({
+    type: "inspectSeries", x, y, seq: 103, fetch: true, level: 0xfffffffe,
+    scenes: [{ inputs: [{ url: "https://t/other-drill.tif", scale: 3 }] }],
+    irBytes,
+  });
+  const drill = await waitFor(e => e.type === "inspectedSeries" && e.seq === 103);
+  assert.equal(drill.result.samples.length, 1);
+  assert.equal(drill.result.samples[0].valid, true);
+  assert.equal(drill.result.samples[0].value, 177);
+  assert.ok(drill.result.httpGets > 0);
+
+  // 5. Inspect original display again: must preserve viewport Min readout (59, not 177)
+  await h.send({ type: "inspect", x, y, seq: 104 });
+  const afterDrill = (await waitFor(e => e.type === "inspected" && e.seq === 104)).exact;
+  assert.ok(afterDrill?.valid);
+  assert.equal(afterDrill.value, 59);
+});
+
+test("Scalar ramp 4 (NLCD) -> RGB -> Scalar ramp 4 preserves lutAlphaOpaque = false", async t => {
+  const h = await setup(t, { autoAll: true });
+  const ir = compileFormula("b0", { b0: 0 });
+  const waitDone = async (after) => {
+    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) await flush();
+    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) {
+      await new Promise(r => setTimeout(r, 2));
+    }
+    assert.ok(h.events.filter(e => e.type === "done").length > after, JSON.stringify(h.events.filter(e => e.type === "error")));
+  };
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+
+  // 1. Scalar with NLCD (rampKind: 4) — LUT has alpha < 255 entries so lutAlphaOpaque = false.
+  await h.view({ rampKind: 4, discrete: false, resample: 1 });
+  await waitDone(0);
+  let s = await state();
+  assert.equal(s.lutAlphaOpaque, false);
+  assert.equal(s.lutOpaque, false);
+
+  // 2. Switch to RGB — must set lutOpaque = true without clobbering lutAlphaOpaque.
+  await h.view({ irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1, resample: 1 });
+  await waitDone(1);
+  s = await state();
+  assert.equal(s.lutOpaque, true);
+  assert.equal(s.lutAlphaOpaque, false, "RGB must not overwrite lutAlphaOpaque");
+
+  // 3. Switch back to Scalar ramp 4 (discrete: false) — LUT upload is skipped (same rampKind),
+  //    so lutOpaque must still observe lutAlphaOpaque === false.
+  await h.view({ rampKind: 4, discrete: false, resample: 1 });
+  await waitDone(2);
+  s = await state();
+  assert.equal(s.lutAlphaOpaque, false);
+  assert.equal(s.lutOpaque, false, "Scalar ramp 4 after RGB must preserve lutOpaque = false");
+});
+
+test("invalid nativeStyle rejects before mutating replayToken", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ rampKind: 2, resample: 1 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+  const before = await state();
+  assert.equal(before.replayStyle.rampKind, 2);
+
+  // Invalid paletteBytes length must throw, reply applied: false, and leave replayToken untouched.
+  await assert.rejects(
+    () => h.send({ type: "nativeStyle", seq: 201, style: { paletteBytes: new Uint8Array(10) } }),
+    /1024-byte Uint8Array/
+  );
+  assert.equal(h.events.find(e => e.type === "nativeStyled" && e.seq === 201)?.applied, false);
+  assert.deepEqual((await state()).replayStyle, before.replayStyle, "invalid paletteBytes must not poison replayToken");
+
+  // Invalid rampKind must throw, reply applied: false, and leave replayToken untouched.
+  await assert.rejects(
+    () => h.send({ type: "nativeStyle", seq: 202, style: { rampKind: 99 } }),
+    /Invalid native color ramp/
+  );
+  assert.equal(h.events.find(e => e.type === "nativeStyled" && e.seq === 202)?.applied, false);
+  assert.deepEqual((await state()).replayStyle, before.replayStyle, "invalid rampKind must not poison replayToken");
+});
+
+test("coalesced nativeStyle and mesh edits do not drop deferred filterUpgrade replan", async t => {
+  const h = await setup(t, { autoAll: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif" }] },
+    { inputs: [{ url: "https://t/b.tif" }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+  let s = await state();
+  assert.equal(s.planned?.kind, "mosaic");
+  assert.equal(s.planned?.bilinear, false);
+  assert.equal(s.filter, "nearestPending");
+
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  // Same-tick: toggle bilinear (schedules deferred replan with filterUpgrade), then immediately
+  // drag vmin/vmax and toggle mesh overlay before the macrotask fires.
+  await h.send({ type: "nativeStyle", seq: 301, style: { resample: 1 } });
+  await h.send({ type: "nativeStyle", seq: 302, style: { vmin: 10, vmax: 200 } });
+  await h.send({ type: "mesh", enabled: false });
+
+  // Wait for the deferred replan to fire and complete.
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
+    await new Promise(r => setTimeout(r, 2));
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "deferred filterUpgrade replan must not be dropped");
+  s = await state();
+  assert.equal(s.planned?.bilinear, true);
+  assert.equal(s.bilinear, true, "must not be stranded in nearest mode");
+  assert.equal(s.filter, "exact");
+});
+
+test("calibrated first-valid composite has planned.kind === composite and never replans on style-only edits", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif", scale: 2, addOffset: 1 }] },
+    { inputs: [{ url: "https://t/b.tif", scale: 3, addOffset: 2 }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const before = h.events.length;
+  await h.send({ type: "rendererState" });
+  const s = h.events.slice(before).find(e => e.type === "rendererState");
+  assert.equal(s.planned?.kind, "composite");
+
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.send({ type: "nativeStyle", seq: 401, style: { resample: 1, rampKind: 4, discrete: false } });
+  for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 2));
+  assert.equal(h.events.filter(e => e.type === "done").length, doneBefore, "calibrated composite must never replan on style-only edits");
+});
+
+test("malformed installHeaderPack and attachBlockStats emit scoped packError/statsError instead of error", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.send({ type: "installHeaderPack", bytes: null, trust: "verified" });
+  await h.send({ type: "attachBlockStats", source: "https://t/a.tif", bytes: null });
+  assert.ok(h.events.some(e => e.type === "packError"), "malformed pack must emit packError");
+  assert.ok(h.events.some(e => e.type === "statsError"), "malformed stats must emit statsError");
+  assert.equal(h.events.filter(e => e.type === "error").length, 0, "must not emit unscoped error");
 });

@@ -7,6 +7,8 @@ fn link(transport: Transport, ms: u64, mbps: u64) -> NetworkCost {
     NetworkCost {
         transport,
         rtt_us: ms * 1000,
+        decode_lanes: 1,
+        decode_bps: 0,
         throughput_bps: mbps * 1_000_000,
     }
 }
@@ -16,6 +18,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
     (0..=gaps.len())
         .map(|i| {
             let block = CoalescedBlock {
+                object: rg_core::ObjectId::ROOT,
                 key: BlockKey {
                     source: SourceId(1),
                     ifd: 0,
@@ -86,6 +89,19 @@ fn cellular_and_multiplexed_costs_preserve_useful_bytes() {
 }
 
 #[test]
+fn identical_and_adjacent_offsets_are_local_to_one_object() {
+    let mut blocks = row_blocks(&[0, 0, 0]);
+    for (i, b) in blocks.iter_mut().enumerate() {
+        b.object = rg_core::ObjectId((i % 2) as u32 + 1);
+        b.offset = (i / 2) as u64 * u64::from(b.len);
+    }
+    assert_eq!(
+        layout(blocks, link(H1, 1000, 1000), 5, 1 << 20),
+        [vec![0, 2], vec![1, 3]]
+    );
+}
+
+#[test]
 fn span_cap_source_boundaries_and_overlaps() {
     let fast = link(H1, 1000, 1000);
     assert_eq!(
@@ -151,6 +167,21 @@ fn oversized_ranges_serve_all_contained_blocks_without_extending_the_span() {
     }
 }
 
+#[test]
+fn multiplexed_spans_follow_batch_expansion_while_h1_stays_contiguous() {
+    let blocks = row_blocks(&[0; 15]);
+    for (rho, expected) in [(1, 2), (4, 6), (8, 16)] {
+        for (transport, count) in [(Transport::Multiplexed, expected), (H1, 1)] {
+            let cost = NetworkCost {
+                decode_lanes: 4,
+                decode_bps: 40_000_000 / rho,
+                ..link(transport, 20, 400)
+            };
+            assert_eq!(layout(blocks.clone(), cost, 0, 2 << 20).len(), count);
+        }
+    }
+}
+
 /// Minimal deterministic xorshift64* PRNG (no external deps, bit-identical across OSes).
 struct Rng(u64);
 
@@ -173,5 +204,34 @@ impl Rng {
             return lo;
         }
         lo + (self.next_u64() as usize) % (hi - lo)
+    }
+}
+
+#[test]
+fn decode_cap_prices_one_lane_rtt_only_on_multiplexed_links() {
+    let mut blocks = row_blocks(&[0; 31]);
+    let mut alias = blocks[3];
+    alias.offset += 8;
+    alias.len = 42;
+    alias.key.block_idx = 32;
+    blocks.push(alias);
+    for (transport, lanes, rate, expected) in [
+        (Transport::Multiplexed, 4, 2_621_440, 8),
+        (Transport::Multiplexed, 1, 2_621_440, 1),
+        (Transport::Multiplexed, 4, 0, 1),
+        (H1, 4, 2_621_440, 1),
+    ] {
+        let network = NetworkCost {
+            decode_lanes: lanes,
+            decode_bps: rate,
+            ..link(transport, 100, 100)
+        };
+        let spans = layout(blocks.clone(), network, 0, 2 << 20);
+        assert_eq!(spans.len(), expected);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.contains(&3) && span.contains(&32))
+        );
     }
 }

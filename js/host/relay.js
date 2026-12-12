@@ -1,16 +1,7 @@
-// Worker-side relay for hosts that own the WebGL2 context on the main thread
-// (the MapLibre custom layer). The worker keeps planning, fetching and decoding
-// exactly as in standalone native mode, but holds no tile cache: Rust's residency
-// ledger decides every evict/alloc/commit, and this forwarder passes the engine's
-// Manifest v3 command stream (and the strips and style that go with it) to the host
-// as ordered ops. The host executes them with the same NativeRenderer code that runs
-// standalone, so there is nothing here to mirror, budget or fingerprint.
-//
-// Ordering is carried by the monotonic v3 sequence number inside each manifest.
+// Forward ordered Manifest v4 commands, strips and styles to the MapLibre context.
+import { PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
+import { V4_FLAG_MOSAIC, V4_FLAG_ROW_STREAMING, V4_FLAG_STACK, manifestVersion } from "./gl/manifest_codec.js";
 
-import { LUT_BYTES, PAN_TELEMETRY_IDLE } from "./gl_native.js";
-
-const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const copy = (view) => view.slice();
 
 // Forwards renderer calls to `sink.op(op, transfer, bytes)`. It implements the
@@ -18,15 +9,15 @@ const copy = (view) => view.slice();
 export class RelayForwarder {
   constructor(sink) {
     this.sink = sink;
-    this.tiles = new Map();   // never populated: the host holds the tiles
-    this.visible = [];
     this.cpuBytes = 0;
+    this.claimBytes = 0;
+    this.plannedClaimBytes = 0;
     this.streaming = false;
     this.installing = false;
     this.rowStreaming = false;
     this.cells = undefined;
     this.panCacheBytes = 0;
-    this.frame = { labels: [], flashing: false };
+    this.frame = { labels: [], flashing: false, draws: 0, instances: 0, scenesDrawn: 0 };
   }
 
   panTelemetry() { return { ...PAN_TELEMETRY_IDLE }; }
@@ -34,17 +25,17 @@ export class RelayForwarder {
   resetPanStats() {}
   reservePan() {}
 
-  /** GPU bytes the host renderer holds outside tiles: its colour ramp (the drawable is MapLibre's). */
-  fixedGpuBytes() { return LUT_BYTES; }
+  /** GPU bytes the host renderer holds outside tiles: its colour ramp and world-copy origins (the drawable is MapLibre's). */
+  fixedGpuBytes() { return RENDERER_BYTES + (this.rawFixedBytes ?? 0) + (this.claimBytes ?? 0) + (this.viewportBytes ?? 0); }
 
-  // Mosaics are not relayed: the host renderer is single-view.
-  setScenes() {}
+  setScenes(keys) { this.sink.op({ op: "scenes", keys }); }
 
   layer(sources, expr, isRgba = false) {
     this.sink.op({ op: "layer", sources, expr, rgba: Boolean(isRgba) });
   }
 
   style(min, max, bilinear, lut, discrete = false) {
+    this.bilinear = Boolean(bilinear);
     const table = lut ? copy(lut) : null;
     this.sink.op({ op: "style", min, max, bilinear: Boolean(bilinear), discrete: Boolean(discrete), lut: table },
       table ? [table.buffer] : [], table ? table.byteLength : 0);
@@ -52,13 +43,25 @@ export class RelayForwarder {
 
   *manifestSteps(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const geometry = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * dv.getUint32(8, true));
-    // Single-view geometry header: [count, cells, _, rowStreaming, ifd, ...].
-    this.cells = dv.getUint32(geometry + 4, true);
-    this.rowStreaming = !!dv.getUint32(geometry + 12, true);
+    if (manifestVersion(bytes) !== 4) throw Error("Unsupported native manifest");
+    const flags = dv.getUint32(8, true);
+    this.rowStreaming = Boolean(flags & V4_FLAG_ROW_STREAMING);
+    this.viewportBytes = 0;
     this.streaming = true;
     const blob = copy(bytes);
-    this.sink.op({ op: "manifest", bytes: blob }, [blob.buffer], blob.byteLength);
+    const needsClaim = Boolean(flags & V4_FLAG_MOSAIC) && !(flags & V4_FLAG_STACK) && dv.getUint32(16, true) >= 2;
+    this.sink.op({ op: "manifest", bytes: blob, query: this.rawQuery }, [blob.buffer], blob.byteLength);
+    this.claimBytes = needsClaim ? this.plannedClaimBytes : 0;
+  }
+
+  beginViewportComposite(bounds,width,height) {
+    this.viewportBytes = width*height*4;
+    this.sink.op({op:"viewportComposite",bounds,width,height});
+  }
+
+  uploadCompositePatch(rect,words) {
+    const values = copy(words);
+    this.sink.op({op:"compositePatch",rect,values},[values.buffer],values.byteLength);
   }
 
   upload(desc, values) {
@@ -69,12 +72,12 @@ export class RelayForwarder {
 
   commit() { this.streaming = false; }
 
-  clear() { this.sink.op({ op: "clear" }); }
+  clear() { this.viewportBytes = 0; this.claimBytes = 0; this.sink.op({ op: "clear" }); }
 
   // The host renderer answers value lookups from the tiles it holds.
   lookup() { return null; }
 
-  // A replacement engine restarts its Manifest v3 sequence.
+  // A replacement engine restarts its manifest sequence.
   resetSequence() { this.sink.op({ op: "resetSequence" }); }
 
   dispose() {}

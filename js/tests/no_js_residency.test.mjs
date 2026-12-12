@@ -3,7 +3,7 @@
 // js/host/ and js/maplibre/. A grep over the shipped (non-test) sources, comments excluded.
 // Run: node --test js/tests/no_js_residency.test.mjs
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 // Recursive: the renderer's submodules (js/host/gl/*) are scanned too.
@@ -38,9 +38,43 @@ test("js/host and js/maplibre are non-empty (the scan reads real files)", () => 
   assert.ok(files.length >= 8, files.map((f) => f.name).join());
   assert.ok(files.some((f) => f.file === "gl_native.js") && files.some((f) => f.file === "worker.js"));
   assert.ok(files.some((f) => f.file === "internals.js") && files.some((f) => f.file === "rastergeist-layer.js"));
-  for (const sub of ["programs.js", "pan_cache.js", "coverage.js", "manifest_codec.js"]) {
+  for (const sub of ["programs.js", "pan_cache.js", "coverage.js", "manifest_codec.js", "scene_geometry.js",
+    "page_pool.js", "paged_view.js"]) {
     assert.ok(files.some((f) => f.name === "host/gl/" + sub), "scans host/gl/" + sub);
   }
+});
+
+// The GPU page pool (Manifest v4) is executed, never decided, in JS: Rust's ledger sizes the pool,
+// hands out every slot, places every window and names every page that leaves. The executor may
+// therefore hold no allocator, no recency order, no budget and no search of its own.
+const PAGE_POOL_FILES = ["host/gl/page_pool.js", "host/gl/paged_view.js"];
+const PAGE_POOL_FORBIDDEN = [
+  [/\bfree(?:List|Slots?)\b|\b(?:alloc|next|find|pick|take)Slot\b|\.pop\(\)|\.shift\(\)/, "slot allocator"],
+  [/\blru\b|\blastUse\b|\buseSerial\b|\btick\b|\bage\b|\.sort\(/i, "recency order or other ranking of pages"],
+  [/\bbyteCap\b|\bgpuBudgetBytes\b|\bgpuBytes\b|\bbudget\b|\bcapacity\b/i, "byte budget"],
+  [/\bMath\.random\b|\bevictOldest\b|\bwanted\b|\bkeep\b/, "choice of which pages to keep"],
+  [/\bpostMessage\b|\bresident(?:Pages|Set|List)\b/, "report of what the pool holds"],
+];
+for (const [pattern, what] of PAGE_POOL_FORBIDDEN) {
+  test(`the page pool executor has no ${what}`, () => {
+    const hits = [];
+    for (const { name, dir, file } of files.filter((f) => PAGE_POOL_FILES.includes(f.name))) {
+      const code = stripComments(readFileSync(new URL(file, dir), "utf8"));
+      code.split("\n").forEach((line, i) => { if (pattern.test(line)) hits.push(`${name}:${i + 1}: ${line.trim()}`); });
+    }
+    assert.deepEqual(hits, []);
+  });
+}
+
+test("every slot, window and pool size the page pool uses comes from a Manifest v4 command", () => {
+  const pool = stripComments(readFileSync(new URL("../host/gl/page_pool.js", import.meta.url), "utf8"));
+  // Slots enter only through MAP (`this.slots[slot] = page`) and leave through EVICT or a layer command.
+  assert.equal(pool.match(/this\.slots\[\w+\] = (?!null)/g)?.length, 1, "one place stores a page in a slot: MAP");
+  assert.match(pool, /map\(a, b, c, d & 0xffff, d >>> 16\)/, "MAP's slot is the command's");
+  assert.match(pool, /this\.windows\[win\] = \{ group: b, ifd: a >>> 16, ox: c \| 0, oy: d \| 0 \}/, "WIN's origin is the command's");
+  // The only texStorage3D takes its size from the POOL command's geometry.
+  assert.equal(pool.match(/texStorage3D\(/g)?.length, 1);
+  assert.match(pool, /texStorage3D\(gl\.TEXTURE_2D_ARRAY, 1, gl\[geometry\.format \?\? \(geometry\.rgba \? "RGBA8" : "R32UI"\)\], side, side, geometry\.layers\)/);
 });
 
 for (const [pattern, what] of FORBIDDEN) {
@@ -58,4 +92,26 @@ test("native submits carry no resident-tile list", () => {
   const abi = stripComments(readFileSync(new URL("../host/abi.js", import.meta.url), "utf8"));
   assert.ok(!/a\.have\b/.test(abi));
   assert.ok(!/\bkeys\(/.test(abi));
+});
+
+test("native rendering accepts only page commands and has no per-tile coverage protocol", () => {
+  const forbidden = /\b(?:FallbackCoverage|readV3|V3_ALLOC|u_band|dropMosaicTiles|mosaicDrawFlags)\b/;
+  for (const { name, file, dir } of files) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL(file, dir), "utf8")), forbidden, name);
+  }
+});
+
+
+test("Rust and the native hosts share only the v4 residency protocol", () => {
+  const root = new URL("../../", import.meta.url);
+  assert.equal(existsSync(new URL("crates/rg-exec/src/manifest_v3.rs", root)), false);
+  const retired = /\b(?:DropMosaicTiles|MosaicDrawFlags|FallbackCoverage|u_band|underlayIfd|drawPassTiles|pack_scenes|MOSAIC_VERSION|FineWithUnderlay|PairedOutcome|EMPTY_LEVEL_CELLS|consumer_strip|gutter_band|owner_band|resident_gutters)\b/;
+  for (const file of ["rg-mesh/src/lib.rs", "rg-mesh/src/cover.rs", "rg-mesh/src/mesh.rs",
+    "rg-mosaic/src/mosaic.rs", "rg-mosaic/src/mosaic/overlap.rs", "rg-session/src/cmd.rs",
+    "rg-exec/src/residency.rs", "rg-exec/src/planning.rs"]) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL("crates/" + file, root), "utf8")), retired, file);
+  }
+  for (const { name, file, dir } of files) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL(file, dir), "utf8")), retired, name);
+  }
 });

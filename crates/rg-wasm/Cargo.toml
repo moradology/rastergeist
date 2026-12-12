@@ -11,3 +11,5 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rg-core.workspace = true
 rg-session.workspace = true
+rg-decode.workspace = true
+rg-transport.workspace = true

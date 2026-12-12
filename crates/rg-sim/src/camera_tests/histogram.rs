@@ -63,7 +63,7 @@ impl Scene {
                     assert!(!have.contains(&TileCoord { ifd, tx, ty }), "resident strip");
                     e.release(token);
                 }
-                Action::NativeView(_) => (),
+                Action::PlannedGeometry(_) => (),
                 a => panic!("{a:?}"),
             }
             Ok(())
@@ -111,11 +111,7 @@ impl Scene {
             .filter(|m| m.level == MeshLevel::Fine)
             .map(|m| ((m.tile.tx, m.tile.ty), m.tile.tile_id as usize))
             .collect();
-        let keys = view
-            .tiles
-            .iter()
-            .map(|m| m.tile.coord())
-            .collect();
+        let keys = view.tiles.iter().map(|m| m.tile.coord()).collect();
         let level = view.resolved_ifd as usize;
         let d = &cog.ifds[level];
         let crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
@@ -452,7 +448,10 @@ fn evicted_blocks_use_full_tile_cache_and_refetch_partial_tiles_without_strips()
     let hit = scene.run(&mut e, &mut net, full, &have);
     assert_eq!((hit.native.tiles_scheduled, hit.http_block_fetches), (0, 0));
     assert_hist(&hit, &first);
-    assert_eq!(hit.sketch.as_ref().unwrap().valid_count(), first.valid_count);
+    assert_eq!(
+        hit.sketch.as_ref().unwrap().valid_count(),
+        first.valid_count
+    );
     // Move both horizontal edges strictly past the first and last row centers.
     let pan = Camera3857 {
         bounds: [
@@ -727,7 +726,7 @@ fn histogram_only_runs_at_exact_block_budget_and_finishes_on_last_unit() {
         have,
         Some(scene.bins),
     );
-    assert!(matches!(e.poll(WorkBudget(1)), Action::NativeView(_)));
+    assert!(matches!(e.poll(WorkBudget(1)), Action::PlannedGeometry(_)));
     let Action::Done { stats, .. } = e.poll(WorkBudget(1)) else {
         panic!("last warm histogram unit did not finish")
     };
@@ -825,12 +824,14 @@ fn drive_manually(
 ) -> QueryStats {
     loop {
         match engine.poll(WorkBudget::UNLIMITED) {
-            Action::Fetch { id, offset, len, .. } => {
+            Action::Fetch {
+                id, offset, len, ..
+            } => {
                 inflight.push((id, offset as usize, (offset + len) as usize));
             }
             Action::Cancel { id } => inflight.retain(|f| f.0 != id),
             Action::NativeStrip { token, .. } => engine.release(token),
-            Action::NativeView(_) | Action::Yield => {}
+            Action::PlannedGeometry(_) | Action::Yield => {}
             Action::Done { stats, .. } => return stats,
             Action::Idle => {
                 // Feed the newest GET first so arrival order differs from issue order.
@@ -936,10 +937,10 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
                 let mut inflight = Vec::new();
                 loop {
                     match e.poll(WorkBudget::UNLIMITED) {
-                        Action::Fetch { id, offset, len, .. } => {
-                            inflight.push((id, offset as usize, (offset + len) as usize))
-                        }
-                        Action::NativeView(_) => {}
+                        Action::Fetch {
+                            id, offset, len, ..
+                        } => inflight.push((id, offset as usize, (offset + len) as usize)),
+                        Action::PlannedGeometry(_) => {}
                         Action::Idle => break,
                         other => panic!("{other:?}"),
                     }

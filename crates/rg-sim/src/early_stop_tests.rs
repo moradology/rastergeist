@@ -14,13 +14,13 @@ use std::sync::Arc;
 const SRC: SourceId = SourceId(0);
 
 /// Sentinel-2-like uint16 reflectance: smooth field plus fine texture.
-fn pixel(x: u32, y: u32) -> u16 {
+pub(super) fn pixel(x: u32, y: u32) -> u16 {
     let smooth = 1800.0 + 600.0 * ((x as f32) * 0.021).sin() * ((y as f32) * 0.017).cos();
     let h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b);
     smooth as u16 + ((h >> 27) as u16) + ((x + 3 * y) % 7) as u16
 }
 
-fn cog_file(
+pub(super) fn cog_file(
     width: u32,
     height: u32,
     tile: u32,
@@ -76,7 +76,7 @@ fn lzw_literals(bytes: &[u8]) -> Vec<u8> {
 
 /// Re-encode every tile of an uncompressed COG as LZW, optionally with horizontal
 /// differencing, and return the patched file and index.
-fn lzw_cog(width: u32, height: u32, tile: u32, predictor: bool) -> (Vec<u8>, CogIndex) {
+pub(super) fn lzw_cog(width: u32, height: u32, tile: u32, predictor: bool) -> (Vec<u8>, CogIndex) {
     let mut file = cog_file(width, height, tile, Compression::None, Predictor::None);
     let mut cog = parse_cog(&file).unwrap();
     let ifd = &mut Arc::make_mut(&mut cog.ifds)[0];
@@ -217,12 +217,7 @@ fn window_early_stop_is_bit_exact_for_every_codec_and_predictor() {
                 let saved = if early_stop { saved_per_block } else { 0 };
                 assert_eq!(es.rows_saved, 2 * saved, "{} {window:?}", codec.name);
                 assert_eq!(es.early_stop_blocks, if saved > 0 { 2 } else { 0 });
-                assert_eq!(
-                    es.rows_decoded,
-                    2 * (256 - saved),
-                    "{}",
-                    codec.name
-                );
+                assert_eq!(es.rows_decoded, 2 * (256 - saved), "{}", codec.name);
                 assert_eq!(es.partial_refetches, 0);
             }
         }
@@ -387,7 +382,12 @@ fn histogram_only_analytics_after_a_shallow_window_reads_every_row() {
         net.drive(engine, |e, act| {
             match act {
                 Action::NativeStrip { token, .. } => e.release(token),
-                Action::NativeView(_) => {}
+                Action::ProvisionalStretch { .. }
+                | Action::PlannedGeometry(_)
+                | Action::NativeView(_) => {}
+                Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                    panic!("unexpected raw band port")
+                }
                 a => panic!("{a:?}"),
             }
             Ok(())
@@ -493,6 +493,7 @@ impl Host {
     fn poll(&mut self, engine: &mut Engine) {
         loop {
             match engine.poll(WorkBudget::UNLIMITED) {
+                Action::SeriesSample { .. } => unreachable!("window query has no series samples"),
                 Action::Fetch {
                     id, offset, len, ..
                 } => {
@@ -527,11 +528,21 @@ impl Host {
                     self.strips.push((row_start, row_count, data.to_vec()));
                     engine.release(token);
                 }
-                Action::NativeView(_) => {}
+                Action::ProvisionalStretch { .. }
+                | Action::PlannedGeometry(_)
+                | Action::NativeView(_) => {}
+                Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                    panic!("unexpected raw band port")
+                }
                 Action::Done { stats, .. } => self.done = Some(stats),
                 Action::Failed { err, .. } => panic!("query failed: {err}"),
                 Action::Yield => {}
                 Action::Idle => break,
+                Action::DecodeFetch { .. }
+                | Action::ExtendDecode { .. }
+                | Action::ExternalDecode { .. } => {
+                    panic!("unexpected remote action on local engine")
+                }
             }
         }
     }
@@ -548,6 +559,7 @@ impl Host {
                 content_range_start: Some(*cursor),
                 content_range_end_inclusive: Some(*end - 1),
                 content_length: Some(*end - *cursor),
+                complete_length: None,
                 validator: Some("\"v1\"".into()),
             };
             engine.response_begin(id, &meta).unwrap();

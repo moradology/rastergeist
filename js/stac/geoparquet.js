@@ -1,0 +1,354 @@
+// A Parquet reader supplies decoded footer statistics and row windows. The backend owns
+// snapshot identity, I/O and STAC semantics so injected readers obey the same search contract.
+import { parseDatetimeInterval, stacRowMatcher } from "./mosaic.js";
+import { embeddedHeaderPack } from "./header-pack.js";
+
+const baseColumns = new Set(["id", "collection", "bbox", "geometry", "datetime", "start_datetime",
+  "end_datetime", "eo:cloud_cover", "assets", "raster:bands", "grid:code", "s2:nodata_pixel_percentage"]);
+const finite = Number.isFinite;
+const natural = n => Number.isSafeInteger(n) && n >= 0;
+const millis = v => v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : v;
+const lonSpans = b => b[0] <= b[2] ? [[b[0], b[2]]] : [[b[0], 180], [-180, b[2]]];
+
+function intersects(a, b) {
+  return a[1] <= b[3] && b[1] <= a[3] && lonSpans(a).some(([w, e]) =>
+    lonSpans(b).some(([x, y]) => w <= y && x <= e));
+}
+
+function partitionMatches(partition, bbox, time) {
+  if (typeof partition?.url !== "string" || !partition.url) throw new Error("Missing Parquet partition URL");
+  if (partition.bbox && (!Array.isArray(partition.bbox) || partition.bbox.length !== 4 ||
+      !partition.bbox.every(finite) || partition.bbox[1] > partition.bbox[3])) {
+    throw new Error("Invalid Parquet partition bbox");
+  }
+  if (bbox && partition.bbox && !intersects(partition.bbox, bbox)) return false;
+  if (!time || !partition.datetime) return true;
+  const [start, end] = partition.datetime.map(millis);
+  return !(finite(start) && start > time[1] || finite(end) && end < time[0]);
+}
+
+// Stats are optional proofs of disjointness. In particular a null datetime can denote
+// a STAC interval. Its start/end columns may extend outside the non-null datetime range.
+function statsMatch(stats = {}, bbox, time, cap, columns, partitionBBox) {
+  if (finite(cap) && finite(stats["eo:cloud_cover"]?.min) && stats["eo:cloud_cover"].min > cap) return false;
+  if (time && stats.datetime) {
+    const d = stats.datetime;
+    const intervalColumns = columns.includes("start_datetime") || columns.includes("end_datetime");
+    if (!intervalColumns || d.nullCount === 0) {
+      const lo = millis(d.min), hi = millis(d.max);
+      if (finite(lo) && lo > time[1] || finite(hi) && hi < time[0]) return false;
+    }
+  }
+  if (bbox) {
+    const south = stats["bbox.ymin"]?.min, north = stats["bbox.ymax"]?.max;
+    if (finite(south) && south > bbox[3] || finite(north) && north < bbox[1]) return false;
+    const w = stats["bbox.xmin"], e = stats["bbox.xmax"];
+    // When wrapped boxes might be mixed into a group, its min-west / max-east
+    // are not a longitude hull. Such a group still benefits from latitude pruning.
+    const unwrappedHull = partitionBBox && partitionBBox[0] <= partitionBBox[2] &&
+      (partitionBBox[0] > -180 || partitionBBox[2] < 180);
+    if (finite(w?.min) && finite(e?.max) &&
+        (unwrappedHull || finite(w.max) && finite(e.min) && w.max <= e.min) &&
+        lonSpans(bbox).every(([x, y]) => w.min > y || e.max < x)) return false;
+  }
+  return true;
+}
+
+function queryPredicate(query) {
+  const ops = {
+    eq: (a, b) => a === b, neq: (a, b) => a !== b,
+    lt: (a, b) => a < b, lte: (a, b) => a <= b, gt: (a, b) => a > b, gte: (a, b) => a >= b,
+    in: (a, b) => Array.isArray(b) && b.includes(a),
+  };
+  const tests = [];
+  for (const [key, conditions] of Object.entries(query ?? {})) {
+    for (const [op, target] of Object.entries(conditions)) {
+      if (!Object.hasOwn(ops, op)) throw new RangeError("Unsupported STAC query operator " + op);
+      tests.push(item => item.properties[key] != null && ops[op](item.properties[key], target));
+    }
+  }
+  return item => tests.every(test => test(item));
+}
+
+// Arrow INT64 fields arrive as bigint (including proj:epsg and file:size).
+// Preserve JSON interoperability and exact integers too large for a JS number.
+function stacValue(value) {
+  if (typeof value === "bigint") {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : value.toString();
+  }
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView))) return Array.from(value, stacValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, stacValue(v)]));
+  }
+  return value;
+}
+
+function feature(row) {
+  const { id, collection, bbox, geometry, assets, properties, type, "rg:headers": headers, ...flat } = row;
+  if (typeof id !== "string" || !id) throw new TypeError("Invalid STAC row id");
+  const props = stacValue({ ...properties, ...flat });
+  return { type: "Feature", id, collection, bbox: bbox && !Array.isArray(bbox)
+    ? [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax] : bbox, geometry, assets: stacValue(assets ?? {}), properties: props };
+}
+
+// A file is scoped to one search. All concurrently requested overlapping or adjacent
+// slices are satisfied by a single absolute HTTP range; readers retain an AsyncBuffer API.
+class PartitionFile {
+  constructor(partition, fetchImpl, signal) {
+    this.url = partition.url;
+    this.byteLength = partition.size;
+    this.validator = partition.validator;
+    this.fetchImpl = fetchImpl;
+    this.signal = signal;
+    this.queue = [];
+  }
+  slice(start, end = this.byteLength) {
+    if (!natural(start) || !natural(end) || end < start || end > this.byteLength) {
+      return Promise.reject(new RangeError("Parquet slice outside partition"));
+    }
+    if (start === end) return Promise.resolve(new ArrayBuffer(0));
+    return new Promise((resolve, reject) => {
+      if (!this.queue.length) queueMicrotask(() => this.flush());
+      this.queue.push({ start, end, resolve, reject });
+    });
+  }
+  flush() {
+    const requests = this.queue.sort((a, b) => a.start - b.start);
+    this.queue = [];
+    let span;
+    for (const request of requests) {
+      if (!span || request.start > span.end) {
+        if (span) this.read(span);
+        span = { start: request.start, end: request.end, requests: [] };
+      }
+      span.end = Math.max(span.end, request.end);
+      span.requests.push(request);
+    }
+    if (span) this.read(span);
+  }
+  async read({ start, end, requests }) {
+    try {
+      const response = await this.fetchImpl(this.url, { signal: this.signal, headers: { Range: `bytes=${start}-${end-1}` } });
+      const expected = `bytes ${start}-${end-1}/${this.byteLength}`;
+      if (!(response.status === 206 && response.headers.get("Content-Range") === expected ||
+            response.status === 200 && start === 0 && end === this.byteLength)) {
+        await response.body?.cancel();
+        throw new Error("Unexpected Parquet Content-Range on " + this.url);
+      }
+      const etag = response.headers.get("ETag"), modified = response.headers.get("Last-Modified");
+      const validator = etag && !etag.startsWith("W/") ? etag : modified;
+      if (this.validator && this.validator !== etag && this.validator !== modified) {
+        await response.body?.cancel();
+        throw new Error("Parquet partition validator changed for " + this.url);
+      }
+      this.validator ??= validator;
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== end - start) throw new Error("Truncated Parquet range");
+      for (const req of requests) req.resolve(req.start === start && req.end === end
+        ? bytes : bytes.slice(req.start - start, req.end - start));
+    } catch (error) {
+      for (const req of requests) req.reject(error);
+    }
+  }
+}
+
+function checkFooter(footer) {
+  if (!Array.isArray(footer?.columns) || !footer.columns.includes("id") || !Array.isArray(footer.rowGroups)) {
+    throw new Error("Invalid STAC Parquet footer");
+  }
+  let last = 0;
+  for (const { rowStart, rowEnd } of footer.rowGroups) {
+    if (!natural(rowEnd) || rowStart !== last || rowEnd < rowStart) throw new Error("Invalid Parquet row groups");
+    last = rowEnd;
+  }
+}
+
+function windows(group, pages, matches) {
+  let cursor = group.rowStart;
+  const keep = [];
+  for (const page of pages ?? [group]) {
+    if (page.rowStart !== cursor || !natural(page.rowEnd) || page.rowEnd < cursor || page.rowEnd > group.rowEnd) {
+      throw new Error("Invalid Parquet page index");
+    }
+    cursor = page.rowEnd;
+    if (page.rowEnd > page.rowStart && matches(page.stats)) {
+      if (keep.at(-1)?.rowEnd === page.rowStart) keep.at(-1).rowEnd = page.rowEnd;
+      else keep.push({ rowStart: page.rowStart, rowEnd: page.rowEnd });
+    }
+  }
+  if (cursor !== group.rowEnd) throw new Error("Incomplete Parquet page index");
+  return keep;
+}
+
+export class GeoParquetBackend {
+  constructor({ manifest, reader, fetchImpl = fetch, fallbackBackend, installHeaderPack, packTrust = "verified" }) {
+    this.manifest = manifest;
+    this.reader = reader;
+    this.fetchImpl = fetchImpl;
+    this.fallbackBackend = fallbackBackend;
+    this.install = installHeaderPack;
+    this.trust = packTrust;
+    this.footers = new Map();
+  }
+
+  async partitions(signal) {
+    if (typeof this.manifest !== "string") return this.manifest.partitions;
+    const response = await this.fetchImpl(this.manifest, { signal });
+    if (!response.ok) throw new Error("Cannot load partition manifest: HTTP " + response.status);
+    const base = response.url || new URL(this.manifest, globalThis.location?.href).href;
+    const { partitions } = await response.json();
+    return partitions.map(p => ({ ...p, url: new URL(p.url, base).href }));
+  }
+
+  async footer(file, reader) {
+    const cached = this.footers.get(file.url);
+    const hit = () => file.validator && cached?.validator === file.validator && cached.size === file.byteLength;
+    if (hit()) return cached.footer;
+    const trailer = await file.slice(file.byteLength - 8, file.byteLength);
+    const view = new DataView(trailer);
+    const length = view.getUint32(0, true);
+    if (view.getUint32(4, true) !== 0x31524150 || !length || length > file.byteLength - 12 || length > 64 * 1024 * 1024) {
+      throw new Error("Invalid Parquet footer trailer");
+    }
+    if (hit()) return cached.footer;
+    const footerBytes = new Uint8Array(length + 8);
+    footerBytes.set(new Uint8Array(await file.slice(file.byteLength - length - 8, file.byteLength - 8)));
+    footerBytes.set(new Uint8Array(trailer), length);
+    const footer = await reader.readFooter(footerBytes);
+    checkFooter(footer);
+    if (file.validator) this.footers.set(file.url, { validator: file.validator, size: file.byteLength, footer });
+    return footer;
+  }
+
+  async search(req, opts = {}) {
+    const signal = opts.timeoutMs > 0 && Number.isFinite(opts.timeoutMs)
+      ? AbortSignal.any([...(opts.signal ? [opts.signal] : []), AbortSignal.timeout(opts.timeoutMs)]) : opts.signal;
+    signal?.throwIfAborted();
+    if (req.intersects) {
+      if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
+      throw new RangeError("GeoParquet searches support bbox spatial queries");
+    }
+    const time = req.datetime ? parseDatetimeInterval(req.datetime) : null;
+    const cap = req.query?.["eo:cloud_cover"]?.lte;
+    const local = stacRowMatcher(req.bbox, req.datetime, finite(cap) ? cap : undefined);
+    const predicate = queryPredicate(req.query);
+    const items = new Map(), headers = [];
+    const install = opts.installHeaderPack ?? this.install;
+    try {
+      for (const part of await this.partitions(signal)) {
+        if (!partitionMatches(part, req.bbox, time)) continue;
+        const file = new PartitionFile(part, this.fetchImpl, signal);
+        if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
+        const reader = this.reader ??= await hyparquetReader();
+        const footer = await this.footer(file, reader);
+        const columns = footer.columns.filter(name => baseColumns.has(name) || name.startsWith("proj:") ||
+          Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && install));
+        const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
+        const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
+          ...(time ? ["datetime"] : []), ...(finite(cap) ? ["eo:cloud_cover"] : [])];
+        for (const group of footer.rowGroups) {
+          if (!matches(group.stats)) continue;
+          const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
+          for (const window of windows(group, pages, matches)) {
+            const rows = await reader.readRows(file, footer, window, columns);
+            if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
+              throw new Error("Incomplete Parquet row window");
+            }
+            for (const row of rows) {
+              const item = feature(row);
+              if (req.ids && !req.ids.includes(item.id) || req.collections?.length && !req.collections.includes(item.collection) ||
+                  !local(item) || !predicate(item)) continue;
+              const key = JSON.stringify([item.collection, item.id]);
+              if (items.has(key)) continue;
+              items.set(key, item);
+              if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
+      throw error;
+    }
+    signal?.throwIfAborted();
+    for (const [item, payloads] of headers) {
+      for (const [assetKey, value] of Object.entries(payloads)) {
+        const bytes = embeddedHeaderPack(item, assetKey, value);
+        if (bytes) await install(bytes, opts.packTrust ?? this.trust);
+      }
+    }
+    const features = Array.from(items.values());
+    return { type: "FeatureCollection", features, complete: true, numberMatched: features.length, numberReturned: features.length };
+  }
+}
+
+async function hyparquetReader() {
+  const { parquetMetadata, parquetSchema, parquetReadObjects, readColumnIndex, readOffsetIndex } = await import("hyparquet");
+  return {
+    readFooter(bytes) {
+      const metadata = parquetMetadata(bytes);
+      const leaves = metadata.schema.filter(s => s.type);
+      const fields = parquetSchema(metadata).children.map(child => child.element);
+      const geometry = fields.find(field => field.name === "geometry");
+      // STAC-GeoParquet encodes geometry as WKB. Some writers omit the optional
+      // GeoParquet schema key, leaving only the BYTE_ARRAY physical type.
+      if (geometry?.type === "BYTE_ARRAY" && !geometry.logical_type && !geometry.converted_type) {
+        geometry.logical_type = { type: "GEOMETRY" };
+      }
+      const columns = fields.map(field => field.name);
+      let rowEnd = 0;
+      const rowGroups = metadata.row_groups.map(group => {
+        const rowStart = rowEnd;
+        rowEnd += Number(group.num_rows);
+        const stats = {}, chunks = new Map();
+        for (const [i, chunk] of group.columns.entries()) {
+          if (chunk.file_path || !chunk.meta_data) throw new Error("Unsupported external or encrypted Parquet column");
+          const name = chunk.meta_data.path_in_schema.join(".");
+          const raw = chunk.meta_data.statistics;
+          if (raw) stats[name] = { min: raw.min_value ?? raw.min, max: raw.max_value ?? raw.max,
+            nullCount: raw.null_count === undefined ? undefined : Number(raw.null_count) };
+          chunks.set(name, { chunk, leaf: leaves[i] });
+        }
+        return { rowStart, rowEnd, stats, chunks };
+      });
+      return { metadata, columns, rowGroups };
+    },
+    async readPageIndex(file, footer, group, names) {
+      const read = async (offset, length) => ({ view: new DataView(await file.slice(Number(offset), Number(offset) + length)), offset: 0 });
+      const indexes = await Promise.all(names.map(async name => {
+        const info = group.chunks.get(name);
+        if (!info?.chunk.column_index_length || !info.chunk.offset_index_length) return undefined;
+        const { chunk, leaf } = info;
+        const [ci, oi] = await Promise.all([read(chunk.column_index_offset, chunk.column_index_length),
+          read(chunk.offset_index_offset, chunk.offset_index_length)]);
+        const column = readColumnIndex(ci, leaf);
+        const starts = readOffsetIndex(oi).page_locations.map(p => group.rowStart + Number(p.first_row_index));
+        if (!starts.length || starts[0] !== group.rowStart || column.min_values.length !== starts.length ||
+            column.max_values.length !== starts.length || starts.some((s, i) => !natural(s) ||
+              s >= group.rowEnd || (i && s <= starts[i-1]))) throw new Error("Invalid Parquet page offsets");
+        return { name, starts, column, i: 0 };
+      }));
+      const active = indexes.filter(Boolean);
+      if (!active.length) return undefined;
+      // Different columns generally split at different rows. Partition at the union of
+      // page boundaries, and use only statistics known to cover the entire row window.
+      const bounds = [...new Set([...active.flatMap(index => index.starts), group.rowEnd])].sort((a,b) => a-b);
+      return bounds.slice(0,-1).map((rowStart, i) => {
+        const stats = {};
+        for (const index of active) {
+          if (index.starts[index.i + 1] === rowStart) index.i++;
+          const j = index.i, c = index.column;
+          if (!c.null_pages[j]) stats[index.name] = { min: c.min_values[j], max: c.max_values[j],
+            nullCount: c.null_counts ? Number(c.null_counts[j]) : undefined };
+        }
+        return { rowStart, rowEnd: bounds[i+1], stats };
+      });
+    },
+    readRows(file, footer, { rowStart, rowEnd }, columns) {
+      return parquetReadObjects({ file, metadata: footer.metadata, columns, rowStart, rowEnd, utf8: false, useOffsetIndex: true });
+    },
+  };
+}

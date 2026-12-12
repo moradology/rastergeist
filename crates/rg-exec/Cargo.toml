@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rg-decode.workspace = true
 rg-core.workspace = true
 rg-format.workspace = true
 rg-georef.workspace = true
@@ -22,3 +23,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rg-mosaic = { workspace = true, features = ["test-util"] }
+cogzilla-tiff = { workspace = true, features = ["test-util"] }

@@ -1,9 +1,8 @@
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
-use cogzilla_raster::SampleType;
+use cogzilla_codec::PlanarConfig;
 use cogzilla_tiff::{CogIndex, IfdMeta, SparseParseResult, TileLocation, parse_cog_sparse_batch};
 use rg_core::ByteOrder;
 
-use crate::{FormatError, TiffByteOrder};
+use crate::{BlockSpec, FormatError, SampleLayout, TiffByteOrder};
 
 // `cogzilla-tiff` caps decoded metadata at 64 MiB, which is at most 128 MiB on the
 // wire (LONG8 byte counts decode to u32), and walks at most 64 IFDs. These limits
@@ -110,21 +109,6 @@ fn from_tiff_byte_order(order: TiffByteOrder) -> ByteOrder {
     }
 }
 
-/// Descriptor for decoding a single TIFF tile or strip.
-#[derive(Debug, Clone, Copy)]
-pub struct BlockSpec {
-    pub width: u32,
-    pub height: u32,
-    pub sample_type: SampleType,
-    pub samples_per_pixel: u16,
-    pub planar_config: PlanarConfig,
-    pub compression: Compression,
-    pub predictor: Predictor,
-    pub byte_order: ByteOrder,
-    pub photometric: u16,
-    pub nodata: Option<f64>,
-}
-
 impl BlockSpec {
     pub fn from_ifd(ifd: &IfdMeta, block_idx: u32, nodata: Option<f64>) -> Self {
         let samples_per_block = match ifd.planar_config {
@@ -135,6 +119,10 @@ impl BlockSpec {
             width: ifd.tile_width,
             height: ifd.block_height(block_idx),
             sample_type: ifd.sample_type,
+            layout: SampleLayout::Interleaved {
+                spp: samples_per_block,
+            },
+            zarr_codec: None,
             samples_per_pixel: samples_per_block,
             planar_config: ifd.planar_config,
             compression: ifd.compression,
@@ -143,28 +131,6 @@ impl BlockSpec {
             photometric: ifd.photometric,
             nodata,
         }
-    }
-
-    #[inline]
-    pub fn bytes_per_sample(&self) -> usize {
-        self.sample_type.bytes_per_sample()
-    }
-
-    /// Size of a decoded row, checked against the target address width.
-    #[inline]
-    pub fn row_stride_bytes(&self) -> Result<usize, FormatError> {
-        (self.width as usize)
-            .checked_mul(self.samples_per_pixel as usize)
-            .and_then(|n| n.checked_mul(self.bytes_per_sample()))
-            .ok_or(FormatError::BlockTooLarge)
-    }
-
-    /// Size of the complete decoded block, or an error if either product overflows.
-    #[inline]
-    pub fn total_decoded_bytes(&self) -> Result<usize, FormatError> {
-        self.row_stride_bytes()?
-            .checked_mul(self.height as usize)
-            .ok_or(FormatError::BlockTooLarge)
     }
 }
 

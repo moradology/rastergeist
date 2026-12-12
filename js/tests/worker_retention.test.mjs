@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
+import { gpu } from "./gl_mock.mjs";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
@@ -55,21 +56,22 @@ class RangeRequest {
   }
 }
 
-function mockGl() {
-  // Execute the real manifest, strip upload, and commit paths with inert GPU calls.
-  return new Proxy({
-    getShaderParameter: () => true,
-    getProgramParameter: (_, param) => param === "LINK_STATUS",
-    // The worker's test hooks check getError after each R32UI strip upload.
-    NO_ERROR: 0,
-    getError: () => 0,
-  }, {
-    get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})),
-  });
-}
-
 async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   const requests = [], events = [];
+  const wallNow = performance.now.bind(performance);
+  if (protocol === "http/1.1" && slowMo === "off") {
+    // This mock renderer consumes strips synchronously. Give its work zero
+    // simulated GPU time so cold JIT or host load cannot close the upload
+    // gate halfway through the prefix being tested. Network turns still advance.
+    let turnTime;
+    t.mock.method(performance, "now", () => {
+      if (turnTime === undefined) {
+        turnTime = wallNow();
+        setImmediate(() => { turnTime = undefined; });
+      }
+      return turnTime;
+    });
+  }
   let auto = true;
   const counts = {};
   for (const name of ["upload", "commit", "clear"]) {
@@ -98,8 +100,9 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
     delete globalThis.self;
     delete globalThis.requestAnimationFrame;
   });
-  const canvas = { getContext: mockGl, addEventListener() {} };
-  await send({ type: "init", canvas, testHooks: true });
+  const driver = gpu();
+  const canvas = { getContext: () => driver.gl, addEventListener() {} };
+  await send({ type: "init", canvas, testHooks: true, pagedNative: {pageSize: 16} });
   events.length = 0;
   const view = (bounds, extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
@@ -111,9 +114,9 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   // Step and paced playback need credits and animation frames. Network modes
   // use the worker's real throttle timers. Finish as soon as the event arrives.
   async function until(predicate) {
-    const deadline = performance.now() + 3000;
+    const deadline = wallNow() + 3000;
     while (!predicate()) {
-      assert.ok(performance.now() < deadline, JSON.stringify(events));
+      assert.ok(wallNow() < deadline, JSON.stringify(events));
       if (slowMo === "step") await send({ type: "netStep" });
       for (const frame of frames.splice(0)) frame();
       await new Promise(resolve => setTimeout(resolve, 1));

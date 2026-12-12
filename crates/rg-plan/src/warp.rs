@@ -14,6 +14,10 @@ fn local_coord(value: f64, origin: u32) -> f32 {
 }
 
 impl ReprojPlanMeta {
+    pub fn tile_shape(&self, slot: usize) -> (u32, u32) {
+        self.src_grids[slot].tile_shape()
+    }
+
     /// Compute source-window-local coordinates and the half-open rectangle of owning
     /// texels. Planning and execution use the same projection and footprint test.
     pub fn fill_patch(

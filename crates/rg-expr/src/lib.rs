@@ -8,6 +8,11 @@
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub mod gpu;
+pub mod gpu_ref;
+pub mod interval;
+pub use interval::{AbsVal, Prune, Validity3, decide};
+
 pub const MAX_REGS: usize = 16;
 
 #[derive(Debug, Error)]
@@ -223,7 +228,9 @@ impl Dag {
     }
 
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(ab.get() + bb.get());
         }
         // Canonicalize commutative operand order for better CSE.
@@ -232,14 +239,18 @@ impl Dag {
     }
 
     pub fn sub(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(ab.get() - bb.get());
         }
         self.push(Node::Sub(a, b))
     }
 
     pub fn mul(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(ab.get() * bb.get());
         }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
@@ -247,7 +258,9 @@ impl Dag {
     }
 
     pub fn div(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             let denom = bb.get();
             if denom != 0.0 {
                 return self.constant(ab.get() / denom);
@@ -331,11 +344,14 @@ impl Dag {
     ///   - `12 = Select(cond: u16, then_v: u16, else_v: u16)`
     ///   - `13 = Coalesce(a: u16, b: u16)`
     ///   - `14 = IsValid(x: u16)`
+    ///
     /// The last decoded node is the root output. Bytes after it are rejected.
     pub fn decode_ir(bytes: &[u8]) -> Result<(Self, NodeId), CompileError> {
         let mut cur = 0usize;
         let read_u8 = |c: &mut usize| -> Result<u8, CompileError> {
-            let b = *bytes.get(*c).ok_or(CompileError::InvalidIr("unexpected EOF"))?;
+            let b = *bytes
+                .get(*c)
+                .ok_or(CompileError::InvalidIr("unexpected EOF"))?;
             *c += 1;
             Ok(b)
         };
@@ -351,7 +367,9 @@ impl Dag {
                 .get(*c..*c + 4)
                 .ok_or(CompileError::InvalidIr("unexpected EOF reading f32"))?;
             *c += 4;
-            Ok(F32Bits::new(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])))
+            Ok(F32Bits::new(f32::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
         };
 
         let count = read_u16(&mut cur)? as usize;
@@ -417,12 +435,32 @@ impl Dag {
     /// Compile the reachable subgraph rooted at `root` into register-allocated SIMD bytecode.
     /// Automatically reuses registers via liveness analysis (`last_use`).
     pub fn compile(&self, root: NodeId) -> Result<Program, CompileError> {
+        self.compile_roots([root])
+    }
+
+    /// Allocate a single segment, keeping every channel live to the end. Identical
+    /// roots can name the same output register. See [`gpu::compile_multi`] for
+    /// automatic segmentation when the combined live set exceeds MAX_REGS.
+    pub fn compile_multi(&self, roots: &[NodeId]) -> Result<Program, CompileError> {
+        match roots {
+            [r] => self.compile(*r),
+            [r, g, b] => self.compile_roots([*r, *g, *b]),
+            _ => Err(CompileError::InvalidProgram(
+                "expected one or three outputs",
+            )),
+        }
+    }
+
+    fn compile_roots<const N: usize>(&self, roots: [NodeId; N]) -> Result<Program, CompileError> {
         // 1. Collect reachable nodes in topological order (since NodeIds are monotonically ordered,
         //    sorting reachable NodeIds is already a valid topological schedule!).
         let mut reachable = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
+        let mut stack = roots.to_vec();
         while let Some(id) = stack.pop() {
             let idx = id.0 as usize;
+            if idx >= reachable.len() {
+                return Err(CompileError::InvalidProgram("node out of range"));
+            }
             if reachable[idx] {
                 continue;
             }
@@ -442,13 +480,16 @@ impl Dag {
                 last_use.insert(child, pos);
             }
         }
-        last_use.insert(root, order.len());
+        for root in roots {
+            last_use.insert(root, order.len());
+        }
 
         // 3. Linear-scan register allocation over `order` (at most MAX_REGS = 16 live registers).
         let mut node_reg: BTreeMap<NodeId, u8> = BTreeMap::new();
         let mut reg_in_use = [false; MAX_REGS];
         let mut max_reg = 0u8;
         let mut num_inputs = 0u16;
+        let mut ratios = Vec::new();
         let mut insns: Vec<Insn> = Vec::with_capacity(order.len());
 
         for (pos, &nid) in order.iter().enumerate() {
@@ -476,17 +517,31 @@ impl Dag {
             if let Op::Band { input_idx, .. } = op {
                 num_inputs = num_inputs.max(u16::from(input_idx) + 1);
             }
+            if matches!(op, Op::Div(..)) {
+                if let Some(form) = LinearForm::recognize(&self.nodes, nid) {
+                    ratios.push((pos, form));
+                }
+            }
             insns.push(Insn { dst, op });
         }
 
         // Recognize while SSA ids exist; register reuse discards the DAG.
-        let linear_form = LinearForm::recognize(&self.nodes, root);
+        let linear_form = if N == 1 {
+            LinearForm::recognize(&self.nodes, roots[0])
+        } else {
+            None
+        };
+        let mut outputs = [u8::MAX; 3];
+        for (out, root) in outputs.iter_mut().zip(roots) {
+            *out = node_reg[&root];
+        }
         let program = Program {
             insns,
-            output_reg: node_reg[&root],
+            outputs,
             num_regs: max_reg,
             num_inputs,
             linear_form,
+            ratios,
         };
         debug_assert!(program.validate().is_ok(), "{program:?}");
         Ok(program)
@@ -607,10 +662,11 @@ pub struct Insn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     insns: Vec<Insn>,
-    output_reg: u8,
+    outputs: [u8; 3],
     num_regs: u8,
     num_inputs: u16,
     linear_form: Option<LinearForm>,
+    ratios: Vec<(usize, LinearForm)>,
 }
 
 /// A band load `(input + offset) * scale` used by a [`LinearForm`].
@@ -717,13 +773,19 @@ impl LinearForm {
 
 impl Program {
     /// Assemble hand-written bytecode, rejecting anything [`Program::validate`] does.
-    pub fn new(insns: Vec<Insn>, output_reg: u8, num_regs: u8, num_inputs: u16) -> Result<Self, CompileError> {
+    pub fn new(
+        insns: Vec<Insn>,
+        output_reg: u8,
+        num_regs: u8,
+        num_inputs: u16,
+    ) -> Result<Self, CompileError> {
         let mut program = Self {
             insns,
-            output_reg,
+            outputs: [output_reg, u8::MAX, u8::MAX],
             num_regs,
             num_inputs,
             linear_form: None,
+            ratios: Vec::new(),
         };
         program.validate()?;
         // Rename registers forward into SSA ids, one per definition, so hand-written
@@ -732,7 +794,13 @@ impl Program {
         let mut nodes = Vec::with_capacity(program.insns.len());
         for insn in &program.insns {
             nodes.push(insn.op.map(|r| def[usize::from(r)]));
-            def[usize::from(insn.dst)] = NodeId(nodes.len() as u32 - 1);
+            let id = NodeId(nodes.len() as u32 - 1);
+            def[usize::from(insn.dst)] = id;
+            if matches!(insn.op, Op::Div(..)) {
+                if let Some(form) = LinearForm::recognize(&nodes, id) {
+                    program.ratios.push((nodes.len() - 1, form));
+                }
+            }
         }
         program.linear_form = LinearForm::recognize(&nodes, def[usize::from(output_reg)]);
         Ok(program)
@@ -748,7 +816,16 @@ impl Program {
     }
 
     pub fn output_reg(&self) -> u8 {
-        self.output_reg
+        self.outputs[0]
+    }
+
+    /// Channel order. All registers remain live at segment end.
+    pub fn outputs(&self) -> &[u8] {
+        if self.outputs[1] == u8::MAX {
+            &self.outputs[..1]
+        } else {
+            &self.outputs
+        }
     }
 
     pub fn num_regs(&self) -> u8 {
@@ -788,7 +865,11 @@ impl Program {
             }
             defined[usize::from(insn.dst)] = true;
         }
-        if self.output_reg >= self.num_regs || !defined[usize::from(self.output_reg)] {
+        if self
+            .outputs()
+            .iter()
+            .any(|&r| r >= self.num_regs || !defined[usize::from(r)])
+        {
             return Err(InvalidProgram("output register is never defined"));
         }
         Ok(())
@@ -819,8 +900,15 @@ mod tests {
     use super::*;
 
     fn unhex(hex: &str) -> Vec<u8> {
-        let digits: Vec<u8> = hex.chars().filter_map(|c| c.to_digit(16)).map(|d| d as u8).collect();
-        digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+        let digits: Vec<u8> = hex
+            .chars()
+            .filter_map(|c| c.to_digit(16))
+            .map(|d| d as u8)
+            .collect();
+        digits
+            .chunks(2)
+            .map(|pair| pair[0] << 4 | pair[1])
+            .collect()
     }
 
     /// The wire format is shared with `js/host/expr.js`. Do not regenerate these
@@ -929,9 +1017,18 @@ mod tests {
             .iter()
             .filter(|i| matches!(i.op, Op::Band { .. }))
             .count();
-        assert_eq!(loads, 2, "CSE must load each band exactly once: {:?}", prog.insns());
+        assert_eq!(
+            loads,
+            2,
+            "CSE must load each band exactly once: {:?}",
+            prog.insns()
+        );
         assert_eq!(prog.insns().len(), 5, "expected 2 loads + sub + add + div");
-        assert!(prog.num_regs() <= 4, "expected tight regalloc, got {}", prog.num_regs());
+        assert!(
+            prog.num_regs() <= 4,
+            "expected tight regalloc, got {}",
+            prog.num_regs()
+        );
     }
 
     #[test]
@@ -944,7 +1041,10 @@ mod tests {
                 add_offset: F32Bits::new(0.0),
             },
         };
-        let abs = |dst, a| Insn { dst, op: Op::Abs(a) };
+        let abs = |dst, a| Insn {
+            dst,
+            op: Op::Abs(a),
+        };
         let reject = |insns: Vec<Insn>, output, regs, inputs, why: &str| {
             let got = Program::new(insns, output, regs, inputs);
             assert!(
@@ -956,13 +1056,49 @@ mod tests {
         // Destination aliasing an operand is legal.
         assert!(Program::new(vec![load(0, 0), abs(0, 0)], 0, 1, 1).is_ok());
 
-        reject(vec![load(0, 0)], 0, MAX_REGS as u8 + 1, 1, "too many registers");
-        reject(vec![load(1, 0)], 0, 1, 1, "destination register out of range");
-        reject(vec![load(0, 0), abs(0, 1)], 0, 1, 1, "operand register out of range");
+        reject(
+            vec![load(0, 0)],
+            0,
+            MAX_REGS as u8 + 1,
+            1,
+            "too many registers",
+        );
+        reject(
+            vec![load(1, 0)],
+            0,
+            1,
+            1,
+            "destination register out of range",
+        );
+        reject(
+            vec![load(0, 0), abs(0, 1)],
+            0,
+            1,
+            1,
+            "operand register out of range",
+        );
         reject(vec![load(0, 1)], 0, 1, 1, "input index out of range");
-        reject(vec![load(0, 0), abs(0, 1)], 0, 2, 1, "operand register used before definition");
-        reject(vec![abs(0, 0)], 0, 1, 0, "operand register used before definition");
-        reject(vec![load(0, 0)], 1, 2, 1, "output register is never defined");
+        reject(
+            vec![load(0, 0), abs(0, 1)],
+            0,
+            2,
+            1,
+            "operand register used before definition",
+        );
+        reject(
+            vec![abs(0, 0)],
+            0,
+            1,
+            0,
+            "operand register used before definition",
+        );
+        reject(
+            vec![load(0, 0)],
+            1,
+            2,
+            1,
+            "output register is never defined",
+        );
         reject(vec![], 0, 0, 0, "output register is never defined");
         // Every operand position is checked, not only the first.
         let select = Insn {
@@ -973,14 +1109,22 @@ mod tests {
                 else_v: 1,
             },
         };
-        reject(vec![load(0, 0), select], 0, 2, 1, "operand register used before definition");
+        reject(
+            vec![load(0, 0), select],
+            0,
+            2,
+            1,
+            "operand register used before definition",
+        );
     }
 
     /// `js/host/expr.js` and `decode_ir` must agree on every opcode number.
     #[test]
     fn js_opcode_table_matches_decode_ir() {
         let js = include_str!("../../../js/host/expr.js");
-        let (_, table) = js.split_once("const TAG = {").expect("TAG table in expr.js");
+        let (_, table) = js
+            .split_once("const TAG = {")
+            .expect("TAG table in expr.js");
         let (table, _) = table.split_once("};").expect("end of TAG table");
         let tags: Vec<(&str, u8)> = table
             .split(',')
@@ -996,7 +1140,9 @@ mod tests {
         let leaves = unhex("00 00 0000803f 00000000  00 01 0000803f 00000000");
         for &(name, tag) in &tags {
             let (operands, want): (&str, fn(Node) -> bool) = match name {
-                "BAND" => ("02 0000803f 00000000", |n| matches!(n, Op::Band { input_idx: 2, .. })),
+                "BAND" => ("02 0000803f 00000000", |n| {
+                    matches!(n, Op::Band { input_idx: 2, .. })
+                }),
                 "CONST" => ("0000803f", |n| matches!(n, Op::Const(_))),
                 "ADD" => ("0000 0100", |n| matches!(n, Op::Add(..))),
                 "SUB" => ("0000 0100", |n| matches!(n, Op::Sub(..))),
@@ -1020,6 +1166,10 @@ mod tests {
             let (dag, root) = Dag::decode_ir(&ir).unwrap_or_else(|e| panic!("{name}={tag}: {e}"));
             let node = dag.nodes()[root.0 as usize];
             assert!(want(node), "{name}={tag} decoded as {node:?}");
+            let program = dag.compile(root).unwrap();
+            let gpu = gpu::encode_gpu(&program).unwrap();
+            let last = gpu::GPU_HEADER_WORDS + (program.insns().len() - 1) * gpu::GPU_INSN_WORDS;
+            assert_eq!(gpu.words()[last] as u8, tag, "{name} GPU wire tag");
         }
 
         let mut numbers: Vec<u8> = tags.iter().map(|&(_, tag)| tag).collect();

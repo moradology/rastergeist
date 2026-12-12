@@ -34,6 +34,16 @@ pub struct NativeRgbQuerySpec {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeStats {
+    /// Dynamic or resident evidence invoked the painter scheduler's cancellation path.
+    pub skip_units_calls: u64,
+    /// Footprint exclusions applied while computing the mosaic's viewport masks.
+    pub exclude_occluded_calls: u64,
+    pub frontier_installed: bool,
+    pub missing_shards: u64,
+    pub units_pruned: u64,
+    pub bytes_pruned: u64,
+    /// Expression output lanes evaluated by the VM or fused scalar writer.
+    pub evaluated_lanes: u64,
     /// Adaptive coordinate grids actually evaluated during raster execution (one per input patch).
     pub warp_calls: u64,
     /// Destination pixels in those grids, summed across input bindings.
@@ -73,17 +83,16 @@ pub struct NativeStats {
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
 #[derive(Debug)]
-pub struct StripData(Box<[u32]>);
+pub struct StripData(Box<[u32]>, usize);
 
 impl StripData {
     pub(crate) fn new(byte_len: usize) -> Self {
-        debug_assert_eq!(byte_len % 4, 0);
-        Self(vec![0; byte_len / 4].into_boxed_slice())
+        Self(vec![0; byte_len.div_ceil(4)].into_boxed_slice(), byte_len)
     }
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // u32 permits every bit pattern. The mutable byte view has exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * 4) }
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.1) }
     }
 }
 
@@ -92,7 +101,7 @@ impl std::ops::Deref for StripData {
 
     fn deref(&self) -> &[u8] {
         // All words are initialized and the slice borrows the backing allocation.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 4) }
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
     }
 }
 
@@ -162,7 +171,7 @@ impl Default for HistogramCache {
                 size_of::<Layer<HistogramParams>>()
                     + 96
                     + l.inputs.capacity() * size_of::<InputBinding>()
-                    + l.program.insns().len() * size_of::<rg_expr::Insn>()
+                    + size_of_val(l.program.insns())
             },
         }))
     }
@@ -222,6 +231,7 @@ impl TileReduction {
 /// Resident tiles awaiting host words, in request order, and the strip in progress.
 #[derive(Default)]
 struct Shadows {
+    stack: Option<(rg_core::CompositeKind, u16)>,
     queue: VecDeque<NativeTileSpec>,
     row: u32,
     partial: Option<TileAnalytics>,
@@ -237,9 +247,19 @@ pub(super) struct NativeHistogram {
     groups: Vec<usize>,
     /// Cache layer of each group.
     layers: BTreeMap<usize, LayerId>,
+    /// Set when host band mirrors disappeared after planning; disables caching.
+    stale: bool,
 }
 
 impl NativeHistogram {
+    pub(super) fn invalidate(&mut self) {
+        self.stale = true;
+        self.layers.clear();
+    }
+    pub(super) fn group(&self, tile_id: u32) -> usize {
+        self.groups[tile_id as usize]
+    }
+
     pub(super) fn new(
         masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],
@@ -283,7 +303,18 @@ impl NativeHistogram {
             sums,
             groups,
             layers,
+            stale: false,
         }
+    }
+
+    pub(super) fn queue_stack(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        kind: rg_core::CompositeKind,
+        scenes: u16,
+    ) {
+        self.shadows.stack = Some((kind, scenes));
+        self.queue_shadows(tiles, |_| true);
     }
 
     /// Queue the resident tiles whose reduction the host will supply from its
@@ -307,7 +338,7 @@ impl NativeHistogram {
         let y = self.shadows.row;
         let rows = (band - y % band)
             .min(t.valid_rect.height() - y)
-            .min((16384 / w.max(1)).max(1));
+            .min((16384 / w.max(1) / self.shadows.stack.map_or(1, |(_, n)| u32::from(n))).max(1));
         Some([t.tile_id, y, rows, w])
     }
 
@@ -323,9 +354,40 @@ impl NativeHistogram {
         let Some([tile, first, rows, width]) = self.shadow_request(band) else {
             return false;
         };
-        if id != tile || y != first || words.len() != rows as usize * width as usize {
+        let pixels = rows as usize * width as usize;
+        if id != tile
+            || y != first
+            || words.len() != pixels * self.shadows.stack.map_or(1, |(_, n)| usize::from(n))
+        {
             return false;
         }
+        // Fold source-page words with the same kernel used by the CPU sink. Chunking
+        // keeps temporary reduction state below 16 KiB even for a full-width input row.
+        let mut reduced = Vec::new();
+        let words = if let Some((kind, scenes)) = self.shadows.stack {
+            for offset in (0..pixels).step_by(128) {
+                let count = (pixels - offset).min(128);
+                let mut state =
+                    rg_kernel::composite::Reduction::with_scenes(kind, count, scenes).unwrap();
+                for (t, plane) in words.chunks_exact(pixels).enumerate() {
+                    for (i, &word) in plane[offset..offset + count].iter().enumerate() {
+                        if let Some(v) = rg_core::r32ui::decode(word) {
+                            state.fold(i, rg_core::SceneIndex(t as u16), v, 0.);
+                        }
+                    }
+                }
+                let mut out = [0; 4 * 128];
+                state.write_words(&mut out[..count * 4]);
+                reduced.extend(
+                    out[..count * 4]
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().unwrap())),
+                );
+            }
+            reduced.as_slice()
+        } else {
+            words
+        };
         let t = self.shadows.queue[0];
         let partial = self.shadows.partial.get_or_insert_with(|| TileAnalytics {
             histogram: bins.map(|(lo, hi, n)| Histogram::new(lo, hi, n)),
@@ -382,14 +444,20 @@ impl NativeHistogram {
         }
     }
 
-    pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
+    pub(super) fn finish(self, mut cache: Option<&mut HistogramCache>, merged: &mut TileAnalytics) {
         for ((group, RowMajor(key)), tile) in self.sums {
             let mut tile = tile;
-            debug_assert!(tile.pending.is_empty());
+            if !self.stale {
+                debug_assert!(tile.pending.is_empty());
+            }
             tile.fold_pending();
-            let hist = tile.hist.expect("tile has a complete row sequence");
+            let Some(hist) = tile.hist else {
+                continue;
+            };
             merged.merge(&hist);
-            if tile.cache_full
+            if !self.stale
+                && tile.cache_full
+                && let Some(cache) = cache.as_deref_mut()
                 && let Some(&id) = self.layers.get(&group)
             {
                 cache.insert((id, key), hist);
@@ -408,6 +476,15 @@ impl NativeStats {
             .map(|t| (t.indices.len() / 3) as u64)
             .sum();
         self.max_err_micro_px = view.max_err_micro_px.into();
+    }
+
+    /// A paged view draws one mesh per scene instead of one per tile.
+    pub(super) fn observe_scene_mesh(&mut self, mesh: Option<&rg_plan::SceneMesh>) {
+        self.mesh_verts = mesh.map_or(0, |m| m.vertices.len() as u64);
+        self.mesh_tris = mesh.map_or(0, |m| (m.indices.len() / 3) as u64);
+        if let Some(m) = mesh {
+            self.max_err_micro_px = self.max_err_micro_px.max((m.error * 1e6).ceil() as u64);
+        }
     }
 
     pub(super) fn observe_view(&mut self, view: &rg_mosaic::MosaicView) {
@@ -473,6 +550,21 @@ pub(super) struct MosaicSlots {
 }
 
 impl MosaicSlots {
+    pub fn series(scenes: &[rg_mosaic::MosaicScene]) -> Self {
+        let sources: BTreeSet<_> = scenes
+            .iter()
+            .flat_map(|s| s.inputs.iter().map(|b| b.source))
+            .collect();
+        let count = sources.len();
+        Self {
+            slots: rg_transport::SceneSlots::new(
+                scenes
+                    .iter()
+                    .map(|scene| scene.inputs.iter().map(|b| b.source)),
+            ),
+            probe_shares: sources.into_iter().map(|id| (id, count)).collect(),
+        }
+    }
     pub fn new(scenes: &[rg_mosaic::MosaicScene], camera: rg_plan::Camera3857) -> Self {
         let visible = scenes
             .iter()
@@ -580,7 +672,7 @@ mod tests {
             histogram: Some(Histogram::new(0., 1., 1)),
             ..Default::default()
         };
-        native.finish(&mut cache, &mut h);
+        native.finish(Some(&mut cache), &mut h);
         assert_eq!(h.histogram.unwrap().sum.to_bits(), 1f64.to_bits());
     }
 
@@ -665,7 +757,7 @@ mod tests {
         assert!(cache.layers.contains_key(&a));
         // So the live reduction can still publish into it.
         native.add_strip(fresh, 0, analytics(), 0);
-        native.finish(&mut cache, &mut analytics());
+        native.finish(Some(&mut cache), &mut analytics());
         assert!(cache.lookup((a, tile(1))).is_some());
         assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
         // Released, an emptied layer is dropped like any other.

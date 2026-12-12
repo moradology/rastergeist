@@ -3,6 +3,7 @@
 // ----- Expression builder (re-exported from ./host/expr.js) -----
 
 export declare class ExprRef {
+
   readonly id: number;
   add(other: ExprRef | number): ExprRef;
   sub(other: ExprRef | number): ExprRef;
@@ -46,6 +47,7 @@ export type FormulaEnv = Record<string, BandSpec>;
 export declare function compileFormula(src: string, env: FormulaEnv): Uint8Array;
 
 /** Adaptive wheel-zoom submit delay in ms (re-exported from ./host/wheel.js). */
+export declare function wheelMotion(gapMs: number, deltaHistory?: number[]): "notch" | "continuous";
 export declare function wheelSubmitDelay(gapMs: number): number;
 
 // ----- Constants & helpers -----
@@ -202,6 +204,9 @@ export interface NormalizedStyle {
 }
 
 export interface SourceInput {
+  prefetch?: false;
+  scale?: number;
+  addOffset?: number;
   url: string;
   band?: number;
   revision?: string | number;
@@ -214,14 +219,61 @@ export interface SourceInput {
  */
 export type MosaicScene =
   | string
-  | (SourceInput & { bounds3857?: Bounds3857 })
-  | { inputs: SourceInput[]; bounds3857?: Bounds3857 };
+  | (SourceInput & { bounds3857?: Bounds3857; id?: string; datetime?: string | null })
+  | { inputs: SourceInput[]; prefetch?: false; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
-/** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
-export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+/** Validate mosaic scenes into the worker's `{ inputs, id?, datetime?, bounds3857? }` records (throws `TypeError`). */
+export declare function normalizeMosaic(
+  mosaic: MosaicScene[],
+  limit?: number,
+): { inputs: SourceInput[]; id?: string; datetime?: string; bounds3857?: Bounds3857 }[];
 
+export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
+  { op: "percentile"; q: number } |
+  { op: "best"; key: string; env?: FormulaEnv; maximize?: boolean };
+export interface CompositeOptions {
+  op: number;
+  q?: number;
+  keyIr?: Uint8Array;
+  maximize?: boolean;
+}
+/** Planner operation and optional compiled per-pixel comparison key. */
+export declare function compositeOptions(spec?: CompositeSpec | null, env?: FormulaEnv): CompositeOptions;
+export interface SeriesRequest {
+  type: "inspectSeries";
+  x: number;
+  y: number;
+  level: number;
+  fetch: boolean;
+  scenes?: { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+  irBytes: Uint8Array;
+}
+export declare function seriesRequest(
+  x: number,
+  y: number,
+  opts?: InspectSeriesOptions,
+  irBytes?: Uint8Array,
+): SeriesRequest;
+export interface SeriesSample {
+  scene: number; id?: string; datetime?: string;
+  status: "ok" | "nodata" | "outside" | "sparse" | "not-resident" | "error";
+  valid: boolean; value: number; raw: number; ifd: number; srcX: number; srcY: number;
+}
+export interface SeriesResult {
+  x: number; y: number; samples: SeriesSample[];
+  bytesFetched: number; httpGets: number; fromCache: number; ms: number;
+}
+export interface InspectSeriesOptions {
+  scenes?: MosaicScene[];
+  /** A cold fetching drill supersedes the active render. A cache-only drill never submits. */
+  fetch?: boolean;
+  level?: "render" | "finest" | number;
+  onSample?: (sample: SeriesSample) => void;
+  timeoutMs?: number;
+}
 export interface RenderOptions extends StyleOptions {
+  composite?: CompositeSpec;
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
   /** Explicit worker message type (overrides `mode`). */
@@ -232,9 +284,9 @@ export interface RenderOptions extends StyleOptions {
    * Native multi-COG mosaic, painter order bottom first: each scene keeps its own grid and CRS
    * (e.g. adjacent UTM zones) and draws where it has valid data, so a scene's nodata reveals
    * the scenes beneath it. Implies `type: "nativeMosaic3857"` and native mode; replaces
-   * `sources`/`inputs`. Scalar formulas only (`rgb` throws). The viewport sketch counts each
-   * location once, from the topmost scene whose footprint covers it; `inspect()` reports the
-   * drawn scene's painter index as `scene`.
+   * `sources`/`inputs`. Supports scalar formulas and 3-band `rgb` (non-`first-valid` composites
+   * require a scalar formula). The viewport sketch counts each location once, from the topmost
+   * scene whose footprint covers it; `inspect()` reports the drawn scene's painter index as `scene`.
    */
   mosaic?: MosaicScene[];
   /** Compiled with `compileFormula(formula, env)`; compile errors are thrown synchronously. */
@@ -263,6 +315,7 @@ export interface RenderOptions extends StyleOptions {
   slowMo?: SlowMo;
   forceReplay?: boolean;
   coldReload?: boolean;
+  noStore?: boolean;
   gpuBytes?: number;
   /** Ratio of requested framebuffer pixels to logical viewport pixels. */
   dpr?: number;
@@ -317,23 +370,71 @@ export interface ScheduleRenderOptions {
 }
 
 export interface RastergeistClientOptions {
+  /** Predictive compressed-block prefetch. Defaults to off. */
+  prefetch?: "auto" | "off";
   /** Default: `new URL("./host/worker.js", import.meta.url)`. */
   workerUrl?: string | URL;
   /** Custom worker construction (tests, bundlers). */
   workerFactory?: (url: string | URL) => Worker;
+  decodeWorkers?: "auto" | number;
+  decodeWorkerUrl?: string | URL;
+  decodeWorkerFactory?: (url: string | URL) => Worker;
+  /** jpegBitmap opts identity RGB JPEG camera views into display-only GPU decode
+   * when the planner handles the JPEG and a local WebGL2 renderer is available. */
+  decoders?: { jpegBitmap?: boolean; jpeg?: "auto" | "native" | "wasm"; deflate?: "wasm" | "native" };
   /** Enables `readPixels()`. Default false. */
   testHooks?: boolean;
+  /**
+   * Use the GPU virtual page pool for single views and mosaics (Manifest v4): one `TEXTURE_2D_ARRAY`
+   * of fixed-size pages plus a page table, drawn with one instanced draw per visible scene. Takes
+   * effect where the WebGL2 capability probe verifies it (`capabilities.pagedNative`);
+   * other standalone views use screen patches. Default true.
+   */
+  pagedNative?: boolean | PagedNativeOptions;
+  /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
+  gpuExpr?: boolean;
   /** Default `scheduleRender` delay. Default 80 ms. */
   debounceMs?: number;
   /** Deduplicate `requestRender`/`scheduleRender` submissions. Default true. */
   dedupe?: boolean;
 }
 
-export interface InitOptions {
-  testHooks?: boolean;
+/** Overrides of the page pool's shape, for tests and diagnostics. */
+export interface PagedNativeOptions {
+  /** Page side in texels: a power of two from 8 to 256. Default: 256, or 128 for small tiles or budgets. */
+  pageSize?: number;
+  /** Lower `MAX_ARRAY_TEXTURE_LAYERS` as the engine sees it (forces several pages per layer). */
+  maxArrayTextureLayers?: number;
+  /** Lower `MAX_TEXTURE_SIZE` as the engine sees it. */
+  maxTextureSize?: number;
 }
 
+export interface InitOptions {
+  testHooks?: boolean;
+  pagedNative?: boolean | PagedNativeOptions;
+  /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
+  gpuExpr?: boolean;
+}
+
+/** Cumulative compressed-tier telemetry for the current engine. */
+export interface PrefetchStats {
+  /** Hit-rate governor state. The client and connection policy also govern issuance. */
+  state: "Probation" | "Active" | "Throttled" | "Disabled";
+  issuedBytes: number; issuedBlocks: number; hitBytes: number; hitBlocks: number;
+  missBytes: number; pendingBytes: number; promotedBlocks: number; promotedBytesSaved: number;
+  supersededBlocks: number; preemptions: number; compressedBytes: number; compressedBudget: number;
+  predictedHitRate: number; hitRate: number; brier: number;
+  horizonMsByOrigin: Record<number, number>;
+  forecast: {idle: boolean; vx: number; vy: number; vz: number; sigma: number};
+}
 export interface ProofCounters {
+  prefetch: PrefetchStats;
+  decodePool?: {
+    M: number; M_p: number; M_d: number; K: number;
+    peakPlanner: number; peakWorkers: number[];
+    workers: Array<{ worker: number; startupMs: number; memBytes: number; held: number;
+      caps: { imageDecoder: boolean; decompressionStream: boolean; copyToRGBA: boolean } }>;
+  };
   wasmCpuMs: number;
   warpPx: number;
   warpCalls: number;
@@ -354,6 +455,25 @@ export interface ProofCounters {
   firstBytes: number;
   drawMs: number;
   rows: number;
+  /** Instanced tile draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
+  draws: number;
+  /** World copies those draws covered (instances). */
+  instances: number;
+  /** Paged scenes the last frame's data pass drew: one draw each, whatever their tiles and levels. */
+  scenesDrawn: number;
+  /**
+   * Manifest v4 executor and page pool counters when the renderer runs with `pagedNative`
+   * (`manifests`, `commands`, `divergences`, `maps`, `warmMaps`, `unmaps`, `evicts`,
+   * `windowMoves`, `ptFlushBytes`, `stripSegments`, `segmentsSkipped`, `pool`, `pageTable`); null otherwise.
+   */
+  paged: Record<string, unknown> | null;
+  /**
+   * The residency ledger's side of the page pool when the client asked for `pagedNative`:
+   * `gpuBytes` (everything Rust believes the context holds; equals `gpuBytes` when host and
+   * ledger agree), `poolBytes`, `pageTableBytes`, `resident`, `mapped`, `complete`,
+   * `truncated`, `streaming`, `overflows`. Null otherwise.
+   */
+  pagedLedger: Record<string, number> | null;
   /** GPU pan cache: frames served by shifting the cached view and shading only the exposed edge strips. */
   panBlits: number;
   /** Frames whose data pass shaded the whole view (cache misses, bypasses, no cache). */
@@ -372,7 +492,7 @@ export interface ProofCounters {
   panBudgetEvictions: number;
   /** Pan frames snapped to whole pixels (shown up to half a pixel off until the settle frame). */
   panSubpixelSnaps: number;
-  [key: string]: number;
+  [key: string]: unknown;
 }
 
 export interface GpuProfile {
@@ -383,9 +503,22 @@ export interface Capabilities extends GpuProfile {
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
+  /** `MAX_ARRAY_TEXTURE_LAYERS`: bounds the layers of the page pool. */
+  maxArrayTextureLayers?: number;
+  max3dTextureSize?: number;
   df64Verified?: boolean;
   floatPrecision?: number;
   intRange?: number;
+  /**
+   * The GPU page pool (Manifest v4) passed its probe on this context; `pagedReason` says why
+   * not. Probed only for a client that asked for `pagedNative`; false otherwise.
+   */
+  pagedNative?: boolean;
+  /** Maximum resident scenes per fragment reduction on the probed context. */
+  stackLimit?: number;
+  /** The context passed the typed band texture and uniform-buffer expression probe. */
+  gpuExpr?: boolean;
+  pagedReason?: string | null;
 }
 export interface ReadyMessage extends GpuProfile {
   type: "ready";
@@ -405,7 +538,12 @@ export interface ProgressMessage {
   proof?: ProofCounters;
   [key: string]: unknown;
 }
+export interface DecodePathStats { nativeJpeg: number; zuneJpeg: number; nativeFallbacks: number; }
 export interface RunStats {
+  decodePaths: DecodePathStats;
+  bytesMeta: number;
+  totalPlannedBytes: number;
+  firstEmitBlockBytes: number;
   /** Exact resident tiles and lower tiles fully covered by valid resident pixels. */
   residentCoveredTilesSkipped: number;
   /** Subset hidden beneath opaque resident tiles from higher priority scenes. */
@@ -413,10 +551,12 @@ export interface RunStats {
   resolvedIfd: number;
   httpBlockFetches: number;
   blocksFetched: number;
+  keyFirstValueBlocksSkipped: number;
+  keyFirstBytesSaved: number;
   bytesBlocks: number;
   unitsEmitted: number;
   peakArenaBytes: number;
-  [key: string]: number;
+  [key: string]: number | DecodePathStats;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {
@@ -532,11 +672,15 @@ export interface RastergeistEventMap {
   view: [ViewMessage];
   cancelled: [CancelledMessage];
   sketch: [SketchEvent];
+  packInstalled: [{ type: "packInstalled"; entries: ("Installed" | "Partial" | "Rejected")[] }];
+  provisionalStretch: [{ type: "provisionalStretch"; qid: number; viewportId?: number; p02: number; p98: number; approx: "block-footprint" }];
 }
 export type RastergeistEvent = keyof RastergeistEventMap;
 
 /** Engine readout from the warm block cache (`rg_inspect_3857`). */
 export interface ExactReadout {
+  /** Canonical scene index for a mosaic selection with an identifiable source. */
+  scene?: number;
   kind: "scalar" | "rgb";
   /** Scalar: finite & valid. RGB: all three channels valid (the drawn texel is opaque). */
   valid: boolean;
@@ -545,7 +689,7 @@ export interface ExactReadout {
   /** Primary input's pixel column/row in `ifd`. */
   srcX: number;
   srcY: number;
-  /** Finest primary IFD whose covering rows are resident. */
+  /** Primary IFD used for readout. Composite selections use the level resolved by the plan. */
   ifd: number;
   /** Primary input's raw sample (nodata sentinel on nodata pixels; NaN for sparse blocks). */
   raw: number;
@@ -554,8 +698,10 @@ export interface ExactReadout {
   /** RGB only: displayed RGBA8 texel after stretch + gamma (`[0,0,0,0]` when invalid). */
   rgba: [number, number, number, number] | null;
 }
-/** The exact R32UI texel drawn by the native GPU path (scalar layers only). */
+/** The resident texel under the cursor in a native view. */
 export interface GpuReadout {
+  rgb?: [number, number, number];
+  rgba?: [number, number, number, number];
   value: number;
   valid: boolean;
   ifd: number;
@@ -586,7 +732,7 @@ export interface InspectResult {
   srcY: number | null;
   raw: number | null;
   tile: { tx: number; ty: number; col: number; row: number } | null;
-  /** Mosaic renders: painter index (bottom = 0) of the answering scene; otherwise null. */
+  /** Canonical index of the answering mosaic scene, or null for reductions without a single winner. */
   scene: number | null;
   gpu: GpuReadout | null;
   exact: ExactReadout | null;
@@ -624,6 +770,9 @@ export interface InspectOptions {
 }
 
 export declare class RastergeistClient {
+  installHeaderPack(bytes: Uint8Array, trust?: "verified" | "unverified"): boolean;
+  attachBlockStats(source: string | number, bytes: Uint8Array, revision?: unknown): boolean;
+
   constructor(options?: RastergeistClientOptions);
   readonly ready: boolean;
   readonly disposed: boolean;
@@ -653,8 +802,13 @@ export declare class RastergeistClient {
   on<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): () => void;
   off<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): void;
 
-  /** Instant reprojection of already-resident content (no network). */
-  setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean; dpr?: number }): boolean;
+  /** Reproject resident content. With automatic prefetch, movement can fetch compressed source blocks. */
+  setCamera(bounds: Bounds3857, width: number, height: number, opts?: {
+    reverseWheel?: boolean; dpr?: number; motion?: "drag" | "notch" | "continuous" | "program" | "unknown";
+    intent?: {bounds: Bounds3857; etaMs: number};
+  }): boolean;
+  /** Change the network opt-in. Returns true when the policy message was posted to the worker. */
+  setPrefetch(mode: "auto" | "off"): boolean;
   /**
    * Submit a render unconditionally (no dedup). Returns true when posted, false when disposed or
    * queued until ready. Throws synchronously on formula compile errors or invalid options.
@@ -705,6 +859,8 @@ export declare class RastergeistClient {
   cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
+  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
   /**
    * Value at an EPSG:3857 point from already-resident data (never fetches or renders).
    * Resolves `null` where nothing is loaded or before `ready`. Rejects on a worker error, a failed

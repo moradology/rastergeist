@@ -4,18 +4,20 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
-import { networkSample, timingTracker } from "./fetch_timing.mjs";
-import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE } from "./gl_native.js";
+import { networkSample, timingTracker, responseHeaders } from "./fetch_timing.mjs";
+import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
 } from "./scheduler.js";
 import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js";
-import { FrameClock } from "./frame_clock.js";
+import { ReaderPriority, requesterPays, cameraGrid } from "./prefetch.js";
+import { FrameClock, LABEL_PERIOD_MS, IDLE_MS } from "./frame_clock.js";
 import { Patches } from "./patches.js";
-import { Abi, AbiError, MOSAIC_COARSE_PREVIEW, MOSAIC_NEEDS_DRAW_FLOOR } from "./abi.js";
-import { cameraIntersects } from "../geo/mercator.js";
+import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
+import { JpegFallback } from "./jpeg_native.js";
+import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 
 
 const timings = timingTracker(performance);
@@ -25,14 +27,19 @@ const INGEST_SLAB_BYTES = 65536;
 let limits = null;
 const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
 
+function queryKind(msg) {
+  if (!NATIVE_TYPES.includes(msg.type)) return "patches";
+  if (msg.type === "nativeMosaic3857") return msg.composite != null ? "composite" : "mosaic";
+  return "single";
+}
+
 // Normalize `scenes` (bottom first): each is { url, band?, revision?, bounds3857? } or
 // { inputs: [{ url, band?, revision? }], bounds3857? }. Scalar expressions only.
-function mosaicScenes(msg) {
+function mosaicScenes(msg, maxScenes = limits.maxScenes) {
   const scenes = msg.scenes;
-  if (!Array.isArray(scenes) || !scenes.length || scenes.length > limits.maxScenes) {
-    throw Error(`nativeMosaic3857 needs 1..${limits.maxScenes} scenes`);
+  if (!Array.isArray(scenes) || !scenes.length || scenes.length > maxScenes) {
+    throw Error(`stack needs 1..${maxScenes} scenes`);
   }
-  if (msg.rgbIrBytes) throw Error("RGB mosaics are not supported; use a scalar expression");
   const inputs = [], counts = [], envelopes = [];
   for (const scene of scenes) {
     const group = scene?.inputs ?? [scene];
@@ -43,7 +50,7 @@ function mosaicScenes(msg) {
     if (b != null && !(Array.isArray(b) && b.length === 4 && b.every(Number.isFinite))) {
       throw Error("Mosaic scene bounds3857 must be [minX, minY, maxX, maxY]");
     }
-    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision })));
+    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision, prefetch: scene.prefetch !== false && i.prefetch !== false })));
     counts.push(group.length);
     envelopes.push(...(b ?? [NaN, NaN, NaN, NaN]));
   }
@@ -95,7 +102,7 @@ class Run {
     this.kind = kind;
     this.qid = qid;
     this.state = state;
-    this.manifests = manifests; // false: no Manifest v3 precedes streaming
+    this.manifests = manifests; // false: no Manifest v4 precedes streaming
     this.retiring = false; // host side already ended it; the engine's terminal event is pending
     this.job = null;       // Installing: incremental manifest installation
     this.gate = null;      // PaceGate once attached (render runs)
@@ -105,7 +112,7 @@ class Run {
     this.steps = { credit: 0, waiters: [] }; // slowMo "step" pacing credits
     this.turn = null;      // a pending next-turn pump
     this.onEnd = null;     // called once with the terminal state
-    this.plan = null;      // a mosaic run's MosaicPlan; floors the drawable while live
+    this.filter = null;
   }
   get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
   /** Live and not being retired: the only state in which a pump or slice wait may proceed. */
@@ -126,6 +133,7 @@ class Run {
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
+      decodePool?.armIdle();
       this.gate?.open("retire");
       this.steps.credit = 0;
       for (const wake of this.steps.waiters.splice(0)) wake();
@@ -146,6 +154,122 @@ let current = idleRun();
 // Attach per-run behavior, keeping getters live.
 const attach = (run, props) => Object.defineProperties(run, Object.getOwnPropertyDescriptors(props));
 const activeControllers = new Map();
+const creditWaiters = new Map();
+const readerPriority = new ReaderPriority();
+let prefetchPolicy = { enabled: false, throttledCeiling: false };
+let runAllowsPrefetch = false, prefetchEnabled = false;
+let prefetchSources = null;
+let forecastTimer = null, lastSampleMs = -Infinity;
+
+function stopForecast() {
+  clearTimeout(forecastTimer);
+  forecastTimer = null;
+  lastSampleMs = -Infinity;
+}
+function applyPrefetchPolicy() {
+  let enabled = prefetchPolicy.enabled && runAllowsPrefetch;
+  let sourceOptOut = [];
+  if (enabled && prefetchSources) {
+    const {ids, inputs, urls} = prefetchSources;
+    // Save the opt-outs for policy changes while this render is current.
+    // With the default policy, the foreground path never parses billing URLs.
+    if (!prefetchSources.optOut) {
+      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
+      prefetchSources.optOut = [...blocked];
+      // Several band bindings may share one physical source.
+      prefetchSources.allBlocked = ids.every(id => blocked.has(id));
+    }
+    sourceOptOut = prefetchSources.optOut;
+    enabled = !prefetchSources.allBlocked;
+  }
+  if (!enabled) {
+    stopForecast();
+    if (!prefetchEnabled) return false;
+  } else {
+    // A submit can follow a long idle period without a new camera message.
+    // Expire old reservations before admission can count them as hits.
+    abi?.setClockMs(performance.now());
+  }
+  abi?.setPrefetch({ ...prefetchPolicy, sourceOptOut, enabled });
+  prefetchEnabled = enabled;
+  refreshReaders();
+  return true;
+}
+function pumpBackground() {
+  // A completed render has no active pump. Poll only for network actions so
+  // predictions continue to use the idle link between debounced submissions.
+  if (current.live || !abi?.handle) return;
+  while (true) {
+    const rec = abi.poll(0);
+    if (rec.code === POLL.fetch && rec.class === "speculative") {
+      void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
+    } else if (rec.code === POLL.cancel) {
+      activeControllers.get(rec.fetchId)?.abort();
+      decodePool?.cancel(rec.fetchId);
+    } else if (rec.code === POLL.readCredit) {
+      creditWaiters.get(rec.fetchId)?.();
+    } else break;
+  }
+}
+function forecastTick() {
+  forecastTimer = null;
+  if (!abi?.handle || !prefetchEnabled || surface.name !== "active") return;
+  const now = performance.now();
+  slice.measure(() => abi.forecastTick(now));
+  if (current.active) current.pump?.();
+  else pumpBackground();
+  refreshReaders();
+  if (now - lastSampleMs < IDLE_MS) forecastTimer = setTimeout(forecastTick, LABEL_PERIOD_MS);
+}
+function observeCamera(msg) {
+  if (!prefetchEnabled || !Number.isFinite(msg.t) || msg.bounds?.length !== 4) return;
+  const t = msg.t - performance.timeOrigin;
+  if (t <= lastSampleMs || performance.now() - t >= IDLE_MS) return;
+  // The public display dimensions are backing pixels. Camera kinematics use CSS pixels.
+  const {width, height, planningRatio} = cameraGrid(msg.width, msg.height, msg.dpr, nativeMode, capabilities?.tier);
+  abi.setForecastScale(planningRatio);
+  abi.cameraSample({ ...msg, t, width, height });
+  lastSampleMs = t;
+  if (forecastTimer == null) forecastTick();
+}
+
+function refreshReaders() {
+  // The engine can discard a transfer while a gated render cannot poll its
+  // Cancel action yet. Stop its physical reader even when it is awaiting bytes.
+  for (const [id, ctrl] of activeControllers) {
+    if (ctrl.fromSpeculation && !ctrl.settled && !ctrl.signal.aborted && wasm.rg_fetch_class(abi.handle, id) < 0) ctrl.abort();
+  }
+  readerPriority.changed();
+}
+
+function foregroundStreaming() {
+  for (const [id, ctrl] of activeControllers) {
+    if (ctrl.streaming && !ctrl.signal.aborted && abi.foregroundBytes(id, 1)) return true;
+  }
+  // Remote decoder workers own their readers. Reserve their body interval
+  // from dispatch, so queued worker messages cannot let a speculative read slip in.
+  for (const [id, route] of decodePool?.routes ?? []) {
+    if (!route.cancelled && abi.foregroundBytes(id, 1)) return true;
+  }
+  return false;
+}
+
+async function waitReadCredit(fetchId, ctrl, limit) {
+  while (!ctrl.signal.aborted) {
+    const n = abi.readCredit(fetchId, limit);
+    if (n) return n;
+    await new Promise(resolve => {
+      const wake = () => {
+        creditWaiters.delete(fetchId);
+        ctrl.signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      creditWaiters.set(fetchId, wake);
+      ctrl.signal.addEventListener("abort", wake, { once: true });
+    });
+  }
+  return 0;
+}
 
 // The renderer, as an explicit union: `native` is a NativeRenderer exactly when `rendererMode`
 // is "local" (this worker owns the GL context, the tiles and the pan cache) and a
@@ -162,13 +286,23 @@ function setRenderer(next) {
   rendererMode = next === null ? "none" : relay ? "relay" : "local";
 }
 // What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
-// re-submits: an immutable `{ msg, epoch }`. `epoch` numbers the host's submit (a replay or a
-// restyle keeps it); every change of `msg` (a restyle, a fallback's patch query) makes a new
-// token, so a stale async continuation compares epochs and can never act on a newer submit.
+// re-submits: an immutable `{ msg, epoch, kind, planned }`. `epoch` numbers the host's submit
+// (a replay or a restyle keeps it); `planned` snapshots `{ kind, bilinear, lutOpaque }` at the
+// moment Rust plans the query so `needsReplan` compares against the planned state idempotently.
 let replayToken = null;
 let submitEpoch = 0;
+let replanTimer = null;
+function clearReplanTimer() {
+  if (replanTimer !== null) {
+    clearTimeout(replanTimer);
+    replanTimer = null;
+  }
+}
 function amendReplay(patch) {
-  if (replayToken) replayToken = Object.freeze({ msg: { ...replayToken.msg, ...patch }, epoch: replayToken.epoch });
+  if (replayToken) {
+    const msg = { ...replayToken.msg, ...patch };
+    replayToken = Object.freeze({ ...replayToken, msg, kind: queryKind(msg) });
+  }
 }
 // Run `fn` on a later macrotask: never start a run (and its synchronous first pump) inside the
 // pump of the run it replaces.
@@ -219,7 +353,19 @@ const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
 let lastSlow = "off";
-let testHooks = false;
+let testHooks = false, settledFramesOnly = false;
+// ---- Paged native (Manifest v4) ---------------------------------------------------------
+// The `pagedNative` init option asks for single views on the GPU page pool. It takes effect
+// only where the capability probe verified the pool (`capabilities.pagedNative`); elsewhere
+// the standalone worker uses screen patches. `true`, or `{ pageSize, maxArrayTextureLayers,
+// maxTextureSize }` to force the page side (a power of two, 8..256) or to lower the device
+// limits the ledger shapes the pool's atlas for (tests and diagnostics).
+let pagedOption = null;
+let gpuExprOption = true;
+function setPagedOption(value = true) {
+  pagedOption = value ? { pageSize: 0, ...(typeof value === "object" ? value : {}) } : null;
+}
+const pagedActive = () => Boolean(pagedOption) && capabilities?.pagedNative === true;
 let lastDrawMs = 0;
 // A camera message that re-sends the current camera asks for a full repaint (other
 // redraws of an unchanged camera re-present the pan cache).
@@ -239,65 +385,10 @@ let resizes = 0;
 // Set by `cancel({ clear: true })`: frames draw only the background until the next render.
 let frameCleared = false;
 
-// ---- Mosaic coverage floor --------------------------------------------------------------
-// Mosaic coverage proofs pad by one planned camera pixel. With the >= 4 subpixel bits
-// OpenGL ES 3.0 guarantees, vertex snapping stays within half a planned pixel only while
-// each drawable pixel spans at most MOSAIC_MIN_DRAW_FRACTION planned pixels. Neither the
-// budget nor the quality governor may shrink the drawable below that while a manifest that
-// relies on such a proof is displayed, or is about to be (the live run's plan). Exact-only
-// proofs (identical registration, bit-identical meshes) need no floor: the engine says which
-// through `Abi.mosaicDrawFlags()` once the manifest is published.
-// The fraction is the engine's (`limits.mosaicMinDrawFraction`, rg_mosaic::MOSAIC_MIN_DRAW_FRACTION).
-// What one mosaic run submitted to the engine. Until its manifest says otherwise, a plan is
-// assumed to rely on padded proofs, and its coarse level is not trusted to preview it.
-class MosaicPlan {
-  constructor(bounds, width, height, filter = "exact") {
-    this.bounds = bounds;
-    this.width = width;
-    this.height = height;
-    this.needsDrawFloor = true;
-    this.coarsePreview = false;
-    this.filter = filter;           // "exact" | "nearestPending" | "upgrading" (refreshMosaicFilter)
-    this.filterRefresh = undefined; // the engine's verdict for this plan's manifest, once published
-  }
-  // Apply the engine's flags for this run's published manifest. Returns whether the floor changed.
-  readFlags(qid) {
-    const flags = abi.mosaicDrawFlags(qid);
-    if (flags === null) return false; // not the latest query: another query's flags are never applied
-    const needs = Boolean(flags & MOSAIC_NEEDS_DRAW_FLOOR);
-    this.coarsePreview = Boolean(flags & MOSAIC_COARSE_PREVIEW);
-    if (this.needsDrawFloor === needs) return false;
-    this.needsDrawFloor = needs;
-    return true;
-  }
-  // The drawable [width, height] this plan needs at the current camera: each drawable pixel may
-  // span at most MOSAIC_MIN_DRAW_FRACTION planned pixels, so zooming out raises the floor and
-  // zooming in lowers it.
-  floor() {
-    if (!this.needsDrawFloor || !curBounds) return [1, 1];
-    return [0, 1].map(axis => {
-      const span = (curBounds[axis + 2] - curBounds[axis]) / (this.bounds[axis + 2] - this.bounds[axis]);
-      return Math.max(1, Math.ceil((axis ? this.height : this.width) * span / limits.mosaicMinDrawFraction));
-    });
-  }
-}
-// The mosaic the renderer paints, behind one controller. `plan` is the plan of the drawable
-// mosaic tiles (null when none are). The renderer keeps a manifest's tiles resident after it
-// settles or is replaced and may paint them again as fallback below a newer manifest, so `views`
-// keeps each installed manifest's plan by renderer view serial (NativeRenderer.viewSerial, each
-// tile's `view`) for as long as any tile of it stays resident.
-//
-// Two revisions tell what GPU inspection may answer from. `installedRevision` advances whenever
-// the renderer's tile contents change (a manifest step, a strip, a commit, a drop). A frame
-// publishes `presented(...)` after drawing: the installed revision it drew, with its camera and
-// whether it painted at or above the coverage floor. The tiles' values are mutated in place, so
-// no snapshot is retained: while the installed revision is ahead of the presented one, the
-// screen shows older values than the tiles hold and GPU inspection has no answer (the engine's
-// exact readout still does). `labelsPainted`: the last published labels were for painted tiles.
 class Display {
   constructor() {
-    this.plan = null;
-    this.views = new Map();
+
+
     this.shown = null; // { revision, painted, camera } of the last frame
     this.labelsPainted = false;
     this.installedRevision = 0;
@@ -309,18 +400,6 @@ class Display {
   get inspectable() { return this.painted && this.presentedRevision === this.installedRevision; }
   /** The renderer's tile contents changed. */
   touch() { this.installedRevision++; }
-  /** A manifest is about to replace the displayed plan (its tiles stay as fallback until it settles). */
-  beginInstall() { this.plan = null; }
-  /** A manifest finished installing and now paints: it brings its plan's floor. */
-  installed(plan, view) {
-    this.plan = plan;
-    if (plan && view !== undefined) this.views.set(view, plan);
-    this.touch();
-  }
-  /** Keep only the plans of views that are still resident. */
-  prune(resident) {
-    for (const view of this.views.keys()) if (!resident(view)) this.views.delete(view);
-  }
   /** A frame was drawn at the installed revision. */
   presented({ painted, camera }) {
     this.shown = { revision: this.installedRevision, painted: Boolean(painted), camera: camera ? [...camera] : null };
@@ -329,118 +408,41 @@ class Display {
   unpaint() { this.shown = null; }
   /** Every tile is gone, and with it every plan's floor. */
   dropAll(reason) {
-    this.plan = null;
-    this.views.clear();
+
+
     this.shown = null;
     this.dropReason = reason;
     this.touch();
   }
 }
 const display = new Display();
-// The live run's plan until it ends: its manifest is about to be displayed.
-const pendingPlan = () => (current.live ? current.plan ?? null : null);
-const ownsTiles = isLocal;
-// The drawable to aim for: the displayed and pending plans' floors, within the viewport and
-// the hardware's maximum drawing-buffer size.
-function drawFloor() {
-  const [a, b] = [display.plan?.floor() ?? [1, 1], pendingPlan()?.floor() ?? [1, 1]];
-  const max = Number(capabilities?.maxTextureSize) || Infinity;
-  return [Math.min(fullWidth, max, Math.max(a[0], b[0])), Math.min(fullHeight, max, Math.max(a[1], b[1]))];
-}
-// ---- Live fixed GPU bytes ---------------------------------------------------------------
-// Rust's residency ledger charges every non-tile byte (LUT, drawable, pan ring, a mosaic's
-// reserved coverage floor) against the cap, so it must hear of each change, not just a submit's.
-// `nativeFloorBytes` is the coverage floor the current mosaic submit reserved at its planned
-// camera (0 for a single view).
-let nativeFloorBytes = 0, nativeConfigured = false;
+let nativeConfigured = false;
 let fixedHold = 0, reportedFixed = null;
-function fixedGpuBytes() {
-  const reserve = nativeFloorBytes ? Math.max(nativeFloorBytes, floorBytes()) : 0;
-  return native.fixedGpuBytes() + Math.max(0, reserve - bufferBytes);
-}
 function syncFixedGpuBytes() {
   if (!nativeConfigured || !native || !abi?.handle || fixedHold) return;
-  const bytes = fixedGpuBytes();
+  const bytes = native.fixedGpuBytes();
   if (bytes === reportedFixed) return;
   reportedFixed = bytes;
   abi.setNativeFixedGpuBytes(bytes);
 }
-// The engine's ledger commits Manifest v3 optimistically on delivery and keeps a rollback
+// The engine's ledger commits Manifest v4 optimistically on delivery and keeps a rollback
 // snapshot for `seq`; only an install failure notifies it so it undoes that delta.
 function* installJob(job, seq) {
-  let step;
   try {
-    step = job.next();
+    yield* job;
   } catch (error) {
-    if (!abi.manifestFailed(seq)) abi.clearNativeResidency();
+    // A Manifest v4 that failed part-way left the renderer empty: empty the ledger with it.
+    // Otherwise the renderer still holds what the ledger's snapshot describes: roll back.
+    if (native.takeResidencyLost?.() || !abi.manifestFailed(seq)) abi.clearNativeResidency();
     throw error;
   }
-  while (!step.done) {
-    yield;
-    step = job.next();
-  }
-}
-function floorBytes() {
-  const [w, h] = drawFloor();
-  return w * h * 8;
-}
-// Whether `plan`'s tiles may be painted at the current drawable. Neither the viewport nor the
-// GPU budget can always reach a zoomed-out floor; below it no frame shows fine tiles whose
-// proof may not hold (paintMode).
-function meetsFloor(plan = display.plan) {
-  const [w, h] = plan?.floor() ?? [1, 1];
-  // The browser may allocate a smaller drawing buffer than requested.
-  const buffer = (v) => (typeof v === "number" ? v : Infinity);
-  const width = Math.min(canvas.width, buffer(gl?.drawingBufferWidth));
-  const height = Math.min(canvas.height, buffer(gl?.drawingBufferHeight));
-  return width >= w && height >= h;
 }
 function retractLabels() {
   display.labelsPainted = false;
   self.postMessage({ type: "manifestLabels", labels: [] });
 }
-// The manifest just installed now paints: it brings its plan's floor.
-function displayPlan(plan) {
-  display.installed(plan, ownsTiles() ? native.viewSerial : undefined);
-}
-// Fallback tiles were each certified at their own plan's floor. They are only a preview, so
-// they never raise the drawable: below any of those floors (or without a known plan) the
-// renderer stops painting them (they stay resident until Rust's ledger evicts them).
-function holdFallbackFloor() {
-  if (!ownsTiles()) return display.prune(() => false);
-  const live = native.liveViews();
-  display.prune((view) => view === native.viewSerial || live.has(view));
-  if (native.showsFallback && !native.fallbackTiles.every(t => display.views.has(t.view) &&
-      meetsFloor(display.views.get(t.view)))) {
-    native.releaseFallback();
-    display.touch();
-  }
-}
-// Whether the coarse level of `plan`'s manifest (renderer view `view`) may preview it: the
-// engine certified no coarse tile was omitted on fine evidence or cancelled through the padded
-// screen grid, and the renderer dropped none of its coarse tiles.
-function coarsePreviewable(plan, view) {
-  return Boolean(plan?.coarsePreview) && !native?.coarseDroppedViews?.has(view);
-}
-// Fallback underlays may join a preview only if their own view could preview.
-function previewView(view) {
-  return coarsePreviewable(display.views.get(view), view);
-}
-// What the renderer may paint at the current drawable: everything (true) at or above the
-// floor; below it only the coarse tiles ("coarse"), a preview, when coarsePreviewable() holds
-// for the displayed manifest; otherwise only background (false).
-function paintMode() {
-  if (meetsFloor()) return true;
-  return ownsTiles() && coarsePreviewable(display.plan, native.viewSerial) ? "coarse" : false;
-}
-// `options` as for NativeRenderer.draw (`true` = exact). Below the floor the renderer paints
-// at most the coarse preview, bypassing its pan cache. Such a frame is not painted for
-// inspection or labels (meetsFloor() is false).
 function drawNative(options = {}) {
-  const opts = options === true ? { exact: true } : options;
-  if (!ownsTiles()) return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, opts);
-  holdFallbackFloor();
-  return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { ...opts, paint: paintMode(), previewView });
+  return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, options);
 }
 // The one place every resident tile is dropped, on both sides of the ledger: the renderer's
 // tiles (if this worker owns any), the engine's residency ledger (so they stream again), and the
@@ -449,6 +451,7 @@ function drawNative(options = {}) {
 function dropAllTiles(reason, { renderer = true } = {}) {
   if (renderer && native) native.clear();
   if (abi?.handle) abi.clearNativeResidency();
+  syncFixedGpuBytes();
   display.dropAll(reason);
 }
 // Release the native renderer and everything it holds. A frame without a renderer posts no
@@ -504,32 +507,13 @@ function sizeNative(maxDrawable = Infinity) {
   const scale = Math.min(base * SCALES[governor.level], fitScale(fullWidth, fullHeight, free / 8));
   let w = snap(Math.max(1, Math.floor(fullWidth * scale)), fullWidth);
   let h = snap(Math.max(1, Math.floor(fullHeight * scale)), fullHeight);
-  // The mosaic coverage floor overrides quality, never the GPU budget. A zoomed-out
-  // preview of a displayed manifest can exceed the viewport or budget; paintMode() then
-  // paints at most its coarse tiles. A manifest without padded proofs has no floor at all.
-  const [fw, fh] = drawFloor();
-  if (w < fw || h < fh) {
-    w = Math.max(w, fw);
-    h = Math.max(h, fh);
-    // Give back the axis the floor did not raise, down to what the caller allows
-    // (`free`), unless the floor itself needs more.
-    const limit = Math.max(free, fw * fh * 8);
-    if (w * h * 8 > limit && w > fw) w = Math.max(fw, Math.floor(limit / 8 / h));
-    if (w * h * 8 > limit && h > fh) h = Math.max(fh, Math.floor(limit / 8 / w));
-    if (w * h * 8 > budget) {
-      const cap = fitScale(fullWidth, fullHeight, budget / 8);
-      w = Math.max(1, Math.min(w, Math.floor(fullWidth * cap)));
-      h = Math.max(1, Math.min(h, Math.floor(fullHeight * cap)));
-    }
-  }
   // Hysteresis: streaming tiles move the free budget by a few bytes per strip.
   // Shrink as soon as the budget or quality level requires it; grow only for a
   // real gain, back to the exact full size, or up to the coverage floor, so a
   // load does not reallocate the drawing buffer on every frame.
   const shrink = w < canvas.width || h < canvas.height;
   const full = w === fullWidth && h === fullHeight;
-  const belowFloor = canvas.width < Math.min(w, fw) || canvas.height < Math.min(h, fh);
-  if (!shrink && !full && !belowFloor && w * h < canvas.width * canvas.height * GROW_MARGIN ** 2) {
+  if (!shrink && !full && w * h < canvas.width * canvas.height * GROW_MARGIN ** 2) {
     syncFixedGpuBytes(); // the coverage floor may have moved without the drawable
     return;
   }
@@ -537,9 +521,9 @@ function sizeNative(maxDrawable = Infinity) {
 }
 // Bytes the drawable may use. The pan cache ring is optional and yields to the drawable and
 // the tiles: leave it out (the renderer re-fits or drops it at the new size). Before a
-// renderer exists, reserve the LUT it will allocate.
+// renderer exists, reserve the LUT and world-copy origins it will allocate.
 function drawableBudget() {
-  return byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)) - (native ? 0 : 1024);
+  return byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)) - (native ? 0 : RENDERER_BYTES);
 }
 
 function quality() {
@@ -642,6 +626,9 @@ function requestDraw() {
 function drawFrame(epoch, requested) {
   const uploadWork = uploadMs;
   uploadMs = frameUploads = 0;
+  // The full-resolution mosaic oracle samples after commit. Keep frame
+  // opportunities for upload backpressure without queuing partial redraws.
+  if (settledFramesOnly && current.active && nativeMode) return;
   if (frameCleared) {
     display.unpaint();
     if (gl) {
@@ -677,7 +664,7 @@ function drawFrame(epoch, requested) {
   const exact = clock.takeSettle(), repaint = repaintDue;
   repaintDue = false;
   try {
-    painted = meetsFloor();
+    painted = true;
     // Crossing the floor either way republishes labels at once.
     if (painted !== display.labelsPainted) clock.expireLabels();
     display.unpaint();
@@ -713,7 +700,7 @@ function drawFrame(epoch, requested) {
   } else if (!flashing && meshOverlay) {
     clock.deferLabels(start, () => { if (generation === epoch) requestDraw(); });
   }
-  if (flashing) requestDraw();
+  if (flashing || (native.drawsPaged && native.gpuLayer && native.rawPass.pending)) requestDraw();
   // Idle: restore full quality (see the "idle" quality event).
   clock.armIdle(governor.level && !flashing ? () => {
     if (generation === epoch && nativeMode && native && !clock.pending) govern({ type: "idle" });
@@ -725,11 +712,14 @@ const NO_RESIDENT = { tilesSkipped: 0, hiddenTiles: 0, filterRefresh: false, ret
 // Counters are scoped to the latest accepted render (`submittedQid`): after a probe or a
 // replacement they read zero rather than another query's numbers.
 function liveCounters() {
+  if (prefetchEnabled) abi.setClockMs(performance.now());
   const s = abi.nativeStats(submittedQid) ?? new Array(12).fill(0);
   // Incremental pan (Rust-owned): tiles satisfied by resident textures, the subset hidden
   // under valid resident pixels of higher scenes, and partial rows retained across views.
   const resident = abi.residentStats(submittedQid) ?? NO_RESIDENT;
   return {
+    prefetch: abi.prefetchStats(),
+    decodePool: decodePool?.counters(wasm.rg_planner_budget(abi.handle), abi.arena().peak),
     warpCalls: s[0],
     warpPx: s[1],
     visible: s[3],
@@ -742,7 +732,13 @@ function liveCounters() {
     error: s[9] / 1e6,
     firstBytes: s[10],
     blockLen: s[11],
-    resident: isLocal() ? native.tiles.size : 0,
+    missing_shards: s[12] ?? 0,
+    resident: 0,
+    // Manifest v4 executor and page pool counters (null unless this worker's renderer is paged).
+    paged: isLocal() && native.pagedEnabled ? native.pagedStats : null,
+    // The ledger's side of the same pool. Its `gpuBytes` is what Rust believes this context
+    // holds in total: equal to `gpuBytes` below whenever host and ledger agree.
+    pagedLedger: pagedOption ? abi.pagePoolStats() : null,
     gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
     generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
@@ -750,6 +746,10 @@ function liveCounters() {
     drawMs: previewMs,
     wasmCpuMs,
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
+    // The last frame's instanced tile draw calls and the world copies they drew.
+    draws: native?.frame.draws ?? 0, instances: native?.frame.instances ?? 0,
+    scenesDrawn: native?.frame.scenesDrawn ?? 0,
+    claimTarget: native?.frame.claimTarget ?? null,
     // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes. Only a
     // renderer this worker owns has one; a relayed host's cache is the host's to report.
     ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
@@ -761,7 +761,7 @@ function initWebGL2(offscreen) {
     alpha: false,
     antialias: false,
     depth: false,
-    stencil: false,
+    stencil: true,
     preserveDrawingBuffer: true,
   });
   if (!ctx) return null;
@@ -898,16 +898,140 @@ function uploadFragment(x, y, w, h, ptr, len) {
   }
 }
 
-let wasmPromise = null;
+let decodeOptions = {}, decodePool, stagePtr = 0, stageCap = 0;
+let localJpeg = new JpegFallback();
+const portRequests = new Map(), handedPorts = new Map();
+let portSequence = 0;
+function requestDecodePort(url) {
+  const token = ++portSequence;
+  return new Promise((resolve,reject) => {
+    portRequests.set(token,{resolve,reject});
+    self.postMessage({type:"requestDecodePort",token,url:String(url)});
+  });
+}
+function stageRows(m, bytes) {
+  if (stageCap < bytes.length) {
+    const cap = Math.max(128 << 10, bytes.length);
+    const ptr = wasm.rg_alloc(cap);
+    if (!ptr) throw new Error("decode strip staging allocation failed");
+    wasm.rg_free(stagePtr, stageCap);
+    stagePtr = ptr; stageCap = cap;
+  }
+  new Uint8Array(memory.buffer, stagePtr, bytes.length).set(bytes);
+  return m.type === "tee" ? abi.remoteTee(m, stagePtr, bytes.length) : abi.ingestRows(m, stagePtr, bytes.length);
+}
+
+async function drainStrips(m, bytes, fresh) {
+  while (slice.exhausted) await slice.turn();
+  if (!fresh()) return false;
+  const start = performance.now();
+  const accepted = slice.measure(() => stageRows(m, bytes));
+  if (m.type === "strip") decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
+  return accepted;
+}
+
+function configureDecoders() {
+  const o = decodeOptions;
+  const hw = decodeWorkerCap(o.deviceProfile ?? globalThis.navigator ?? {});
+  const cap = Number.isInteger(o.decodeWorkers) ? Math.max(0, o.decodeWorkers) : hw;
+  const jpeg = o.decoders?.jpeg ?? (o.decodeWorkers === 0 && !o.decoders?.jpegBitmap ? "wasm" : "auto");
+  const native = jpeg === "native" || (jpeg === "auto" &&
+    (typeof globalThis.ImageDecoder === "function" || typeof globalThis.createImageBitmap === "function"));
+  wasm.rg_set_external_jpeg(abi.handle, native ? 1 : 0);
+  localJpeg = new JpegFallback();
+  decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
+    url:o.decodeWorkerUrl ?? new URL("./decode_worker.js", import.meta.url),
+    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort : undefined,
+    caps:o.decoders, busy:() => current.live,
+    activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
+    lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
+    consume:async (m, route, fresh) => {
+      const id = m.fetchId;
+      if (m.type === "headers" || (m.type === "end" && m.proto)) {
+        observeProto(route.url, {nextHopProtocol:m.proto});
+        configureTransport(route.url,route.source,id);
+      }
+      if (m.cursor !== undefined && m.cursor > route.cursor) {
+        const owned = abi.foregroundBytes(id, m.cursor - route.cursor);
+        abi.remoteProgress(id, m.cursor);
+        route.cursor = m.cursor;
+        current.onBytes?.(owned);
+      }
+      switch (m.type) {
+        case "headers":
+          try { abi.remoteResponse(m); } catch (e) { abi.fetchFail(id,e.message); }
+          break;
+        case "tee":
+        case "strip":
+          await drainStrips(m, new Uint8Array(m.slab,0,m.byteLen), fresh);
+          break;
+        case "block": abi.remoteBlock(m); break;
+        case "cancelled": abi.remoteCancelled(m); break;
+        case "jpegFallback": abi.externalFailed(m); break;
+        case "end":
+          if (m.sample?.rtt > 0 && m.sample.end > m.sample.start)
+            abi.observeFetch(id,m.sample.rtt,m.sample.start,m.sample.end);
+          if (m.ok) abi.fetchEnd(id,true);
+          else {
+            abi.fetchFail(id,m.cause);
+            abi.remoteCancelled({...m, freed:0});
+          }
+          break;
+      }
+      current.pump?.();
+      refreshReaders();
+    }
+  });
+}
+
+async function externalDecode(rec) {
+  const owner = abi.handle, {spec} = rec;
+  const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
+  try {
+    const run = current;
+    const canUpload = () => fresh() && run === current && run.active && run.state === "streaming" &&
+      !run.gated && isLocal() && native?.isRgba && !native.installing;
+    const uploadBitmap = decodeOptions.decoders?.jpegBitmap && canUpload() && abi.bitmapTile(run.qid, rec)
+      ? bitmap => {
+        if (!canUpload()) return false;
+        const desc = abi.bitmapTile(run.qid, rec);
+        if (!desc) return false;
+        const start = performance.now();
+        const status = native.uploadBitmap(desc, bitmap);
+        if ((status !== UPLOAD_STATUS.WRITTEN && status !== UPLOAD_STATUS.SKIPPED) || gl?.isContextLost?.()) return false;
+        if (!abi.bitmapTile(run.qid, rec, true)) throw Error("Bitmap target changed during upload");
+        if (status === UPLOAD_STATUS.WRITTEN) {
+          const work = performance.now() - start;
+          slice.charge(work);
+          run.bitmapUploaded(desc, work);
+        }
+        return true;
+      } : undefined;
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap});
+    if (pixels === null || !fresh()) return;
+    const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
+    for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
+      if (!await drainStrips({...rec, worker:255, rowStart},
+        pixels.subarray(rowStart * stride, (rowStart + rows) * stride), fresh)) return;
+    }
+    if (fresh()) abi.remoteBlock({...rec, worker:255, end:0, rows:spec.height});
+  } catch {
+    if (fresh()) abi.externalFailed(rec);
+  } finally { current.pump?.(); }
+}
+
+let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
       const wasmUrl = new URL("../wasm/rg_wasm.wasm", import.meta.url);
       const resp = await fetch(wasmUrl);
-      const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+      const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
+      compiledModule = module;
       const ex = instance.exports;
-      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 3) {
-        throw new Error(`WASM ABI mismatch: expected 3, got ${ex.rg_abi_version()}`);
+      if (!(ex.memory.buffer instanceof ArrayBuffer)) throw new Error("planner requires ordinary linear memory");
+      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== ABI_VERSION) {
+        throw new Error(`WASM ABI mismatch: expected ${ABI_VERSION}, got ${ex.rg_abi_version()}`);
       }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
@@ -920,6 +1044,7 @@ function ensureWasm() {
         if (current.live && current.qid === query && current.kind === kind) current.to(outcome);
       };
       limits = abi.limits();
+      configureDecoders();
     })();
   }
   return wasmPromise;
@@ -944,7 +1069,6 @@ function retire(kind) {
       for (const _ of job) display.touch();
       display.touch();
       // The finished tiles are drawable: they bring their plan's floor.
-      if (run.plan) displayPlan(run.plan);
     } catch {
       dropAllTiles("retire: interrupted install failed");
     }
@@ -955,50 +1079,110 @@ function retire(kind) {
   for (const wake of run.steps.waiters.splice(0)) wake();
   if (!run.live) current = idleRun();
   if (kind === "abort") {
+    runAllowsPrefetch = false;
+    applyPrefetchPolicy();
     for (const ctrl of activeControllers.values()) ctrl.abort();
     activeControllers.clear();
   }
   if (abi?.handle) {
-    if (kind === "abort") abi.cancelActive();
+    if (kind === "abort") { abi.cancelActive(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }
     else if (kind === "supersede") abi.supersedeActive();
   }
+  refreshReaders();
 }
 
-function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
-  {
-    if (rgbIrBytes) {
-      native.style(vmin, vmax, resample === 1, null, false);
-      requestDraw();
-      return;
+function isLutOpaque(lut) {
+  if (!lut) return true;
+  for (let i = 3; i < lut.length; i += 4) if (lut[i] !== 255) return false;
+  return true;
+}
+
+function resolveStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+  if (rgbIrBytes) {
+    return {
+      rgb: true,
+      vmin,
+      vmax,
+      bilinear: resample === 1,
+      discrete: false,
+      lut: null,
+      rampKind: undefined,
+      lutOpaque: true,
+    };
+  }
+  if (paletteBytes !== null && paletteBytes !== undefined) {
+    if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
+      throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
     }
-    if (paletteBytes !== null && paletteBytes !== undefined) {
-      if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
-        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
-      }
-    }
-    const hasCustom = paletteBytes instanceof Uint8Array;
-    const isDiscrete = discrete !== null && discrete !== undefined
-      ? Boolean(discrete)
-      : (hasCustom || rampKind === 4 || rampKind === 5);
-    let lut = null;
-    if (hasCustom) {
-      lut = paletteBytes;
-      native.rampKind = -1;
-    } else if (rampKind !== native.rampKind) {
+  }
+  const hasCustom = paletteBytes instanceof Uint8Array;
+  const isDiscrete = discrete !== null && discrete !== undefined
+    ? Boolean(discrete)
+    : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6);
+  let lut = null;
+  let nextRampKind = native?.rampKind;
+  if (hasCustom) {
+    lut = paletteBytes;
+    nextRampKind = -1;
+  } else if (rampKind !== native?.rampKind) {
+    if (abi) {
       lut = abi.rampLut(rampKind);
       if (!lut) throw Error("Invalid native color ramp");
-      native.rampKind = rampKind;
+    } else if (!Number.isInteger(rampKind) || rampKind < 0 || rampKind > 5) {
+      throw Error("Invalid native color ramp");
     }
-    if (lut) {
-      // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
-      rampColors = Array.from({ length: 64 }, (_, i) => {
-        const offset = 4 * (4 * i + 2);
-        return `rgb(${lut[offset]} ${lut[offset + 1]} ${lut[offset + 2]})`;
-      });
-    }
-    native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
-    requestDraw();
+    nextRampKind = rampKind;
   }
+  const lutAlphaOpaque = lut ? isLutOpaque(lut) : (native?.lutAlphaOpaque ?? true);
+  return {
+    rgb: false,
+    vmin,
+    vmax,
+    bilinear: resample === 1 && !isDiscrete,
+    discrete: isDiscrete,
+    lut,
+    rampKind: nextRampKind,
+    lutAlphaOpaque,
+    lutOpaque: !isDiscrete && lutAlphaOpaque,
+  };
+}
+
+function applyStyle(resolved) {
+  if (resolved.rgb) {
+    // lutAlphaOpaque is strictly a property of the uploaded LUT texture, which RGB never modifies.
+    native.lutOpaque = true;
+    native.style(resolved.vmin, resolved.vmax, resolved.bilinear, null, false);
+    requestDraw();
+    return;
+  }
+  if (resolved.lut) {
+    native.rampKind = resolved.rampKind;
+    native.lutAlphaOpaque = resolved.lutAlphaOpaque;
+    // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
+    rampColors = Array.from({ length: 64 }, (_, i) => {
+      const offset = 4 * (4 * i + 2);
+      return `rgb(${resolved.lut[offset]} ${resolved.lut[offset + 1]} ${resolved.lut[offset + 2]})`;
+    });
+  }
+  native.lutOpaque = resolved.lutOpaque;
+  native.style(resolved.vmin, resolved.vmax, resolved.bilinear, resolved.lut, resolved.discrete);
+  requestDraw();
+}
+
+function updateStyle(styleMsg) {
+  applyStyle(resolveStyle(styleMsg));
+}
+
+function needsReplan(planned, desired) {
+  if (!planned || planned.kind === "composite" || planned.kind === "patches" || !pagedActive()) {
+    return { replan: false, filterUpgrade: false };
+  }
+  const mosaic = planned.kind === "mosaic";
+  const filterUpgrade = mosaic && current.filter === "nearestPending" && desired.bilinear;
+  const needsPages = !mosaic || !isLocal() || (native?.pagedScenes?.some(scene => scene.levels.length > 1) ?? false);
+  const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
+  const filterChanged = desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
+  return { replan: filterChanged || lutExposed, filterUpgrade };
 }
 
 // The completed query whose sketch re-binning/summary can be read (set by `done`).
@@ -1028,8 +1212,7 @@ function exactAt(x, y) {
   const packed = r[9];
   const mosaic = replayToken?.msg.type === "nativeMosaic3857";
   return {
-    // Painter index of the mosaic scene that answered (topmost valid, else topmost covering).
-    ...(mosaic ? { scene: hit.scene } : {}),
+    ...(mosaic && hit.scene !== 0xffffffff ? { scene: hit.scene } : {}),
     kind: rgb ? "rgb" : "scalar",
     valid: r[0] === 1,
     value: r[1],
@@ -1049,31 +1232,106 @@ function inspectAt(x, y) {
   // frame (background or coarse preview), none mid-install (nothing is drawn then), and none
   // while the renderer holds tiles newer than the last frame (`display.inspectable`): the
   // screen would show older values than the lookup reads. The engine's exact readout answers.
-  const gpu = nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
+  const gpu = !replayToken?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
     display.inspectable ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
   return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
 
-// Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
-// EPSG:3857 footprint. Like any submission this supersedes the active render.
+// A BAND node stores its input slot and two literal f32 calibration coefficients.
+function scenePrograms(ir, scenes) {
+  if (!ir || !scenes?.some(s => s.inputs?.some(i => i.scale != null || i.addOffset != null))) return [];
+  // Operand lengths of the SSA tags in expr.js, excluding the one-byte tag.
+  const sizes = [9, 4, 4, 4, 4, 4, 2, 2, 2, 10, 4, 4, 6, 4, 2];
+  let changed = false;
+  const programs = scenes.map(scene => {
+    const bytes = Uint8Array.from(ir), view = new DataView(bytes.buffer);
+    const nodes = view.getUint16(0, true);
+    let at = 2;
+    for (let i = 0; i < nodes; i++) {
+      const tag = view.getUint8(at++);
+      if (sizes[tag] === undefined || at + sizes[tag] > bytes.length) throw Error("Invalid expression IR");
+      if (tag === 0) {
+        const input = scene.inputs[bytes[at]];
+        for (const [offset, coefficient] of [[at + 1, input?.scale], [at + 5, input?.addOffset]]) {
+          if (coefficient == null) continue;
+          if (!Number.isFinite(coefficient)) throw Error("Invalid scene calibration");
+          if (!Object.is(view.getFloat32(offset, true), Math.fround(coefficient))) {
+            view.setFloat32(offset, coefficient, true);
+            changed = true;
+          }
+        }
+      }
+      at += sizes[tag];
+    }
+    return bytes;
+  });
+  return changed ? programs : [];
+}
+// Header probes and fetching point drills share the same cancellable network pump.
 async function probe(msg) {
-  const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
+  const series = msg.type === "inspectSeries";
+  const started = performance.now();
+  const ready = new Set();
+  const fail = (message) => self.postMessage({ type: series ? "seriesError" : "probeError", seq: msg.seq, message });
   try {
     if (!wasm) await ensureWasm();
     if (contextOf().name !== "active") throw Error("WebGL context lost");
-    const sources = msg.sources;
-    if (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources) {
+    const previous = replayToken?.msg;
+    const scenes = msg.scenes ?? previous?.scenes ?? (previous?.inputs || previous?.sources ?
+      [{inputs: previous.inputs ?? previous.sources.map(url => ({url}))}] : null);
+    const stack = series && scenes ? mosaicScenes({
+      scenes,
+      sourceRevision: msg.sourceRevision ?? (!msg.scenes ? previous?.sourceRevision : undefined),
+    }, 1024) : null;
+    const sources = series ? stack?.inputs.map(i => i.url) ?? [] : msg.sources;
+    if (!series && (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources)) {
       throw Error(`probe needs 1..${limits.maxProbeSources} source URLs`);
     }
+    const srcIds = sources.map((url,i) => resolveSource(url,stack?.inputs[i].revision ?? msg.sourceRevision));
+    const args = stack ? {bindings:srcIds.flatMap((id,i) => [id,stack.inputs[i].band]),
+      counts:stack.counts,nScenes:stack.counts.length,x:msg.x,y:msg.y,level:msg.level,
+      ir:msg.irBytes ?? previous?.irBytes} : null;
+    if (args) args.sceneValues = scenePrograms(args.ir, scenes);
+    const label = sample => {
+      const scene = scenes?.[sample.scene];
+      return {...sample, ...(scene?.id != null ? {id:scene.id}:{}), ...(scene?.datetime != null ? {datetime:scene.datetime}:{})};
+    };
+    const publish = sample => {
+      if (ready.has(sample.scene)) return;
+      ready.add(sample.scene);
+      self.postMessage({type:"seriesSample",seq:msg.seq,sample:label(sample)});
+    };
+    let fromCache = 0;
+    const done = (samples,bytesFetched,httpGets) => {
+      samples.forEach(publish);
+      self.postMessage({type:"inspectedSeries",seq:msg.seq,result:{x:msg.x,y:msg.y,samples:samples.map(label),
+        bytesFetched,httpGets,fromCache,ms:performance.now()-started}});
+    };
+    if (series) {
+      const warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      for (const sample of warm) {
+        if (!["not-resident","error"].includes(sample.status)) publish(sample);
+        if (["ok","nodata"].includes(sample.status)) fromCache++;
+      }
+      if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
+      if (!args) throw Error("No active stack; supply scenes for a fetching series");
+    }
     retire("settle");
-    const srcIds = sources.map((url) => resolveSource(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
     // The probe replaces the engine's render: no render qid is accurate until the next submit.
     submittedQid = 0;
-    const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }), "planning", { manifests: false });
-    let httpGets = 0, bytesMeta = 0;
+    const qid = series ? abi.submit("pointSeries",args,{sceneValues:args.sceneValues}) : abi.submit("probe",{sources:srcIds});
+    const run = current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
+    run.series = series;
+    if (series) self.postMessage({type:"seriesStarted",seq:msg.seq});
+    let completed = [], httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
+      if (series) {
+        if (state === "done") done(completed,bytesMeta,httpGets);
+        else fail(run.error ?? (run.message || `Series ${state}`));
+        return;
+      }
       if (state === "done") {
         // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
         const bounds = srcIds.map((id) => abi.sourceBounds(id));
@@ -1091,18 +1349,30 @@ async function probe(msg) {
         while (true) {
           const rec = abi.poll(1_000_000);
           const code = rec.code;
+          if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
           if (code === 0) break;
           if (code === 1) {
-            httpGets++;
-            totals.httpGets++;
-            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true);
+            if (rec.class !== "speculative") { httpGets++; totals.httpGets++; }
+            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
+          } else if (code === POLL.seriesSample && series) {
+            publish(rec.sample);
           } else if (code === 3) {
+            if (series) completed = rec.series;
             run.to("done");
             break;
           } else if (code === 4) {
             setTimeout(pump, 0);
             break;
+          } else if (code === POLL.extendDecode) {
+            decodePool.extend(rec);
+          } else if (code === POLL.externalDecode) {
+            void externalDecode(rec);
+          } else if (code === POLL.decodeFetch) {
+            httpGets++;
+            totals.httpGets++;
+            decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
           } else if (code === 5) {
+            decodePool.cancel(rec.fetchId);
             activeControllers.get(rec.fetchId)?.abort();
             activeControllers.delete(rec.fetchId);
           } else if (code < 0) {
@@ -1136,49 +1406,28 @@ async function probe(msg) {
   }
 }
 
-// A mosaic plan's bilinear filter state (`MosaicPlan.filter`):
-//   "exact"          planned under the filter in effect: nothing to repair.
-//   "nearestPending" planned while the renderer sampled nearest, which lets Rust omit the lower
-//                    tiles only a bilinear filter reads (gutter donors under resident pixels).
-//                    Once the manifest says it did (`filterRefresh`) and the renderer samples
-//                    bilinear, the same view is replanned once.
-//   "upgrading"      that replacement: it draws nearest until its donors have arrived (Done).
-// The state lives on the plan, so a superseded, cancelled or failed run takes it along.
-//
-// Whether the live run is a filter replacement still waiting for its donors.
-const upgradingFilter = () => current.live && current.plan?.filter === "upgrading";
-
-// A nearest-sampled plan that omitted donors is replanned after a restyle to bilinear. Reuses the
-// render id, textures and engine cache. Scheduled on a macrotask: the replacement's first pump
-// must not run inside the pump of the run it replaces, which stops here.
-function refreshMosaicFilter() {
-  const token = replayToken;
-  if (token?.msg.type !== "nativeMosaic3857" || !isLocal() || !native.bilinear || !abi?.handle) return false;
-  // The newest plan whose manifest has published.
-  const plan = [current.plan, display.plan].find((p) => p?.filterRefresh !== undefined);
-  if (plan?.filter !== "nearestPending" || !plan.filterRefresh) return false;
-  plan.filterRefresh = false; // asked for once
-  if (current.live) retire("settle"); // the replacement supersedes it; until then it must not pump
-  macrotask(() => {
-    if (replayToken?.epoch !== token.epoch || surface.name !== "active" || relay?.suspended) return;
-    // Like any replay it plans the submitted view, but must not rewind the camera that camera
-    // messages have moved since.
-    void submit({ ...replayToken.msg, coldReload: false, forceReplay: false },
-      { camera: replayCamera(), filterUpgrade: true, resubmit: true });
-  });
-  return true;
-}
-
 // `camera`: the display state a replay keeps (see replayCamera()).
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
+  if (msg.type === "nativeMosaic3857" && !msg.rgbIrBytes && !msg.sceneValues) {
+    // Calibrated first-valid uses the same derived-layer display as a constant-key argmax.
+    const sceneValues = scenePrograms(msg.irBytes, msg.scenes);
+    const sceneKeys = scenePrograms(msg.composite?.keyIr, msg.scenes);
+    if (sceneValues.length || sceneKeys.length) {
+      msg = {...msg, composite: msg.composite ?? {op: 0}, sceneValues, sceneKeys};
+    }
+  }
+  const kind = queryKind(msg);
   if (resubmit && replayToken) {
     // A replay of the current submit keeps its epoch (and its token, if nothing changed).
-    if (replayToken.msg !== msg) replayToken = Object.freeze({ msg, epoch: replayToken.epoch });
+    if (replayToken.msg !== msg || replayToken.kind !== kind) {
+      replayToken = Object.freeze({ ...replayToken, msg, kind });
+    }
   } else {
+    clearReplanTimer();
     movedCamera = null;
-    replayToken = Object.freeze({ msg, epoch: ++submitEpoch });
+    replayToken = Object.freeze({ msg, epoch: ++submitEpoch, kind, planned: null });
   }
   const { epoch: submitted } = replayToken;
   const stale = (gen) => replayToken?.epoch !== submitted || gen !== generation || relay?.suspended;
@@ -1196,8 +1445,8 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
     if (!wasm) await ensureWasm();
     if (stale(epoch)) return;
     const query = replayToken.msg;
-    if (NATIVE_TYPES.includes(query.type) && capabilities.reason) {
-      fallback(query, capabilities.reason, { camera });
+    if (NATIVE_TYPES.includes(query.type) && (capabilities.reason || !pagedActive())) {
+      fallback(query, capabilities.reason ?? capabilities.pagedReason ?? "GPU page pool disabled", { camera });
     } else {
       runQuery(query, { camera, filterUpgrade });
       // Screen Patches render the submitted view; show the replay's camera.
@@ -1212,14 +1461,14 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
 
 // `qid` is the engine query the report concerns, or 0 if none was submitted. `camera` is the
 // display state a replay keeps (see replayCamera()).
-function fallback(msg, reason, { qid = 0, camera = null } = {}) {
+function fallback(msg, reason, { qid = 0, camera = null, claimTarget } = {}) {
   const stamp = { qid, viewportId: msg.viewportId };
   if (relay) {
     // Screen patches need a worker-owned canvas; a relayed host has none. End the run the
     // rejected submission replaced: left live it would keep streaming into a view the host
     // was told failed.
     retire("abort");
-    self.postMessage({ type: "error", message: reason, fallback: true, ...stamp });
+    self.postMessage({ type: "error", message: reason, fallback: true, ...(claimTarget && { claimTarget }), ...stamp });
     return;
   }
   // Screen Patches composite one source set; a mosaic has no patch fallback.
@@ -1231,7 +1480,7 @@ function fallback(msg, reason, { qid = 0, camera = null } = {}) {
     // A planner budget miss on a transient pan or zoom leaves the displayed manifest valid:
     // keep painting it while it still fits this cap. Its floor still gates every frame
     // (paintMode()), and frames republish its labels, so neither is retracted here.
-    if (native && display.plan && !capabilities?.reason && ledger.bytes - bufferBytes + 8 <= byteCap) {
+    if (native?.mosaicClaims && !capabilities?.reason && ledger.bytes - bufferBytes + 8 <= byteCap) {
       patches.release();
       if (gl && surface.name === "active") {
         sizeNative();
@@ -1257,6 +1506,7 @@ function fallback(msg, reason, { qid = 0, camera = null } = {}) {
   // The replay is patches from here on: a later restyle or resubmission must not treat it as
   // native. It may carry a newer style than `msg`.
   const patchQuery = { type: "viewport3857", slowMo: "off" };
+  if (msg.slowMo && msg.slowMo !== "off") patchQuery.suspendPrefetch = true;
   const next = { ...(replayToken?.msg ?? msg), ...patchQuery };
   amendReplay(patchQuery);
   self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId });
@@ -1292,7 +1542,7 @@ function openContext() {
   ledger.account(bufferBytes);
   timerExt = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
   if (!timerExt?.TIME_ELAPSED_EXT) timerExt = null;
-  capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger);
+  capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger, { pagedNative: Boolean(pagedOption) });
   byteCap = capabilities.gpuBudgetBytes;
 }
 function reportContext(state, reason) {
@@ -1332,6 +1582,7 @@ function restoreContext(restoring) {
 
 function reportReady(type) {
   self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities,
+    ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
 
@@ -1373,6 +1624,12 @@ function initRelay(msg) {
     gpuBudgetBytes: Number(caps.gpuBudgetBytes) || 64 * 1024 * 1024,
     tier: caps.tier ?? "relay",
     df64Verified: caps.df64Verified ?? false,
+    // The host's probe decides whether its context can hold the page pool.
+    stackLimit: caps.stackLimit ?? 0,
+    gpuExpr: caps.gpuExpr === true,
+    rawFixedBytes: caps.rawFixedBytes ?? 0,
+    pagedNative: caps.pagedNative === true,
+    maxArrayTextureLayers: Number(caps.maxArrayTextureLayers) || 0,
   };
   byteCap = capabilities.gpuBudgetBytes;
 }
@@ -1381,8 +1638,54 @@ self.onmessage = async (ev) => {
   // Every message handler starts a fresh event-loop turn.
   slice.newTurn();
   const msg = ev.data;
+  if (msg.type === "installHeaderPack" || msg.type === "attachBlockStats") {
+    try {
+      await ensureWasm();
+      if (msg.type === "installHeaderPack") {
+        const entries = abi.installHeaderPack(msg.bytes, msg.trust);
+        self.postMessage({ type: "packInstalled", entries });
+      } else {
+        const source = typeof msg.source === "string" ? resolveSource(msg.source, msg.revision) : msg.source;
+        abi.attachBlockStats(source, msg.bytes);
+      }
+    } catch (e) {
+      self.postMessage({
+        type: msg.type === "installHeaderPack" ? "packError" : "statsError",
+        message: e?.message ?? String(e),
+      });
+    }
+    return;
+  }
+  if (msg.type === "decodePortLost") {
+    handedPorts.get(msg.token)?.onerror?.();
+    return;
+  }
+  if (msg.type === "decodePorts") {
+    const task = portRequests.get(msg.token);
+    portRequests.delete(msg.token);
+    const port = msg.ports?.[0];
+    if (port && task) {
+      handedPorts.set(msg.token,port);
+      port.terminate = () => {
+        handedPorts.delete(msg.token);
+        self.postMessage({type:"releaseDecodePort",token:msg.token});
+      };
+      task.resolve(port);
+    } else { port?.close(); task?.reject(new Error("decoder worker unavailable")); }
+    return;
+  }
+  if (msg.type === "prefetchPolicy") {
+    prefetchPolicy = { enabled: msg.enabled === true, throttledCeiling: !!msg.throttledCeiling };
+    if (!applyPrefetchPolicy()) return;
+    if (current.active) current.pump?.(); else pumpBackground();
+    refreshReaders();
+    return;
+  }
+  if (msg.type === "init") decodeOptions = msg;
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
+    setPagedOption(msg.pagedNative);
+    gpuExprOption = msg.gpuExpr !== false;
     try {
       initRelay(msg);
       await ensureWasm();
@@ -1391,6 +1694,12 @@ self.onmessage = async (ev) => {
       return;
     }
     reportReady("ready");
+    return;
+  }
+  if (relay && msg.type === "stackAnalytics") {
+    if (msg.epoch === relay.epoch && current.live && current.qid === msg.query) {
+      current.supplyStack?.(msg);
+    }
     return;
   }
   if (relay && msg.type === "relayAck") {
@@ -1415,6 +1724,16 @@ self.onmessage = async (ev) => {
     else retire("supersede");
     relay.suspended = false;
     relay.epoch = msg.epoch;
+    // A restored context can come back on another adapter: the host re-probes its limits.
+    if (msg.capabilities) {
+      const caps = msg.capabilities;
+      capabilities.maxTextureSize = Number(caps.maxTextureSize) || capabilities.maxTextureSize;
+      capabilities.maxArrayTextureLayers = Number(caps.maxArrayTextureLayers) || 0;
+      capabilities.gpuExpr = caps.gpuExpr === true;
+      capabilities.rawFixedBytes = caps.rawFixedBytes ?? 0;
+      capabilities.stackLimit = caps.stackLimit ?? 0;
+      capabilities.pagedNative = caps.pagedNative === true;
+    }
     relay.ops = [];
     relay.transfer = [];
     relay.bytes = relay.inflight = 0;
@@ -1433,6 +1752,9 @@ self.onmessage = async (ev) => {
   if (msg.type === "init") {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
+    settledFramesOnly = testHooks && msg.settledFramesOnly === true;
+    setPagedOption(msg.pagedNative);
+    gpuExprOption = msg.gpuExpr !== false;
     try {
       deviceProfile = msg.deviceProfile;
       openContext();
@@ -1479,6 +1801,7 @@ self.onmessage = async (ev) => {
       if (under.name !== "active") return;
       resetFrames();
       retire("abort");
+      decodePool?.shrink();
       // The ledger tracks only whole-cache drops, so a hidden page releases every tile.
       dropAllTiles("hidden");
       patches.release();
@@ -1493,6 +1816,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "cancel") {
     // Retire first: an unfinished filter upgrade restores the host's latest style as it ends.
     retire("abort");
+    clearReplanTimer();
     replayToken = null;
     if (msg.clear) {
       // Blank the display and labels but keep resident tiles: the next
@@ -1504,6 +1828,10 @@ self.onmessage = async (ev) => {
       requestDraw();
     }
     self.postMessage({ type: "cancelled", cleared: Boolean(msg.clear) });
+    return;
+  }
+  if (msg.type === "cancelSeries") {
+    if (current.live && current.series && current.seq === msg.seq) retire("abort");
     return;
   }
   if (msg.type === "cancelProbe") {
@@ -1528,6 +1856,7 @@ self.onmessage = async (ev) => {
       if (msg.dpr) movedCamera.dpr = msg.dpr;
     }
     applyCamera(msg);
+    observeCamera(msg);
     return;
   }
   if (msg.type === "nativeStyle") {
@@ -1536,18 +1865,29 @@ self.onmessage = async (ev) => {
     const reply = (applied, extra) => self.postMessage({ type: "nativeStyled", applied, seq: msg.seq,
       qid: submittedQid, viewportId: replayToken?.msg.viewportId, ...extra });
     if (!NATIVE_TYPES.includes(replayToken?.msg.type)) return reply(false);
-    amendReplay({
+    const patch = {
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes") ? { paletteBytes: null } : null),
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete") ? { discrete: null } : null),
       ...msg.style,
-    });
+    };
+    const candidate = { ...replayToken.msg, ...patch };
+    let resolved;
+    try {
+      resolved = resolveStyle(candidate);
+    } catch (error) {
+      reply(false);
+      throw error;
+    }
+    amendReplay(patch);
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
     if (native && surface.name === "active" && nativeMode) {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
         // An upgrading replacement keeps sampling nearest until its donors have arrived.
-        updateStyle(upgradingFilter() ? { ...replayToken.msg, resample: 0 } : replayToken.msg);
+        applyStyle(current.live && current.filter === "upgrading"
+          ? { ...resolved, bilinear: false }
+          : resolved);
         const bins = current.state === "done" && current.sketch ? sketchBins(replayToken.msg) : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
@@ -1558,7 +1898,25 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
-    refreshMosaicFilter();
+    const plan = needsReplan(replayToken.planned, resolved);
+    if (plan.replan) {
+      const epoch = replayToken.epoch;
+      if (plan.filterUpgrade && native && surface.name === "active" && nativeMode) {
+        applyStyle({ ...resolved, lut: null, bilinear: false });
+      }
+      clearReplanTimer();
+      replanTimer = setTimeout(() => {
+        replanTimer = null;
+        if (replayToken?.epoch !== epoch || surface.name !== "active") return;
+        const latest = replayToken.msg;
+        let desired;
+        try { desired = resolveStyle(latest); } catch { return; }
+        const check = needsReplan(replayToken.planned, desired);
+        if (!check.replan) return;
+        void submit({ ...latest, coldReload: false, forceReplay: false },
+          { camera: replayCamera(), filterUpgrade: check.filterUpgrade, resubmit: true });
+      }, 0);
+    }
     return;
   }
   if (msg.type === "mesh") {
@@ -1571,7 +1929,7 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
     return;
   }
-  if (msg.type === "probe") {
+  if (msg.type === "probe" || msg.type === "inspectSeries") {
     await probe(msg);
     return;
   }
@@ -1585,7 +1943,15 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "rendererState") {
     self.postMessage({ type: "rendererState", mode: rendererMode, bilinear: native?.bilinear ?? null,
-      filter: current.plan?.filter ?? null, live: current.live, retiring: current.retiring,
+      lutOpaque: native?.lutOpaque ?? null, lutAlphaOpaque: native?.lutAlphaOpaque ?? null,
+      planned: replayToken?.planned ?? null,
+      replayStyle: replayToken ? {
+        rampKind: replayToken.msg.rampKind,
+        paletteBytes: replayToken.msg.paletteBytes?.byteLength ?? null,
+        discrete: replayToken.msg.discrete ?? null,
+        resample: replayToken.msg.resample ?? null,
+      } : null,
+      filter: current.filter, live: current.live, retiring: current.retiring,
       installedRevision: display.installedRevision, presentedRevision: display.presentedRevision,
       inspectable: display.inspectable });
     return;
@@ -1608,12 +1974,10 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "readPixels" && nativeMode && native && surface.name === "active") {
     sizeNative();
-    // A coarse preview below the floor is not painted for inspection.
-    const painted = !frameCleared && meetsFloor();
-    const preview = !frameCleared && paintMode() === "coarse";
+      const painted = !frameCleared;
     if (frameCleared) drawFrame(generation, performance.now());
     else drawNative(true);
-    // The next frame republishes labels if this readback crossed the floor.
+    // Publish labels when a readback redraws a previously cleared frame.
     if (painted !== display.labelsPainted) requestDraw();
     display.presented({ painted, camera: curBounds });
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
@@ -1626,17 +1990,15 @@ self.onmessage = async (ev) => {
       height: canvas.height,
       bounds: curBounds,
       painted,
-      preview,
-      needsDrawFloor: display.plan ? display.plan.needsDrawFloor : null,
-      coarsePreview: display.plan ? display.plan.coarsePreview : null,
-      coarseDropped: Boolean(native.coarseDroppedViews?.has(native.viewSerial)),
       counters: liveCounters(), totals,
       activeControllers: activeControllers.size,
-      tiles: native.visible.filter(Boolean).map((t) => ({ key: t.key, rows: t.readyRows, level: t.level })),
+      pages: native.pool?.slots.filter(p => p && p.win >= 0),
+      pageSize: native.pool?.pageSize,
+      scenes: native.pagedScenes?.map(s => ({ index: s.index, group: s.group })),
     }, [pixels.buffer]);
     return;
   }
-  if (relay && msg.type === "nativeMosaic3857") {
+  if (relay && !pagedActive() && msg.type === "nativeMosaic3857") {
     // A relayed host draws at its own resolution, so the worker cannot hold a mosaic's
     // coverage floor (rg_mosaic::MOSAIC_MIN_DRAW_FRACTION) there.
     self.postMessage({ type: "error", message: "Native mosaics are not supported in relay mode",
@@ -1652,12 +2014,6 @@ self.onmessage = async (ev) => {
 function failFetch(fetchId, reason) {
   if (reason) abi.fetchFail(fetchId, reason);
   else abi.fetchEnd(fetchId, false);
-}
-
-function parseContentRangeStart(header) {
-  if (!header) return null;
-  const m = /^bytes\s+(\d+)-/.exec(header);
-  return m ? BigInt(m[1]) : null;
 }
 
 // Revisions and distinct source URLs can share a browser connection pool.
@@ -1766,20 +2122,25 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
+    decodePool.shrink();
     wasm.rg_engine_free(abi.handle);
     abi.handle = replacement;
-    // The replacement engine's residency ledger and Manifest v3 sequence start empty.
+    configureDecoders();
+    // The replacement engine's residency ledger and Manifest v4 sequence start empty.
     dropAllTiles("engine replaced");
     native?.resetSequence();
   }
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
+  runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
+  prefetchSources = { ids: srcIds, inputs, urls: sources };
+  applyPrefetchPolicy();
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl && !relay) throw Error("Native Mesh requires WebGL2");
     patches.release();
-    if (byteCap < 1032) {
+    if (byteCap < RENDERER_BYTES + 8) {
       // Release what the previous, larger cap allowed before rejecting.
       disposeNative();
       sizeNative();
@@ -1793,29 +2154,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const planH = cssPlan ? Math.max(1, Math.round(height / dpr)) : height;
     if (camera?.width && camera.height) ({ width: fullWidth, height: fullHeight } = camera);
     if (camera?.dpr) dpr = Math.max(1, camera.dpr);
-    // A single view replaces the mosaic painters at once.
-    if (!mosaic) display.beginInstall();
-    // Before its manifest, a mosaic is assumed to need the floor at the planned camera.
-    const [floorW, floorH] = [planW, planH].map(v => Math.ceil(v / limits.mosaicMinDrawFraction));
-    const maxSize = Number(capabilities.maxTextureSize) || Infinity;
-    if (mosaic && (floorW > maxSize || floorH > maxSize)) {
-      // The coverage floor at the planned camera exceeds the largest drawing buffer.
-      disposeNative();
-      sizeNative();
-      return fallback(msg, "The mosaic's minimum drawable exceeds the GPU's maximum size", { camera });
-    }
-    if (mosaic && floorW * floorH * 8 > byteCap - 1032) {
-      // Release what the previous, larger cap allowed before rejecting.
-      disposeNative();
-      sizeNative();
-      return fallback(msg, "GPU budget cannot fit the mosaic's minimum drawable", { camera });
-    }
     curBounds = camera?.bounds ?? bounds;
     sizeNative();
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive() }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -1831,18 +2175,16 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const exprKey = isRgb
       ? `rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
       : irBytes.join(",");
-    if (mosaic) {
+    if (msg.composite) {
+      display.touch();
+      native.layer(`composite/${bindings.join(",")}/${mosaic.counts.join(",")}`, exprKey + "/" + JSON.stringify(msg.composite), false);
+      native.setScenes(null);
+    } else if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
       display.touch();
-      native.layer("mosaic", exprKey, false);
+      native.layer("mosaic", exprKey, isRgb);
       let at = 0;
-      // As the planner does, a repeated scene paints at its last occurrence whose catalog
-      // bounds reach the planned camera (Camera3857::intersects).
-      const eligible = mosaic.counts.map((_, i) => {
-        const b = mosaic.envelopes.slice(4 * i, 4 * i + 4);
-        return b.some(Number.isNaN) || cameraIntersects(bounds, b);
-      });
-      native.setScenes(mosaic.counts.map((n) => bindings.slice(2 * at, 2 * (at += n)).join(",")), eligible);
+      native.setScenes(mosaic.counts.map(n => bindings.slice(2 * at, 2 * (at += n)).join(",")));
     } else {
       display.touch();
       native.layer(bindings.join(","), exprKey, isRgb);
@@ -1863,17 +2205,44 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       rgbIrBytes,
     });
     // Rust's residency ledger decides evict/alloc/commit against the renderer's real byte cap
-    // and its exact non-tile bytes (LUT, drawable); the renderer only executes. The planner's
-    // budget is that same cap less the fixed bytes: no safety factor, no retry. A mosaic also
-    // reserves its coverage floor at the planned camera, so its tiles always leave room to
-    // draw them at that floor.
-    const floor = mosaic ? Math.max(8, floorW * floorH * 8) : 8;
-    abi.setNativeGpuBudget(Math.max(1, byteCap - 1024 - floor));
-    abi.setNativeResidencyCap(native.byteCap);
+    // and its exact non-tile bytes (LUT, world-copy origins, drawable); the renderer only
+    // executes. The planner's budget is that same cap less the fixed bytes: no safety factor,
+    // no retry. A mosaic also reserves its coverage floor at the planned camera, so its tiles
+    // always leave room to draw them at that floor.
+    const claimBytes = relay && !msg.composite && mosaic?.counts.length >= 2 && msg.claimSize ? msg.claimSize[0] * msg.claimSize[1] * 8 : 0;
+    if (claimBytes + RENDERER_BYTES >= byteCap) return fallback(msg, "GPU budget cannot fit the private mosaic claim target", { camera, claimTarget: "budget-exceeded" });
+    abi.setNativeGpuBudget(Math.max(1, byteCap - RENDERER_BYTES - Math.max(8, claimBytes)));
+    // Leave room for the next target during planning. The current target is
+    // already in fixedGpuBytes; the manifest determines the actual replacement.
+    abi.setNativeResidencyCap(native.byteCap - claimBytes + (native.claimBytes ?? 0));
     // The ledger skips coarse tiles the GL cannot allocate itself: no phantom textures.
     const maxTexture = Number(capabilities.maxTextureSize);
-    abi.setNativeMaxTextureSize(Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0);
-    nativeFloorBytes = mosaic ? floor : 0;
+    const textureLimit = Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0;
+    const paged = pagedActive();
+    if (paged) {
+      // The pool's atlas is shaped by the device limits (optionally lowered by the host).
+      const lower = (limit, forced) => (forced > 0 ? Math.min(limit || forced, forced) : limit);
+      const layers = Math.floor(Number(capabilities.maxArrayTextureLayers) || 0);
+      abi.setGpuLimits(lower(textureLimit, pagedOption.maxTextureSize), lower(layers, pagedOption.maxArrayTextureLayers));
+    } else {
+      abi.setNativeMaxTextureSize(textureLimit);
+    }
+    // Single views go through the page pool (Manifest v4) when the renderer can execute it.
+    // A change empties the ledger; the renderer is empty too (a new renderer or engine).
+    abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
+    const raw = gpuExprOption && paged && capabilities.gpuExpr === true;
+    abi.setGpuExpr(raw);
+    if (typeof wasm.rg_set_bitmap_upload === "function") {
+      wasm.rg_set_bitmap_upload(abi.handle, Number(Boolean(decodeOptions.decoders?.jpegBitmap &&
+        typeof wasm.rg_bitmap_tile === "function" &&
+        !relay && typeof globalThis.createImageBitmap === "function" && typeof gl?.copyTexSubImage3D === "function")));
+    }
+    abi.setStackLimit(paged ? capabilities.stackLimit ?? 0 : 0);
+    if (raw) {
+      if (relay) native.rawFixedBytes = capabilities.rawFixedBytes;
+      else native.enableRaw();
+    }
+    if (relay) native.plannedClaimBytes = claimBytes;
     nativeConfigured = true;
     reportedFixed = null; // a replacement engine's ledger starts at zero: always report here
     syncFixedGpuBytes();
@@ -1896,13 +2265,21 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const t0 = performance.now();
   wasmCpuMs = 0;
 
-  const ownsTextures = isLocal();
+  const projection = pagedActive() ? msg.projection : null;
+  const planned = Object.freeze({
+    kind: queryKind(msg),
+    bilinear: Boolean(native?.bilinear),
+    lutOpaque: native ? native.lutOpaque !== false : true,
+  });
   let qid = 0;
   if (isRgb) {
-    qid = nativeMode
+    qid = mosaic ? abi.submit("nativeMosaicRgb", {
+      bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
+      bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
+    }, {projection,nearestFilter:!native.bilinear}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
-      })
+      }, { projection, nearestFilter: !native.bilinear })
       : abi.submit("viewportRgb", {
         bindings, bounds, width, height, resample, ir: rgbIrBytes, vmin, vmax, gamma,
       });
@@ -1924,16 +2301,18 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // mosaic samples nearest.
     const histogram = { min: vmin, max: vmax, bins: 32 };
     if (mosaic) {
-      qid = abi.submit("nativeMosaic", {
+      qid = abi.submit(msg.composite ? "composite" : "nativeMosaic", {
+        ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram, residentAnalytics: ownsTextures, nearestFilter: ownsTextures && !native.bilinear });
-      // The plan keeps the donors bilinear sampling needs. Sample nearest until they arrive.
-      if (filterUpgrade) updateStyle({ ...style(), resample: 0 });
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay || Boolean(msg.composite && capabilities.stackLimit), lutOpaque: native.lutOpaque !== false,
+        sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
+      if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
-      }, { histogram, residentAnalytics: ownsTextures });
+        // The direct renderer can read a bounded rectangle of committed pool texels.
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay, lutOpaque: native.lutOpaque !== false });
     } else if (isMap) {
       qid = abi.submit("viewport", {
         sources: srcIds, bands: msg.inputs ? msg.inputs.map((i) => i.band ?? 0) : null, bounds,
@@ -1953,21 +2332,17 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   submittedQid = qid;
+  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned });
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
-  // A mosaic run's plan floors the drawable while it lives; its manifest's draw flags land here.
-  if (mosaic) {
-    // Planned while the renderer samples nearest: Rust may omit bilinear's gutter donors.
-    const filter = filterUpgrade ? "upgrading" : ownsTextures && !native.bilinear ? "nearestPending" : "exact";
-    run.plan = new MosaicPlan(bounds, width, height, filter);
-    sizeNative();
-    // An upgrade that ends without its donors (cancelled, failed) must not leave nearest sampling
-    // behind; a superseding run styles itself, and Done restores bilinear below.
-    run.onEnd = (state) => {
-      if (filter !== "upgrading" || state === "done" || state === "superseded") return;
-      if (isLocal() && nativeMode && surface.name === "active") updateStyle(style());
+  if (mosaic && !msg.composite) {
+    run.filter = filterUpgrade ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
+    run.onEnd = state => {
+      if (filterUpgrade && state !== "superseded" && native && surface.name === "active") {
+        updateStyle(style());
+        run.filter = "exact";
+      }
     };
   }
-
   let firstEmitMs = null;
   let totalBytesIn = 0;
   let httpGets = 0;
@@ -1993,6 +2368,42 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     gate.close();
     requestDraw();
   }
+  function finishNativeUpload(queryId) {
+    fragsEmitted++;
+    const now = performance.now();
+    firstEmitMs ??= now - t0;
+    requestDraw();
+    if (now - lastProgressPost > 50 || fragsEmitted === 1) {
+      lastProgressPost = now;
+      self.postMessage({
+        type: "progress",
+        qid: queryId,
+        viewportId: msg.viewportId,
+        firstEmitMs,
+        elapsedMs: now - t0,
+        bytesIn: totalBytesIn,
+        fragsEmitted,
+        httpGets,
+        arenaPeak: abi.arena().peak,
+        proof: liveCounters(),
+        stripBytes,
+      });
+    }
+    if (uploadBudgetSpent(slowMo === "paced")) {
+      gateUploads();
+      return true;
+    }
+    return false;
+  }
+  run.bitmapUploaded = (desc, work) => {
+    display.touch();
+    stripMs += 0.25 * (work - stripMs);
+    uploadMs += work;
+    frameUploads++;
+    totals.stripUploads++;
+    totals.rows += desc[6];
+    finishNativeUpload(desc[0]);
+  };
   // Resume pumping on the next macrotask (deduplicated).
   function queuePump() {
     if (run.turn) return;
@@ -2036,23 +2447,16 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
       if (step.done) {
         if (run.live) run.to("streaming", { job: null }); else run.job = null;
-        if (run.plan) {
-          displayPlan(run.plan);
-          sizeNative();
-          // The browser may allocate a smaller drawing buffer than requested; then no resize
-          // can reach the floor these tiles need right now.
-          const short = (v, n) => typeof v === "number" && v < n;
-          if (!meetsFloor() && gl &&
-              (short(gl.drawingBufferWidth, canvas.width) || short(gl.drawingBufferHeight, canvas.height))) {
-            throw Error("The drawing buffer is smaller than the mosaic's minimum drawable");
-          }
+        if (relay) {
+          abi.setNativeResidencyCap(native.byteCap);
+          syncFixedGpuBytes();
         }
         clock.expireLabels();
         requestDraw();
         self.postMessage({ type: "nativeView", qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
         // A restyle may have arrived before this nearest plan published its footprint.
         // Only now can the planner tell whether it omitted a bilinear donor.
-        if (mosaic && refreshMosaicFilter()) return false;
+
         return true;
       }
       if (slice.exhausted) {
@@ -2088,9 +2492,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const pollMs = performance.now() - pollStart;
       wasmCpuMs += pollMs;
       slice.charge(pollMs);
-      // A finished overlap DAG with only exact edges releases the floor the published
-      // manifest conservatively held while it was being built.
-      if (run.viewed && run.plan?.needsDrawFloor && run.plan.readFlags(run.qid)) requestDraw();
+      if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
@@ -2099,8 +2501,52 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           queuePump();
         }
         break;
-      } else if (code === 1) {
+      } else if (code === 1 || code === POLL.decodeFetch) {
         issueFetch(rec);
+      } else if (code === POLL.externalDecode) {
+        void externalDecode(rec);
+      } else if (code === POLL.extendDecode) {
+        decodePool.extend(rec);
+      } else if (code === POLL.provisionalStretch) {
+        self.postMessage({ type: "provisionalStretch", qid: rec.query, viewportId: msg.viewportId,
+          p02: rec.p02, p98: rec.p98, approx: rec.approx });
+      } else if (code === 8) {
+        const [tile, first, rows, width] = rec.request;
+        if (relay) {
+          if (!run.supplyStack) {
+            run.supplyStack = reply => {
+              run.supplyStack = null;
+              try { abi.supplyResidentAnalytics(reply.query, reply.tile, reply.first, reply.words); pump(); }
+              catch (error) { failRun(-1,{query:reply.query,message:error.message}); }
+            };
+            relay.op({op:"stackAnalytics",query:rec.query,request:rec.request,address:rec.address});
+          }
+          break;
+        }
+        slice.measure(() => {
+          const words = native.readAnalytics(rec.address, first, width, rows);
+          abi.supplyResidentAnalytics(rec.query, tile, first, words);
+        });
+      } else if (code === POLL.emit && msg.composite) {
+        try {
+          if (!run.viewed) {
+            // Viewport reductions publish patch rectangles directly. The first patch establishes
+            // one derived R32UI texture that will also receive subsequent style changes.
+            dropAllTiles("viewport composite");
+            native.beginViewportComposite(bounds,width,height);
+            syncFixedGpuBytes();
+            run.manifests = false;
+            run.to("streaming",{view:rec.query});
+            self.postMessage({type:"nativeView",qid:rec.query,viewportId:msg.viewportId,rowStreaming:false,proof:liveCounters()});
+          }
+          const ptr = abi.fragmentPtr(rec.token);
+          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4));
+          stripBytes += rec.len;
+          fragsEmitted++;
+          firstEmitMs ??= performance.now() - t0;
+          display.touch();
+          requestDraw();
+        } finally {abi.releaseFrag(rec.token);}
       } else if (code === 2) {
         // Screen Patches publish no manifest: their first fragment starts streaming.
         if (run.state === "planning" && !run.manifests) run.to("streaming");
@@ -2133,55 +2579,31 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             arenaPeak: abi.arena().peak,
           });
         }
-      } else if (code === 6) {
+      } else if (code === 6 || code === 9) {
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
         const bytes = abi.view(rec.query);
-        const plan = run.plan;
-        if (plan) {
-          // The published manifest says whether it relies on padded proofs, and whether
-          // sampling nearest omitted bilinear donors (kept on the plan: a later probe or
-          // replacement cannot erase it).
-          plan.readFlags(run.qid);
-          plan.filterRefresh = abi.residentStats(run.qid)?.filterRefresh;
-          // The replacement takes over from the outgoing tiles here. If installing fails, the
-          // pump clears the outgoing tiles too, so they are never drawn without their floor.
-          // The outgoing tiles may stay on screen as fallback until the replacement settles;
-          // they keep their own floor (display.views).
-          display.beginInstall();
-        }
-        // The renderer reports the coarse tiles of this mosaic manifest it skips (a Manifest
-        // v3 SKIP or over MAX_TEXTURE_SIZE) before its first yield, which runs right here,
-        // synchronously, before this run polls again: the engine hears of them before the
-        // manifest's overlap DAG can let an undrawn tile witness coverage, so lower coarse
-        // tiles waiting on one are fetched, not cancelled. The report is sent even when
-        // nothing was dropped: that acknowledgment is what enables coarse witnesses at all.
-        const reportDropped = plan && ((ids) => {
-          if (!abi.dropMosaicTiles(rec.query, ids)) {
-            throw Error("The engine rejected the manifest's dropped coarse tiles");
-          }
-        });
-        // Manifest v3 header word 1: the sequence number for rollback if installation throws.
+        native.rawQuery = rec.query;
+        if (code === 9 && !relay) native.evalLane = (samples,scene) => abi.evalLane(rec.query, native.mosaicClaims ? [scene.index,...samples] : samples);
         const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
-        run.to("installing", { view: rec.query, job: installJob(native.manifestSteps(bytes, reportDropped), seq) });
+        run.to("installing", { view: rec.query, job: installJob(native.manifestSteps(bytes), seq) });
         if (!installManifest()) {
           dispatchOnly();
           break;
         }
-      } else if (code === 7) {
+      } else if (code === 7 || code === 10) {
         const token = rec.token;
         try {
-          const desc = rec.desc;
+          const desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
+            rec.rowCount,rec.tileWidth,rec.tileHeight,rec.dtype,rec.poolId];
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = rec.len;
           const format = desc[9];
           const ptr = abi.fragmentPtr(token);
-          const pixels = format === 0
+          const pixels = code === 10 ? abi.bandStrip(rec) : format === 0
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           const start = performance.now();
-          // Renderers that own textures track each tile's row frontier (relays forward strips).
-          const tile = native.visible?.[desc[1]], frontier = tile?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
           if (gl?.isContextLost?.() === true) return;
           if (uploaded) display.touch();
@@ -2197,48 +2619,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
           totals.stripUploads++;
-          // A resumed tile may replay its last retained row: count only newly written rows.
-          const rows = tile ? tile.genRows - frontier : desc[6];
-          totals.rows += rows;
-          stripBytes += tile ? rows * desc[7] * 4 : len;
+          totals.rows += desc[6];
+          stripBytes += len;
         } finally {
           abi.releaseFrag(token);
         }
-        fragsEmitted++;
-        const now = performance.now();
-        firstEmitMs ??= now - t0;
-        requestDraw();
-        if (now - lastProgressPost > 50 || fragsEmitted === 1) {
-          lastProgressPost = now;
-          self.postMessage({
-            type: "progress",
-            qid: rec.query,
-            viewportId: msg.viewportId,
-            firstEmitMs,
-            elapsedMs: now - t0,
-            bytesIn: totalBytesIn,
-            fragsEmitted,
-            httpGets,
-            arenaPeak: abi.arena().peak,
-            proof: liveCounters(),
-            stripBytes,
-          });
-        }
-        if (uploadBudgetSpent(slowMo === "paced")) {
-          gateUploads();
-          break;
-        }
-      } else if (code === 8) {
-        // Rust reduces a committed texture for viewport analytics from the renderer's own
-        // R32UI words instead of decoding its blocks again.
-        slice.measure(() => {
-          const [id, y, rows, w] = rec.request;
-          const tile = native.visible?.[id];
-          if (!tile?.values || tile.w !== w || y + rows > tile.h || tile.readyRows < y + rows) {
-            throw Error("Resident analytics differ from the committed texture");
-          }
-          abi.supplyResidentAnalytics(rec.query, id, y, tile.values.subarray(y * w, (y + rows) * w));
-        });
+        if (finishNativeUpload(rec.query)) break;
       } else if (code === 3) {
         // Done is atomic: everything that can fail (a GL allocation in the commit, the sketch
         // read) runs while the run is still live, so a failure ends it Failed through the
@@ -2247,11 +2633,6 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
           display.touch();
-          // This replacement has its donors: sample bilinear again.
-          if (run.plan?.filter === "upgrading") {
-            run.plan.filter = "exact";
-            updateStyle(style());
-          }
           requestDraw();
         }
         else if (isMap && gl && patches.back) {
@@ -2264,7 +2645,6 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const elapsedMs = performance.now() - t0;
         const { histogram } = rec;
         const resident = abi.residentStats(run.qid) ?? NO_RESIDENT;
-        if (run.plan) run.plan.filterRefresh = resident.filterRefresh;
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
           residentHiddenTiles: resident.hiddenTiles };
         const sketch = nativeMode ? readSketch(style(), rec.query) : null;
@@ -2302,13 +2682,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   };
 
   function issueFetch(rec) {
-    httpGets++;
-    totals.httpGets++;
-    fetchedUrls.add(abi.sourceUrl(rec.source));
-    void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold, slowMo === "off" && !(throttleMbps > 0));
+    if (rec.class !== "speculative") {
+      httpGets++;
+      totals.httpGets++;
+      fetchedUrls.add(abi.sourceUrl(rec.source));
+    }
+    const measure = slowMo === "off" && !(throttleMbps > 0);
+    if (rec.code === POLL.decodeFetch) {
+      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
+    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
   }
 
   function cancelFetch(rec) {
+    decodePool.cancel(rec.fetchId);
     const ctrl = activeControllers.get(rec.fetchId);
     if (ctrl) {
       ctrl.abort();
@@ -2348,7 +2734,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const rec = abi.poll(0);
       const code = rec.code;
       slice.charge(performance.now() - start);
-      if (code === 1) issueFetch(rec);
+      if (code === POLL.readCredit) creditWaiters.get(rec.fetchId)?.();
+      else if (code === 1 || code === POLL.decodeFetch) issueFetch(rec);
+      else if (code === POLL.extendDecode) decodePool.extend(rec);
+      else if (code === POLL.externalDecode) void externalDecode(rec);
+      else if (code === POLL.provisionalStretch) self.postMessage({ type: "provisionalStretch",
+        qid: rec.query, viewportId: msg.viewportId, p02: rec.p02, p98: rec.p98, approx: rec.approx });
       else if (code === 5) cancelFetch(rec);
       else if (code < 0) failRun(code, rec);
       else break;
@@ -2369,6 +2760,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const pump = () => {
     try {
       pumpOnce();
+      refreshReaders();
     } catch (err) {
       if (gl?.isContextLost?.() === true) return;
       if (err instanceof GpuAllocationError) return failAllocation(err);
@@ -2411,26 +2803,32 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 // awaiting the network, never while this worker deliberately parks the reader
 // on backpressure (PaceGate, frame slices, step/throttle pacing). An expired
 // deadline aborts the request and fails it through `Cmd::FetchFail` with the cause.
-async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
+async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground") {
+  const handle = abi.handle;
   const url = abi.sourceUrl(sourceId);
   const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
   const expire = (error) => { timedOut = error; ctrl.abort(error); };
-  const stale = () => ctrl.signal.aborted && !timedOut;
+  ctrl.fromSpeculation = fetchClass === "speculative";
+  const stale = () => abi.handle !== handle || activeControllers.get(fetchId) !== ctrl ||
+    (ctrl.signal.aborted && !timedOut);
   // Transport-level cause of this fetch's failure, handed to the engine with it
   // (per fetch, so concurrent failures on different scenes never clobber each other).
   let cause = "";
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
   let ticket;
-  let measure = measureNetwork;
+  const transfer = { measure: measureNetwork };
   try {
     const href = new URL(url, self.location.href);
     href.hash = "";
     const started = performance.now();
+    const head = len === 0n;
     const pending = fetch(href, {
-      headers: { Range: `bytes=${offset}-${offset + len - 1n}` },
+      method: head ? "HEAD" : "GET",
+      ...(fetchClass === "speculative" ? { priority: "low" } : {}),
+      headers: head ? {} : { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
@@ -2441,9 +2839,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
-    const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     try {
-      abi.responseBegin(fetchId, resp.status, crStart);
+      abi.responseHeaders(responseHeaders(resp,fetchId));
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
       cause = resp.status === 200
@@ -2453,10 +2850,31 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
 
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
+    if (head || resp.status === 404) {
+      await resp.body?.cancel();
+      if (stale()) return;
+      ctrl.settled = true;
+      abi.fetchEnd(fetchId, true);
+      current.pump?.();
+      return;
+    }
     const reader = resp.body.getReader();
+    ctrl.streaming = true;
+    const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
     while (!stale()) {
+      if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
       // The idle deadline covers only this network wait.
-      const { value, done } = await deadline(reader.read(), idleMs, "body", href.href, expire);
+      const read = () => deadline(reader.read(), idleMs, "body", href.href, expire);
+      const { value, done } = await (fetchClass === "speculative" ? readerPriority.read({
+        signal: ctrl.signal,
+        shouldPark: () => {
+          const owner = wasm.rg_fetch_class(handle, fetchId);
+          if (owner < 0) ctrl.abort();
+          return owner === 1 && foregroundStreaming();
+        },
+        transfer,
+        read,
+      }) : read());
       if (stale()) return;
       if (done) break;
 
@@ -2466,9 +2884,16 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
         const owned = abi.foregroundBytes(fetchId, available);
         const run = owned ? current : null;
-        if (run && !run.measureNetwork) measure = false;
+        if (run && !run.measureNetwork) transfer.measure = false;
         if (run) {
           await run.waitForSlice();
+          if (stale()) return;
+          // Sibling readers can spend the shared slice between resolving
+          // waitForSlice and this continuation. Check at the ingest site.
+          while (current === run && !stale() && (run.gated || slice.exhausted)) {
+            if (run.gated) await run.gate.wait();
+            else await slice.turn();
+          }
           if (stale()) return;
           if (current !== run) continue;
         } else {
@@ -2476,13 +2901,19 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
           while (slice.exhausted) await slice.turn();
           if (stale()) return;
         }
-        const n = run ? Math.min(owned, run.maxSlice) : available;
+        const limit = run ? Math.min(owned, run.maxSlice) : available;
+        const n = creditLimited ? await waitReadCredit(fetchId, ctrl, limit) : limit;
+        if (!n || stale()) return;
         new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
         const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(abi.handle, fetchId, ingestPtr, n);
         const ingestMs = performance.now() - ingestStart;
         wasmCpuMs += ingestMs;
         slice.charge(ingestMs);
+        if (run && fetchClass === "foreground" && prefetchEnabled && ok === 0) {
+          wasm.rg_observe_decode_us(abi.handle, fetchId, n, ingestMs * 1000);
+        }
+        if (run && fetchClass === "foreground" && transfer.measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
         if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
         pos += n;
         run?.onBytes?.(n);
@@ -2506,16 +2937,16 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     if (ctrl.signal.aborted) return;
     const entry = timings.entry(ticket);
     if (observeProto(url, entry ?? latestEntry(href.href))) configureTransport(url, sourceId);
-    const sample = measure && networkSample(entry, href.origin === self.location.origin,
+    const sample = transfer.measure && networkSample(entry, href.origin === self.location.origin,
       started, headersAt, performance.now(), noStore);
     if (sample && sample.rtt > 0 && sample.end > sample.start) {
       abi.observeFetch(fetchId, sample.rtt, sample.start, sample.end);
     }
+    ctrl.settled = true;
     abi.fetchEnd(fetchId, true);
     current.pump?.();
   } catch (err) {
     if (stale()) return;
-    // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
     const timeout = timedOut ?? (err instanceof FetchTimeoutError ? err : null);
     if (timeout) cause = timeout.message;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
@@ -2527,6 +2958,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   } finally {
     if (ticket) timings.release(ticket);
     // A replacement engine may already have issued this numeric ID again.
-    if (activeControllers.get(fetchId) === ctrl) activeControllers.delete(fetchId);
+    if (activeControllers.get(fetchId) === ctrl) {
+      activeControllers.delete(fetchId);
+      if (!current.live && prefetchEnabled) pumpBackground();
+    }
+    refreshReaders();
   }
 }

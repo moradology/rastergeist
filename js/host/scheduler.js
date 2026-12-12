@@ -196,3 +196,41 @@ export function deadline(promise, ms, phase, url, onExpire = () => {}, setTimer 
   });
   return Promise.race([promise, expiry]).finally(() => clearTimer(timer));
 }
+
+/** A transferred slab is the credit. A waiter only observes availability;
+ * it must take again after waking because another reader may have resumed. */
+export class CreditPool {
+  constructor(slabs = []) {
+    this.free = [...slabs];
+    this.total = slabs.length;
+    this.outstanding = 0;
+    this.pending = null;
+  }
+  take() {
+    const slab = this.free.pop();
+    if (slab) this.outstanding++;
+    return slab;
+  }
+  put(slab) {
+    if (!(slab instanceof ArrayBuffer) || !slab.byteLength ||
+        !this.outstanding || this.free.includes(slab)) throw new Error("invalid slab return");
+    this.outstanding--;
+    this.free.push(slab);
+    this.wake();
+  }
+  wake() {
+    this.pending?.resolve();
+    this.pending = null;
+  }
+  wait() {
+    if (this.size) return Promise.resolve();
+    if (!this.pending) {
+      let resolve;
+      const promise = new Promise(r => { resolve = r; });
+      this.pending = { promise, resolve };
+    }
+    return this.pending.promise;
+  }
+  get size() { return this.free.length; }
+  conserved(total = this.total) { return this.size + this.outstanding === total; }
+}

@@ -8,16 +8,30 @@ use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
-use rg_format::{BlockSpec, tile_block_index};
+use rg_format::BlockSpec;
+use rg_format::source::geometry_tile_block_index;
 
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
-    MeshTopology, MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
-    plan_native_view_with_residency,
+    MeshTopology, MeshVertex, NativeView, SceneLevel, SceneMesh, TileMesh, plan_native_view,
+    plan_native_view_with_budget, plan_native_view_with_residency, plan_paged_scene,
+    plan_paged_scene_with_masks, plan_scene_mesh,
+};
+mod composite;
+pub use composite::{
+    AccId, AccRead, AccumulatorSpec, CompositeGrid, FoldOrder, LoopOrder, composite_cell_pixels,
+    composite_cells, count_mask_block, internal_mask_block, key_first_input_bound, mask_block_key,
 };
 mod native;
+mod point_series;
+pub mod predict;
+pub use point_series::{SeriesLevel, SeriesSlot};
+pub mod prune;
+pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
+mod wanted;
 mod warp;
 pub use native::NativeRowPlanner;
+pub use wanted::{GroundProjection, LOD_BIAS, PageCamera, WantedPage, filter_reach, wanted_pages};
 // Georeferencing lives in `rg-georef`; re-exported so downstream crates keep their paths.
 use rg_georef::{GeoGrid, SourceGrids, overview_levels, source_grids};
 pub use rg_georef::{
@@ -39,12 +53,23 @@ pub struct ReprojTarget {
     pub resample_halo: u32,
 }
 
+/// Role of a block dependency within an output unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DepRole {
+    /// Pixel sample values feeding an expression input slot.
+    #[default]
+    Value,
+    /// Per-pixel validity mask paired with the `Value` deps of the same `input_idx`.
+    ValidityMask,
+}
+
 /// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a source block.
 ///
 /// Field meaning depends on the owning unit's [`UnitKind`]:
 ///
 /// - **Aligned** ([`UnitKind::Aligned`] and [`UnitKind::Native`]): source pixels map 1:1 onto
-///   output pixels. There is at most one dep per input slot (none for a sparse block).
+///   output pixels. There is at most one `Value` dep (and at most one `ValidityMask` dep) per
+///   input slot (none for a sparse block).
 /// - **Warped** ([`UnitKind::Warped`]): the block is one of possibly several that cover an
 ///   input's [`UnitInputWarp::src_rect`], which execution copies into a window and resamples.
 ///
@@ -53,6 +78,8 @@ pub struct ReprojTarget {
 pub struct BlockDep {
     /// Expression input slot this dependency feeds.
     pub input_idx: u8,
+    /// Whether this block supplies sample values or a per-pixel validity mask.
+    pub role: DepRole,
     pub block: BlockKey,
     /// Aligned: block-local column of the unit's leftmost output pixel.
     /// Warped: unused, always 0.
@@ -99,6 +126,13 @@ pub struct ReprojPlanMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeOutput {
     Display,
+    /// A strip from one physical band, before the expression and calibration.
+    Band {
+        /// Logical VM binding, retained even when the physical planner takes one input.
+        slot: u8,
+        pool: u32,
+        sample_type: rg_core::SampleType,
+    },
     /// The texture is already resident: evaluate for analytics, write no output.
     HistogramOnly,
 }
@@ -115,11 +149,42 @@ pub enum UnitKind {
     },
     /// Reprojected: resample one source window per input.
     Warped(Vec<UnitInputWarp>),
+    Accumulate {
+        /// A ranking pass may use the key as a proxy for a proven finite value.
+        key_only: bool,
+        acc: AccId,
+        read: AccRead,
+    },
+    /// Dependency ranges address this unit's flat dependency vector, preserving scene-local slots.
+    Fused {
+        acc: AccId,
+        reads: Vec<(rg_core::SceneIndex, AccRead, std::ops::Range<usize>)>,
+    },
+    Finalize {
+        acc: AccId,
+    },
+    /// The expression is proven uniform. Keep the original output and analytics routing.
+    Fill {
+        fill: rg_expr::Prune,
+        inner: Box<UnitKind>,
+    },
+}
+
+impl UnitKind {
+    pub fn acc_id(&self) -> Option<AccId> {
+        match self {
+            Self::Accumulate { acc, .. } | Self::Fused { acc, .. } | Self::Finalize { acc } => {
+                Some(*acc)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One schedulable output rectangle.
 #[derive(Debug, Clone)]
 pub struct PlannedUnit {
+    pub scene: rg_core::SceneIndex,
     pub id: UnitId,
     /// Position in the static execution order `π`.
     pub order_idx: usize,
@@ -131,16 +196,24 @@ pub struct PlannedUnit {
 }
 
 impl PlannedUnit {
+    pub fn output_kind(&self) -> &UnitKind {
+        if let UnitKind::Fill { inner, .. } = &self.kind {
+            inner
+        } else {
+            &self.kind
+        }
+    }
+
     pub fn native_tile(&self) -> Option<NativeTileSpec> {
-        match self.kind {
-            UnitKind::Native { tile, .. } => Some(tile),
-            UnitKind::Aligned | UnitKind::Warped(_) => None,
+        match self.output_kind() {
+            UnitKind::Native { tile, .. } => Some(*tile),
+            _ => None,
         }
     }
 
     pub fn histogram_only(&self) -> bool {
         matches!(
-            self.kind,
+            self.output_kind(),
             UnitKind::Native {
                 output: NativeOutput::HistogramOnly,
                 ..
@@ -149,7 +222,13 @@ impl PlannedUnit {
     }
 
     pub fn output_bytes(&self, format: PixelFormat) -> usize {
-        if self.histogram_only() {
+        if let UnitKind::Native {
+            output: NativeOutput::Band { sample_type, .. },
+            ..
+        } = self.kind
+        {
+            self.output_rect.area() as usize * sample_type.bytes_per_sample()
+        } else if self.histogram_only() || matches!(self.kind, UnitKind::Accumulate { .. }) {
             0
         } else {
             self.output_rect.area() as usize * format.bytes_per_pixel()
@@ -162,9 +241,29 @@ impl PlannedUnit {
     }
 }
 
+/// Decoded storage retained between the first and last band that uses a block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BlockStorage {
+    #[default]
+    Whole,
+    RowRing {
+        rows: u32,
+        /// Codec state and any predictor reversal scratch.
+        inflate_state: u32,
+        /// Maximum unread compressed suffix in the engine.
+        lookahead: u32,
+    },
+}
+
 /// Metadata and exact liveness schedule for one physical source block.
 #[derive(Debug, Clone)]
 pub struct PlannedBlock {
+    pub storage: BlockStorage,
+    /// Verified maximum frame history, enforced when admitting a Zstd row ring.
+    pub zstd_window: Option<u32>,
+    pub object: rg_core::ObjectId,
+    /// A missing chunk is materialized locally from its typed fill sample.
+    pub fill: Option<f64>,
     pub key: BlockKey,
     pub offset: u64,
     pub compressed_len: u32,
@@ -182,9 +281,62 @@ pub struct PlannedBlock {
     pub needed_rows: u32,
 }
 
+/// Resolve a physical source tile through the same sparse/planar/chunky lookup
+/// used for both foreground admission and compressed-byte prediction.
+fn resolve_tile_blocks(
+    cog: &CogIndex,
+    binding: ResolvedBinding,
+    tx: u32,
+    ty: u32,
+) -> Option<(BlockKey, u64, u32, BlockSpec)> {
+    let ifd = cog.ifds.get(usize::from(binding.ifd))?;
+    let (block_idx, location) = geometry_tile_block_index(ifd, tx, ty, binding.band)?;
+    let TileLocation::Data { offset, len } = location else {
+        return None;
+    };
+    let spec = BlockSpec::from_ifd(
+        ifd,
+        block_idx,
+        cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+    );
+    Some((
+        BlockKey {
+            source: binding.source,
+            ifd: binding.ifd,
+            block_idx,
+        },
+        offset,
+        len,
+        spec,
+    ))
+}
+
+impl PlannedBlock {
+    /// The same reservation is used by admission and by the zero-refetch simulation.
+    pub fn storage_bytes(&self) -> usize {
+        match self.storage {
+            BlockStorage::Whole => self.spec.total_decoded_bytes().unwrap_or(usize::MAX),
+            BlockStorage::RowRing {
+                rows,
+                inflate_state,
+                lookahead,
+            } => self
+                .spec
+                .row_stride_bytes()
+                .unwrap_or(usize::MAX)
+                .saturating_mul(rows as usize)
+                .saturating_add(inflate_state as usize)
+                .saturating_add(lookahead as usize),
+        }
+    }
+}
+
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinSimReport {
+    pub peak_accumulator_bytes: usize,
+    pub loop_order: LoopOrder,
+    pub pruned: PruneReport,
     pub unique_blocks: usize,
     pub total_compressed_bytes: u64,
     pub peak_decoded_bytes: usize,
@@ -206,12 +358,19 @@ fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &Repr
     if grids.cog.ifds.len() <= 1 {
         return 0;
     }
-    let Ok(grid) = grids.get(0) else {
+    let Some(ratio) = overview_scale(grids, src_crs, target) else {
         return 0;
     };
-    let Some(inverse) = target.dst_pixel_to_crs.invert() else {
-        return 0;
-    };
+    overview_levels(grids)
+        .into_iter()
+        .rfind(|&(dec, _)| dec <= ratio * 1.15)
+        .map_or(0, |(_, idx)| idx)
+}
+
+// Local Jacobian over the target footprint, in source pixels per target pixel.
+fn overview_scale(grids: &SourceGrids, src_crs: &CrsModel, target: &ReprojTarget) -> Option<f64> {
+    let grid = grids.get(0).ok()?;
+    let inverse = target.dst_pixel_to_crs.invert()?;
     let view = TargetProjection {
         center_x: target
             .dst_pixel_to_crs
@@ -225,14 +384,10 @@ fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &Repr
         target,
         inverse,
     };
-    let ratio = rg_georef::target_scale(
+    Some(rg_georef::target_scale(
         &view,
         [0., 0., f64::from(target.width), f64::from(target.height)],
-    );
-    overview_levels(grids)
-        .into_iter()
-        .rfind(|&(dec, _)| dec <= ratio * 1.15)
-        .map_or(0, |(_, idx)| idx)
+    ))
 }
 
 struct TargetProjection<'a> {
@@ -271,11 +426,17 @@ pub enum PlanKind {
     Native,
     /// Warped units; the context enables on-the-fly coordinate grid evaluation in `rg-exec`.
     Reprojected(ReprojPlanMeta),
+    Composite {
+        warps: Vec<ReprojPlanMeta>,
+        resolved: Vec<Vec<ResolvedBinding>>,
+    },
 }
 
 /// Static bipartite execution plan (`blocks <-> units`) with exact liveness.
 #[derive(Debug, Clone)]
 pub struct Plan {
+    pub accumulators: Vec<AccumulatorSpec>,
+    pub order: LoopOrder,
     pub window: Rect,
     pub units: Vec<PlannedUnit>,
     pub blocks: BTreeMap<BlockKey, PlannedBlock>,
@@ -426,6 +587,7 @@ impl Plan {
                     format,
                     arena_budget,
                     UnitKind::Aligned,
+                    &[],
                 )?;
             }
         }
@@ -515,6 +677,10 @@ impl PlanBuilder {
             touched.entry(key).or_insert(prior);
         }
         let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
+            storage: BlockStorage::Whole,
+            zstd_window: None,
+            object: rg_core::ObjectId::ROOT,
+            fill: None,
             key,
             offset,
             compressed_len,
@@ -548,28 +714,41 @@ impl PlanBuilder {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<(), PlanError> {
+        let histogram_only = matches!(
+            kind,
+            UnitKind::Native {
+                output: NativeOutput::HistogramOnly,
+                ..
+            }
+        );
+        check_footprint(
+            self.unit_block_bytes,
+            output_rect,
+            (!histogram_only).then_some(format),
+            arena_budget,
+        )?;
+        self.close_unit(output_rect, kind);
+        Ok(())
+    }
+
+    fn close_unit(&mut self, output_rect: Rect, kind: UnitKind) {
         let order_idx = self.units.len();
-        let unit = PlannedUnit {
+        self.units.push(PlannedUnit {
+            scene: rg_core::SceneIndex(0),
             id: UnitId(order_idx as u32),
             order_idx,
             output_rect,
             deps: std::mem::take(&mut self.deps),
             kind,
-        };
-        check_footprint(
-            self.unit_block_bytes,
-            output_rect,
-            (!unit.histogram_only()).then_some(format),
-            arena_budget,
-        )?;
+        });
         self.seen_in_unit.clear();
         self.unit_block_bytes = 0;
-        self.units.push(unit);
-        Ok(())
     }
 
     fn finish(self, window: Rect, kind: PlanKind) -> Plan {
         Plan {
+            accumulators: Vec::new(),
+            order: LoopOrder::PainterRoundRobin,
             window,
             units: self.units,
             blocks: self.blocks,
@@ -590,6 +769,7 @@ impl PlanBuilder {
         format: PixelFormat,
         arena_budget: usize,
         kind: UnitKind,
+        resident: &[bool],
     ) -> Result<(), PlanError> {
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
@@ -604,6 +784,9 @@ impl PlanBuilder {
             );
 
             for (inp_idx, binding) in inputs.iter().enumerate() {
+                if resident.get(inp_idx) == Some(&true) {
+                    continue;
+                }
                 let cog = sources
                     .get(&binding.source)
                     .ok_or(PlanError::MissingSource(binding.source))?;
@@ -618,29 +801,23 @@ impl PlanBuilder {
                         binding.band,
                     ));
                 }
-                let Some((block_idx, loc)) = tile_block_index(ifd, tx, ty, binding.band) else {
+                let Some((key, offset, len, spec)) = resolve_tile_blocks(cog, *binding, tx, ty)
+                else {
                     continue;
                 };
-                let TileLocation::Data { offset, len } = loc else {
-                    continue;
-                };
-
-                let key = BlockKey {
-                    source: binding.source,
-                    ifd: binding.ifd,
-                    block_idx,
-                };
-                let spec = BlockSpec::from_ifd(
-                    ifd,
-                    block_idx,
-                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-                );
                 let band_offset = match ifd.planar_config {
                     PlanarConfig::Chunky => binding.band,
                     PlanarConfig::Planar => 0,
                 };
                 let dep = BlockDep {
-                    input_idx: inp_idx as u8,
+                    input_idx: match kind {
+                        UnitKind::Native {
+                            output: NativeOutput::Band { slot, .. },
+                            ..
+                        } => slot,
+                        _ => inp_idx as u8,
+                    },
+                    role: DepRole::Value,
                     block: key,
                     tile_x_off: vis.x0 - tx * tw,
                     row_start: y - ty * th,
@@ -652,7 +829,7 @@ impl PlanBuilder {
                 let whole_block = matches!(
                     kind,
                     UnitKind::Native {
-                        output: NativeOutput::Display,
+                        output: NativeOutput::Display | NativeOutput::Band { .. },
                         ..
                     }
                 );
@@ -694,6 +871,17 @@ impl Plan {
         target: &ReprojTarget,
         format: PixelFormat,
         arena_budget: usize,
+    ) -> Result<Self, PlanError> {
+        Self::build_reprojected_internal(sources, inputs, target, format, arena_budget, None)
+    }
+
+    fn build_reprojected_internal(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        target: &ReprojTarget,
+        format: PixelFormat,
+        arena_budget: usize,
+        composite_rows: Option<u32>,
     ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
             return Err(PlanError::NoInputs);
@@ -755,6 +943,7 @@ impl Plan {
                     patch,
                     format,
                     arena_budget,
+                    composite_rows,
                 ) {
                     Ok(plan) => return Ok(plan),
                     Err(e @ PlanError::BudgetInfeasible { .. }) => {
@@ -796,7 +985,10 @@ impl Plan {
         patch: u32,
         format: PixelFormat,
         arena_budget: usize,
+        composite_rows: Option<u32>,
     ) -> Result<Self, PlanError> {
+        let composite = composite_rows.is_some();
+        let patch_height = composite_rows.unwrap_or(patch).min(patch).max(1);
         let halo = target.resample_halo;
         let meta = ReprojPlanMeta {
             dst_crs: target.dst_crs.clone(),
@@ -812,19 +1004,32 @@ impl Plan {
         let mut plan = PlanBuilder::default();
 
         // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
-        let max_px = (patch as usize) * (patch as usize);
+        let largest = Rect::new(
+            0,
+            0,
+            target.width.min(patch),
+            target.height.min(patch_height),
+        );
+        let max_px = if composite {
+            composite_cell_pixels(largest)
+        } else {
+            usize::try_from(largest.area()).map_err(|_| PlanError::BudgetInfeasible {
+                needed: usize::MAX,
+                budget: arena_budget,
+            })?
+        };
         let mut u_scratch = vec![f32::NAN; max_px];
         let mut v_scratch = vec![f32::NAN; max_px];
 
-        let py_count = target.height.div_ceil(patch);
+        let py_count = target.height.div_ceil(patch_height);
         let px_count = target.width.div_ceil(patch);
 
         for py in 0..py_count {
             for px in 0..px_count {
                 let x0 = px * patch;
-                let y0 = py * patch;
-                let x1 = (x0 + patch).min(target.width);
-                let y1 = (y0 + patch).min(target.height);
+                let y0 = py * patch_height;
+                let x1 = x0.saturating_add(patch).min(target.width);
+                let y1 = y0.saturating_add(patch_height).min(target.height);
                 let out_rect = Rect::new(x0, y0, x1, y1);
                 let uw = out_rect.width() as usize;
                 let uh = out_rect.height() as usize;
@@ -835,13 +1040,33 @@ impl Plan {
                     let ifd_idx = resolved_ifds[inp_idx];
                     let cog = &sources[&binding.source];
                     let ifd = &cog.ifds[ifd_idx as usize];
-                    let (bounds, _) = meta.fill_patch(
-                        inp_idx,
-                        out_rect,
-                        [0, 0],
-                        &mut u_scratch[..uw * uh],
-                        &mut v_scratch[..uw * uh],
-                    );
+                    let bounds = if composite {
+                        let mut bounds = Rect::new(ifd.width, ifd.height, 0, 0);
+                        for cell in composite_cells(out_rect) {
+                            let len = cell.area() as usize;
+                            let (b, _) = meta.fill_patch(
+                                inp_idx,
+                                cell,
+                                [0, 0],
+                                &mut u_scratch[..len],
+                                &mut v_scratch[..len],
+                            );
+                            bounds.x0 = bounds.x0.min(b.x0);
+                            bounds.y0 = bounds.y0.min(b.y0);
+                            bounds.x1 = bounds.x1.max(b.x1);
+                            bounds.y1 = bounds.y1.max(b.y1);
+                        }
+                        bounds
+                    } else {
+                        meta.fill_patch(
+                            inp_idx,
+                            out_rect,
+                            [0, 0],
+                            &mut u_scratch[..uw * uh],
+                            &mut v_scratch[..uw * uh],
+                        )
+                        .0
+                    };
                     let band_offset = match ifd.planar_config {
                         PlanarConfig::Chunky => binding.band,
                         PlanarConfig::Planar => 0,
@@ -873,24 +1098,16 @@ impl Plan {
 
                         for ty in ty0..ty1 {
                             for tx in tx0..tx1 {
-                                let Some((block_idx, loc)) =
-                                    tile_block_index(ifd, tx, ty, binding.band)
+                                let physical = ResolvedBinding {
+                                    source: binding.source,
+                                    band: binding.band,
+                                    ifd: ifd_idx,
+                                };
+                                let Some((key, offset, len, spec)) =
+                                    resolve_tile_blocks(cog, physical, tx, ty)
                                 else {
                                     continue;
                                 };
-                                let TileLocation::Data { offset, len } = loc else {
-                                    continue;
-                                };
-                                let key = BlockKey {
-                                    source: binding.source,
-                                    ifd: ifd_idx,
-                                    block_idx,
-                                };
-                                let spec = BlockSpec::from_ifd(
-                                    ifd,
-                                    block_idx,
-                                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-                                );
                                 let block_y0 = ty * th;
                                 let row_start = src_rect.y0.saturating_sub(block_y0);
                                 let row_end =
@@ -898,6 +1115,7 @@ impl Plan {
 
                                 let dep = BlockDep {
                                     input_idx: inp_idx as u8,
+                                    role: DepRole::Value,
                                     block: key,
                                     tile_x_off: 0,
                                     row_start,
@@ -932,6 +1150,9 @@ impl Plan {
     /// Offline Belady's MIN simulation over `π`: predicts exact peak decoded bytes and refetches
     /// before issuing a single network request.
     pub fn simulate_min(&self, budget_bytes: usize) -> Result<MinSimReport, PlanError> {
+        if matches!(self.kind, PlanKind::Composite { .. }) {
+            return self.simulate_composite(budget_bytes);
+        }
         let overflow = || PlanError::BudgetInfeasible {
             needed: usize::MAX,
             budget: budget_bytes,
@@ -984,6 +1205,9 @@ impl Plan {
         let total_compressed_bytes = self.blocks.values().map(|b| b.compressed_len as u64).sum();
 
         Ok(MinSimReport {
+            loop_order: self.order,
+            peak_accumulator_bytes: 0,
+            pruned: PruneReport::default(),
             unique_blocks: self.blocks.len(),
             total_compressed_bytes,
             peak_decoded_bytes,

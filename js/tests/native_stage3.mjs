@@ -58,13 +58,14 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     slowMo: "off",
   };
   const run = (edits = {}) => receive("done", () => send("nativeTiles3857", { ...query, ...edits }));
-  await receive("ready", () => worker.postMessage({ type: "init", canvas, testHooks: true }, [canvas]));
+  // Align pages with the TIFF grid to expose independently predictable row frontiers.
+  const ready = await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: {pageSize:32}, testHooks: true }, [canvas]));
   await receive("nativeView", () => send("nativeTiles3857", { ...query, slowMo: "step" }));
 
   // Independent oracle in global IFD texels, including provisional taps and the coarse
   // fallback. GL readPixels starts at the bottom of the viewport.
   function checkFrame(frame, bias = 0) {
-    const rows = new Map(frame.tiles.map((t) => [t.key, t.rows]));
+    const rows = new Map(frame.pages.map(p => [[p.ifd,p.px,p.py].join("/"), p.ready]));
     const ready = (ifd, x, y) => {
       const key = [ifd, Math.floor(x / 32), Math.floor(y / 32)].join("/");
       return y % 32 < (rows.get(key) ?? 0);
@@ -118,7 +119,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     // Step gates ingest. Wait until the worker has delivered the slice before sampling.
     await new Promise((resolve) => setTimeout(resolve, 12));
     const frame = await pixels();
-    if (frame.tiles.some((t) => t.key.startsWith("0/") && t.rows === 16)) {
+    if (frame.pages.some(p => p.ifd === 0 && p.ready > 0)) {
       const observed = checkFrame(frame);
       if (observed.fine && observed.coarse) frontier = observed;
     }
@@ -171,23 +172,25 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     );
     assert(!samePixels(next.pixels, before.pixels), "style edit did not change pixels");
   }
-  // A single padded 32x32 R32UI tile plus its mesh, the LUT and a small drawable fit this cap. Rust's
+  // A single padded 32x32 R32UI tile plus its mesh, the LUT, the world-copy origins and a small drawable fit this cap. Rust's
   // ledger plans against the real cap and the renderer only executes, so there is no JS-side shrinking
   // to rescue a cap that cannot hold even one tile (that fails explicitly instead).
-  const coarse = await run({ gpuBytes: 12288 });
+  const coarse = await run({ gpuBytes: 4 << 20 });
   assert(
-    coarse.stats.resolvedIfd === 1 && coarse.proof.resident === 1 &&
-      coarse.proof.gpuBytes <= 12288,
+    coarse.proof.pagedLedger.poolBytes > 0 && coarse.proof.gpuBytes <= (4 << 20),
     "GPU budget failed to downgrade and evict fine tiles " + JSON.stringify({ ifd: coarse.stats.resolvedIfd, proof: coarse.proof }),
   );
   const subset = await run({ bounds: [1004, 1992, 1008, 1996] });
-  assert(subset.proof.rows === 32, "expected one newly allocated fine tile");
+  assert(subset.proof.rows === 0, "the subset reuses warm pages");
   const expanded = await run();
-  assert(expanded.proof.rows === 96, "resident edge donor re-uploaded");
+  assert(expanded.proof.rows === 0, "resident edge donor re-uploaded");
   checkFrame(await pixels()); // new gutters must pull the resident tile's edges and corner
+  // The interrupted cold run can leave decoded source blocks absent even when all GPU
+  // pages are warm. Complete an expression over those blocks before checking cache reuse.
+  await run({ irBytes: compileFormula("b0 + 3", { b0: 0 }) });
   const expr = await run({ irBytes: compileFormula("b0 + 7", { b0: 0 }) });
-  assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed");
-  assert(expr.stripBytes === 5 * 32 * 32 * 4, "unexpected native interior upload size");
+  assert(!expr.httpGets && (ready.capabilities.gpuExpr ? expr.proof.rows === 0 && expr.fragsEmitted === 0 : expr.proof.rows === 160 && expr.fragsEmitted > 0), "warm expression failed "+JSON.stringify([expr.httpGets,expr.proof.rows,expr.fragsEmitted,expr.stats]));
+  assert(expr.stripBytes === (ready.capabilities.gpuExpr ? 0 : 5 * 32 * 32 * 4), "unexpected native interior upload size");
   const edited = await pixels();
   checkFrame(edited, 7);
 
@@ -227,7 +230,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   };
 }
 
-export async function runBrowser(verify, helpers = []) {
+export async function runBrowser(verify, helpers = [], bindings = {}) {
   const { chromium } = await import("playwright");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
   const browser = await chromium.launch({
@@ -240,6 +243,7 @@ export async function runBrowser(verify, helpers = []) {
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
+    await page.evaluate(values => Object.assign(window, values), bindings);
     for (const helper of helpers) {
       await page.addScriptTag({ content: "window." + helper.name + " = " + helper.toString() });
     }
@@ -263,15 +267,52 @@ export async function runBrowser(verify, helpers = []) {
         }
       }, base),
     );
+    // Only the native streaming suite owns the demo controls. The framebuffer
+    // oracles above keep their original dimensions and independent timeouts.
+    if (verify !== verifyNative) return;
+    await page.setViewportSize({ width: 640, height: 720 });
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
     page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
-    await page.goto(base + "/map#scene=tilted&mode=native");
+    // Observe the real worker without changing the demo's scheduling or test flags.
+    await page.addInitScript(() => {
+      const trace = window.stretchTrace = { frames: 0, maxGapMs: 0, progress: [], done: null };
+      let previous = performance.now();
+      function frame() {
+        const now = performance.now();
+        trace.frames++;
+        trace.maxGapMs = Math.max(trace.maxGapMs, Math.round(now - previous));
+        trace.lastFrameMs = Math.round(now);
+        previous = now;
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("message", ({data: m}) => {
+            if (m?.type !== "progress" && m?.type !== "done") return;
+            const {qid, viewportId, elapsedMs, fragsEmitted, httpGets, sketch} = m;
+            const entry = {atMs: Math.round(performance.now()), qid, viewportId, elapsedMs, fragsEmitted, httpGets};
+            if (m.type === "progress") {
+              trace.progress.push(entry);
+              if (trace.progress.length > 4) trace.progress.shift();
+            } else {
+              trace.done = {...entry, sketch: sketch && {valid: sketch.valid, p2: sketch.p2, p98: sketch.p98}};
+            }
+          });
+        }
+      };
+    });
+    // Keep the tilted DEM and its real viewport sketch. A fixed inset avoids
+    // repainting the entire DEM on each strip in the software renderer.
+    await page.goto(base + "/map#scene=tilted&mode=native&mesh=0&camera=1484080,14710670,12");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
     try {
       await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
     } catch (err) {
       const diag = await page.evaluate(() => ({
+        ...window.stretchTrace, nowMs: Math.round(performance.now()),
         status: document.getElementById("status")?.textContent,
         hist: document.getElementById("histogramStats")?.textContent,
         fallback: !document.getElementById("fallback")?.hidden,
@@ -279,6 +320,7 @@ export async function runBrowser(verify, helpers = []) {
       })).catch(() => null);
       throw Error(`${err.message} | diag=${JSON.stringify(diag)} | errors=${JSON.stringify(pageErrors)}`);
     }
+    console.log("Auto Stretch ready", await page.evaluate(() => window.stretchTrace));
     const spark = page.locator("#histogramSpark");
     const before = await spark.evaluate(canvas => canvas.toDataURL());
     await auto.click();

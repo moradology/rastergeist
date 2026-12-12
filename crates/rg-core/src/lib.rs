@@ -2,6 +2,9 @@
 
 pub use cogzilla_raster::{Affine2D, BandIndex, Bounds, ByteRange, Crs, SampleType};
 
+pub mod coarse;
+pub mod composite;
+pub use composite::{Algebra, CompositeKind, SceneIndex};
 pub mod mercator;
 
 /// Fixed SIMD vector chunk length (256 lanes = 1 KiB per f32 register).
@@ -13,6 +16,14 @@ pub struct QueryId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceId(pub u32);
+
+/// An object within one raster source. TIFF has a single root object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId(pub u32);
+
+impl ObjectId {
+    pub const ROOT: Self = Self(0);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FetchId(pub u64);

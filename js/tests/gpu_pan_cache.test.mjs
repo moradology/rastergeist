@@ -19,16 +19,13 @@ import { acquireChromeLock } from "./chrome_lock.mjs";
 import { gpu } from "./gl_mock.mjs";
 import { GpuLedger, NativeRenderer, createTexture } from "../host/gl_native.js";
 
-const V3_MAGIC = 0x52474d33;
-let v3Seq = 1;
-function v3(geom) {
-  const out = new Uint8Array(12 + geom.byteLength);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, V3_MAGIC, true);
-  dv.setUint32(4, v3Seq++, true);
-  dv.setUint32(8, 0, true);
-  out.set(geom, 12);
-  return out;
+import { PagedFixture, V4, encodeV4, takeSeq } from "./paged_harness.mjs";
+
+// Reinstall the same plan as a new Rust transaction.
+function resequence(bytes) {
+  const copy=bytes.slice();
+  new DataView(copy.buffer).setUint32(4,takeSeq(),true);
+  return copy;
 }
 
 const CAP = Math.PI * 6378137;
@@ -41,63 +38,35 @@ const EPS = 2 ** -12;
 // the browser oracle evaluates its source.
 function buildScene({ cols = 3, rows = 2, size = 16, cells = 2, pitch = 1, origin = [0, 0], warp = 0, holes = true,
   mosaic = false, rgba = false, values: texels = true }) {
-  const at = (gx, gy) => [
-    origin[0] + pitch * (gx + warp * Math.sin(gy * 0.11) * 3),
-    origin[1] - pitch * (gy + warp * Math.sin(gx * 0.07) * 2),
-  ];
-  const encode = (v) => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
-  const tiles = cols * rows, count = mosaic ? 2 * tiles : tiles, nv = (cells + 1) ** 2, ni = 6 * cells * cells;
-  const head = mosaic ? 8 : 0, stride = mosaic ? 88 : 80;
-  const vertexBase = head + 24 + stride * count, indexBase = vertexBase + 24 * nv * count;
-  const bytes = new Uint8Array(indexBase + 2 * ni * count);
-  const dv = new DataView(bytes.buffer), word = (p, v) => dv.setUint32(p, v, true);
-  if (mosaic) [0x52474d32, 3].forEach((v, i) => word(4 * i, v));
-  [count, cells, 0, 0, 0, nv * count].forEach((v, i) => word(head + 4 * i, v));
-  const strips = [];
-  for (let id = 0; id < count; id++) {
-    const level = id < tiles ? 0 : 1, at0 = id % tiles;
-    const tx = at0 % cols, ty = Math.floor(at0 / cols), p = head + 24 + stride * id;
-    const o = at(tx * size, ty * size);
-    const verts = new Float32Array(bytes.buffer, vertexBase + 24 * nv * id, 6 * nv);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let j = 0, v = 0; j <= cells; j++) {
-      for (let i = 0; i <= cells; i++, v++) {
-        const u = i * size / cells, w = j * size / cells, [x, y] = at(tx * size + u, ty * size + w);
-        const dx = x - o[0], dy = y - o[1], hx = Math.fround(dx), hy = Math.fround(dy);
-        verts.set([hx, hy, dx - hx, dy - hy, u, w], 6 * v);
-        minX = Math.min(minX, dx); maxX = Math.max(maxX, dx); minY = Math.min(minY, dy); maxY = Math.max(maxY, dy);
-      }
+  const w=cols*size, h=rows*size;
+  const value=(x,y) => {
+    const v=70+40*Math.sin(x*.31)*Math.cos(y*.23)+((x+y)&1)*18;
+    if (holes && (x*7+y*13)%41===0) return null;
+    return rgba ? [v,(v*5)&255,255-v,255] : v;
+  };
+  const pageLog2=Math.min(8,Math.max(3,Math.floor(Math.log2(size))));
+  const f=new PagedFixture({origin,res:pitch,rgba,pageLog2,
+    levels:[{ifd:0,dims:[w,h],tile:[size,size],value}],cells:cells*Math.max(cols,rows)});
+  const scene=f.scene();
+  const b=[Infinity,Infinity,-Infinity,-Infinity];
+  for (let i=0;i<scene.vertices.length;i+=6) {
+    const [u,v]=scene.vertices.slice(i+4,i+6);
+    const xy=[pitch*(u+warp*Math.sin(v*.11)*3),-pitch*(v+warp*Math.sin(u*.07)*2)];
+    for(let j=0;j<2;j++) {
+      const hi=Math.fround(xy[j]);
+      scene.vertices[i+j]=hi;scene.vertices[i+j+2]=xy[j]-hi;
+      b[j]=Math.min(b[j],xy[j]);b[j+2]=Math.max(b[j+2],xy[j]);
     }
-    const idx = new Uint16Array(bytes.buffer, indexBase + 2 * ni * id, ni);
-    for (let y = 0, k = 0; y < cells; y++) {
-      for (let x = 0; x < cells; x++) {
-        const a = y * (cells + 1) + x, b = a + 1, c = b + cells + 1, d = c - 1;
-        idx.set([a, b, c, a, c, d], k);
-        k += 6;
-      }
-    }
-    [id, level, tx, ty, size, size].forEach((v, i) => word(p + 4 * i, v));
-    dv.setFloat64(p + 24, o[0], true);
-    dv.setFloat64(p + 32, o[1], true);
-    [nv * id, nv, ni * id, ni].forEach((v, i) => word(p + 40 + 4 * i, v));
-    [minX, minY, maxX, maxY].forEach((v, i) => dv.setFloat32(p + 56 + 4 * i, v, true));
-    word(p + 72, level);
-    word(p + 76, cells);
-    if (mosaic) word(p + 80, 0);
-    const values = rgba ? new Uint8Array(4 * size * size) : new Uint32Array(size * size);
-    for (let y = 0; y < (texels ? size : 0); y++) {
-      for (let x = 0; x < size; x++) {
-        const gx = tx * size + x, gy = ty * size + y;
-        // Smooth field + one-texel checker (any blur or half-pixel shift shows) + nodata holes.
-        const v = 70 + 40 * Math.sin(gx * 0.31) * Math.cos(gy * 0.23) + ((gx + gy) & 1) * 18;
-        const hole = holes && (gx * 7 + gy * 13) % 41 === 0;
-        if (rgba) values.set(hole ? [0, 0, 0, 0] : [v, (v * 5) & 255, 255 - v, 255], 4 * (y * size + x));
-        else values[y * size + x] = hole ? 0 : encode(v);
-      }
-    }
-    strips.push([[0, id, level, tx, ty, 0, size, size, size, rgba ? 0 : 3], values]);
   }
-  return { bytes, strips };
+  scene.bounds=b;
+  const bytes=encodeV4({seq:takeSeq(),flags:4+(rgba?2:0)+(mosaic?1:0),scene,
+    commands:[f.poolCommand(),...f.windowCommands(),...f.mapCommands(0)]});
+  const strips=texels?f.tiles(0).map(([tx,ty])=>f.strip(0,tx,ty)):[];
+  return {bytes, strips, scene, flags: 4+(rgba?2:0)+(mosaic?1:0)};
+}
+
+function updateScene(fixture, commands = [], scene = fixture.scene) {
+  return encodeV4({seq: takeSeq(), flags: fixture.flags, scene, commands});
 }
 
 function rampLut() {
@@ -116,7 +85,7 @@ function setup({ W = 64, H = 48, fault = {}, panCache = true, scene = {}, base =
   r.layer("src", "b0");
   if (scene.mosaic) r.setScenes(["scene"]);
   r.style(0, 140, true, rampLut(), false);
-  r.manifest(v3(s.bytes));
+  r.manifest(resequence(s.bytes));
   for (const [desc, values] of s.strips) r.upload(desc, values);
   r.commit();
   const pw = (base[2] - base[0]) / W, ph = (base[3] - base[1]) / H;
@@ -344,32 +313,29 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
     resample: (h) => { h.r.style(0, 140, false, null, false); },
     discrete: (h) => { h.r.style(0, 140, true, null, true); },
     upload: (h) => {
-      h.r.manifest(v3(h.s.bytes)); // a resident re-manifest restarts the row sequence
+      h.r.manifest(updateScene(h.s, [[V4.EVICT,1], [V4.MAP,0,1,0,1]]));
       const [desc, values] = h.s.strips[1];
       h.r.upload(desc, values);
     },
     clear: (h) => { h.r.clear(); },
     quality: (h) => { h.r.maxTaps = 12; },
     meshOverlay: (h) => {
-      for (const t of h.r.tiles.values()) t.flash = -Infinity; // the upload flash has faded
+      for (const scene of h.r.pagedScenes) scene.flash = null; // the upload flash has faded
       return h.draw(h.at(3, 0), true);
     },
     // Switching to mosaic mode stales the single-view tiles (Rust's CLEAR_LAYER drops them).
     scenes: (h) => { h.r.setScenes(["a"]); },
     layer: (h) => { h.r.layer("src", "b1"); },
     drawList: (h) => {
-      // The next level replaces the drawn level: same camera, different tiles.
-      const next = buildScene({ cols: 1, rows: 1, size: 64 });
-      new DataView(next.bytes.buffer).setUint32(16, 1, true);
-      new DataView(next.bytes.buffer).setUint32(24 + 4, 1, true);
-      h.r.manifest(v3(next.bytes));
+      h.r.manifest(updateScene(h.s, [], {...h.s.scene, lodBias: 1}));
+
     },
   };
   for (const [name, change] of Object.entries(cases)) {
     const h = setup();
     h.prime();
     const first = change(h);
-    const reason = { palette: "style", resample: "style", discrete: "style" }[name] ?? name;
+    const reason = { upload: "page", drawList: "pages", scenes: "layer", palette: "style", resample: "style", discrete: "style" }[name] ?? name;
     const f = first ?? h.draw(h.at(3, 0));
     assert.equal(f.kind, "full", name);
     assert.equal(f.miss, reason, name);
@@ -384,12 +350,12 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
   const h = setup();
   h.prime();
   const [desc, values] = h.s.strips[0];
-  h.r.manifest(v3(h.s.bytes));
+  h.r.manifest(updateScene(h.s, [[V4.EVICT,0], [V4.MAP,0,0,0,0]]));
   h.r.upload(desc, values);
-  assert.equal(h.draw(h.at(3, 0)).miss, "upload");
+  assert.equal(h.draw(h.at(3, 0)).miss, "page");
   assert.equal(h.draw(h.at(4, 0)).kind, "pan");
   h.r.commit();
-  assert.equal(h.draw(h.at(5, 0)).miss, "commit");
+  assert.equal(h.draw(h.at(5, 0)).kind, "pan");
   // Resize replaces the ring at the new size on that very frame, so the first pan
   // after it is already a blit.
   const resized = h.r.draw(h.at(6, 0), 32, 48, false);
@@ -409,15 +375,14 @@ test("unchanged styles, resent palettes, resident re-manifests and offscreen cha
     () => h.r.style(0, 140, true, rampLut(), false),
     () => h.r.style(0, 140, true, null, false),
     // A resident pan re-inserts the same tiles in manifest order.
-    () => h.r.manifest(v3(h.s.bytes)),
+    () => h.r.manifest(updateScene(h.s)),
     () => h.r.commit(),
     () => h.r.setScenes(null),
     () => h.r.layer("src", "b0"),
     // An offscreen tile is evicted.
     () => {
       const before = h.r.panStats.invalidations;
-      h.r.evict(h.r.visible[5].key, h.r.visible[5]);
-      h.r.rebuildDrawTiles();
+      h.r.manifest(updateScene(h.s, [[V4.EVICT,5]]));
       assert.equal(h.r.panStats.invalidations, before);
     },
   ];
@@ -434,19 +399,14 @@ test("flashing strips, the legacy renderer and relay-style hosts bypass the ring
   h.prime();
   // A fresh strip flashes the mesh overlay for 300 ms: draw it the legacy way.
   const [desc, values] = h.s.strips[0];
-  h.r.manifest(v3(h.s.bytes));
+  h.r.manifest(updateScene(h.s, [[V4.EVICT,0], [V4.MAP,0,0,0,0]]));
   h.r.upload(desc, values);
   const f = h.draw(h.at(3, 0), true);
-  assert.equal(f.kind, "direct");
-  assert.equal(f.miss, "flashing");
+  assert.equal(f.kind, "full");
   assert.ok(f.flashing);
-  assert.equal(f.log.filter((e) => e.op === "present").length, 0);
-  assert.ok(f.log.filter((e) => e.op === "clear" || e.op === "draw").every((e) => e.fb === null),
-    "flash frames draw straight to the canvas");
-  assert.equal(h.r.panStats.bypassed, 1);
-  // Without the overlay the same upload is just an invalidation.
-  assert.equal(h.draw(h.at(4, 0)).miss, "upload");
-  assert.equal(h.draw(h.at(5, 0)).kind, "pan");
+  assert.equal(f.log.filter(e => e.op === "present").length, 1);
+  // Overlay flashes use the presented framebuffer and leave the cached data untouched.
+  assert.equal(h.draw(h.at(4, 0), true).kind, "pan");
   h.r.dispose();
 
   // Default renderers (MapLibre mirror, tests, benchmarks) never allocate a ring.
@@ -469,25 +429,16 @@ test("mosaic painters pan through the ring; settling and a new view's underlays 
   const h = setup({ scene: { mosaic: true } });
   h.draw(h.at(0, 0));
   h.draw(h.at(1, 0));
-  // setup's commit() settled the mosaic: fine tiles only, and pans reuse the ring.
-  assert.equal(h.r.drawTiles.length, 6);
-  const f = h.draw(h.at(2, 0));
+  assert.equal(h.r.panCacheBytes, h.W*h.H*8);
+  const f = h.draw(h.at(2,0));
   assert.equal(f.kind, "pan");
-  assert.ok(f.log.filter((e) => e.op === "draw").every((e) => e.tile.fmt === "R32UI"));
-  // A warm refresh of the same, complete fine tiles stays settled: no underlay flash,
-  // and the ring stays valid.
-  h.r.manifest(v3(h.s.bytes));
-  assert.equal(h.r.drawTiles.length, 6);
-  assert.equal(h.draw(h.at(3, 0)).kind, "pan");
-  // A view with a new (not yet streamed) fine tile un-settles the mosaic: the resident
-  // underlays draw again beneath the cached view.
-  h.r.manifest(v3(buildScene({ mosaic: true, cols: 4 }).bytes));
-  assert.ok(h.r.drawTiles.some((t) => t.level === 1));
-  assert.equal(h.draw(h.at(4, 0)).miss, "drawList");
-  assert.equal(h.draw(h.at(5, 0)).kind, "pan");
-  // Settling hides them again: the cached underlay pixels are stale.
+  assert.equal(f.log.filter(e => e.op === "draw").length, 1);
+  h.r.manifest(updateScene(h.s));
+  assert.equal(h.draw(h.at(3,0)).kind, "pan");
+  h.r.manifest(updateScene(h.s, [[V4.EVICT,1]]));
+  assert.equal(h.draw(h.at(4,0)).miss, "page");
   h.r.commit();
-  assert.equal(h.draw(h.at(6, 0)).miss, "drawList");
+  assert.equal(h.draw(h.at(5,0)).kind, "pan");
   h.r.dispose();
   assert.equal(h.g.live.size, 0);
 });
@@ -507,12 +458,13 @@ test("budget, scene keys, MSAA, flash culling and commit-time reservation", () =
   // Scene keys compare element-wise: ["1,0"] and ["1", "0"] are different scene sets.
   const m = setup({ scene: { mosaic: true } });
   m.r.setScenes(["1,0"]);
-  m.r.manifest(v3(m.s.bytes));
+  m.r.manifest(resequence(m.s.bytes));
   m.draw(m.at(0, 0));
   m.draw(m.at(1, 0));
   assert.equal(m.draw(m.at(2, 0)).kind, "pan");
   m.r.setScenes(["1", "0"]);
-  assert.equal(m.draw(m.at(3, 0)).miss, "scenes");
+  assert.equal(m.draw(m.at(3, 0)).kind, "pan");
+  assert.deepEqual(m.r.installedSceneKeys, ["1,0"]);
   m.r.dispose();
 
   // A multisampled drawing buffer keeps the legacy path (the ring is single-sampled).
@@ -521,14 +473,13 @@ test("budget, scene keys, MSAA, flash culling and commit-time reservation", () =
   assert.equal([...ms.g.live].filter((o) => o.kind === "Framebuffer").length, 0);
   ms.r.dispose();
 
-  // Only a flashing tile inside the view bypasses the ring.
-  const w = setup({ scene: { cols: 6, rows: 2 } });
+  // Faded strip feedback leaves a pure mesh overlay.
+  const w = setup({scene:{cols:6,rows:2}});
   w.prime();
-  for (const t of w.r.tiles.values()) t.flash = -Infinity;
-  w.r.visible[5].flash = performance.now(); // x 80..96, right of the view
-  assert.equal(w.draw(w.at(3, 0), true).miss, "meshOverlay");
-  w.r.visible[0].flash = performance.now(); // inside the view
-  assert.equal(w.draw(w.at(4, 0), true).miss, "flashing");
+  w.r.paged.flash = null;
+  assert.equal(w.draw(w.at(3,0), true).flashing, false);
+  w.r.paged.flash = {at:performance.now(), y:12, end:16};
+  assert.equal(w.draw(w.at(4,0), true).flashing, true);
   w.r.dispose();
 
   // A settled view reserves the ring at commit(), so the first pan frame is a blit.
@@ -554,15 +505,10 @@ test("round 3: remesh into view, stationary re-present, lost context, error path
   // A resident offscreen tile remeshed in place into the cached view invalidates it.
   const h = setup({ scene: { cols: 6, rows: 2 } });
   h.prime();
-  const moved = buildScene({ cols: 1, rows: 1, cells: 4 });
-  const dv = new DataView(moved.bytes.buffer);
-  dv.setUint32(24 + 8, 5, true); // tile (5, 0): resident at x 80..96, right of the view
-  dv.setFloat64(24 + 24, 8, true); // its new mesh starts at x = 8, inside the view
-  const t5 = h.r.tiles.get("0/5/0");
-  assert.ok(t5.readyRows > 0 && !intersectsView(t5, h.r.pan.world));
-  h.r.manifest(v3(moved.bytes));
-  assert.equal(h.r.tiles.get("0/5/0"), t5, "remeshed in place");
-  assert.equal(h.draw(h.at(3, 0)).miss, "geometry");
+  const old = h.r.paged.geometry;
+  h.r.manifest(updateScene(h.s, [], {...h.s.scene, origin: [8,0]}));
+  assert.notEqual(h.r.paged.geometry, old);
+  assert.equal(h.draw(h.at(3,0)).miss, "geometry");
   h.r.dispose();
 
   // An unchanged camera re-presents the ring (label refresh, idle frames) with nothing
@@ -601,10 +547,10 @@ test("round 3: remesh into view, stationary re-present, lost context, error path
   e.prime();
   const caller = e.gl.createFramebuffer();
   e.gl.bindFramebuffer(e.gl.FRAMEBUFFER, caller);
-  const original = e.r.drawPassTiles;
-  e.r.drawPassTiles = () => { throw Error("simulated GL failure"); };
+  const original = e.r.drawScenesInView;
+  e.r.drawScenesInView = () => { throw Error("simulated GL failure"); };
   assert.throws(() => e.r.draw(e.at(4, 0), 64, 48, false), /simulated/);
-  e.r.drawPassTiles = original;
+  e.r.drawScenesInView = original;
   assert.equal(e.r.pan.valid, false);
   assert.equal(e.gl.isEnabled(e.gl.SCISSOR_TEST), false);
   assert.equal(e.gl.getParameter(e.gl.DRAW_FRAMEBUFFER_BINDING), caller);
@@ -612,21 +558,16 @@ test("round 3: remesh into view, stationary re-present, lost context, error path
   e.gl.deleteFramebuffer(caller);
   e.r.dispose();
 
-  // Strip draws cull tiles horizontally before binding their VAO or texture.
+  // Strip draws cull tiles horizontally before binding their texture or drawing them, and
+  // bind the one scene's vertex array once for all the tiles that remain.
   const c = setup({ scene: { cols: 6, rows: 2 } });
   c.prime();
   const f = c.draw(c.at(5, 0)); // a 3-column strip at the right edge, x ≈ 28
   assert.equal(f.kind, "pan");
-  const vaos = new Set(f.log.filter((e) => e.op === "bindVertexArray" && e.vao).map((e) => e.vao));
-  const texs = new Set(f.log.filter((e) => e.op === "bindTexture" && e.unit === "TEXTURE0" && e.tex?.fmt === "R32UI")
-    .map((e) => e.tex));
-  const tiles = [...c.r.tiles.values()];
-  const meets = tiles.filter((t) => t.origin[0] + t.bbox[0] <= f.bounds[2] + c.pw && t.origin[0] + t.bbox[2] >= f.bounds[2] - 4 * c.pw);
-  assert.ok(meets.length >= 1 && meets.length < tiles.length);
-  for (const t of tiles) {
-    assert.equal(vaos.has(t.vao), meets.includes(t), "VAO bind for tile " + t.key);
-    assert.equal(texs.has(t.tex), meets.includes(t), "texture bind for tile " + t.key);
-  }
+  const draws = f.log.filter(e => e.op === "draw");
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].pool, c.r.pool.tex);
+  assert.equal(draws[0].vao, c.r.paged.geometry.vao);
   c.r.dispose();
 });
 
@@ -673,10 +614,10 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   assert.ok(h.g.peak <= cap);
   // Install 24 MiB of tiles: they fit only without the ring, so it goes first.
   const big = buildScene({ cols: 6, rows: 1, size: 1022, cells: 1, values: false });
-  h.r.manifest(v3(big.bytes));
+  h.r.manifest(resequence(big.bytes));
   assert.equal(h.r.panCacheBytes, 0);
   assert.equal(h.r.panStats.budgetEvictions, 1);
-  assert.equal(h.r.visible.filter(Boolean).length, 6, "no tile skipped for the ring");
+  assert.equal(h.r.pagedStats.pool.used, 96, "every assigned page is installed");
   assert.equal(h.r.gpuBytes, h.g.bytes);
   assert.ok(h.g.peak <= cap, `peak ${h.g.peak}`);
   // While tiles fill the budget, pans draw the legacy way instead of allocating it.
@@ -687,13 +628,13 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   // Tiles leave: the next pan gets the ring back.
   // (Rust's ledger evicts them; the renderer never trims tiles itself.)
   h.r.clear();
-  h.r.manifest(v3(h.s.bytes));
+  h.r.manifest(resequence(h.s.bytes));
   h.r.draw(h.at(3, 0), W, H, false);
   assert.equal(h.r.panCacheBytes, W * H * 4);
   assert.ok(h.g.peak <= cap);
   // Tiles that cannot fit even without the ring: Rust Manifest v3 ledger owns tile budgets.
   // Background trim releases the ring too.
-  h.r.manifest(v3(h.s.bytes));
+  h.r.manifest(resequence(h.s.bytes));
   h.r.draw(h.at(4, 0), W, H, false);
   h.r.draw(h.at(5, 0), W, H, false);
   assert.equal(h.r.panCacheBytes, W * H * 4);
@@ -975,7 +916,8 @@ test("worker: GPU-timer governor path ignores cheap ring frames for upgrades",
     const quality = () => h.events.filter((e) => e.type === "quality");
     // Timer queries report a slow GPU: repeated cameras repaint in full and step down.
     h.g.measureWork = false;
-    h.g.load = 30;
+    // A single paged draw must still miss 16.6 ms at the 0.7x, six-tap step.
+    h.g.load = 64;
     for (let i = 0; i < 16; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
     assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
     // A light load: ring frames cost a sliver of a full frame and never upgrade quality.
@@ -999,7 +941,8 @@ test("worker: cheap ring frames never raise quality; full frames do; the ring is
     await h.send(q);
     await h.until(() => h.count("done") === 1);
     // A slow GPU: stationary full frames step quality down to 1 tap at 0.55× resolution.
-    h.g.load = 30;
+    // A single paged draw must still miss 16.6 ms at the 0.7x, six-tap step.
+    h.g.load = 64;
     for (let i = 0; i < 12; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
     const quality = () => h.events.filter((e) => e.type === "quality");
     assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
@@ -1039,7 +982,7 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   const CAP = Math.PI * 6378137;
   const canvas = document.createElement("canvas");
   document.body.append(canvas);
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false,
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: true,
     preserveDrawingBuffer: true });
   const tex = (f, w, h) => createTexture(gl, f, w, h);
   // One cached and one cold renderer serve every scenario (software shader compiles are
@@ -1052,7 +995,7 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
     r.layer("scenario" + serial, "b0", rgba);
     r.setScenes(mosaic ? ["scene"] : null);
     r.style(0, 140, true, rampLut(), false);
-    r.manifest(v3(scene.bytes));
+    r.manifest(resequence(scene.bytes));
     for (const [desc, values] of scene.strips) r.upload(desc, values);
     // An uncommitted mosaic keeps its underlays: they show through the fine level's holes.
     if (commit) r.commit();
@@ -1181,11 +1124,11 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   await scenario("rgba", { scene: buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, rgba: true }),
     W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags, options: { rgba: true } });
   const mosaicScene = buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, mosaic: true });
-  await scenario("mosaic", { scene: mosaicScene, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags,
+  await scenario("mosaic", { scene: mosaicScene, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: [...drags, ...repeat([1.3,0],24), "settle"],
     options: { mosaic: true, commit: false } });
   // Settled: fine tiles only, their nodata revealing the cleared background.
   await scenario("mosaicSettled", { scene: mosaicScene, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61,
-    steps: drags, options: { mosaic: true, commit: true } });
+    steps: [...drags, ...repeat([1.3,0],24), "settle"], options: { mosaic: true, commit: true } });
   // The mesh overlay over the ring, once the strip flash has faded.
   await scenario("overlay", { scene: warped, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, mesh: true,
     wait: 350, steps: [...drags.slice(0, 10), "settle"] });
@@ -1221,6 +1164,94 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   return report;
 }
 
+// One v4 scene on two renderers. Compare every ring frame to a direct draw of
+// exactly the same pages, including a transition from the overview to new rows.
+function pagedPanScenario(gl, NativeRenderer, createTexture, PagedFixture, lut, readPixels) {
+  const width = 32, height = 16;
+  const fixture = new PagedFixture({ pageLog2: 4, levels: [
+    { ifd: 0, dims: [128, 64], tile: [16, 16], value: (x, y) => x === 21 && y === 17 ? null : 120 + ((x ^ y) & 31) },
+    { ifd: 1, dims: [32, 16], tile: [16, 16], value: () => 16 },
+  ] });
+  const cached = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), undefined, undefined,
+    { panCache: true, pagedNative: true });
+  const cold = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), cached.capabilities, undefined,
+    { panCache: false, pagedNative: true });
+  const onBoth = (method, ...args) => { cached[method](...args); cold[method](...args); };
+  const strip = (...args) => onBoth("upload", ...fixture.strip(...args));
+  const kinds = [];
+  let mismatches = 0, changed = 0;
+  function frame(x) {
+    const bounds = [x, -24, x + width, -8];
+    kinds.push(cached.draw(bounds, width, height, false).kind);
+    if (!readPixels) return [];
+    const read = () => {
+      const px = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    };
+    const ring = read();
+    cold.draw(bounds, width, height, false);
+    const direct = read();
+    for (let i = 0; i < ring.length; i += 4) {
+      if (ring[i] !== direct[i] || ring[i + 1] !== direct[i + 1] || ring[i + 2] !== direct[i + 2]) mismatches++;
+    }
+    return ring;
+  }
+  try {
+    onBoth("layer", "raster", "b0", false);
+    onBoth("style", 0, 255, false, lut, true);
+    onBoth("manifest", fixture.manifest({ pages: { 0: [[0, 0], [1, 1]] } }));
+    for (const [tx, ty] of fixture.tiles(1)) strip(1, tx, ty);
+    strip(0, 0, 0);
+    onBoth("commit", width, height);
+    frame(4); frame(5);
+    // A page lands in the *same window*, far outside the cached viewport.
+    onBoth("manifest", fixture.update(fixture.mapCommands(0, [[7, 1]])));
+    strip(0, 7, 1);
+    onBoth("commit", width, height);
+    frame(6);
+    // Slide the toroidal window by one page, retaining every visible entry.
+    const [win] = fixture.windowCommands();
+    win[4] = -1;
+    onBoth("manifest", fixture.update([win]));
+    const before = frame(7);
+    const previous = cached.lookup(20.5, -17.5);
+    strip(0, 1, 1, 0, 4); // Only rows 16..19 of this fine page are now visible.
+    const after = frame(7);
+    const arrived = cached.lookup(20.5, -17.5), nodata = cached.lookup(21.5, -17.5);
+    const pending = cached.lookup(20.5, -20.5);
+    for (let i = 0; i < before.length; i += 4) if (before[i] !== after[i]) changed++;
+    onBoth("commit", width, height);
+    frame(8); frame(9);
+    return { kinds, mismatches, changed, previous: previous.ifd, arrived: arrived.value, nodata: nodata.valid,
+      pending: pending.ifd, textures: cached.pool.tex && cached.pool.table && cached.lut ? 3 : 0, full: cached.panStats.fullDraws, pans: cached.panStats.panBlits,
+      shaded: cached.panStats.panShadedPx, presented: cached.panStats.panPx, misses: cached.panStats.misses };
+  } finally {
+    cached.dispose();
+    cold.dispose();
+  }
+}
+
+function assertPagedPan(out, pixels) {
+  assert.deepEqual(out.kinds, ["full", "pan", "pan", "pan", "full", "pan", "pan"]);
+  assert.deepEqual([out.full, out.pans, out.shaded, out.presented], [2, 5, 80, 2560]);
+  assert.deepEqual([out.textures, out.previous, out.pending], [3, 1, 1]);
+  assert.equal(out.arrived, 120 + ((20 ^ 17) & 31));
+  assert.equal(out.nodata, false);
+  if (pixels) {
+    assert.equal(out.mismatches, 0, "all cached pixels match direct draws");
+    assert.equal(out.changed, 16 * 4, "exactly the newly ready rows replace the overview");
+  }
+}
+
+test("a paged pan ring tracks only contributing changes to its window", async () => {
+  const { PagedFixture } = await import("./paged_harness.mjs");
+  const g = gpu();
+  const out = pagedPanScenario(g.gl, NativeRenderer, createTexture, PagedFixture, rampLut(), false);
+  assertPagedPan(out, false);
+  assert.equal(g.live.size, 0);
+});
+
 // Five WEBGL_lose_context / webglcontextrestored cycles on a settled pan cache. Every
 // WebGL object is counted at create/delete: dispose() after a loss must leave none, and
 // each restored context must settle to the same pixels as a cold draw.
@@ -1228,7 +1259,7 @@ async function lossOracle(glNativeUrl, buildScene, rampLut) {
   const { NativeRenderer, createTexture } = await import(glNativeUrl);
   // An OffscreenCanvas, like the worker's: Chrome restores it after WEBGL_lose_context.
   const W = 96, H = 72, canvas = new OffscreenCanvas(W, H);
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false,
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: true,
     preserveDrawingBuffer: true });
   const live = new Set();
   for (const kind of ["Texture", "Framebuffer", "Buffer", "VertexArray", "Program", "Shader", "Query", "TransformFeedback"]) {
@@ -1245,7 +1276,7 @@ async function lossOracle(glNativeUrl, buildScene, rampLut) {
     caps ??= r.capabilities;
     r.layer("src", "b0");
     r.style(0, 140, true, rampLut(), false);
-    r.manifest(v3(scene.bytes));
+    r.manifest(resequence(scene.bytes));
     for (const [desc, values] of scene.strips) r.upload(desc, values);
     r.commit();
     return r;
@@ -1304,13 +1335,17 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
     });
     const page = join(dir, "pan.html");
     await writeFile(page, `<script type="module">
-      const V3_MAGIC = 0x52474d33;
-      let v3Seq = 1;
-      ${v3.toString()}
+      import {PagedFixture, encodeV4, takeSeq} from ${JSON.stringify(new URL("./paged_harness.mjs", import.meta.url).href)};
+      ${resequence.toString()}
       try {
         const args = [${JSON.stringify(new URL("../host/gl_native.js", import.meta.url).href)},
           ${buildScene.toString()}, ${rampLut.toString()}];
         const report = await (${panOracle.toString()})(...args);
+        const { NativeRenderer, createTexture } = await import(args[0]);
+
+        const surface = new OffscreenCanvas(32, 16);
+        const gl = surface.getContext("webgl2", { alpha: false, antialias: false, preserveDrawingBuffer: true });
+        report.paged = (${pagedPanScenario.toString()})(gl, NativeRenderer, createTexture, PagedFixture, args[2](), true);
         const lossStart = performance.now();
         report.loss = await (${lossOracle.toString()})(...args);
         report.ms.loss = Math.round(performance.now() - lossStart);
@@ -1331,6 +1366,7 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
       const r = JSON.parse(match[1]);
       assert.ok(!r.error, r.error);
       t.diagnostic("SwiftShader pan oracle " + JSON.stringify({ ...r, errorDetail: undefined }));
+      assertPagedPan(r.paged, true);
       // Zero blur, zero drift: exact copies, exact strips, exact full frames.
       assert.equal(r.errors, 0, JSON.stringify(r.errorDetail?.slice(0, 8)));
       // Against a cold draw at the final camera, a carried pixel can differ only where

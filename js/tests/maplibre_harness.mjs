@@ -11,6 +11,13 @@ import { RelayForwarder } from "../host/relay.js";
 
 export const GL = {
   NO_ERROR: 0, INVALID_ENUM: 0x500, INVALID_VALUE: 0x501, INVALID_OPERATION: 0x502,
+  FRONT: 0x404, BACK: 0x405, KEEP: 0x1e00, INCR: 0x1e02, EQUAL: 0x202, ALWAYS: 0x207,
+  RENDERBUFFER: 0x8d41, RENDERBUFFER_BINDING: 0x8ca7, DEPTH24_STENCIL8: 0x88f0, DEPTH_STENCIL_ATTACHMENT: 0x821a,
+  STENCIL_CLEAR_VALUE: 0xb91, STENCIL_BUFFER_BIT: 0x400,
+  STENCIL_FUNC: 0xb92, STENCIL_REF: 0xb97, STENCIL_VALUE_MASK: 0xb93, STENCIL_WRITEMASK: 0xb98,
+  STENCIL_FAIL: 0xb94, STENCIL_PASS_DEPTH_FAIL: 0xb95, STENCIL_PASS_DEPTH_PASS: 0xb96,
+  STENCIL_BACK_FUNC: 0x8800, STENCIL_BACK_REF: 0x8ca3, STENCIL_BACK_VALUE_MASK: 0x8ca4, STENCIL_BACK_WRITEMASK: 0x8ca5,
+  STENCIL_BACK_FAIL: 0x8801, STENCIL_BACK_PASS_DEPTH_FAIL: 0x8802, STENCIL_BACK_PASS_DEPTH_PASS: 0x8803,
   POINTS: 0, TRIANGLES: 4, ZERO: 0, ONE: 1, SRC_ALPHA: 0x302, ONE_MINUS_SRC_ALPHA: 0x303, DST_ALPHA: 0x304,
   ONE_MINUS_DST_ALPHA: 0x305, DST_COLOR: 0x306, FUNC_ADD: 0x8006, FUNC_SUBTRACT: 0x800a, FUNC_REVERSE_SUBTRACT: 0x800b,
   BLEND_EQUATION_RGB: 0x8009, BLEND_EQUATION_ALPHA: 0x883d, BLEND_DST_RGB: 0x80c8, BLEND_SRC_RGB: 0x80c9,
@@ -19,6 +26,7 @@ export const GL = {
   PIXEL_UNPACK_BUFFER: 0x88ec, PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
   PIXEL_PACK_BUFFER: 0x88eb, PIXEL_PACK_BUFFER_BINDING: 0x88ed,
   PACK_ALIGNMENT: 0x0d05, PACK_ROW_LENGTH: 0x0d02, PACK_SKIP_ROWS: 0x0d03, PACK_SKIP_PIXELS: 0x0d04, STATIC_DRAW: 0x88e4, STREAM_READ: 0x88e1,
+  DYNAMIC_DRAW: 0x88e8,
   TRANSFORM_FEEDBACK_BUFFER: 0x8c8e, TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8c8f,
   CULL_FACE: 0x0b44, BLEND: 0x0be2, DITHER: 0x0bd0, STENCIL_TEST: 0x0b90, DEPTH_TEST: 0x0b71, SCISSOR_TEST: 0x0c11,
   POLYGON_OFFSET_FILL: 0x8037, SAMPLE_ALPHA_TO_COVERAGE: 0x809e, RASTERIZER_DISCARD: 0x8c89,
@@ -26,6 +34,8 @@ export const GL = {
   UNPACK_ALIGNMENT: 0x0cf5, UNPACK_ROW_LENGTH: 0x0cf2, UNPACK_SKIP_ROWS: 0x0cf3, UNPACK_SKIP_PIXELS: 0x0cf4,
   UNPACK_IMAGE_HEIGHT: 0x806e, UNPACK_SKIP_IMAGES: 0x806d, UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
+  MAX_ARRAY_TEXTURE_LAYERS: 0x88ff, MAX_3D_TEXTURE_SIZE: 0x8073, TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_BINDING_2D_ARRAY: 0x8c1d,
+  RGBA_INTEGER: 0x8d99,
   MAX_TEXTURE_SIZE: 0x0d33, TEXTURE_2D: 0x0de1, UNSIGNED_BYTE: 0x1401, UNSIGNED_SHORT: 0x1403, UNSIGNED_INT: 0x1405,
   FLOAT: 0x1406, RGBA: 0x1908, RED: 0x1903, RED_INTEGER: 0x8d94, R32UI: 0x8236, RGBA8: 0x8058, R8: 0x8229,
   FRAGMENT_SHADER: 0x8b30, VERTEX_SHADER: 0x8b31, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82, ACTIVE_UNIFORMS: 0x8b86,
@@ -45,7 +55,39 @@ const ENABLE_CAPS = ["BLEND", "CULL_FACE", "DEPTH_TEST", "DITHER", "POLYGON_OFFS
 const PIXEL_STORE = ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "UNPACK_SKIP_ROWS", "UNPACK_SKIP_PIXELS",
   "UNPACK_IMAGE_HEIGHT", "UNPACK_SKIP_IMAGES", "UNPACK_FLIP_Y_WEBGL", "UNPACK_PREMULTIPLY_ALPHA_WEBGL",
   "UNPACK_COLORSPACE_CONVERSION_WEBGL", "PACK_ALIGNMENT", "PACK_ROW_LENGTH", "PACK_SKIP_ROWS", "PACK_SKIP_PIXELS"];
-const UNITS = 8;
+const UNITS = 16;
+
+// Attribute locations of the tile vertex shaders (TILE_INPUTS_GLSL): per-vertex, then per-instance.
+// Shared with the worker tests' mock (gl_mock.mjs), like the two fetch helpers below.
+export const VERTEX_ATTRIBUTES = [0, 1, 2], INSTANCE_ATTRIBUTES = [3, 4];
+
+/** The two floats attribute `a` ({ buffer: { store }, stride, offset }) fetches for `element`, or null past its buffer. */
+export function attributeWords(a, element) {
+  const at = a.offset + element * (a.stride || 8);
+  return at + 8 <= a.buffer.store.length ? Array.from(new Float32Array(a.buffer.store.slice(at, at + 8).buffer)) : null;
+}
+
+/**
+ * What an instanced indexed tile draw fetches through `attribute(location)` and the element
+ * buffer bytes `elements`: `vertices` holds [off_hi.xy, off_lo.xy, px.uv] for every drawn
+ * index and `origins` [hi.xy, lo.xy] for every instance. `error` names a fetch past a buffer.
+ */
+export function tileDrawFetch(attribute, elements, width, offset, count, instances) {
+  if (offset + count * width > elements.length) return { error: "index range past the element buffer" };
+  const indices = new (width === 4 ? Uint32Array : Uint16Array)(elements.slice(offset, offset + count * width).buffer);
+  const words = (locations, element) => locations.flatMap((i) => attributeWords(attribute(i), element) ?? [null]);
+  const vertices = Array.from(indices, (index) => words(VERTEX_ATTRIBUTES, index));
+  const origins = Array.from({ length: instances }, (_, i) => words(INSTANCE_ATTRIBUTES, Math.floor(i / attribute(INSTANCE_ATTRIBUTES[0]).divisor)));
+  if (vertices.flat().includes(null)) return { error: "an index past the vertex buffer" };
+  if (origins.flat().includes(null)) return { error: "an instance past the origin buffer" };
+  return { vertices, origins };
+}
+
+/** DF64_GLSL's relativePosition() for one coordinate, every operation rounded to binary32. */
+export function df64Sum(originHi, originLo, offHi, offLo) {
+  const f = Math.fround, sum = f(originHi + offHi), b = f(sum - originHi), a = f(sum - b);
+  return f(sum + f(f(f(originHi - a) + f(offHi - b)) + f(originLo + offLo)));
+}
 
 function uniformNames(source) {
   const names = [];
@@ -63,14 +105,26 @@ class MockObject {
  * Strict WebGL2 state machine. Every mutating call is logged; `state()` returns a canonical
  * snapshot of all tracked state for deep comparison; `violations` collects uploads with
  * non-default unpack state, draws with non-compositing state, use of deleted objects, etc.
+ *
+ * Vertex arrays own their element buffer, attribute pointers and divisors, and buffers keep
+ * their bytes: an instanced draw is validated against what it would fetch (index range,
+ * per-vertex and per-instance attributes) and records the df64 origin of each instance.
+ *
+ * The page pool (Manifest v4) is a TEXTURE_2D_ARRAY: array textures have their own binding per
+ * unit, texStorage3D / texSubImage3D keep a small backing store (so tests can read which pool
+ * texel a strip segment reached), and a paged draw is checked for its pool and page table.
  */
 export class MockWebGL2 {
-  constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], df64 = true, failLink = 0 } = {}) {
+  constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], pagedPixel = [201, 83, 19, 255],
+    maxArrayTextureLayers = 2048, df64 = true, failLink = 0 } = {}) {
     Object.assign(this, GL);
     this.drawingBufferWidth = width;
     this.drawingBufferHeight = height;
     this.canvas = { width, height };
     this.selfTestPixel = selfTestPixel;
+    // What the paged addressing probe reads back (programs.js verifyPagedAddressing).
+    this.pagedPixel = pagedPixel;
+    this.maxArrayTextureLayers = maxArrayTextureLayers;
     this.df64 = df64;
     this.failLink = failLink; // 1-based index of a linkProgram call that reports LINK_STATUS false
     this.links = 0;
@@ -86,11 +140,12 @@ export class MockWebGL2 {
   }
 
   resetState() {
-    this.defaultVao = { type: "VertexArray", elementBuffer: null, default: true };
+    this.defaultVao = { type: "VertexArray", elementBuffer: null, attributes: new Map(), default: true };
     this.s = {
       program: null, vao: null, arrayBuffer: null, unpackBuffer: null, packBuffer: null, tfBuffer: null,
       activeTexture: GL.TEXTURE0,
       textures: Array.from({ length: UNITS }, () => null), samplers: Array.from({ length: UNITS }, () => null),
+      arrayTextures: Array.from({ length: UNITS }, () => null),
       pixel: { UNPACK_ALIGNMENT: 4, UNPACK_ROW_LENGTH: 0, UNPACK_SKIP_ROWS: 0, UNPACK_SKIP_PIXELS: 0,
         UNPACK_IMAGE_HEIGHT: 0, UNPACK_SKIP_IMAGES: 0, UNPACK_FLIP_Y_WEBGL: false,
         UNPACK_PREMULTIPLY_ALPHA_WEBGL: false, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9244,
@@ -99,8 +154,12 @@ export class MockWebGL2 {
       blend: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO, GL.FUNC_ADD, GL.FUNC_ADD],
       depthMask: true, colorMask: [true, true, true, true],
       viewport: [0, 0, this.drawingBufferWidth, this.drawingBufferHeight], clearColor: [0, 0, 0, 0],
+      renderbuffer:null, stencilClear:0, stencil:{},
       drawFbo: null, readFbo: null, tf: null,
     };
+    this.stencilFunc(GL.ALWAYS,0,255);
+    this.stencilMask(255);
+    this.stencilOp(GL.KEEP,GL.KEEP,GL.KEEP);
   }
 
   // ---- bookkeeping
@@ -132,9 +191,12 @@ export class MockWebGL2 {
     return {
       program: s.program, vao: s.vao, elementBuffer: vao.elementBuffer, arrayBuffer: s.arrayBuffer,
       unpackBuffer: s.unpackBuffer, packBuffer: s.packBuffer, tfBuffer: s.tfBuffer, activeTexture: s.activeTexture,
-      textures: [...s.textures], samplers: [...s.samplers], pixel: { ...s.pixel }, caps: { ...s.caps },
+      textures: [...s.textures], arrayTextures: [...s.arrayTextures], samplers: [...s.samplers],
+      pixel: { ...s.pixel }, caps: { ...s.caps },
       blend: [...s.blend], depthMask: s.depthMask, colorMask: [...s.colorMask], viewport: [...s.viewport],
-      clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
+      stencil:{...s.stencil}, stencilClear:s.stencilClear, renderbuffer:s.renderbuffer, clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
+      // Divisors of the bound vertex array: the layer may only ever set them on its own.
+      divisors: Object.fromEntries([...vao.attributes].filter(([, a]) => a.divisor).map(([i, a]) => [i, a.divisor])),
     };
   }
 
@@ -148,8 +210,14 @@ export class MockWebGL2 {
   getExtension() { return null; }
   getParameter(p) {
     const s = this.s, vao = s.vao ?? this.defaultVao, unit = s.activeTexture - GL.TEXTURE0;
+    if (p in s.stencil) return s.stencil[p];
     switch (p) {
+      case GL.RENDERBUFFER_BINDING:return s.renderbuffer;
+      case GL.STENCIL_CLEAR_VALUE:return s.stencilClear;
       case GL.MAX_TEXTURE_SIZE: return 8192;
+      case GL.MAX_ARRAY_TEXTURE_LAYERS: return this.maxArrayTextureLayers;
+      case GL.MAX_3D_TEXTURE_SIZE: return 2048;
+      case GL.TEXTURE_BINDING_2D_ARRAY: return s.arrayTextures[unit];
       case GL.CURRENT_PROGRAM: return s.program;
       case GL.VERTEX_ARRAY_BINDING: return s.vao;
       case GL.ARRAY_BUFFER_BINDING: return s.arrayBuffer;
@@ -208,6 +276,25 @@ export class MockWebGL2 {
   blendFuncSeparate(a, b, c, d) { this.log("blendFuncSeparate", [a, b, c, d]); this.s.blend.splice(0, 4, a, b, c, d); }
   blendEquation(e) { this.log("blendEquation", [e]); this.s.blend.splice(4, 2, e, e); }
   blendEquationSeparate(e, f) { this.log("blendEquationSeparate", [e, f]); this.s.blend.splice(4, 2, e, f); }
+  stencilState(face, suffix, value) {
+    this.s.stencil[GL[(face === GL.FRONT ? "STENCIL_" : "STENCIL_BACK_") + suffix]] = value;
+  }
+  stencilFuncSeparate(face, func, ref, mask) {
+    for (const [name,n] of [["FUNC",func],["REF",ref],["VALUE_MASK",mask]]) this.stencilState(face,name,n);
+  }
+  stencilFunc(...args) { for (const face of [GL.FRONT,GL.BACK]) this.stencilFuncSeparate(face,...args); }
+  stencilMaskSeparate(face,mask) { this.stencilState(face,"WRITEMASK",mask); }
+  stencilMask(mask) { for (const face of [GL.FRONT,GL.BACK]) this.stencilMaskSeparate(face,mask); }
+  stencilOpSeparate(face,fail,zfail,pass) {
+    for (const [name,n] of [["FAIL",fail],["PASS_DEPTH_FAIL",zfail],["PASS_DEPTH_PASS",pass]]) this.stencilState(face,name,n);
+  }
+  stencilOp(...args) { for (const face of [GL.FRONT,GL.BACK]) this.stencilOpSeparate(face,...args); }
+  clearStencil(n) { this.s.stencilClear = n; }
+  createRenderbuffer() { return this.make("Renderbuffer"); }
+  deleteRenderbuffer(rb) { this.deleteObject(rb,"Renderbuffer"); }
+  bindRenderbuffer(_,rb) { this.s.renderbuffer = rb; }
+  renderbufferStorage(_,fmt,w,h) { Object.assign(this.s.renderbuffer,{fmt,w,h}); }
+  framebufferRenderbuffer(_,attachment,target,rb) { this.s.drawFbo.stencil = rb; }
   depthMask(v) { this.log("depthMask", [v]); this.s.depthMask = Boolean(v); }
   colorMask(r, g, b, a) { this.log("colorMask", [r, g, b, a]); this.s.colorMask = [r, g, b, a].map(Boolean); }
   viewport(x, y, w, h) { this.log("viewport", [x, y, w, h]); this.s.viewport = [x, y, w, h]; }
@@ -233,9 +320,11 @@ export class MockWebGL2 {
   }
   bindTexture(target, t) {
     this.log("bindTexture", [target, t]);
-    if (target !== GL.TEXTURE_2D) return this.violate("bindTexture target");
+    if (target !== GL.TEXTURE_2D && target !== GL.TEXTURE_2D_ARRAY) return this.violate("bindTexture target");
     if (t && !this.check(t, "Texture", "bindTexture")) return;
-    this.s.textures[this.s.activeTexture - GL.TEXTURE0] = t;
+    // A texture keeps the target it was first bound to.
+    if (t && (t.target ??= target) !== target) return this.violate("bindTexture: texture bound to another target");
+    (target === GL.TEXTURE_2D ? this.s.textures : this.s.arrayTextures)[this.s.activeTexture - GL.TEXTURE0] = t;
   }
   bindSampler(unit, smp) {
     this.log("bindSampler", [unit, smp]);
@@ -273,7 +362,7 @@ export class MockWebGL2 {
   // ---- objects
   createTexture() { this.log("createTexture", []); return this.make("Texture"); }
   createBuffer() { this.log("createBuffer", []); return this.make("Buffer"); }
-  createVertexArray() { this.log("createVertexArray", []); return this.make("VertexArray", { elementBuffer: null, attribs: new Set() }); }
+  createVertexArray() { this.log("createVertexArray", []); return this.make("VertexArray", { elementBuffer: null, attributes: new Map() }); }
   createProgram() { this.log("createProgram", []); return this.make("Program", { shaders: [], uniforms: {}, values: {}, linked: false }); }
   createShader(type) { this.log("createShader", [type]); return this.make("Shader", { shaderType: type, source: "" }); }
   createFramebuffer() { this.log("createFramebuffer", []); return this.make("Framebuffer"); }
@@ -289,7 +378,10 @@ export class MockWebGL2 {
     o.deleted = true;
     // Spec: deleting a bound object unbinds it from the current bindings.
     const s = this.s;
-    if (type === "Texture") s.textures = s.textures.map((t) => (t === o ? null : t));
+    if (type === "Texture") {
+      s.textures = s.textures.map((t) => (t === o ? null : t));
+      s.arrayTextures = s.arrayTextures.map((t) => (t === o ? null : t));
+    }
     if (type === "Buffer") {
       if (s.arrayBuffer === o) s.arrayBuffer = null;
       if (s.unpackBuffer === o) s.unpackBuffer = null;
@@ -349,6 +441,11 @@ export class MockWebGL2 {
   uniform2f(l, a, b) { this.setUniform(l, [a, b]); }
   uniform3f(l, a, b, c) { this.setUniform(l, [a, b, c]); }
   uniform4f(l, a, b, c, d) { this.setUniform(l, [a, b, c, d]); }
+  uniform2i(l, a, b) { this.setUniform(l, [a, b]); }
+  uniform3i(l, a, b, c) { this.setUniform(l, [a, b, c]); }
+  uniform1fv(l, v) { this.setUniform(l, Array.from(v)); }
+  uniform4iv(l, v) { this.setUniform(l, Array.from(v)); }
+  uniform4fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform2fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform3fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniformMatrix4fv(l, transpose, v) {
@@ -357,18 +454,59 @@ export class MockWebGL2 {
   }
 
   // ---- buffers / vertex state
-  bufferData(target, data) {
-    const b = target === GL.ARRAY_BUFFER ? this.s.arrayBuffer : target === GL.ELEMENT_ARRAY_BUFFER
+  boundBuffer(target) {
+    return target === GL.ARRAY_BUFFER ? this.s.arrayBuffer : target === GL.ELEMENT_ARRAY_BUFFER
       ? (this.s.vao ?? this.defaultVao).elementBuffer : target === GL.TRANSFORM_FEEDBACK_BUFFER ? this.s.tfBuffer : null;
+  }
+  bufferData(target, data, usage) {
+    this.log("bufferData", [target, typeof data === "number" ? data : data.byteLength, usage]);
+    const b = this.boundBuffer(target);
     if (!b) return this.violate("bufferData with no bound buffer");
-    b.bytes = typeof data === "number" ? data : data.byteLength;
+    b.store = typeof data === "number" ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    b.bytes = b.store.length;
+  }
+  bufferSubData(target, at, data, from = 0, length = data.length - from) {
+    this.log("bufferSubData", [target, at, length * data.BYTES_PER_ELEMENT]);
+    const b = this.boundBuffer(target);
+    if (!b?.store) return this.violate("bufferSubData with no allocated buffer bound");
+    const bytes = new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, length * data.BYTES_PER_ELEMENT);
+    if (at + bytes.length > b.store.length) return this.violate("bufferSubData past the end of the buffer");
+    b.store.set(bytes, at);
   }
   getBufferSubData(target, offset, dst) {
-    if (this.df64) dst.set([3 / 256, 1 + 2 ** -23, 0, 1]);
+    const b = this.boundBuffer(target);
+    dst.set(new dst.constructor(b.store.slice(offset, offset + dst.byteLength).buffer));
   }
-  enableVertexAttribArray(i) { (this.s.vao ?? this.defaultVao).attribs?.add(i); }
-  vertexAttribPointer(i) {
-    if (!this.s.arrayBuffer) this.violate("vertexAttribPointer without ARRAY_BUFFER");
+  attribute(i) {
+    const { attributes } = this.s.vao ?? this.defaultVao;
+    if (!attributes.has(i)) attributes.set(i, { enabled: false, divisor: 0, buffer: null, stride: 0, offset: 0 });
+    return attributes.get(i);
+  }
+  enableVertexAttribArray(i) { this.attribute(i).enabled = true; }
+  vertexAttribPointer(i, size, type, normalized, stride, offset) {
+    if (!this.s.arrayBuffer) return this.violate("vertexAttribPointer without ARRAY_BUFFER");
+    if (size !== 2 || type !== GL.FLOAT) this.violate("vertexAttribPointer: tile attributes are vec2 floats");
+    Object.assign(this.attribute(i), { buffer: this.s.arrayBuffer, stride, offset });
+  }
+  vertexAttribDivisor(i, divisor) {
+    this.log("vertexAttribDivisor", [i, divisor]);
+    // The default vertex array is MapLibre's: a divisor left there breaks its draws.
+    if (!this.s.vao) this.violate("vertexAttribDivisor on the default vertex array");
+    this.attribute(i).divisor = divisor;
+  }
+  /** Validate the bound vertex array for a tile program; returns the per-instance origin attributes. */
+  tileAttributes(what, perVertex = VERTEX_ATTRIBUTES) {
+    const { attributes } = this.s.vao ?? this.defaultVao;
+    const live = (i, divisor) => {
+      const a = attributes.get(i);
+      if (!a?.enabled || !this.alive(a.buffer) || !a.buffer.store) this.violate(`${what}: attribute ${i} has no live buffer`);
+      else if (a.divisor !== divisor) this.violate(`${what}: attribute ${i} has divisor ${a.divisor}, not ${divisor}`);
+      else return a;
+      return null;
+    };
+    const ok = perVertex.map((i) => live(i, 0)).every(Boolean);
+    const origins = INSTANCE_ATTRIBUTES.map((i) => live(i, 1));
+    return ok && origins.every(Boolean) ? origins : null;
   }
 
   // ---- textures
@@ -392,7 +530,46 @@ export class MockWebGL2 {
     if (data && data.byteLength < w * h * bpp) this.violate("texSubImage2D short data");
     this.uploads.push({ texture: t, x, y, w, h, bytes: w * h * bpp, nonzero: Boolean(data?.some?.((v) => v !== 0)) });
   }
+  // The page pool: `depth` layers of w x h texels. Small pools keep their texels.
+  texStorage3D(target, levels, format, w, h, depth) {
+    const t = this.s.arrayTextures[this.s.activeTexture - GL.TEXTURE0];
+    this.log("texStorage3D", [format, w, h, depth]);
+    if (target !== GL.TEXTURE_2D_ARRAY || !t) return this.violate("texStorage3D with no bound array texture");
+    if (t.w !== undefined) return this.violate("texStorage3D on immutable storage");
+    if (depth > this.maxArrayTextureLayers || Math.max(w, h) > 8192) this.violate(`texStorage3D ${w}x${h}x${depth} beyond the device limits`);
+    Object.assign(t, { format, w, h, depth });
+    if (w * h * depth <= 1 << 22) t.image = format === GL.RGBA8 ? new Uint8Array(4 * w * h * depth) : new Uint32Array(w * h * depth);
+  }
+  // A strip segment into one pool layer. UNPACK_ROW_LENGTH spaces the segment's rows in the
+  // strip, so it is honoured here (and must be reset afterwards: every texSubImage2D checks
+  // that). Real drivers reject a 3D upload whose UNPACK_SKIP_ROWS reaches past the image
+  // height ("invalid unpack params combination"), so skips are a violation.
+  texSubImage3D(target, level, x, y, z, w, h, depth, format, type, data) {
+    const s = this.s, t = s.arrayTextures[s.activeTexture - GL.TEXTURE0], p = s.pixel;
+    this.log("texSubImage3D", [x, y, z, w, h, depth]);
+    if (target !== GL.TEXTURE_2D_ARRAY || !t) return this.violate("texSubImage3D with no bound array texture");
+    if (!this.alive(t)) return this.violate("texSubImage3D into a deleted texture");
+    if (s.unpackBuffer) this.violate("texSubImage3D from a client array with PIXEL_UNPACK_BUFFER bound");
+    if (p.UNPACK_FLIP_Y_WEBGL || p.UNPACK_PREMULTIPLY_ALPHA_WEBGL || p.UNPACK_IMAGE_HEIGHT || p.UNPACK_SKIP_IMAGES ||
+        p.UNPACK_SKIP_ROWS || p.UNPACK_SKIP_PIXELS) {
+      this.violate(`texSubImage3D with dirty unpack state ${JSON.stringify(p)}`);
+    }
+    if (depth !== 1 || x < 0 || y < 0 || z < 0 || x + w > t.w || y + h > t.h || z >= t.depth) {
+      return this.violate(`texSubImage3D out of bounds ${[x, y, z, w, h, depth]} in ${t.w}x${t.h}x${t.depth}`);
+    }
+    const comps = format === GL.RGBA ? 4 : 1, rowLength = p.UNPACK_ROW_LENGTH || w;
+    if (!data || data.length < ((h - 1) * rowLength + w) * comps) return this.violate("texSubImage3D short data");
+    for (let row = 0; t.image && row < h; row++) {
+      const from = row * rowLength * comps;
+      t.image.set(data.subarray(from, from + w * comps), ((z * t.h + y + row) * t.w + x) * comps);
+    }
+    this.uploads.push({ texture: t, x, y, z, w, h, bytes: w * h * 4 });
+  }
   framebufferTexture2D() {}
+  framebufferTextureLayer(target, attachment, texture, level, layer) {
+    const f = target === GL.READ_FRAMEBUFFER ? this.s.readFbo : this.s.drawFbo;
+    if (f) Object.assign(f, { texture, layer });
+  }
   checkFramebufferStatus() { return GL.FRAMEBUFFER_COMPLETE; }
   readPixels(x, y, w, h, f, t, out) {
     this.log("readPixels", [x, y, w, h]);
@@ -401,26 +578,58 @@ export class MockWebGL2 {
     // PACK_ROW_LENGTH / SKIP_* would scatter the pixel into the wrong bytes.
     if (this.s.packBuffer) return this.violate("readPixels into a client array with PIXEL_PACK_BUFFER bound (INVALID_OPERATION)");
     if (p.PACK_ROW_LENGTH || p.PACK_SKIP_PIXELS || p.PACK_SKIP_ROWS) return this.violate(`readPixels with dirty pack state ${JSON.stringify(p)}`);
-    out.set(this.selfTestPixel);
+    // One texel of a pool layer attached for value inspection.
+    const pool = this.s.readFbo?.texture;
+    if (f === GL.RGBA_INTEGER && pool?.image) return out.set([pool.image[(this.s.readFbo.layer * pool.h + y) * pool.w + x], 0, 0, 1]);
+    // The self-tests: the per-tile decode probe, then the paged addressing probe.
+    out.set(this.s.program?.uniformList.includes("u_pool") ? this.pagedPixel : this.selfTestPixel);
   }
 
   // ---- draws
   beginTransformFeedback() {}
   endTransformFeedback() {}
   drawArrays(mode, first, count) { this.log("drawArrays", [mode, first, count]); }
-  drawElements(mode, count, type, offset) {
-    this.log("drawElements", [mode, count, type, offset]);
+  // The df64 self-test: one point through the instanced attribute path into transform feedback.
+  // Run the shader's TwoSum (or, with `df64: false`, a driver's naive sum) on what it fetches.
+  drawArraysInstanced(mode, first, count, instances) {
+    this.log("drawArraysInstanced", [mode, first, count, instances]);
+    const origins = this.tileAttributes("drawArraysInstanced", [0, 1]), p = this.s.program;
+    if (!origins || !p || !this.s.tfBuffer?.store) return this.violate("drawArraysInstanced: incomplete df64 probe");
+    const [originHi, originLo] = origins.map((a) => attributeWords(a, 0));
+    const [offHi, offLo] = [0, 1].map((i) => attributeWords(this.attribute(i), first));
+    const clip = [0, 1].map((i) => (this.df64 ? df64Sum(originHi[i], originLo[i], offHi[i], offLo[i])
+      : Math.fround(originHi[i] + offHi[i])) * p.values.u_scale[i]);
+    this.s.tfBuffer.store.set(new Uint8Array(Float32Array.of(clip[0], clip[1], 0, 1).buffer));
+  }
+  drawElements() { this.violate("drawElements: tiles draw with drawElementsInstanced"); }
+  drawElementsInstanced(mode, count, type, offset, instances) {
+    this.log("drawElementsInstanced", [mode, count, type, offset, instances]);
     const s = this.s, p = s.program;
-    if (!p) return this.violate("drawElements without a program");
-    if (!s.vao) this.violate("drawElements on the default VAO");
-    else if (!s.vao.elementBuffer) this.violate("drawElements without an element buffer");
-    if (!s.caps.BLEND) this.violate("draw with BLEND disabled");
+    if (!p) return this.violate("drawElementsInstanced without a program");
+    if (!s.vao) return this.violate("drawElementsInstanced on the default VAO");
+    if (!s.vao.elementBuffer) return this.violate("drawElementsInstanced without an element buffer");
+    const width = type === GL.UNSIGNED_SHORT ? 2 : type === GL.UNSIGNED_INT ? 4 : 0;
+    if (mode !== GL.TRIANGLES || !width || offset % width || count % 3) return this.violate("drawElementsInstanced: mode, index type, offset or count");
+    if (!this.alive(s.vao.elementBuffer)) return this.violate("drawElementsInstanced with a deleted element buffer");
+    if (!(instances > 0)) this.violate("drawElementsInstanced without instances");
+    if (!this.tileAttributes("drawElementsInstanced")) return;
+    const { vertices, origins, error } = tileDrawFetch((i) => this.attribute(i), s.vao.elementBuffer.store, width, offset, count, instances);
+    if (error) return this.violate("drawElementsInstanced: " + error);
+    const claim = s.drawFbo?.stencil?.fmt === GL.DEPTH24_STENCIL8 && s.caps.STENCIL_TEST;
+    if (claim) {
+      for (const prefix of ["STENCIL_","STENCIL_BACK_"]) {
+        for (const [name,value] of [["FUNC",GL.EQUAL],["REF",0],["WRITEMASK",255],["PASS_DEPTH_PASS",GL.INCR]]) {
+          if (s.stencil[GL[prefix + name]] !== value) this.violate("incorrect claim " + prefix + name);
+        }
+      }
+      if (s.caps.BLEND) this.violate("blending claim fragments");
+    } else if (!s.caps.BLEND) this.violate("draw with BLEND disabled");
     if (s.blend[0] !== GL.ONE || s.blend[1] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[2] !== GL.ONE ||
         s.blend[3] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[4] !== GL.FUNC_ADD || s.blend[5] !== GL.FUNC_ADD) {
       this.violate("draw without premultiplied ONE, ONE_MINUS_SRC_ALPHA blending");
     }
     for (const cap of ["DEPTH_TEST", "STENCIL_TEST", "SCISSOR_TEST", "CULL_FACE", "RASTERIZER_DISCARD", "SAMPLE_ALPHA_TO_COVERAGE"]) {
-      if (s.caps[cap]) this.violate(`draw with ${cap} enabled`);
+      if (s.caps[cap] && !(claim && cap === "STENCIL_TEST")) this.violate(`draw with ${cap} enabled`);
     }
     if (s.depthMask) this.violate("draw with depth writes enabled");
     if (!s.colorMask.every(Boolean)) this.violate("draw with a partial color mask");
@@ -429,9 +638,30 @@ export class MockWebGL2 {
       const tex = s.textures[p.values.u_tile];
       if (!tex || !this.alive(tex)) this.violate("draw with no live tile texture on u_tile's unit");
     }
-    this.draws.push({ program: p, vao: s.vao, count, type, texture: s.textures[0], lut: s.textures[1],
-      uniforms: structuredClone(p.values), drawFbo: s.drawFbo });
+    let pool = null, pageTable = null;
+    if (p.uniformList.includes("u_pool")) {
+      // A paged draw: the pool on a 2D-array unit, the page table and the ramp on 2D units,
+      // no two sampler types sharing a unit, and the scene's level uniforms in place.
+      pool = s.arrayTextures[p.values.u_pool];
+      pageTable = s.textures[p.values.u_pt];
+      if (!pool || !this.alive(pool) || pool.w === undefined) this.violate("paged draw with no live pool on u_pool's unit");
+      if (!pageTable || !this.alive(pageTable)) this.violate("paged draw with no live page table on u_pt's unit");
+      const units = [p.values.u_pool, p.values.u_pt, ...(p.uniformList.includes("u_lut") ? [p.values.u_lut] : [])];
+      if (units.some((u) => u === undefined) || new Set(units).size !== units.length) this.violate("paged draw with samplers sharing a unit");
+      if (s.samplers[p.values.u_pt]) this.violate("draw with a sampler object overriding the page table unit");
+      if (!(p.values.u_levels >= 1) || !p.values.u_pool_geometry || p.values.u_level_anchor?.length !== 4 * p.values.u_levels) {
+        this.violate("paged draw without its scene uniforms");
+      }
+    }
+    // `vertices`: the words of every drawn index; `origins`: those of every instance (world copy).
+    this.draws.push({ program: p, vao: s.vao, count, type, offset, vertices, origins, texture: s.textures[0],
+      lut: s.textures[1], pool, pageTable, uniforms: structuredClone(p.values), drawFbo: s.drawFbo });
   }
+}
+
+/** One record per drawn world copy: each draw repeated for every instance, with its df64 origin words. */
+export function drawnCopies(gl) {
+  return gl.draws.flatMap((d) => d.origins.map(([hx, hy, lx, ly]) => ({ ...d, originHi: [hx, hy], originLo: [lx, ly] })));
 }
 
 /** Put the mock in a deliberately "dirty" MapLibre-like state and return the objects involved. */
@@ -535,22 +765,7 @@ export class FakeWorker {
   last(type) { return this.of(type).at(-1); }
 }
 
-/** rg_exec::manifest_v3 wire: [magic, seq, n, n x [op, a, b, c, d], ...geometry blob]. */
-export function v3Wrap(seq, commands, blob) {
-  const head = new Uint32Array([0x52474d33, seq, commands.length, ...commands.flat()]);
-  const out = new Uint8Array(head.byteLength + blob.byteLength);
-  out.set(new Uint8Array(head.buffer), 0);
-  out.set(blob, head.byteLength);
-  return out;
-}
-
-/**
- * The worker side of the relay: the real RelayForwarder. Tests call `layer()/style()/manifest()/upload()`
- * and `flush(worker)` delivers the ops in order. There is no Rust here, so `manifest(geometry)` plays the
- * ledger for tests that only need tiles to exist: it wraps bare geometry in a v3 header whose commands
- * allocate every tile not yet allocated (nothing is ever evicted). Pass a ready v3 manifest to control
- * the command stream exactly.
- */
+/** The worker side of the relay delivers ordered v4 ops to the custom layer. */
 export function relayMirror(capabilities, epoch = 1) {
   const sink = {
     ops: [], bytes: 0, epoch,
@@ -558,24 +773,7 @@ export function relayMirror(capabilities, epoch = 1) {
   };
   const mirror = new RelayForwarder(sink);
   mirror.byteCap = capabilities.gpuBudgetBytes;
-  let seq = 0;
-  const allocated = new Set();
-  const isV3 = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === 0x52474d33;
-  mirror.manifest = (bytes) => {
-    if (!isV3(bytes)) {
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const commands = [];
-      for (let i = 0; i < dv.getUint32(0, true); i++) {
-        const p = 24 + 80 * i, key = [4, 8, 12].map((o) => dv.getUint32(p + o, true)).join("/");
-        if (!allocated.has(key)) { allocated.add(key); commands.push([4, dv.getUint32(p, true), 0, 0, 0]); }
-      }
-      bytes = v3Wrap(++seq, commands, bytes);
-    } else seq = new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(4, true);
-    for (const _ of mirror.manifestSteps(bytes));
-  };
-  const clear = mirror.clear.bind(mirror), reset = mirror.resetSequence.bind(mirror);
-  mirror.clear = () => { allocated.clear(); clear(); };
-  mirror.resetSequence = () => { seq = 0; reset(); };
+  mirror.manifest = bytes => { for (const _ of mirror.manifestSteps(bytes)); };
   mirror.flush = (worker, ep = sink.epoch) => {
     const ops = sink.ops.splice(0), bytes = sink.bytes;
     sink.bytes = 0;
@@ -584,58 +782,6 @@ export function relayMirror(capabilities, epoch = 1) {
   };
   mirror.sink = sink;
   return mirror;
-}
-
-// ------------------------------------------------------------------------------------------
-// Native manifest builder (rg-wasm `rg_native_view` layout, little endian)
-// ------------------------------------------------------------------------------------------
-
-const VERTEX_FLOATS = 6;
-const split = (v) => { const hi = Math.fround(v); return [hi, Math.fround(v - hi)]; };
-
-/**
- * `tiles`: [{ id, ifd, tx, ty, w, h, origin: [x, y], extent: [left, bottom, right, top], underlay?, n? }]
- * Each tile is an n×n-cell grid (default 2) with origin-relative df64 vertices; px (0,0) is the
- * top-left corner (rows grow southwards like a north-up TIFF). Indices are tile-owned (content key).
- */
-export function buildManifest(tiles, { ifd = 0, cells = 8, rowStreaming = true } = {}) {
-  const meshes = tiles.map((t, k) => {
-    const n = t.n ?? 2, [l, b, r, top] = t.extent, verts = [], idx = [];
-    for (let j = 0; j <= n; j++) {
-      for (let i = 0; i <= n; i++) {
-        const [xh, xl] = split(l + ((r - l) * i) / n), [yh, yl] = split(top - ((top - b) * j) / n);
-        verts.push(xh, yh, xl, yl, (t.w * i) / n, (t.h * j) / n);
-      }
-    }
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        const a = y * (n + 1) + x, bb = a + 1, c = bb + n + 1, d = c - 1;
-        idx.push(a, bb, c, a, c, d);
-      }
-    }
-    return { verts, idx, key: (0x80000000 | (k + 1) * 131 + n) >>> 0 };
-  });
-  const nv = meshes.reduce((s, m) => s + m.verts.length / VERTEX_FLOATS, 0);
-  const ni = meshes.reduce((s, m) => s + m.idx.length, 0);
-  const vertexBase = 24 + 80 * tiles.length, indexBase = vertexBase + 24 * nv;
-  const bytes = new Uint8Array(indexBase + 2 * ni);
-  const dv = new DataView(bytes.buffer);
-  const w32 = (p, v) => dv.setUint32(p, v >>> 0, true);
-  w32(0, tiles.length); w32(4, cells); w32(12, rowStreaming ? 1 : 0); w32(16, ifd); w32(20, nv);
-  let vo = 0, io = 0;
-  tiles.forEach((t, i) => {
-    const p = 24 + 80 * i, m = meshes[i];
-    w32(p, t.id ?? i); w32(p + 4, t.ifd ?? ifd); w32(p + 8, t.tx); w32(p + 12, t.ty); w32(p + 16, t.w); w32(p + 20, t.h);
-    dv.setFloat64(p + 24, t.origin[0], true); dv.setFloat64(p + 32, t.origin[1], true);
-    w32(p + 40, vo); w32(p + 44, m.verts.length / VERTEX_FLOATS); w32(p + 48, io); w32(p + 52, m.idx.length);
-    t.extent.forEach((v, j) => dv.setFloat32(p + 56 + 4 * j, v, true));
-    w32(p + 72, t.underlay ? 1 : 0); w32(p + 76, m.key);
-    new Float32Array(bytes.buffer, vertexBase + 24 * vo, m.verts.length).set(m.verts);
-    new Uint16Array(bytes.buffer, indexBase + 2 * io, m.idx.length).set(m.idx);
-    vo += m.verts.length / VERTEX_FLOATS;
-    io += m.idx.length;
-  });
-  return bytes;
 }
 
 /** rg_core::r32ui::encode */

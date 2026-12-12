@@ -167,6 +167,7 @@ impl Host {
                 source,
                 offset,
                 len,
+                ..
             } => {
                 let end = (offset + len).min(self.file.len() as u64);
                 self.inflight.insert(
@@ -260,6 +261,14 @@ fn poll_record_wire_round_trips_every_payload() {
     let records = [
         PollRecord::idle(),
         PollRecord {
+            tag: PollTag::ReadCredit,
+            query: 4,
+            payload: Payload::ReadCredit {
+                id: 42,
+                bytes: 16384,
+            },
+        },
+        PollRecord {
             tag: PollTag::Yield,
             query: 3,
             payload: Payload::None,
@@ -268,6 +277,7 @@ fn poll_record_wire_round_trips_every_payload() {
             tag: PollTag::Fetch,
             query: 4,
             payload: Payload::Fetch {
+                class: rg_exec::FetchClass::Speculative,
                 id: u64::MAX - 1,
                 source: 9,
                 offset: 1 << 40,
@@ -293,6 +303,7 @@ fn poll_record_wire_round_trips_every_payload() {
             tag: PollTag::NativeStrip,
             query: 6,
             payload: Payload::NativeStrip {
+                group: 42,
                 tile_id: 1,
                 ifd: 2,
                 tx: 3,
@@ -321,6 +332,9 @@ fn poll_record_wire_round_trips_every_payload() {
             query: 7,
             payload: Payload::Done(DoneSummary {
                 counters: [1, 2, 3, 4, 5, 6, 7, 8],
+                key_first: [4, 2048],
+                series: Some(vec![[1, 0, 0, 0, 0, 0, 0, 0]; 2]),
+                decode_paths: [2, 3, 1],
                 resolved_ifd: 2,
                 histogram: vec![0, 1, 2, u32::MAX, 5],
             }),
@@ -387,13 +401,15 @@ fn poll_tags_keep_the_legacy_rg_poll_codes() {
         (PollTag::NativeView, 6),
         (PollTag::NativeStrip, 7),
         (PollTag::ResidentAnalytics, 8),
+        (PollTag::GpuLayer, 9),
+        (PollTag::NativeBandStrip, 10),
         (PollTag::Failed, -1),
         (PollTag::GridMismatch, -2),
     ] {
         assert_eq!(tag.code(), code);
         assert_eq!(PollTag::from_code(code), Some(tag));
     }
-    assert_eq!(PollTag::from_code(9), None);
+    assert_eq!(PollTag::from_code(11), None);
 }
 
 // ---- supersession / cancel -------------------------------------------------------------
@@ -801,33 +817,20 @@ fn config_commands_and_palette() {
         s.command(Cmd::ResidentStats(QueryId(1))),
         [Event::Reply(Reply::ResidentStats(None))]
     );
-    // No published mosaic manifest: a drop report is refused (nothing is
-    // recorded), and no mosaic constrains the drawable.
-    assert_eq!(
-        s.command(Cmd::DropMosaicTiles {
-            query: QueryId(1),
-            tiles: vec![],
-        }),
-        [Event::Reply(Reply::DropMosaicTiles(false))]
-    );
-    assert_eq!(
-        s.command(Cmd::MosaicDrawFlags(QueryId(1))),
-        [Event::Reply(Reply::MosaicDrawFlags(None))]
-    );
     for cmd in [
-        Cmd::DropMosaicTiles {
-            query: QueryId(3),
-            tiles: vec![0, 7, u32::MAX],
-        },
-        Cmd::DropMosaicTiles {
-            query: QueryId(3),
-            tiles: vec![],
-        },
-        Cmd::MosaicDrawFlags(QueryId(5)),
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::SetNativeMaxTextureSize(16384),
+        Cmd::SetGpuLimits {
+            max_texture_size: 8192,
+            max_array_layers: 2048,
+        },
+        Cmd::SetPagedNative {
+            on: true,
+            page_size: 128,
+        },
         Cmd::ManifestFailed { seq: u32::MAX },
+        Cmd::PagePoolStats,
         Cmd::ClearNativeResidency,
         Cmd::ResidentStats(QueryId(6)),
         Cmd::SupplyResidentAnalytics {
@@ -1113,7 +1116,14 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
             native_histogram: Some((0.0, 9.0, 32)),
             custom_palette: Some(vec![9; 1024]),
             nearest_filter: true,
+            projection: Some(rg_plan::GroundProjection {
+                viewport: [600, 400],
+                matrix: [1.; 16],
+            }),
             resident_analytics: true,
+            scene_values: vec![],
+            scene_keys: vec![],
+            lut_opaque: false,
         };
         let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));
         match decode_cmd(&bytes).unwrap() {
@@ -1302,15 +1312,7 @@ fn latest_mailboxes_are_scoped_to_their_query() {
         s.command(Cmd::ResidentStats(a)),
         [Event::Reply(Reply::ResidentStats(None))]
     );
-    assert_eq!(
-        s.command(Cmd::MosaicDrawFlags(a)),
-        [Event::Reply(Reply::MosaicDrawFlags(None))]
-    );
     assert!(s.native_stats(p).is_some());
-    assert!(matches!(
-        s.command(Cmd::MosaicDrawFlags(p)).as_slice(),
-        [Event::Reply(Reply::MosaicDrawFlags(Some(_)))]
-    ));
 }
 
 #[test]
@@ -1350,4 +1352,531 @@ fn duplicate_terminal_is_dropped_without_a_fresh_full_budget_poll() {
         "superseded {a:?} reported a second terminal"
     );
     let _ = b;
+}
+
+#[test]
+fn resident_band_formula_changes_and_one_missing_band() {
+    // Same physical B08 moves from slot 0 to slot 1 for NDWI.
+    fn normalized_difference(shift: bool) -> Vec<u8> {
+        let mut ir = vec![if shift { 7 } else { 5 }, 0];
+        for slot in [0, 1] {
+            ir.extend([0, slot]);
+            ir.extend(1f32.to_le_bytes());
+            ir.extend(0f32.to_le_bytes());
+        }
+        ir.extend([3, 0, 0, 1, 0, 2, 0, 0, 1, 0]);
+        if shift {
+            ir.push(1);
+            ir.extend(0.5f32.to_le_bytes());
+            ir.extend([2, 3, 0, 4, 0]);
+        }
+        ir.extend([5, 2, 0, if shift { 5 } else { 3 }, 0]);
+        ir
+    }
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    for id in 1..=3 {
+        register(&mut s, id, &file);
+    }
+    let mut host = Host::new(file);
+    let mut rng = Rng(9345);
+    let mut ledger = Ledger::default();
+    let mut b08_pool = None;
+    for (step, (ids, shift)) in [
+        ([1, 2], false),
+        ([1, 2], true),
+        ([1, 2], false),
+        ([3, 1], false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (q, events) = submit(
+            &mut s,
+            Submit::NativeCamera {
+                bindings: ids.map(|s| (s, 0)).to_vec(),
+                bounds: BBOX,
+                width: 256,
+                height: 256,
+                ir: normalized_difference(shift),
+            },
+        );
+        ledger.events(&events);
+        let mut fetches = Vec::new();
+        let mut strips = BTreeMap::<u32, usize>::new();
+        let mut layers = 0;
+        let mut terminal = false;
+        for _ in 0..10000 {
+            let rec = host.step(&mut s, &mut ledger, &mut rng, u64::MAX);
+            match (rec.tag, rec.payload) {
+                (PollTag::GpuLayer, _) => {
+                    layers += 1;
+                    let blob = s.view(q);
+                    let d = rg_exec::manifest_v4::decode(blob).unwrap();
+                    let layer = d.gpu_layer.unwrap();
+                    let binding = &layer.bindings[0];
+                    if step == 0 {
+                        b08_pool = Some(binding.pool_id);
+                    }
+                    assert_eq!(binding.source, ids[0]);
+                    assert_eq!(layer.segments[0].outputs.len(), 1);
+                    assert!(
+                        d.commands
+                            .iter()
+                            .all(|w| !matches!(w[0] & 255, 2 | 3 | 5 | 10))
+                    );
+                    if step == 1 || step == 2 {
+                        assert!(d.commands.iter().all(|w| w[0] & 255 != 1));
+                    }
+                }
+                (PollTag::NativeBandStrip, Payload::NativeStrip { group, format, .. }) => {
+                    assert_eq!(format, rg_expr::gpu::GpuDtype::U16 as u32);
+                    *strips.entry(group).or_default() += 1;
+                }
+                (PollTag::Fetch, Payload::Fetch { source, .. }) => fetches.push(source),
+                (PollTag::Done, _) => {
+                    terminal = true;
+                    break;
+                }
+                (PollTag::Idle | PollTag::Yield, _) => {}
+                other => panic!("unexpected poll {other:?}"),
+            }
+        }
+        eprintln!("formula {step}: fetches={fetches:?} strips={strips:?} layers={layers}");
+        assert!(terminal);
+        assert_eq!(layers, 1);
+        match step {
+            0 => {
+                assert_eq!(strips.len(), 2);
+                assert!(fetches.contains(&1) && fetches.contains(&2));
+            }
+            1 | 2 => {
+                assert!(strips.is_empty());
+                assert!(fetches.is_empty());
+            }
+            _ => {
+                assert_eq!(strips.len(), 1);
+                assert!(!strips.contains_key(&b08_pool.unwrap()));
+                assert!(!fetches.is_empty());
+                assert!(fetches.iter().all(|&id| id == 3));
+            }
+        }
+    }
+}
+
+#[test]
+fn superseding_a_held_gpu_manifest_reissues_its_allocations() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    register(&mut s, 1, &file);
+    let camera = || Submit::NativeCamera {
+        bindings: vec![(1, 0)],
+        bounds: BBOX,
+        width: 256,
+        height: 256,
+        ir: BAND0_IR.to_vec(),
+    };
+    let (first, _) = submit(&mut s, camera());
+    // The WASM host asked for the record's length, but has not consumed it.
+    assert_eq!(s.peek_len(WorkBudget(u64::MAX)), 24);
+    let rejected = rg_exec::manifest_v4::decode(s.view(first)).unwrap();
+    let (second, _) = submit(&mut s, camera());
+    let r = s.poll(WorkBudget(u64::MAX));
+    assert_eq!((r.query, r.tag), (second.0, PollTag::GpuLayer));
+    let retried = rg_exec::manifest_v4::decode(s.view(second)).unwrap();
+    assert!(retried.seq > rejected.seq);
+    assert_eq!(retried.commands, rejected.commands);
+    assert!(
+        retried
+            .commands
+            .iter()
+            .any(|w| w[0] & 255 == rg_exec::manifest_v4::OP_POOL)
+    );
+    assert!(s.eval_lane(first, &[2]).is_none());
+}
+
+#[test]
+fn rejected_held_native_view_preserves_delivered_mailboxes() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    register(&mut s, 1, &file);
+    let camera = || Submit::NativeCamera {
+        bindings: vec![(1, 0)],
+        bounds: BBOX,
+        width: 256,
+        height: 256,
+        ir: BAND0_IR.to_vec(),
+    };
+    let (first, _) = submit(&mut s, camera());
+    let record = s.poll(WorkBudget::UNLIMITED);
+    assert_eq!((record.query, record.tag), (first.0, PollTag::GpuLayer));
+    let installed = s.view(first).to_vec();
+    let lane = s.eval_lane(first, &[7]).unwrap();
+    let stats = s.command(Cmd::PagePoolStats);
+
+    s.command(Cmd::SetGpuExpr(false));
+    let (next, _) = submit(&mut s, camera());
+    assert_eq!(s.peek_len(WorkBudget::UNLIMITED), 24);
+    let proposed = rg_exec::manifest_v4::decode(s.view(next)).unwrap();
+    assert_eq!(
+        proposed.commands[0],
+        [256 | rg_exec::manifest_v4::OP_FREE_POOL, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        s.command(Cmd::ManifestFailed {
+            seq: proposed.seq - 1
+        }),
+        [Event::Reply(Reply::ManifestAck(false))]
+    );
+    assert_eq!(s.peek_len(WorkBudget(0)), 24);
+    assert_eq!(s.view(first), installed);
+    assert_eq!(s.command(Cmd::PagePoolStats), stats);
+    assert_eq!(s.eval_lane(first, &[7]), Some(lane.clone()));
+
+    assert_eq!(
+        s.command(Cmd::ManifestFailed { seq: proposed.seq }),
+        [
+            Event::Reply(Reply::ManifestAck(true)),
+            Event::Terminal(Terminal {
+                query: next,
+                kind: RunKind::Render,
+                outcome: Outcome::Cancelled,
+            }),
+        ]
+    );
+    assert_eq!(s.active(), None);
+    assert_eq!(s.outcome(next), Some(Outcome::Cancelled));
+    assert!(s.view(next).is_empty());
+    assert_eq!(s.view(first), installed);
+    assert_eq!(s.command(Cmd::PagePoolStats), stats);
+    assert_eq!(s.eval_lane(first, &[7]), Some(lane));
+    assert_eq!(s.poll(WorkBudget::UNLIMITED), PollRecord::idle());
+}
+
+#[test]
+fn decode_protocol_round_trips_records_and_strictly_frames_commands() {
+    use rg_core::BlockKey;
+    use rg_exec::{BlockEnd, ResponseMeta};
+    let key = BlockKey {
+        source: SourceId(0x1234),
+        ifd: 513,
+        block_idx: 9999,
+    };
+    let id = FetchId((1 << 48) + 23);
+    let meta = ResponseMeta {
+        status: 206,
+        content_range_start: Some(0),
+        content_range_end_inclusive: Some(u64::MAX),
+        content_length: None,
+        complete_length: None,
+        validator: Some("é-tag".into()),
+    };
+    let commands = [
+        (
+            51,
+            Cmd::SetDecodePool {
+                workers: 4,
+                per_worker_bytes: 1234567,
+                slab_bytes: 65536,
+                slabs: 1,
+                window_rows: 17,
+            },
+        ),
+        (52, Cmd::DecoderLost { worker: 2 }),
+        (53, Cmd::RemoteResponse { fetch: id, meta }),
+        (
+            54,
+            Cmd::RemoteProgress {
+                fetch: id,
+                cursor: 1 << 52,
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Stopped { rows: 55 },
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Settled { rows: 0 },
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Failed,
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::NeedsLocal,
+            },
+        ),
+        (
+            56,
+            Cmd::RemoteCancelled {
+                worker: 2,
+                epoch: 3,
+                fetch: id,
+                freed: 1 << 40,
+            },
+        ),
+        (57, Cmd::ExternalFailed { key, generation: 9 }),
+    ];
+    for (tag, cmd) in commands {
+        let bytes = encode_cmd(&cmd);
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), tag);
+        let decoded = decode_cmd(&bytes).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{cmd:?}"));
+        for n in 0..bytes.len() {
+            assert!(decode_cmd(&bytes[..n]).is_err());
+        }
+        assert!(decode_cmd(&[bytes.as_slice(), &[0]].concat()).is_err());
+    }
+    let bad_worker = [52u32.to_le_bytes(), 256u32.to_le_bytes()].concat();
+    assert!(decode_cmd(&bad_worker).is_err());
+
+    for (tag, payload) in [
+        (
+            PollTag::DecodeFetch,
+            Payload::DecodeFetch {
+                worker: 1,
+                epoch: 6,
+                id: id.0,
+                len: 93,
+            },
+        ),
+        (
+            PollTag::ExtendDecode,
+            Payload::ExtendDecode {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                stop_row: 777,
+            },
+        ),
+        (
+            PollTag::ExternalDecode,
+            Payload::ExternalDecode {
+                epoch: 3,
+                key,
+                generation: 9,
+                len: 1 << 40,
+            },
+        ),
+    ] {
+        let record = PollRecord {
+            tag,
+            query: 19,
+            payload,
+        };
+        let bytes = record.encode();
+        assert_eq!(PollRecord::decode(&bytes).unwrap(), (record, bytes.len()));
+    }
+}
+
+#[test]
+fn session_decode_attachment_survives_peeks_and_worker_loss_replays_to_done() {
+    let file = cog_bytes();
+    let mut s = session();
+    register(&mut s, 1, &file);
+    let configure = Cmd::SetDecodePool {
+        workers: 1,
+        per_worker_bytes: 2 << 20,
+        slab_bytes: 65536,
+        slabs: 1,
+        window_rows: 2,
+    };
+    assert!(
+        s.command(decode_cmd(&encode_cmd(&configure)).unwrap())
+            .is_empty()
+    );
+    let (q, events) = submit(&mut s, viewport(&[1]));
+    let mut ledger = Ledger::default();
+    ledger.events(&events);
+    let mut host = Host::new(file);
+    let mut rng = Rng(12345);
+    let mut dispatched = false;
+    for _ in 0..10_000 {
+        let len = s.peek_len(WorkBudget::UNLIMITED);
+        assert_eq!(s.peek_len(WorkBudget(0)), len);
+        assert!(s.take_decode_attachment().is_none());
+        let rec = host.step(&mut s, &mut ledger, &mut rng, u64::MAX);
+        if let Payload::DecodeFetch { worker, len, .. } = rec.payload {
+            assert!(!dispatched);
+            let Some(DecodeAttachment::Descriptor { bytes, tables }) = s.take_decode_attachment()
+            else {
+                panic!("missing descriptor")
+            };
+            assert_eq!(&bytes[..4], b"RGFD");
+            assert_eq!(bytes.len() as u64, len);
+            assert!(tables.is_empty());
+            assert!(s.take_decode_attachment().is_none());
+            assert!(s.command(Cmd::DecoderLost { worker }).is_empty());
+            dispatched = true;
+        }
+        if rec.tag == PollTag::Done {
+            break;
+        }
+    }
+    assert!(dispatched);
+    assert_eq!(s.outcome(q), Some(Outcome::Done));
+}
+
+#[test]
+fn cancelled_held_external_decode_discards_its_spliced_attachment() {
+    let file = cog_bytes();
+    for cancelled in [false, true] {
+        let mut index = parse_cog(&file).unwrap();
+        let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
+        ifd.compression = TiffCompression::Jpeg;
+        ifd.predictor = rg_format::TiffPredictor::None;
+        ifd.sample_type = rg_core::SampleType::Uint8;
+        let mut s = session();
+        s.set_external_jpeg(true);
+        s.command(Cmd::RegisterSource {
+            source: SourceId(1),
+            index: Box::new(index),
+        });
+        submit(
+            &mut s,
+            Submit::SingleBand {
+                source: 1,
+                ifd: 0,
+                band: 0,
+                window: [0, 0, 16, 16],
+                vmin: 0.,
+                vmax: 255.,
+                ramp: 0,
+            },
+        );
+        // The fake JPEG need only reach the compressed-data mailbox. Cancel it
+        // before either the external decoder or its fallback consumes the bytes.
+        let mut dispatched = false;
+        for _ in 0..100 {
+            s.peek_len(WorkBudget::UNLIMITED);
+            if dispatched {
+                if cancelled {
+                    s.command(Cmd::CancelActive);
+                    assert_ne!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::ExternalDecode);
+                    assert!(s.take_decode_attachment().is_none());
+                } else {
+                    assert_eq!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::ExternalDecode);
+                    assert!(matches!(
+                        s.take_decode_attachment(),
+                        Some(DecodeAttachment::Jpeg { .. })
+                    ));
+                }
+                break;
+            }
+            let r = s.poll(WorkBudget::UNLIMITED);
+            if let Payload::Fetch {
+                id, offset, len, ..
+            } = r.payload
+            {
+                let fetch = FetchId(id);
+                assert!(
+                    s.command(Cmd::ResponseBegin {
+                        fetch,
+                        status: 206,
+                        range_start: Some(offset)
+                    })
+                    .is_empty()
+                );
+                assert!(
+                    s.command(Cmd::IngestBytes {
+                        fetch,
+                        bytes: file[offset as usize..(offset + len) as usize].to_vec()
+                    })
+                    .is_empty()
+                );
+                assert!(s.command(Cmd::FetchEnd { fetch, ok: true }).is_empty());
+                dispatched = true;
+            }
+        }
+        assert!(dispatched);
+    }
+}
+
+#[test]
+fn prefetch_wire_carries_motion_policy_and_expiry() {
+    use crate::kinematics::{Motion, Sample};
+    let mut session = session();
+    let send = |session: &mut Session, cmd: Cmd| {
+        let back = decode_cmd(&encode_cmd(&cmd)).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+        session.command(back)
+    };
+    send(
+        &mut session,
+        Cmd::SetPrefetch(rg_exec::PrefetchPolicy {
+            enabled: true,
+            throttled_ceiling: true,
+            source_opt_out: [SourceId(7)].into_iter().collect(),
+            min_hit_rate: 0.45,
+        }),
+    );
+    for (i, motion) in [
+        Motion::Unknown,
+        Motion::Drag,
+        Motion::WheelNotch,
+        Motion::WheelContinuous,
+        Motion::Program {
+            target: [30., 0., 130., 100.],
+            eta_ms: 250.,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = i as f64 * 4.;
+        send(
+            &mut session,
+            Cmd::CameraSample(Sample {
+                t_ms: i as f64 * 16.,
+                bounds: [x, 0., 100. + x, 100.],
+                width: 100,
+                height: 100,
+                motion,
+            }),
+        );
+    }
+    for (time, idle) in [(64., 0.), (564., 1.)] {
+        send(&mut session, Cmd::ForecastTick(time));
+        let stats = send(&mut session, Cmd::PrefetchStats);
+        let [Event::Reply(Reply::PrefetchStats(words))] = stats.as_slice() else {
+            panic!("expected prefetch counters")
+        };
+        assert_eq!(words[16], idle);
+        assert_eq!(words[1], 0.0, "no source has been opened");
+    }
 }

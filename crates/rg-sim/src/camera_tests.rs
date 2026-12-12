@@ -212,11 +212,10 @@ fn empty_camera_publishes_manifest_then_done_without_block_io() {
         let mut count = 0;
         let stats = net
             .drive(&mut engine, |_, a| {
-                let Action::NativeView(bytes) = a else {
+                let Action::PlannedGeometry(bytes) = a else {
                     panic!("unexpected action {a:?}")
                 };
-                assert_eq!(bytes.len(), 24);
-                assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 0);
+                assert!(bytes.is_empty());
                 count += 1;
                 Ok(())
             })
@@ -329,9 +328,9 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
     let stats = net
         .drive(&mut engine, |engine, action| {
             match action {
-                Action::NativeView(blob) => {
+                Action::PlannedGeometry(blob) => {
                     assert!(!got_view);
-                    assert_eq!(u32::from_le_bytes(blob[..4].try_into().unwrap()), 4);
+                    assert_eq!(blob.len(), 4);
                     got_view = true;
                 }
                 Action::NativeStrip {
@@ -384,15 +383,14 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
     let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
     let cam = view(1042., 1957., 100, 100, 1.);
     let v = plan_native_view(&sources, &[binding()], cam).unwrap();
-    let order: Vec<_> = v
-        .tiles
-        .iter()
-        .map(|m| m.tile.coord())
-        .collect();
+    let order: Vec<_> = v.tiles.iter().map(|m| m.tile.coord()).collect();
     assert_eq!(
         order,
-        [(1, 0, 0), (0, 1, 1), (0, 0, 1), (0, 1, 0), (0, 0, 0)]
-            .map(|(ifd, tx, ty)| TileCoord { ifd, tx, ty })
+        [(1, 0, 0), (0, 1, 1), (0, 0, 1), (0, 1, 0), (0, 0, 0)].map(|(ifd, tx, ty)| TileCoord {
+            ifd,
+            tx,
+            ty
+        })
     );
     assert_eq!(v.tiles[0].level, rg_plan::MeshLevel::Underlay);
     assert!(
@@ -446,7 +444,7 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
     query(&mut engine, pan, Expr::band(0), order);
     let resident = net
         .drive(&mut engine, |_, action| {
-            assert!(matches!(action, Action::NativeView(_)));
+            assert!(matches!(action, Action::PlannedGeometry(_)));
             Ok(())
         })
         .unwrap();
@@ -512,7 +510,7 @@ fn native_gpu_budget_and_one_texel_corner_support() {
     assert_eq!(size_of::<rg_plan::MeshVertex>(), 24);
     let mesh_bytes = |m: &rg_plan::TileMesh| {
         let r = m.tile.valid_rect;
-        u64::from(r.width() + 2) * u64::from(r.height() + 2) * 4
+        u64::from(r.width()) * u64::from(r.height()) * 4
             + (m.vertices.len() * size_of::<rg_plan::MeshVertex>()) as u64
             + m.indices.len() as u64 * 2
     };
@@ -599,8 +597,8 @@ fn mid_query_source_replacement_fails_query_and_replaces_entry() {
     assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
 }
 
-mod histogram;
 mod deep_zoom;
+mod histogram;
 
 #[test]
 fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
@@ -735,28 +733,14 @@ fn adaptive_geometry_identity_survives_pan_and_tracks_zoom_in_wire_records() {
         let records = |x, res| {
             let camera = view(x, CAP - 600_000., 300, 240, res);
             let view = plan_native_view(&sources, &[binding()], camera).unwrap();
-            let bytes = view.pack();
-            let word = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-            assert!([8, 16, 32].contains(&word(4)));
+            assert!([8, 16, 32].contains(&view.mesh_cells));
             let mut payload = BTreeMap::new();
-            let vb = 24 + 80 * view.tiles.len();
-            let ib = vb + size_of::<rg_plan::MeshVertex>() * word(20) as usize;
-            for i in 0..word(0) as usize {
-                let p = 24 + 80 * i;
-                let key = word(p + 76);
+            for m in view.tiles {
+                let key = m.topology.to_wire();
                 assert_ne!(key & 0x8000_0000, 0);
-                let range = |base, stride, off| {
-                    let start = base + stride * word(off) as usize;
-                    start..start + stride * word(off + 4) as usize
-                };
                 payload.insert(
-                    (word(p + 4), word(p + 8), word(p + 12)),
-                    (
-                        key,
-                        bytes[p + 24..p + 40].to_vec(),
-                        bytes[range(vb, size_of::<rg_plan::MeshVertex>(), p + 40)].to_vec(),
-                        bytes[range(ib, 2, p + 48)].to_vec(),
-                    ),
+                    (m.tile.primary_ifd, m.tile.tx, m.tile.ty),
+                    (key, m.origin, m.vertices, m.indices),
                 );
             }
             assert!(!payload.is_empty());
@@ -903,7 +887,7 @@ fn high_offset_underlay_gets_its_own_first_range_in_both_targets() {
                         .unwrap();
                     e.fetch_end(id, Ok(()));
                 }
-                Action::NativeView(_) => assert!(camera),
+                Action::PlannedGeometry(_) => assert!(camera),
                 Action::NativeStrip { token, .. } => e.release(token),
                 Action::Done { stats, .. } => {
                     assert_eq!(gets, 2);
@@ -944,7 +928,15 @@ fn interleaved_fine_coarse_fine_never_redownloads_underlay() {
             tiles: tiles.clone(),
             output_format: rg_core::PixelFormat::R32ui,
             program: Program::compile(&Expr::band(0)).unwrap(),
-            have: if cached { vec![TileCoord { ifd: 1, tx: 0, ty: 0 }] } else { vec![] },
+            have: if cached {
+                vec![TileCoord {
+                    ifd: 1,
+                    tx: 0,
+                    ty: 0,
+                }]
+            } else {
+                vec![]
+            },
             band_rows: 16,
         });
         let mut coarse_rows = if cached { 32 } else { 0 };
@@ -1040,13 +1032,17 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
             let mut engine = Engine::new(Config::default());
             engine.register_source_index(src, cog.clone());
             engine.set_transport(src, 0, rg_exec::Transport::Multiplexed);
-            let have = vec![TileCoord { ifd: 1, tx: 0, ty: 0 }];
+            let have = vec![TileCoord {
+                ifd: 1,
+                tx: 0,
+                ty: 0,
+            }];
             let program = Program::compile(&Expr::band(0)).unwrap();
             if camera {
                 engine.submit_native_camera(vec![binding()], cam, program, have);
                 assert!(matches!(
                     engine.poll(WorkBudget::UNLIMITED),
-                    Action::NativeView(_)
+                    Action::PlannedGeometry(_)
                 ));
             } else {
                 engine.submit_native(rg_exec::NativeQuerySpec {
@@ -1071,6 +1067,7 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
                             content_range_start: Some(offset),
                             content_range_end_inclusive: None,
                             content_length: None,
+                            complete_length: None,
                             validator: None,
                         },
                     )
@@ -1115,8 +1112,7 @@ fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
         .unwrap()
     };
     let cold = plan(&[]);
-    let available =
-        [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(tx, ty)| TileCoord { ifd: 2, tx, ty });
+    let available = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(tx, ty)| TileCoord { ifd: 2, tx, ty });
     let incomplete = plan(&available[..3]);
     let resident = plan(&available);
     let keys = |v: &rg_plan::NativeView, role| {

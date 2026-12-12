@@ -1,3 +1,4 @@
+import { HeaderPackClient, discoverHeaderPack, type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -91,6 +92,8 @@ export interface StacItem {
 }
 
 export interface StacFeatureCollection {
+  complete?: boolean;
+  revision?: string;
   type: "FeatureCollection";
   features: StacItem[];
   links?: Array<{ rel?: string; href?: string; [key: string]: unknown }>;
@@ -827,7 +830,7 @@ function dedupeWithinGridCells(
  * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
  * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
  */
-function parseDatetimeInterval(value: string): [number, number] | null {
+export function parseDatetimeInterval(value: string): [number, number] | null {
   const parts = value.trim().split("/");
   if (parts.length > 2) return null;
   const ends = parts.map((part, i) => {
@@ -841,6 +844,21 @@ function parseDatetimeInterval(value: string): [number, number] | null {
   const end = ends[ends.length - 1]!;
   if (Number.isNaN(start) || Number.isNaN(end) || start > end) return null;
   return [start, end];
+}
+
+/** Shared bbox, acquisition-interval and cloud semantics for cached and static catalog rows. */
+function matchesCoverage(meta: ItemMeta, views: Rect[] | undefined, cap: number | undefined,
+    interval: readonly [number, number] | null): boolean {
+  return (!views || meta.boundsParts3857.some((b) => views.some((v) => bboxesIntersect(b, v))))
+    && (cap === undefined || (meta.cloud !== null && meta.cloud <= cap))
+    && (!interval || (meta.timeStart !== null && meta.timeEnd !== null
+      && meta.timeEnd >= interval[0] && meta.timeStart <= interval[1]));
+}
+
+export function stacRowMatcher(bbox?: readonly number[], datetime?: string, cloudCap?: number): (item: StacItem) => boolean {
+  const views = bbox ? bboxPartsTo3857(bbox) : undefined;
+  const interval = datetime ? parseDatetimeInterval(datetime) : null;
+  return (item) => matchesCoverage(computeItemMeta(item), views, cloudCap, interval);
 }
 
 /** A lookup that memoizes `computeItemMeta` for the lifetime of one call. */
@@ -886,6 +904,9 @@ export function isTimeoutError(err: unknown): boolean {
 }
 
 export interface SearchStacOptions {
+  /** Install inline metadata returned by static catalog readers. */
+  installHeaderPack?: PackInstaller;
+  packTrust?: PackTrust;
   /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
   signal?: AbortSignal;
   /**
@@ -1132,6 +1153,74 @@ function computeAddOffset(scale: number, offset: number): number {
   return offset / scale;
 }
 
+type Candidate = Omit<MosaicSceneSpec, "painterOrder">;
+
+function sceneCandidate(item: StacItem, assetKeys: readonly string[], metaOf: MetaLookup): Candidate | null {
+  const inputs: MosaicInputSpec[] = [];
+  const rasterBands: Record<string, RasterBandInfo | null> = {};
+
+  for (const key of assetKeys) {
+    const asset = item.assets?.[key];
+    if (!asset || typeof asset.href !== "string" || !asset.href.trim()) {
+      return null;
+    }
+    const rb = asset["raster:bands"]?.[0] ?? null;
+    rasterBands[key] = rb;
+    const scale = typeof rb?.scale === "number" && Number.isFinite(rb.scale) ? rb.scale : 1.0;
+    const offset = typeof rb?.offset === "number" && Number.isFinite(rb.offset) ? rb.offset : 0.0;
+    inputs.push({
+      url: asset.href.trim(),
+      band: 0,
+      assetKey: key,
+      scale,
+      offset,
+      addOffset: computeAddOffset(scale, offset),
+      nodata: rb?.nodata ?? null,
+    });
+  }
+
+  const meta = metaOf(item);
+  // Copied: cached catalog metadata must never be aliased into caller-visible results.
+  const bounds3857 = meta.bounds3857
+    ? ([...meta.bounds3857] as [number, number, number, number])
+    : undefined;
+  return {
+    inputs,
+    ...(bounds3857 ? { bounds3857 } : {}),
+    id: item.id,
+    ...(item.collection ? { collection: item.collection } : {}),
+    epsg: extractEpsg(item),
+    cloudCover: meta.cloud,
+    datetime: item.properties?.datetime ?? null,
+    gridCode: item.properties?.["grid:code"] ?? null,
+    rasterBands,
+  };
+}
+
+/** Select a dated stack of observations. Revisits of a grid cell carry distinct acquisitions. */
+export function buildStack(
+  items: readonly StacItem[],
+  { order = "datetime", ...opts }: BuildMosaicOptions & { order?: "datetime" | "painter" } = {},
+): MosaicSceneSpec[] {
+  if (order !== "datetime" && order !== "painter") throw new RangeError("Unknown stack order");
+  const assets = opts.assets?.length ? opts.assets : ["red", "nir"];
+  if (assets.length > MAX_SCENE_INPUTS) throw new RangeError("Too many stack assets");
+  const unique = new Map<string, StacItem>();
+  for (const item of items) unique.set(itemKey(item), item);
+  const metaOf = perCallMeta();
+  const selected = orderStacItems([...unique.values()], {
+    dedupeByGridCode: false,
+    ...opts.filter,
+    requiredAssets: [...new Set([...assets, ...(opts.filter?.requiredAssets ?? [])])],
+  }, metaOf);
+  if (order === "datetime") {
+    selected.sort((a, b) =>
+      (metaOf(a).timestamp ?? -Infinity) - (metaOf(b).timestamp ?? -Infinity) ||
+      a.id.localeCompare(b.id) || (a.collection ?? "").localeCompare(b.collection ?? ""));
+  }
+  return selected.map((item, painterOrder) => ({ ...sceneCandidate(item, assets, metaOf)!, painterOrder }));
+}
+
 /**
  * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
  * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
@@ -1179,54 +1268,11 @@ function buildMosaicWithMeta(
       ? [...items].sort((a, b) => (pins.get(itemKey(a)) ?? -1) - (pins.get(itemKey(b)) ?? -1))
       : [...items];
 
-  type Candidate = Omit<MosaicSceneSpec, "painterOrder">;
   const candidates: Candidate[] = [];
   for (const item of ordered) {
-    const inputs: MosaicInputSpec[] = [];
-    const rasterBands: Record<string, RasterBandInfo | null> = {};
-    let validItem = true;
-
-    for (const key of assetKeys) {
-      const asset = item.assets?.[key];
-      if (!asset || typeof asset.href !== "string" || !asset.href.trim()) {
-        validItem = false;
-        break;
-      }
-      const rb = asset["raster:bands"]?.[0] ?? null;
-      rasterBands[key] = rb;
-      const scale = typeof rb?.scale === "number" && Number.isFinite(rb.scale) ? rb.scale : 1.0;
-      const offset = typeof rb?.offset === "number" && Number.isFinite(rb.offset) ? rb.offset : 0.0;
-      inputs.push({
-        url: asset.href.trim(),
-        band: 0,
-        assetKey: key,
-        scale,
-        offset,
-        addOffset: computeAddOffset(scale, offset),
-        nodata: rb?.nodata ?? null,
-      });
-    }
-
-    if (!validItem) {
-      excluded.push({ id: item.id, reason: "missing-asset" });
-      continue;
-    }
-    const meta = metaOf(item);
-    // Copied: cached catalog metadata must never be aliased into caller-visible results.
-    const bounds3857 = meta.bounds3857
-      ? ([...meta.bounds3857] as [number, number, number, number])
-      : undefined;
-    candidates.push({
-      inputs,
-      ...(bounds3857 ? { bounds3857 } : {}),
-      id: item.id,
-      ...(item.collection ? { collection: item.collection } : {}),
-      epsg: extractEpsg(item),
-      cloudCover: meta.cloud,
-      datetime: item.properties?.datetime ?? null,
-      gridCode: item.properties?.["grid:code"] ?? null,
-      rasterBands,
-    });
+    const scene = sceneCandidate(item, assetKeys, metaOf);
+    if (scene) candidates.push(scene);
+    else excluded.push({ id: item.id, reason: "missing-asset" });
   }
 
   // Every kept scene shares the top scene's band scaling. After a footprint cover this drops
@@ -1309,7 +1355,27 @@ function buildMosaicWithMeta(
   };
 }
 
+export interface StacSearchBackend {
+  search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
+export class StacApiBackend implements StacSearchBackend {
+  private readonly endpoint: string;
+  private readonly fetchImpl: typeof fetch;
+  constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl: typeof fetch = fetch) {
+    this.endpoint = endpoint;
+    this.fetchImpl = fetchImpl;
+  }
+  search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection> {
+    return searchStac(this.endpoint, req, this.fetchImpl, opts);
+  }
+}
+
 export interface LazyStacCatalogOptions {
+  backend?: StacSearchBackend;
+  headerPack?: HeaderPackOption;
+  collection?: PackCollection;
+  packTrust?: PackTrust;
+  installHeaderPack?: PackInstaller;
   endpoint?: string;
   collections?: string[];
   limit?: number;
@@ -1710,13 +1776,14 @@ interface InFlightSearch {
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
-  private readonly endpoint: string;
+  private readonly backend: StacSearchBackend;
+  private readonly pack?: HeaderPackClient;
+  private readonly embeddedHeaders: Pick<SearchStacOptions, "installHeaderPack" | "packTrust">;
   private collections: string[];
   private readonly limit: number;
   private readonly baseQuery?: Record<string, Record<string, unknown>>;
   private readonly baseDatetime?: string;
   private readonly padFraction: number;
-  private readonly fetchImpl: typeof fetch;
   private readonly maxItems: number;
   private readonly maxRegions: number;
   private readonly timeoutMs: number;
@@ -1756,7 +1823,12 @@ export class LazyStacCatalog {
   get evictedItems(): number { return this.evictionCount; }
 
   constructor(opts: LazyStacCatalogOptions = {}) {
-    this.endpoint = opts.endpoint ?? EARTH_SEARCH_V1_ENDPOINT;
+    this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+    this.embeddedHeaders = opts.installHeaderPack ? { installHeaderPack: opts.installHeaderPack, packTrust: opts.packTrust } : {};
+    const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
+    if (packUrl && opts.installHeaderPack) this.pack = new HeaderPackClient(packUrl, {
+      fetchImpl: opts.fetchImpl, install: opts.installHeaderPack, trust: opts.packTrust,
+    });
     this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
     this.limit = opts.limit ?? 40;
     this.baseQuery = opts.query;
@@ -1765,7 +1837,7 @@ export class LazyStacCatalog {
       typeof opts.padFraction === "number" && Number.isFinite(opts.padFraction) && opts.padFraction >= 0
         ? opts.padFraction
         : 0.25;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+
     this.maxItems = positiveInteger(opts.maxItems, 2000);
     this.maxRegions = positiveInteger(opts.maxRegions, 256);
     this.timeoutMs =
@@ -1850,6 +1922,12 @@ export class LazyStacCatalog {
       const wide = this.coverage(this.padded(view), level, params, false, view);
       return !wide.missing.length && !wide.assess.length;
     });
+  }
+
+  async readHeaderPacks(bounds: readonly [number, number, number, number], opts: CoverageQuery, signal: AbortSignal): Promise<void> {
+    if (!this.pack) return;
+    await Promise.all(clippedViews(bounds).map(view => this.pack!.read(bounds3857ToBbox4326(this.padded(view)),
+      { datetime: opts.datetime ?? this.baseDatetime, signal })));
   }
 
   /** The view grown by `padFraction` on every side, clamped to the Web Mercator square. */
@@ -2174,16 +2252,7 @@ export class LazyStacCatalog {
     const interval = query.datetime !== undefined ? parseDatetimeInterval(query.datetime) : null;
     const hits: CachedItem[] = [];
     for (const entry of this.itemsById.values()) {
-      const parts = entry.meta.boundsParts3857;
-      if (!parts.length || !parts.some((b) => views.some((v) => bboxesIntersect(b, v)))) continue;
-      const meta = entry.meta;
-      if (cap !== undefined && (meta.cloud === null || meta.cloud > cap)) continue;
-      if (
-        interval &&
-        (meta.timeStart === null || meta.timeEnd === null || meta.timeEnd < interval[0] || meta.timeStart > interval[1])
-      ) {
-        continue;
-      }
+      if (!matchesCoverage(entry.meta, views, cap, interval)) continue;
       hits.push(entry);
     }
     // LRU touch after the scan: re-inserting during iteration would revisit entries.
@@ -2415,10 +2484,8 @@ export class LazyStacCatalog {
       onAbort = () => reject(signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
     });
-    const response = searchStac(this.endpoint, req, this.fetchImpl, { signal });
-    response.catch(() => undefined);
     try {
-      const collection = await Promise.race([response, aborted]);
+      const collection = await Promise.race([this.backend.search(req, { ...this.embeddedHeaders, signal }), aborted]);
       if (signal.aborted) throw signal.reason;
       this.requestsMade++;
       return collection;
@@ -2756,6 +2823,7 @@ function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
  * link means more pages exist, whatever the counts say.
  */
 function isComplete(page: StacFeatureCollection, limit: number | undefined): boolean {
+  if (typeof page.complete === "boolean") return page.complete;
   if (Array.isArray(page.links) && page.links.some((link) => link && link.rel === "next")) return false;
   const returned = page.features.length;
   const matched = page.numberMatched ?? page.context?.matched;

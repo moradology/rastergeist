@@ -67,15 +67,24 @@ export declare function normalizeColormap(colormap: Colormap, options?: { discre
   { rampKind?: number; paletteBytes: Uint8Array | null; discrete: boolean; name: ColormapName | "custom" };
 export declare function lightVector(azimuth: number, altitude: number): [number, number, number];
 export declare const LAYER_VERTEX_SHADER: string;
-export declare const LAYER_DATA_SHADER: string;
-export declare const LAYER_RGBA_SHADER: string;
+/** Data passes of paged views (Manifest v4): one fragment resolves the fine level, its row frontier and the root fallback. */
+export declare const LAYER_PAGED_DATA_SHADER: string;
+export declare const LAYER_PAGED_RGBA_SHADER: string;
 /** NativeRenderer subclass drawing the replayed tile cache with the layer's programs. */
 export declare class SharedTileRenderer {
-  constructor(gl: WebGL2RenderingContext, capabilities: Record<string, unknown>, ledger?: unknown);
+  constructor(gl: WebGL2RenderingContext, capabilities: Record<string, unknown>, ledger?: unknown,
+    options?: { pagedNative?: boolean });
+  /** Bytes of an op on the relay wire. */
+  static wireBytes(op: { op: string; [key: string]: unknown }): number;
+  /** Upload-budget bytes of an op: its wire bytes plus, for a `POOL`-bearing Manifest v4, the pool it allocates. */
   static cost(op: { op: string; [key: string]: unknown }): number;
   apply(op: { op: string; [key: string]: unknown }): void;
   dispose(): void;
-  readonly tiles: Map<string, unknown>;
-  readonly drawTiles: unknown[];
   readonly gpuBytes: number;
+  /** Whether the installed view is a paged one (Manifest v4). */
+  readonly pagedView: boolean;
+  /** Whether a frame has data to draw: a paged scene, or tiles. */
+  readonly drawsData: boolean;
+  /** Upload the page-table rows that changed; returns the bytes sent. */
+  flushPages(): number;
 }

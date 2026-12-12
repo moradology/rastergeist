@@ -178,6 +178,10 @@ impl GeoGrid {
         self.unproject(nearest_world_x(crs, x, self.center_x), y)
     }
 
+    pub fn tile_shape(&self) -> (u32, u32) {
+        self.tile_shape
+    }
+
     pub fn decimation(&self) -> f64 {
         let (x, y) = self.overview_to_base(1., 1.);
         x.max(y)

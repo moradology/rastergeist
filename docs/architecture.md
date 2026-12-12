@@ -16,9 +16,9 @@ The original vision — organizing raster computation around the **flow and life
    - Every `BlockDecoder` is **push-incremental** (`push_bytes(&[u8]) -> advances row watermark`).
    - Unit readiness is a single uniform rule: `∀ dep (block, rows): watermark(block) ≥ rows.end`.
    - Streaming codecs (uncompressed, DEFLATE/LZW/Zstd on tall strips or 1024² tiles, coalesced multi-tile GETs) advance the watermark mid-download; whole-blob codecs (LERC) jump `0 → H` on their final byte. No special-case scheduler paths.
-3. **Single-worker latency reality:**
-   $$T \approx \max(T_{\text{net}},\; T_{\text{decode}} + T_{\text{compute}} + T_{\text{pack}})$$
-   Only network I/O overlaps for free on one Web Worker. Because WASM DEFLATE (~100–200 MPx/s) is ~5–10× slower than SIMD128 arithmetic (~0.5–1+ GPx/s), the complexity budget goes to **I/O planning, incremental decode, and exact memory lifetimes**, not runtime WASM JIT codegen.
+3. **Decode throughput.** With one worker, network I/O overlaps the combined cost of decode, compute and packing. With independent decode workers, the steady-state model becomes
+   $$T \approx \max(T_{\text{net}},\; T_{\text{decode}}/K_{\text{eff}} + T_{\text{xfer}},\; T_{\text{compute}} + T_{\text{pack}} + T_{\text{copy-in}}).$$
+   Effective parallelism depends on admitted ranges, available worker memory and slab credits.
 4. **Exact liveness & deterministic sans-IO core:**
    - A query compiles to a **static bipartite graph** of `source blocks ↔ output units` with exact dynamic pins (`pins(b)`) and static remaining uses (`uses(b)`).
    - Because the future block access order `π` is known before the first fetch, the engine can **simulate memory & I/O offline** and use **Belady's MIN** (optimal eviction) inside a query, backed by a **fixed, pre-grown WASM arena**.
@@ -53,6 +53,9 @@ flowchart LR
 ## 3. Deep-Dive Decisions
 
 ### 3.1 Expression Compilation & WASM SIMD128
+
+Native WebGL2 views execute eligible expressions over resident band pages. Tier 1 interprets the packed register program in an aligned uniform-buffer ring. Tier 2 specializes the same instructions into GLSL and reads literals, calibration and band slots from that buffer. With `KHR_parallel_shader_compile`, the renderer polls completion and switches programs at a draw boundary. The cache holds up to 16 shapes per context. Slider updates reuse a shape when only parameters change.
+
 - **Executor:** **Vectorized SSA bytecode VM** over `LANES = 256` (1 KiB per `f32` register, ~20 KiB total L1 working set — fits 32 KiB L1d on x86 and 128 KiB on Apple Silicon).
 - **Why not runtime WASM emission (`wasm-encoder`) in v1?** Saves ~5–10% wall-clock at best (decode dominates), breaks native/WASM test parity, adds async compile latency + CSP risk + indirect table glue. Revisit *only* if a real workload spends >25% of wall-clock in VM compute (e.g., user-defined per-pixel functions).
 - **Edge superinstructions (day one):**
@@ -63,6 +66,11 @@ flowchart LR
 - **Coverage masks the sink, never the sources:** A 3×3 slope on a polygon boundary must read pixels *outside* the polygon.
 
 ### 3.2 Numeric & Validity Semantics
+
+The native shader first reconstructs each input at the fragment. The owning texel gates validity. Continuous inputs use normalized positive-weight neighbours or the footprint filter. Categorical inputs use nearest. Only absent pages can fall through to a coarser level. The program then applies calibration and arithmetic. RGB mosaic fragments claim stencil coverage only when all three outputs are displayable.
+
+Class E covers binary32 add, subtract, multiply, comparisons, selection and validity operations on normal inputs. It requires exact bits, including signed zero. Both GPU tiers use bit classification, explicit NaN propagation and rounding barriers. Division, square root and logarithm have the bounded-error Class B contract. The CPU VM supplies cursor values, histograms and exports.
+
 - **Explicit validity algebra (never NaN-as-nodata internally):**
   - Inside kernels: per-lane `u8` mask (`0x00`/`0xFF`) + per-chunk `Summary { AllValid, NoneValid, Mixed }`. `AllValid` skips all mask ops; `NoneValid` skips all value ops.
   - At boundaries (cache, export): 1-bit bitmaps.
@@ -92,8 +100,8 @@ flowchart LR
   - Require `206` (immediately reject `200` to catch GCS decompressive transcoding / ignored ranges).
   - Verify `Content-Range` (or `Content-Length`) and delivered byte count; retry truncated `206` for the remainder.
   - Pin `ETag` (or `Last-Modified` / URL `versionId`) on the first metadata response; abort/restart on `SOURCE_CHANGED`.
-- **Multi-worker scaling (no `SharedArrayBuffer` / COOP+COEP required):** Shared-nothing N workers running the same plan over disjoint Hilbert partitions + a JS fetch hub deduplicating ranges.
-- **Output ports:** Single kernel pass can feed `Rgba8` (M0/M1 universal display — avoids WebGL2 float-texture quirks), `Scalar{dtype} + mask` (export / M2 GPU shader restyling via `R32F` + `R8UI`), and `Accumulate` (histograms/stats).
+- **Decode workers.** One planner owns the query, connection budget and residency ledger. Under sustained ingest load it can assign whole data ranges to dedicated workers. Each instantiates the planner's compiled module, fetches its range and transfers complete rows in recycled slabs. A slab returns after the planner copies its rows. Both topologies can decode JPEG through browser APIs, with per-IFD zune fallback. See [issue #70](https://github.com/moradology/rastergeist/issues/70).
+- **Native output ports.** An atomic Manifest v4 assigns physical bands to typed array textures and carries their expression, parameters and physical level windows. Rust owns capacity, slots and eviction. The WebGL host executes the commands and uploads native strips. A successful typed-texture and UBO probe enables this path by default. Evaluated scalar and RGBA tiles serve fallback devices and expressions. The WASM accumulation port supplies numeric analytics.
 
 ---
 

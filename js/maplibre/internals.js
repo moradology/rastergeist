@@ -2,17 +2,20 @@
 //
 // Not part of the stable public API: GL state hygiene (GLStateGuard), the float64 projection
 // math (MapLibre Mercator [0,1] Y-down ⇄ EPSG:3857 Y-up, df64 camera-relative origins), the
-// layer's GLSL programs, the NativeRenderer subclass that executes the relayed Manifest v3 command stream on
-// MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
+// layer's GLSL programs, the NativeRenderer subclass that executes the relayed Manifest v4 command
+// streams on MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
 
 import {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL,
-  createTexture, program as linkPass,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, PAGED_ADDRESSING_GLSL,
+  PAGED_RGBA_SAMPLING_GLSL, TILE_INPUTS_GLSL,
+  createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommands, poolGeometry, program as linkPass,
+  withDrawTarget,
 } from "../host/gl_native.js";
 import {
-  RAMP, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
+  RAMP, normalizeMosaic, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
   normalizeResample, parseSourceUrls, splitChannelFormulas,
 } from "../rastergeist.js";
+import { PAN_COPY_VS, expressionBinding, pagedScalarSampling } from "../host/gl/programs.js";
 import { CAP, MAX_LAT, WORLD, worldCopyRange } from "../geo/mercator.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -28,7 +31,8 @@ export const COLORMAPS = Object.freeze(Object.keys(RAMP));
 export const DEFAULT_UPLOAD_BUDGET = Object.freeze({ bytes: 4 * 1024 * 1024, ms: 4 });
 /** Default hillshade parameters. */
 export const DEFAULT_HILLSHADE = Object.freeze({ enabled: false, azimuth: 315, altitude: 45, strength: 0.65, exaggeration: 1 });
-const TEXTURE_UNITS = [0, 1];
+// Seven native inputs use a data and a page-table unit each. Unit 14 holds the colour ramp.
+const TEXTURE_UNITS = Array.from({length: 15}, (_, i) => i);
 export const TELEMETRY_INTERVAL_MS = 250;
 
 // ---------------------------------------------------------------------------------------------
@@ -72,12 +76,15 @@ const sameValue = (a, b) => {
 /**
  * Snapshot / restore of every WebGL2 state the layer can touch. `full` adds the
  * framebuffer, transform-feedback and viewport state touched by the one-time GLSL
- * self-test in `onAdd`. Texture and sampler bindings are tracked per unit.
+ * self-test in `onAdd`. Texture (2D and 2D-array) and sampler bindings are tracked per unit. Attribute
+ * pointers and divisors are vertex-array state, and the layer sets them on its own
+ * vertex arrays only: restoring the binding restores MapLibre's.
  */
 export class GLStateGuard {
   constructor(gl, { units = TEXTURE_UNITS } = {}) {
     this.gl = gl;
     this.units = units;
+    this.uboPoint = gl.getIndexedParameter ? expressionBinding(gl) : undefined;
     this.saved = null;
     this.depth = 0;
     this.checks = 0;
@@ -85,7 +92,7 @@ export class GLStateGuard {
     this.lastLeak = null;
   }
 
-  static snapshot(gl, units = TEXTURE_UNITS, full = false) {
+  static snapshot(gl, units = TEXTURE_UNITS, full = false, uboPoint) {
     const get = (name) => gl.getParameter(gl[name]);
     const s = {
       program: get("CURRENT_PROGRAM"),
@@ -95,6 +102,7 @@ export class GLStateGuard {
       unpackBuffer: get("PIXEL_UNPACK_BUFFER_BINDING"),
       activeTexture: get("ACTIVE_TEXTURE"),
       textures: [],
+      arrayTextures: [],
       samplers: [],
       pixelStore: UNPACK_DEFAULTS.map(([name]) => get(name)),
       caps: CAPABILITIES.map((name) => gl.isEnabled(gl[name])),
@@ -103,13 +111,28 @@ export class GLStateGuard {
       colorMask: Array.from(get("COLOR_WRITEMASK") ?? []),
       full,
     };
+    if (gl.getIndexedParameter && typeof gl.UNIFORM_BUFFER === "number") {
+      s.uboPoint = uboPoint ?? expressionBinding(gl);
+      s.ubo = get("UNIFORM_BUFFER_BINDING");
+      s.indexedUbo = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, s.uboPoint);
+      s.uboStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, s.uboPoint);
+      s.uboSize = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, s.uboPoint);
+    }
     for (const unit of units) {
       gl.activeTexture(gl.TEXTURE0 + unit);
       s.textures.push(get("TEXTURE_BINDING_2D"));
+      // The page pool is a TEXTURE_2D_ARRAY: its own binding point on each unit.
+      s.arrayTextures.push(get("TEXTURE_BINDING_2D_ARRAY"));
       s.samplers.push(get("SAMPLER_BINDING"));
     }
     gl.activeTexture(s.activeTexture);
     if (full) {
+      s.renderbuffer = get("RENDERBUFFER_BINDING");
+      s.clearStencil = get("STENCIL_CLEAR_VALUE");
+      const face = prefix => ["FUNC", "REF", "VALUE_MASK", "WRITEMASK", "FAIL", "PASS_DEPTH_FAIL", "PASS_DEPTH_PASS"]
+        .map(name => get(prefix + name));
+      s.stencilFront = face("STENCIL_");
+      s.stencilBack = face("STENCIL_BACK_");
       s.drawFramebuffer = get("DRAW_FRAMEBUFFER_BINDING");
       s.readFramebuffer = get("READ_FRAMEBUFFER_BINDING");
       s.transformFeedback = get("TRANSFORM_FEEDBACK_BINDING");
@@ -128,10 +151,16 @@ export class GLStateGuard {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, s.elementBuffer);
     gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, s.unpackBuffer);
+    if ("ubo" in s) {
+      if (s.indexedUbo && s.uboSize) gl.bindBufferRange(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo, s.uboStart, s.uboSize);
+      else gl.bindBufferBase(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, s.ubo);
+    }
     gl.useProgram(s.program);
     units.forEach((unit, i) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, s.textures[i]);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, s.arrayTextures[i]);
       gl.bindSampler(unit, s.samplers[i]);
     });
     gl.activeTexture(s.activeTexture);
@@ -142,6 +171,13 @@ export class GLStateGuard {
     gl.depthMask(s.depthMask);
     if (s.colorMask.length === 4) gl.colorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
     if (s.full) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, s.renderbuffer);
+      gl.clearStencil(s.clearStencil);
+      for (const [face, state] of [[gl.FRONT,s.stencilFront],[gl.BACK,s.stencilBack]]) {
+        gl.stencilFuncSeparate(face, state[0], state[1], state[2]);
+        gl.stencilMaskSeparate(face, state[3]);
+        gl.stencilOpSeparate(face, state[4], state[5], state[6]);
+      }
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, s.drawFramebuffer);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, s.readFramebuffer);
       gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, s.transformFeedback);
@@ -155,7 +191,7 @@ export class GLStateGuard {
 
   /** Keys whose current value differs from snapshot `s` (empty = no leak). */
   static diff(gl, s, units = TEXTURE_UNITS) {
-    const now = GLStateGuard.snapshot(gl, units, s.full);
+    const now = GLStateGuard.snapshot(gl, units, s.full, s.uboPoint);
     const out = [];
     for (const key of Object.keys(s)) {
       const a = s[key], b = now[key];
@@ -174,7 +210,7 @@ export class GLStateGuard {
 
   /** Snapshot now. Nested saves are counted; only the outermost one restores. */
   save(full = false) {
-    if (this.depth++ === 0) this.saved = GLStateGuard.snapshot(this.gl, this.units, full);
+    if (this.depth++ === 0) this.saved = GLStateGuard.snapshot(this.gl, this.units, full, this.uboPoint);
   }
 
   /** Restore the outermost snapshot; with `verify`, re-read and count any leaked state. */
@@ -476,10 +512,7 @@ bool outsideCap() {
 export const LAYER_VERTEX_SHADER = `#version 300 es
 precision highp float;
 precision highp int;
-layout(location=0) in vec2 a_off_hi;
-layout(location=1) in vec2 a_off_lo;
-layout(location=2) in vec2 a_px;
-uniform vec2 u_origin_hi, u_origin_lo;
+${TILE_INPUTS_GLSL}
 // Camera-relative EPSG:3857 meters -> clip (MapLibre MVP composed in doubles on the CPU).
 uniform mat4 u_matrix;
 // Distance of the tile origin to the Mercator caps: (CAP - y, CAP + y), meters.
@@ -496,47 +529,45 @@ void main() {
   gl_Position = u_matrix * vec4(relativePosition(), 0., 1.);
 }`;
 
-export const LAYER_DATA_SHADER = `#version 300 es
+const layerPagedData = (stack) => `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
+precision highp usampler2D;
+precision highp usampler2DArray;
 in vec2 v_px;
-uniform highp usampler2D u_tile;
 uniform sampler2D u_lut;
-uniform vec2 u_size, u_ramp;
-uniform float u_ready, u_opacity, u_origin_y;
+uniform vec2 u_ramp;
+uniform float u_opacity, u_origin_y;
 uniform int u_max_taps;
 uniform bool u_bilinear, u_discrete;
-// (strength, exaggeration, enabled, 0) and the unit vector toward the light (x east, y north, z up).
 uniform vec4 u_hillshade;
 uniform vec3 u_light;
 out vec4 color;
 ${CAP_CLIP_GLSL}
 ${COLOR_LOOKUP_GLSL}
-${SCALAR_SAMPLING_GLSL}
-// Ready/nodata-aware bilinear elevation at a continuous texel position. The one-texel
-// gutter holds the neighbouring tiles' edges, so relief is seamless across tiles.
-float elevationAt(vec2 p, float fallback) {
-  vec2 q = clamp(p - .5, vec2(-1.), u_size - vec2(.001));
-  ivec2 i = ivec2(floor(q));
-  vec2 sum = bilinear(i, q - vec2(i));
-  return sum.y > 0. ? sum.x / sum.y : fallback;
-}
-// Lambertian relief. Texel-space gradients (Horn) are mapped to EPSG:3857 meters through
-// the per-fragment Jacobian d(pos)/d(px) = d(pos)/d(screen) * inverse(d(px)/d(screen)), so curved
-// and rotated (polar, Albers, UTM) grids light correctly; cosh(y/R) undoes the Mercator scale.
-float relief(float z, vec2 dx, vec2 dy, vec2 pdx, vec2 pdy) {
-  mat2 T = mat2(dx, dy), P = mat2(pdx, pdy);
+${PAGED_ADDRESSING_GLSL}
+${pagedScalarSampling(stack)}
+// Lambertian relief on level l (see relief() in LAYER_DATA_SHADER): Horn's kernel on the
+// level's renormalised bilinear samples, which cross page boundaries like any other tap.
+// ldx, ldy are the level-texel screen derivatives.
+float relief(int l, vec2 ldx, vec2 ldy, vec2 pdx, vec2 pdy) {
+  mat2 T = mat2(ldx, ldy), P = mat2(pdx, pdy);
   float dt = determinant(T);
   if (abs(dt) < 1e-20) return 1.;
   mat2 J = P * inverse(T);
   float dj = determinant(J);
   if (abs(dj) < 1e-20) return 1.;
-  // Horn's 3x3 kernel (as GDAL hillshade) on bilinear samples: smooth across quantized DEM terraces.
-  float a = elevationAt(v_px + vec2(-1., -1.), z), b = elevationAt(v_px + vec2(0., -1.), z), c = elevationAt(v_px + vec2(1., -1.), z);
-  float d = elevationAt(v_px + vec2(-1., 0.), z), f = elevationAt(v_px + vec2(1., 0.), z);
-  float g7 = elevationAt(v_px + vec2(-1., 1.), z), h = elevationAt(v_px + vec2(0., 1.), z), i = elevationAt(v_px + vec2(1., 1.), z);
-  vec2 g = vec2((c + 2.*f + i) - (a + 2.*d + g7), (g7 + 2.*h + i) - (a + 2.*b + c)) / 8.;
+  vec2 x = levelX(l, v_px);
+  // The centre belongs to this level even in the blend band. Use it for any
+  // missing neighbours so a difference between overview elevations adds no slope.
+  float e[9], centre = 0.;
+  for (int k = 0; k < 9; ++k) {
+    int i = (k + 4) % 9;
+    e[i] = centerValue(l, x + vec2(float(i % 3 - 1), float(i / 3 - 1)), centre);
+    if (k == 0) centre = e[i];
+  }
+  vec2 g = vec2((e[2] + 2.*e[5] + e[8]) - (e[0] + 2.*e[3] + e[6]), (e[6] + 2.*e[7] + e[8]) - (e[0] + 2.*e[1] + e[2])) / 8.;
   vec2 slope = inverse(transpose(J)) * g * cosh((u_origin_y + v_pos.y) / 6378137.) * u_hillshade.y;
   vec3 n = normalize(vec3(-slope, 1.));
   float lit = dot(n, u_light) / max(u_light.z, .05);
@@ -547,68 +578,58 @@ void main() {
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   vec2 pdx = dFdx(v_pos), pdy = dFdy(v_pos);
   if (outsideCap()) discard;
-  ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
-  if (float(own.y) >= u_ready) discard;
-  uint word = texelFetch(u_tile, own+1, 0).r;
-  // Nodata stays transparent so the basemap shows through.
-  if (word == 0u) discard;
-  float value = decode(word);
+  int l;
+  float value, blend;
+  // Absent: nothing resident here yet. Nodata: authoritative, the basemap shows through.
+  if (sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, value, l, blend) != PRESENT) discard;
   vec4 c;
   if (u_discrete) {
     float r = floor(value + 0.5);
     if (r < 0. || r > 255.) discard;
     c = texelFetch(u_lut, ivec2(int(r), 0), 0);
   } else {
-    float shown = value;
-    if (u_bilinear) {
-      float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
-      vec2 margin = 1. - vec2(xx,yy);
-      if (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy) shown = centerValue();
-      else shown = footprint(dx, dy, xx, yy, xy, value);
-    }
-    c = lutColor(rampIndex(shown));
+    c = lutColor(rampIndex(value));
   }
   vec3 rgb = c.rgb;
   // Class IDs are not elevations: categorical rasters are never shaded.
-  if (!u_discrete && u_hillshade.z > 0.) rgb = clamp(rgb * relief(value, dx, dy, pdx, pdy), 0., 1.);
+  if (!u_discrete && u_hillshade.z > 0.) {
+    float shade = 1.;
+    for (int k = 0; k <= int(blend > 0.); ++k) {
+      vec2 s = u_level_map[l+k].zw;
+      float light = relief(l+k, s*dx, s*dy, pdx, pdy);
+      shade = k == 0 ? light : mix(shade, light, blend);
+    }
+    rgb = clamp(rgb * shade, 0., 1.);
+  }
   float a = c.a * u_opacity;
   if (a <= 0.) discard;
   // MapLibre composites premultiplied color with ONE, ONE_MINUS_SRC_ALPHA.
   color = vec4(rgb * a, a);
 }`;
 
-export const LAYER_RGBA_SHADER = `#version 300 es
+export const LAYER_PAGED_DATA_SHADER = layerPagedData(false);
+
+export const LAYER_PAGED_RGBA_SHADER = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
+precision highp usampler2D;
+precision highp sampler2DArray;
 in vec2 v_px;
-uniform sampler2D u_tile;
-uniform vec2 u_size;
-uniform float u_ready, u_opacity;
-uniform bool u_bilinear;
+uniform float u_opacity;
+uniform bool u_bilinear, u_discrete;
 uniform int u_max_taps;
 out vec4 color;
 ${CAP_CLIP_GLSL}
-vec4 tap(ivec2 at, float weight) {
-  vec4 px = texelFetch(u_tile, at + 1, 0);
-  bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (px.a < 0.5 || (interior && float(at.y) >= u_ready)) return vec4(0.);
-  return vec4(px.rgb * weight, weight);
-}
+${PAGED_ADDRESSING_GLSL}
+${PAGED_RGBA_SAMPLING_GLSL}
 void main() {
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   if (outsideCap()) discard;
-  ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
-  if (float(own.y) >= u_ready) discard;
-  vec4 px = texelFetch(u_tile, own + 1, 0);
-  if (px.a < 0.5) discard;
-  vec3 rgb = px.rgb;
-  if (u_bilinear && u_max_taps > 1) {
-    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
-    ivec2 i = ivec2(floor(q));
-    vec2 f = fract(q);
-    vec4 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
-             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
-    rgb = sum.a > 0.0 ? sum.rgb / sum.a : px.rgb;
-  }
+  int l;
+  float blend;
+  vec3 rgb;
+  if (sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, rgb, l, blend) != PRESENT) discard;
   color = vec4(rgb * u_opacity, u_opacity);
 }`;
 
@@ -617,39 +638,64 @@ void main() {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * NativeRenderer (manifest/strip/LUT/gutter code shared with standalone mode) whose
+ * NativeRenderer sharing page commands, uploads and sampling with standalone mode. Its
  * passes draw into MapLibre's framebuffer. The caller owns GL state hygiene.
  */
 export class SharedTileRenderer extends NativeRenderer {
-  constructor(gl, caps, ledger = new GpuLedger()) {
-    super(gl, (format, w, h) => createTexture(gl, format, w, h), caps, ledger, { programs: false });
+
+  constructor(gl, caps, ledger = new GpuLedger(), options = {}) {
+    super(gl, (format, w, h) => createTexture(gl, format, w, h), caps, ledger,
+      { programs: false, pagedNative: options.pagedNative !== false });
     // Assigned one at a time so a failed link frees every program linked before it.
+    this.rawSources = [LAYER_VERTEX_SHADER, LAYER_PAGED_DATA_SHADER, LAYER_PAGED_RGBA_SHADER];
     this.passes = {};
     try {
-      this.passes.data = linkPass(gl, LAYER_DATA_SHADER, LAYER_VERTEX_SHADER);
-      this.passes.rgba = linkPass(gl, LAYER_RGBA_SHADER, LAYER_VERTEX_SHADER);
       this.passes.mesh = linkPass(gl, MESH_OVERLAY_FS, LAYER_VERTEX_SHADER);
+      if (this.pagedEnabled) {
+        this.passes.pagedData = initPagedPass(gl, linkPass(gl, LAYER_PAGED_DATA_SHADER, LAYER_VERTEX_SHADER));
+        this.passes.pagedRgba = initPagedPass(gl, linkPass(gl, LAYER_PAGED_RGBA_SHADER, LAYER_VERTEX_SHADER));
+      }
     } catch (error) {
       this.dispose();
       throw error;
     }
   }
 
-  /** Bytes an op contributes to the per-frame upload budget. */
-  static cost(op) {
-    if (op.op === "strip") return op.values.byteLength;
+  /** Bytes of an op on the relay wire: what the worker counted and the host acknowledges. */
+  static wireBytes(op) {
+    if (op.op === "strip" || op.op === "compositePatch") return op.values.byteLength;
     if (op.op === "manifest") return op.bytes.byteLength;
     if (op.op === "style") return op.lut ? op.lut.byteLength : 0;
     return 0;
   }
 
-  /** Execute one relayed op: the worker's layer/style/strip calls and Rust's Manifest v3 command stream. */
+  /**
+   * Bytes an op contributes to the per-frame upload budget: its wire bytes, and for a
+   * Manifest v4 that (re)creates the page pool, the pool and its page table. The driver
+   * zero-fills that storage, so the allocation gets a frame's budget to itself.
+   */
+  static cost(op) {
+    const wire = SharedTileRenderer.wireBytes(op);
+    if (op.op === "viewportComposite") return op.width * op.height * 4;
+    if (op.op !== "manifest") return wire;
+    let bytes = wire;
+    for (const command of poolCommands(op.bytes)) {
+      const geometry = poolGeometry(command);
+      bytes += poolBytes(geometry) + pageTableBytes(geometry);
+    }
+    return bytes;
+  }
+
+  /** Execute one relayed op: the worker's layer/style/strip calls and Rust's Manifest v4 command streams. */
   apply(op) {
     switch (op.op) {
+      case "scenes": this.setScenes(op.keys); return;
       case "layer": this.layer(op.sources, op.expr, op.rgba); return;
       case "style": this.style(op.min, op.max, op.bilinear, op.lut, op.discrete); return;
-      // The v3 header's sequence number is checked before anything is applied (strict order).
-      case "manifest": this.manifest(op.bytes); return;
+      // The manifest header's sequence number is checked before anything is applied (strict order).
+      case "manifest": this.rawQuery = op.query; this.manifest(op.bytes); return;
+      case "viewportComposite": this.beginViewportComposite(op.bounds,op.width,op.height); return;
+      case "compositePatch": this.uploadCompositePatch(op.rect,op.values); return;
       case "strip": this.upload(op.desc, op.values); return;
       case "clear": this.clear(); return;
       case "resetSequence": this.resetSequence(); return;
@@ -658,77 +704,199 @@ export class SharedTileRenderer extends NativeRenderer {
   }
 
   /**
-   * Draw every resident tile (underlay first) for each visible world copy. `frame` carries
-   * the camera-relative matrix (f64 for culling, f32 for the GPU), the camera center and the
-   * visible X range. Returns draw statistics.
+   * Draw each visible scene and its world copies in one instanced data pass.
+   * Mosaics claim pixels in a private target before one premultiplied composite.
    */
   drawLayer(frame) {
-    const gl = this.gl, now = performance.now();
-    const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
-    const pass = this.isRgba ? this.passes.rgba : this.passes.data;
-    const stats = { draws: 0, culled: 0, copies: new Set(), flashing: false };
-    const passes = showMesh ? [pass, this.passes.mesh] : [pass];
-    for (const p of passes) {
-      gl.useProgram(p.p);
-      gl.uniformMatrix4fv(p.u_matrix, false, u32);
-      if (p === pass) {
-        gl.uniform1i(p.u_tile, 0);
-        gl.uniform1f(p.u_opacity, opacity);
-        gl.uniform1i(p.u_bilinear, +Boolean(this.bilinear));
-        gl.uniform1i(p.u_max_taps, this.maxTaps);
-        if (!this.isRgba) {
-          gl.uniform2fv(p.u_ramp, this.ramp ?? [0, 0]);
-          gl.uniform1i(p.u_discrete, +Boolean(this.discrete));
-          gl.uniform1i(p.u_lut, 1);
-          gl.uniform4f(p.u_hillshade, hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0);
-          gl.uniform3f(p.u_light, light[0], light[1], light[2]);
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, this.lut);
-        }
-        gl.activeTexture(gl.TEXTURE0);
-      }
-      for (const t of this.drawTiles) {
-        const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
-        gl.bindVertexArray(t.vao);
-        gl.uniform2f(p.u_size, t.w, t.h);
-        gl.uniform1f(p.u_ready, t.readyRows);
-        if (p === pass) {
-          gl.bindTexture(gl.TEXTURE_2D, t.tex);
-          if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
-        } else {
-          const glow = Math.max(0, 1 - (now - t.flash) / 300);
-          stats.flashing ||= glow > 0;
-          gl.uniform1f(p.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
-          gl.uniform3f(p.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
-        }
-        const [capHi, capLo] = [CAP - oy, CAP + oy];
-        if (p.u_cap) gl.uniform2f(p.u_cap, capHi, capLo);
-        let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
-        if (maxCopies < 0) {
-          // renderWorldCopies: false — only the canonical world [−CAP, CAP).
-          k0 = k1 = -Math.floor((ox + CAP) / WORLD) || 0;
-        } else {
-          // Bound the number of copies drawn on each side of the camera when zoomed far out.
-          const kc = Math.round((center[0] - ox) / WORLD);
-          k0 = Math.max(k0, kc - maxCopies);
-          k1 = Math.min(k1, kc + maxCopies);
-        }
-        for (let k = k0; k <= k1; k++) {
-          const rx = ox + k * WORLD - center[0], ry = oy - center[1];
-          if (outsideFrustum(u64, rx, ry, left, bottom, right, top)) {
-            stats.culled++;
-            continue;
-          }
-          const [hx, lx] = splitDf64(rx), [hy, ly] = splitDf64(ry);
-          gl.uniform2f(p.u_origin_hi, hx, hy);
-          gl.uniform2f(p.u_origin_lo, lx, ly);
-          gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
-          stats.draws++;
-          stats.copies.add(k || 0); // normalize −0
-        }
-      }
+    if (this.viewportComposite && !this.stale) {
+      this.drawComposite(frame.u32,frame.center,frame.opacity);
+      return { draws:1,instances:1,scenesDrawn:1,culled:0,copies:new Set([0]),flashing:false };
     }
-    gl.bindVertexArray(null);
+    if (!(this.mosaicClaims && this.pagedScenes.length >= 2)) {
+      this.releaseClaimTarget();
+      return this.drawScenes(frame);
+    }
+    const gl = this.gl;
+    const destination = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    const vp = gl.getParameter(gl.VIEWPORT);
+    const x = vp?.[0] ?? 0, y = vp?.[1] ?? 0;
+    const width = (vp?.[2] > 0 ? vp[2] : gl.drawingBufferWidth) || 1;
+    const height = (vp?.[3] > 0 ? vp[3] : gl.drawingBufferHeight) || 1;
+    const target = this.ensureClaimTarget(width, height);
+    if (!target) {
+      return { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false, claimTarget: "budget-exceeded" };
+    }
+    let stats;
+    withDrawTarget(gl, target.fbo, destination, () => {
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      this.beginClaims("private");
+      try {
+        stats = this.drawScenes({...frame, opacity: 1});
+      } finally {
+        gl.disable(gl.STENCIL_TEST);
+        gl.viewport(x, y, width, height);
+      }
+    });
+    const copy = this.passes.composite;
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(copy.p);
+    gl.uniform1i(copy.u_image, 0);
+    gl.uniform2i(copy.u_offset, x, y);
+    gl.uniform1f(copy.u_opacity, frame.opacity);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, target.tex);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return {...stats, claimTarget: "private"};
+  }
+
+  ensureClaimTarget(width, height) {
+    const gl = this.gl;
+    if (this.claim?.width === width && this.claim?.height === height) return this.claim;
+    this.releaseClaimTarget();
+    const bytes = width * height * 8;
+    if (this.gpuBytes + bytes > this.byteCap) return null;
+    this.passes.composite ??= linkPass(gl, `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D u_image;
+uniform ivec2 u_offset;
+uniform float u_opacity;
+out vec4 color;
+void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u_offset, 0); }`, PAN_COPY_VS);
+    const target = this.claim = {width,height,bytes:0};
+    try {
+      gl.activeTexture(gl.TEXTURE0);
+      target.tex = this.texture(gl.RGBA8, width, height);
+      target.fbo = gl.createFramebuffer();
+      target.stencil = gl.createRenderbuffer();
+      if (!target.fbo || !target.stencil) throw Error("Cannot allocate mosaic claim target");
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.tex, 0);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, target.stencil);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, width, height);
+      gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, target.stencil);
+      if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error("Incomplete mosaic claim target");
+      target.bytes = bytes;
+      this.account(bytes);
+      return target;
+    } catch (error) {
+      this.releaseClaimTarget();
+      throw error;
+    }
+  }
+
+  releaseClaimTarget() {
+    const target = this.claim;
+    if (!target) return;
+    const gl = this.gl;
+    gl.deleteFramebuffer(target.fbo);
+    gl.deleteRenderbuffer(target.stencil);
+    gl.deleteTexture(target.tex);
+    this.account(-target.bytes);
+    this.claim = null;
+  }
+
+  clear() {
+    this.releaseClaimTarget();
+    super.clear();
+  }
+
+  drawScenes(frame) {
+    const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
+    const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
+    const pass = this.stack && this.drawsPaged
+      ? (this.passes.stack ??= initPagedPass(gl, linkPass(gl, layerPagedData(true), LAYER_VERTEX_SHADER)))
+      : this.gpuLayer && this.drawsPaged ? this.rawPass.pass() : this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
+    const stats = { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false };
+    // Cull every world copy in doubles and stage the survivors' camera-relative df64
+    // origins once: both passes draw the same instances.
+    origins.begin();
+    runs.length = 0;
+    for (const t of (this.drawsPaged ? (this.stack ? [this.paged] : this.pagedScenes) : [])) {
+      const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
+      let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
+      if (maxCopies < 0) {
+        // renderWorldCopies: false — only the canonical world [−CAP, CAP).
+        k0 = k1 = -Math.floor((ox + CAP) / WORLD) || 0;
+      } else {
+        // Bound the number of copies drawn on each side of the camera when zoomed far out.
+        const kc = Math.round((center[0] - ox) / WORLD);
+        k0 = Math.max(k0, kc - maxCopies);
+        k1 = Math.min(k1, kc + maxCopies);
+      }
+      const first = origins.count;
+      for (let k = k0; k <= k1; k++) {
+        const rx = ox + k * WORLD - center[0], ry = oy - center[1];
+        if (outsideFrustum(u64, rx, ry, left, bottom, right, top)) {
+          stats.culled++;
+          continue;
+        }
+        const [hx, lx] = splitDf64(rx), [hy, ly] = splitDf64(ry);
+        origins.push(hx, hy, lx, ly);
+        stats.copies.add(k || 0); // normalize −0
+      }
+      const copies = origins.count - first;
+      if (copies) runs.push(t, origins.run(first), copies);
+    }
+    this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
+    origins.bind();
+    this.passContext.beginFrame({
+      matrix: u32,
+      opacity,
+      ...(this.isRgba ? {} : {
+        hillshade: [hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0],
+        light,
+      }),
+    });
+    try {
+      for (const p of showMesh ? [pass, this.passes.mesh] : [pass]) {
+        // A paged view with nothing to draw binds nothing.
+        if (!runs.length) break;
+        if (this.mosaicClaims && p !== pass) {
+          gl.disable(gl.STENCIL_TEST);
+          gl.enable(gl.BLEND);
+        }
+        if (p !== pass) this.passContext.usePass(p);
+        let scene = null;
+        for (let j = 0; j < runs.length; j += 3) {
+          const t = runs[j], oy = t.origin[1];
+          if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
+          let active = p;
+          if (p === pass) {
+            if (t.rawLayer && t.rawLayer !== this.gpuLayer) active = this.rawPass.pass(t.rawLayer);
+            if (this.passContext.usePass(active)) {
+              this.bindPagedPass(active, t);
+              gl.activeTexture(gl.TEXTURE0);
+            } else {
+              this._bindScene(active, t);
+            }
+            this.frame.scenesDrawn++;
+            if (!this.isRgba) gl.uniform1f(active.u_origin_y, oy);
+          } else {
+            // The mesh overlay: the scene's tessellation, every row counted as arrived.
+            gl.uniform2f(p.u_size, t.size[0], t.size[1]);
+            gl.uniform1f(p.u_ready, t.size[1]);
+            gl.uniform1f(p.u_cells, t.cells);
+            const fade = t.flash ? Math.max(0, 1 - (now-t.flash.at)/300) : 0;
+            gl.uniform3f(p.u_strip, t.flash?.y ?? 0, t.flash?.end ?? 0, fade);
+            stats.flashing ||= fade > 0;
+          }
+          if (active.u_cap) gl.uniform2f(active.u_cap, CAP - oy, CAP + oy);
+          this.drawCopies(t, runs[j + 1], runs[j + 2], active);
+        }
+      }
+    } finally {
+      this.passContext.endFrame();
+      gl.bindVertexArray(null);
+    }
+    stats.draws = this.frame.draws;
+    stats.instances = this.frame.instances;
+    stats.scenesDrawn = this.frame.scenesDrawn;
     return stats;
   }
 
@@ -807,6 +975,12 @@ export function lightVector(azimuth, altitude) {
 export function normalizeSource(source) {
   if (typeof source === "string" || Array.isArray(source)) source = { url: source };
   if (!source || typeof source !== "object") throw new TypeError("A source needs `url` (string or array of band URLs)");
+  if (source.scenes || source.mosaic) {
+    const scenes = normalizeMosaic(source.scenes ?? source.mosaic);
+    const normalized = normalizeSource({...source, mosaic: undefined, scenes: undefined,
+      urls: scenes[0].inputs.map(input => input.url)});
+    return {...normalized, scenes};
+  }
   const raw = source.urls ?? source.sources ?? source.url;
   const base = globalThis.location?.href;
   const urls = parseSourceUrls(raw, base);

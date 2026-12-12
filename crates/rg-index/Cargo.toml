@@ -1,0 +1,21 @@
+[package]
+name = "rg-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rg-format.workspace = true
+rg-kernel.workspace = true
+rg-core.workspace = true
+rg-georef.workspace = true
+cogzilla-tiff.workspace = true
+cogzilla-codec.workspace = true
+serde_json = "1"
+httpdate = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rg-expr.workspace = true
+
+[dev-dependencies]
+cogzilla-tiff = { workspace = true, features = ["test-util"] }

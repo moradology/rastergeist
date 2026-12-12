@@ -89,10 +89,11 @@ struct Pool {
 
 impl Pool {
     fn new(transport: Transport) -> Self {
+        let prior = NetworkCost::default();
         Self {
             transport,
-            rtt_us: Estimate::Prior(60_000),
-            throughput_bps: Estimate::Prior(40_000_000),
+            rtt_us: Estimate::Prior(prior.rtt_us),
+            throughput_bps: Estimate::Prior(prior.throughput_bps),
             epoch: Epoch::default(),
         }
     }
@@ -102,6 +103,7 @@ impl Pool {
             transport: self.transport,
             rtt_us: self.rtt_us.value(),
             throughput_bps: self.throughput_bps.value(),
+            ..NetworkCost::default()
         }
     }
 
@@ -155,6 +157,16 @@ impl Network {
             .map_or_else(|| Pool::new(Transport::Multiplexed).cost(), Pool::cost)
     }
 
+    pub(crate) fn transports(&self) -> impl Iterator<Item = (u32, Transport)> + '_ {
+        self.pools.iter().map(|(&o, p)| (o, p.transport))
+    }
+
+    pub fn is_learned(&self, origin: u32) -> bool {
+        self.pools
+            .get(&origin)
+            .is_some_and(|p| p.throughput_bps.is_learned())
+    }
+
     pub fn underlay_tail_bytes(&self, source: SourceId) -> Option<u64> {
         let pool = self.pools.get(&self.origin(source)?)?;
         // Until a transfer measures the link, limit speculative overlap to 64 KiB.
@@ -180,8 +192,14 @@ impl Network {
     }
 
     pub fn ingest(&mut self, id: FetchId, bytes: usize) {
+        self.ingest_count(id, bytes as u64);
+    }
+
+    /// Compressed bytes acknowledged by a remote worker. Absolute cursor
+    /// deltas can exceed the planner WASM instance's pointer width.
+    pub fn ingest_count(&mut self, id: FetchId, bytes: u64) {
         if let Some(body) = self.bodies.get_mut(&id) {
-            body.bytes += bytes as u64;
+            body.bytes += bytes;
         }
     }
 

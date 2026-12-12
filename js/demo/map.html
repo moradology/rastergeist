@@ -238,7 +238,7 @@
   <script type="module">
     import {
       RastergeistClient, ORIGIN_SHIFT, WORLD_SPAN, lonLatTo3857, resolutionToZoom, viewportBounds,
-      panCamera, zoomCameraAt, parseHashState, formatHashState, isDiscreteRamp, wheelSubmitDelay,
+      panCamera, zoomCameraAt, parseHashState, formatHashState, isDiscreteRamp, wheelMotion, wheelSubmitDelay,
       mercator3857ToLonLat, fitCamera, parseSourceUrls, compileFormula,
     } from "./rastergeist.js";
 
@@ -574,7 +574,7 @@
       }
     }
 
-    const client = new RastergeistClient({ testHooks });
+    const client = new RastergeistClient({ testHooks, prefetch: "auto" });
 
     function fmtBytes(b) {
       if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
@@ -629,13 +629,14 @@
 
     let lastCameraMotion = -Infinity;
     let lastWheelDirection = 0;
-    function scheduleSubmit(delayMs = 80, reverseWheel = false) {
+    const wheelDeltas = [];
+    function scheduleSubmit(delayMs = 80, reverseWheel = false, motion = "drag") {
       drawTileGrid();
       requestInspect();
       panPending=true;
       lastCameraMotion = performance.now();
       const { width, height, dpr } = displaySize();
-      client.setCamera(getBounds(), width, height, { reverseWheel, dpr });
+      client.setCamera(getBounds(), width, height, { reverseWheel, dpr, motion });
       client.scheduleRender(() => { submitViewport(false); return null; }, delayMs);
     }
 
@@ -691,7 +692,10 @@
       const gap = performance.now() - lastCameraMotion;
       const direction = Math.sign(e.deltaY);
       const delay = wheelSubmitDelay(gap);
-      scheduleSubmit(delay, delay > 110 && direction * lastWheelDirection < 0);
+      if (gap > 240) wheelDeltas.length = 0;
+      wheelDeltas.push(e.deltaY);
+      if (wheelDeltas.length > 4) wheelDeltas.shift();
+      scheduleSubmit(delay, delay > 110 && direction * lastWheelDirection < 0, wheelMotion(gap, wheelDeltas));
       lastWheelDirection = direction;
     }, { passive: false });
 
@@ -886,7 +890,8 @@
         cam.cy = from.cy + (target.cy - from.cy) * e;
         cam.res = t < 1 ? Math.exp(l0 + (l1 - l0) * e + 4 * bump * e * (1 - e)) : target.res;
         drawTileGrid();
-        client.setCamera(getBounds(), w, h);
+        client.setCamera(getBounds(), w, h, { motion: "program",
+          intent: { bounds: viewportBounds(tx, target.cy, target.res, w, h), etaMs: Math.max(0, ms - (now - start)) } });
         if (t < 1) requestAnimationFrame(step);
         else done();
       };

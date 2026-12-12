@@ -1,3 +1,4 @@
+import { type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -45,6 +46,8 @@ export interface StacItem {
     collection?: string;
 }
 export interface StacFeatureCollection {
+    complete?: boolean;
+    revision?: string;
     type: "FeatureCollection";
     features: StacItem[];
     links?: Array<{
@@ -216,11 +219,20 @@ export declare function selectVisibleItems(items: readonly StacItem[], viewportB
 export declare function bboxTo3857(bbox: readonly number[] | undefined): [number, number, number, number] | undefined;
 export declare function extractEpsg(item: StacItem): number | null;
 export declare function isCogAsset(asset: StacAsset | undefined, requireHttps?: boolean): boolean;
+/**
+ * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ */
+export declare function parseDatetimeInterval(value: string): [number, number] | null;
+export declare function stacRowMatcher(bbox?: readonly number[], datetime?: string, cloudCap?: number): (item: StacItem) => boolean;
 /** True for rejections caused by an abort signal (`AbortError`), not a timeout or HTTP error. */
 export declare function isAbortError(err: unknown): boolean;
 /** True for rejections caused by `timeoutMs` elapsing (`TimeoutError`). */
 export declare function isTimeoutError(err: unknown): boolean;
 export interface SearchStacOptions {
+    /** Install inline metadata returned by static catalog readers. */
+    installHeaderPack?: PackInstaller;
+    packTrust?: PackTrust;
     /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
     signal?: AbortSignal;
     /**
@@ -239,6 +251,10 @@ export declare function searchStac(endpoint: string, req: StacSearchRequest, fet
  * (`result[0]` = lowest priority / bottom, `result[n - 1]` = highest priority / top).
  */
 export declare function filterAndOrderStacItems(items: readonly StacItem[], filter?: StacMosaicFilter): StacItem[];
+/** Select a dated stack of observations. Revisits of a grid cell carry distinct acquisitions. */
+export declare function buildStack(items: readonly StacItem[], { order, ...opts }?: BuildMosaicOptions & {
+    order?: "datetime" | "painter";
+}): MosaicSceneSpec[];
 /**
  * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
  * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
@@ -250,7 +266,21 @@ export declare function filterAndOrderStacItems(items: readonly StacItem[], filt
  * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
+export interface StacSearchBackend {
+    search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
+export declare class StacApiBackend implements StacSearchBackend {
+    private readonly endpoint;
+    private readonly fetchImpl;
+    constructor(endpoint?: string, fetchImpl?: typeof fetch);
+    search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
 export interface LazyStacCatalogOptions {
+    backend?: StacSearchBackend;
+    headerPack?: HeaderPackOption;
+    collection?: PackCollection;
+    packTrust?: PackTrust;
+    installHeaderPack?: PackInstaller;
     endpoint?: string;
     collections?: string[];
     limit?: number;
@@ -422,13 +452,14 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export declare class LazyStacCatalog {
-    private readonly endpoint;
+    private readonly backend;
+    private readonly pack?;
+    private readonly embeddedHeaders;
     private collections;
     private readonly limit;
     private readonly baseQuery?;
     private readonly baseDatetime?;
     private readonly padFraction;
-    private readonly fetchImpl;
     private readonly maxItems;
     private readonly maxRegions;
     private readonly timeoutMs;
@@ -480,6 +511,7 @@ export declare class LazyStacCatalog {
      * caller explicitly seeded coverage of the viewport using `addItems`.
      */
     isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
+    readHeaderPacks(bounds: readonly [number, number, number, number], opts: CoverageQuery, signal: AbortSignal): Promise<void>;
     /** The view grown by `padFraction` on every side, clamped to the Web Mercator square. */
     private padded;
     /** Forget regions whose failed gap-fill follow-up has waited long enough to be retried. */

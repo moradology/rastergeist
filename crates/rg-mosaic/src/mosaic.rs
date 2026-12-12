@@ -1,7 +1,7 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
 use cogzilla_tiff::CogIndex;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
-use rg_core::{PixelFormat, SourceId, TileCoord};
+use rg_core::{CompositeKind, PixelFormat, SourceId, TileCoord};
 use rg_mesh::*;
 use rg_plan::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +76,7 @@ pub struct MosaicPlan {
 /// The merged manifest of every visible scene in painter order. Unlike a
 /// single-scene [`NativeView`] it has no resolved IFD: each scene resolves its
 /// own ([`MosaicLayout::resolved`]), and the wire header carries zero.
+#[derive(Debug, PartialEq)]
 pub struct MosaicView {
     pub tiles: Vec<TileMesh>,
     pub mesh_cells: u32,
@@ -93,23 +94,6 @@ impl MosaicView {
             row_streaming: true,
             proj_points: 0,
         }
-    }
-
-    /// Mosaic v3 manifest: a magic and version before the single-view header,
-    /// and a painter scene index and the gutter owner band (`x | y << 16`)
-    /// appended to each tile record (88 bytes).
-    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
-        assert_eq!(scenes.len(), self.tiles.len());
-        rg_mesh::pack_records(
-            &self.tiles,
-            rg_mesh::PackHeader {
-                mesh_cells: self.mesh_cells,
-                max_err_micro_px: self.max_err_micro_px,
-                row_streaming: self.row_streaming,
-                resolved_ifd: 0,
-            },
-            Some(scenes),
-        )
     }
 }
 
@@ -384,7 +368,7 @@ impl SceneView {
 }
 
 /// Same CRS, full-resolution grid and tiling: every IFD and tile coincides.
-fn same_grid(a: &CogIndex, b: &CogIndex) -> bool {
+pub fn same_grid(a: &CogIndex, b: &CogIndex) -> bool {
     a.epsg().is_some()
         && a.epsg() == b.epsg()
         && a.geo_keys.raster_type == b.geo_keys.raster_type
@@ -394,42 +378,6 @@ fn same_grid(a: &CogIndex, b: &CogIndex) -> bool {
                 == (y.width, y.height, y.tile_width, y.tile_height)
                 && x.pixel_to_crs == y.pixel_to_crs
         })
-}
-
-/// Project a retained tile's bilinear sampling strip (or diagonal corner).
-/// The scalar sampler lets a fragment read a gutter only while its owning
-/// texel lies within the tile's `gutter_band` of that edge (the whole axis
-/// when the band is zero), so every such sample lies in a triangle touching
-/// this band. Whole triangle bounds conservatively enclose its projection.
-fn gutter_footprint(mesh: &TileMesh, dx: i32, dy: i32) -> Option<Bounds> {
-    let r = mesh.tile.valid_rect;
-    let band = |length: u32, band: u16, dir| {
-        let reach = rg_mesh::cover::band_texels(band, length);
-        match dir {
-            -1 => (0., f64::from(reach)),
-            1 => (f64::from(length - reach), f64::from(length)),
-            _ => (0., f64::from(length)),
-        }
-    };
-    let (u0, u1) = band(r.width(), mesh.gutter_band[0], dx);
-    let (v0, v1) = band(r.height(), mesh.gutter_band[1], dy);
-    let mut bounds: Option<Bounds> = None;
-    for tri in mesh.indices.chunks_exact(3) {
-        let v = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[usize::from(i)]);
-        if v.iter().all(|p| f64::from(p.px[0]) < u0)
-            || v.iter().all(|p| f64::from(p.px[0]) > u1)
-            || v.iter().all(|p| f64::from(p.px[1]) < v0)
-            || v.iter().all(|p| f64::from(p.px[1]) > v1)
-        {
-            continue;
-        }
-        for p in v {
-            let [x, y] = mesh.position(p);
-            let b = bounds.get_or_insert([x, y, x, y]);
-            extend(b, [x, y]);
-        }
-    }
-    bounds
 }
 
 struct UpperViews<'a> {
@@ -544,23 +492,38 @@ impl rg_mesh::MeshOcclusion for UpperViews<'_> {
         Some(self.strongest(tile, found))
     }
 
-    fn resident_gutters(&self) -> bool {
+    fn filtered(&self) -> bool {
         self.bilinear
     }
 
-    fn gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> rg_mesh::Gutter {
-        match gutter_footprint(tile, dx, dy) {
-            None => rg_mesh::Gutter::Unused,
-            Some(b)
-                if self
-                    .upper
-                    .iter()
-                    .any(|s| s.coverage.as_ref().is_some_and(|c| c.covers(&s.view, b))) =>
-            {
-                rg_mesh::Gutter::Covered
+    fn covers_centres(&self, tile: &TileMesh, region: rg_core::Rect) -> bool {
+        let origin = tile.tile.valid_rect;
+        let lo = [
+            (region.x0 - origin.x0) as f32,
+            (region.y0 - origin.y0) as f32,
+        ];
+        let hi = [
+            (region.x1 - origin.x0) as f32,
+            (region.y1 - origin.y0) as f32,
+        ];
+        let mut bounds = EMPTY;
+        for tri in tile.indices.chunks_exact(3) {
+            let v = [tri[0], tri[1], tri[2]].map(|i| tile.vertices[usize::from(i)]);
+            if (0..2).any(|axis| {
+                v.iter().all(|p| p.px[axis] < lo[axis]) || v.iter().all(|p| p.px[axis] > hi[axis])
+            }) {
+                continue;
             }
-            Some(_) => rg_mesh::Gutter::Needed,
+            for vertex in v {
+                extend(&mut bounds, tile.position(vertex));
+            }
         }
+        bounds == EMPTY
+            || self.upper.iter().any(|s| {
+                s.coverage
+                    .as_ref()
+                    .is_some_and(|c| c.covers(&s.view, bounds))
+            })
     }
 }
 
@@ -724,6 +687,7 @@ pub enum Step {
 /// scenes with frames and input. Driving it to completion yields exactly the
 /// layout of [`MosaicLayout::build`], which is implemented on top of it.
 pub struct MosaicFit {
+    kind: CompositeKind,
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
@@ -745,6 +709,30 @@ fn tiles_area(tiles: &[TileMesh]) -> u64 {
         .max(1)
 }
 
+fn visible_indices(
+    scenes: &[MosaicScene],
+    camera: Camera3857,
+    kind: CompositeKind,
+) -> Result<Vec<usize>, PlanError> {
+    // Equal bindings evaluate to identical values and validity everywhere. In
+    // A/B/A the last A owns every valid A pixel; its holes also occur in the
+    // first A. Plan that physical layer once, retaining its last painter index.
+    let mut visible_ids = Vec::new();
+    let mut last_occurrence = BTreeMap::new();
+    for (id, scene) in scenes.iter().enumerate() {
+        if scene.intersects(camera)? {
+            if kind.prunable() {
+                last_occurrence.insert(scene.inputs.as_slice(), id);
+            } else {
+                visible_ids.push(id);
+            }
+        }
+    }
+    visible_ids.extend(last_occurrence.into_values());
+    visible_ids.sort_unstable();
+    Ok(visible_ids)
+}
+
 impl MosaicFit {
     pub fn new(
         scenes: &[MosaicScene],
@@ -752,21 +740,28 @@ impl MosaicFit {
         gpu: u64,
         identity_band: bool,
     ) -> Result<Self, PlanError> {
-        // Equal bindings evaluate to identical values and validity everywhere. In
-        // A/B/A the last A owns every valid A pixel; its holes also occur in the
-        // first A. Plan that physical layer once, retaining its last painter index.
-        let mut last_occurrence = BTreeMap::new();
-        for (id, scene) in scenes.iter().enumerate() {
-            if scene.intersects(camera)? {
-                last_occurrence.insert(scene.inputs.as_slice(), id);
-            }
-        }
-        let mut visible_ids: Vec<_> = last_occurrence.into_values().collect();
-        visible_ids.sort_unstable();
-        Ok(Self {
+        Self::for_kind(
+            scenes,
             camera,
             gpu,
             identity_band,
+            CompositeKind::FirstValid,
+        )
+    }
+
+    fn for_kind(
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+        gpu: u64,
+        identity_band: bool,
+        kind: CompositeKind,
+    ) -> Result<Self, PlanError> {
+        let visible_ids = visible_indices(scenes, camera, kind)?;
+        Ok(Self {
+            camera,
+            gpu,
+            kind,
+            identity_band: identity_band && kind.prunable(),
             analytics: false,
             visible_ids,
             stage: FitStage::Initial {
@@ -814,11 +809,29 @@ impl MosaicFit {
     ) -> Result<Step, PlanError> {
         let (camera, gpu, identity, analytics) =
             (self.camera, self.gpu, self.identity_band, self.analytics);
+        // Source display residency and upper-scene witnesses do not describe a derived texture.
+        let no_residency = MosaicResidency::new();
+        let no_pixels = ResidentPixels::default();
+        let (have, pixels) = if self.kind.prunable() {
+            (have, pixels)
+        } else {
+            (&no_residency, &no_pixels)
+        };
         let bottom = self.visible_ids.first().copied().unwrap_or(usize::MAX);
         let build = |id: usize, ranks: (usize, usize), upper: &[SceneView]| {
             build_scene(
-                sources, scenes, camera, gpu, identity, analytics, have, pixels, bottom, id, ranks,
-                upper,
+                sources,
+                scenes,
+                camera,
+                gpu,
+                identity,
+                analytics,
+                have,
+                pixels,
+                bottom,
+                id,
+                ranks,
+                if self.kind.prunable() { upper } else { &[] },
             )
         };
         self.last_cost = 1;
@@ -826,7 +839,7 @@ impl MosaicFit {
             FitStage::Finished => panic!("MosaicFit::advance after Done"),
             FitStage::Initial { .. } if self.visible_ids.is_empty() => {
                 self.stage = FitStage::Finished;
-                Ok(Step::Done(assemble(Vec::new())))
+                Ok(Step::Done(assemble(Vec::new(), self.kind)))
             }
             // The top layer establishes coverage before lower levels are tested
             // against the GPU cap. Fully hidden tiles need no texture or mesh storage.
@@ -904,10 +917,13 @@ impl MosaicFit {
                 let behind = (0..views.len())
                     .filter(|&i| adjacent[i].iter().any(|&j| scale(j) > 2. * scale(i)))
                     .min_by(|&i, &j| scale(i).total_cmp(&scale(j)));
-                if too_coarse.is_none() && behind.is_none() && costs.iter().sum::<u64>() <= gpu {
+                if too_coarse.is_none()
+                    && behind.is_none()
+                    && (!self.kind.prunable() || costs.iter().sum::<u64>() <= gpu)
+                {
                     let views = std::mem::take(views);
                     self.stage = FitStage::Finished;
-                    return Ok(Step::Done(assemble(views)));
+                    return Ok(Step::Done(assemble(views, self.kind)));
                 }
                 // Repair initial scale differences first. Under pressure prefer a
                 // single-level change; if both neighbours lack an intermediate IFD,
@@ -947,7 +963,7 @@ impl MosaicFit {
 }
 
 /// Assemble the fitted views (painter order) into one layout.
-fn assemble(views: Vec<SceneView>) -> MosaicLayout {
+fn assemble(views: Vec<SceneView>, kind: CompositeKind) -> MosaicLayout {
     let mut view = MosaicView::empty();
     let mut scene_ids = Vec::new();
     let mut resolved = BTreeMap::new();
@@ -977,11 +993,12 @@ fn assemble(views: Vec<SceneView>) -> MosaicLayout {
         mesh.tile.tile_id = id as u32;
     }
     MosaicLayout {
+        kind,
         view,
         scene_ids,
         resolved,
         resident_skipped: skips.tiles,
-        filter_donors_omitted: skips.filter_donors,
+        filter_donors_omitted: skips.filter_refresh,
         needs_draw_floor: skips.screen,
         coarse_preview: !skips.coarse_holes,
     }
@@ -999,6 +1016,7 @@ type ExcludeOccluded = fn(
 
 /// Viewport geometry for every visible scene, in painter order.
 pub struct MosaicLayout {
+    pub kind: CompositeKind,
     pub view: MosaicView,
     /// Painter index of each manifest tile.
     pub scene_ids: Vec<usize>,
@@ -1104,6 +1122,37 @@ impl MosaicLayout {
         format: PixelFormat,
         select: impl Fn(usize, &NativeTileSpec) -> NativeTileMode,
     ) -> Result<(Plan, usize), PlanError> {
+        self.schedule_with_extra(&[], sources, scenes, arena, rows, format, select)
+    }
+
+    /// Schedule a single reduction sink with the contributor stack in submitted order.
+    pub fn schedule_composite(
+        &self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        grid: CompositeGrid,
+        arena: usize,
+        rows: u32,
+    ) -> Result<Plan, PlanError> {
+        let stack = scenes.iter().map(|s| s.inputs.clone()).collect::<Vec<_>>();
+        Plan::build_composite(sources, &stack, grid, self.kind, arena, rows)
+    }
+
+    pub fn schedule_with_extra(
+        &self,
+        extra: &[(usize, bool, NativeTileSpec)],
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        arena: usize,
+        rows: u32,
+        format: PixelFormat,
+        select: impl Fn(usize, &NativeTileSpec) -> NativeTileMode,
+    ) -> Result<(Plan, usize), PlanError> {
+        if !self.kind.prunable() {
+            return Err(PlanError::InvalidComposite(
+                "painter schedule requested for a reduction",
+            ));
+        }
         let mut queues: Vec<(usize, [VecDeque<NativeTileSpec>; 2])> = Vec::new();
         let underlays: BTreeSet<usize> = self
             .view
@@ -1112,6 +1161,12 @@ impl MosaicLayout {
             .zip(&self.scene_ids)
             .filter(|(m, _)| m.level == MeshLevel::Underlay)
             .map(|(_, &id)| id)
+            .chain(
+                extra
+                    .iter()
+                    .filter(|(_, root, _)| *root)
+                    .map(|(id, _, _)| *id),
+            )
             .collect();
         for (mesh, &id) in self.view.tiles.iter().zip(&self.scene_ids) {
             if queues.last().is_none_or(|(last, _)| *last != id) {
@@ -1119,6 +1174,15 @@ impl MosaicLayout {
             }
             let stage = usize::from(underlays.contains(&id) && mesh.level == MeshLevel::Fine);
             queues.last_mut().unwrap().1[stage].push_back(mesh.tile);
+        }
+        for &(id, root, tile) in extra {
+            if let Some(queue) = queues.iter_mut().find(|q| q.0 == id) {
+                queue.1[usize::from(!root)].push_back(tile);
+            } else {
+                let mut stages = [VecDeque::new(), VecDeque::new()];
+                stages[usize::from(!root)].push_back(tile);
+                queues.push((id, stages));
+            }
         }
         let mut planner = NativeRowPlanner::new(sources, rows, format, arena);
         let mut coarse_units = 0;
@@ -1190,6 +1254,11 @@ impl MosaicMasks {
         scenes: &[MosaicScene],
         exclude: ExcludeOccluded,
     ) -> Result<Self, PlanError> {
+        if !layout.kind.prunable() {
+            return Err(PlanError::InvalidComposite(
+                "footprint masks require painter precedence",
+            ));
+        }
         let mut groups: Vec<(usize, Range<usize>)> = Vec::new();
         for (i, &id) in layout.scene_ids.iter().enumerate() {
             match groups.last_mut() {
@@ -1296,6 +1365,10 @@ pub struct StepOutcome {
 }
 
 enum PlannerStage {
+    Paged {
+        remaining: Vec<usize>,
+        layout: MosaicLayout,
+    },
     Fit(MosaicFit),
     Masks {
         layout: MosaicLayout,
@@ -1313,6 +1386,7 @@ enum PlannerStage {
 /// own only the caches that consume its result.
 pub struct MosaicPlanner {
     camera: Camera3857,
+    meshes: Vec<(usize, SceneMesh)>,
     stage: PlannerStage,
     /// Build analytics masks after the fit.
     analytics: bool,
@@ -1331,15 +1405,43 @@ impl MosaicPlanner {
         identity_band: bool,
         analytics: bool,
         overlap: bool,
+        kind: CompositeKind,
     ) -> Result<Self, PlanError> {
+        let analytics = analytics && kind.prunable();
+        let overlap = overlap && kind.prunable();
         Ok(Self {
             camera,
+            meshes: Vec::new(),
             stage: PlannerStage::Fit(
-                MosaicFit::new(scenes, camera, gpu, identity_band)?.with_analytics(analytics),
+                MosaicFit::for_kind(scenes, camera, gpu, identity_band, kind)?
+                    .with_analytics(analytics),
             ),
             analytics,
             overlap,
         })
+    }
+
+    pub fn paged(
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+        analytics: bool,
+    ) -> Result<Self, PlanError> {
+        let mut remaining = visible_indices(scenes, camera, CompositeKind::FirstValid)?;
+        remaining.reverse();
+        Ok(Self {
+            camera,
+            meshes: Vec::new(),
+            analytics,
+            overlap: false,
+            stage: PlannerStage::Paged {
+                remaining,
+                layout: assemble(Vec::new(), CompositeKind::FirstValid),
+            },
+        })
+    }
+
+    pub fn meshes(&self) -> &[(usize, SceneMesh)] {
+        &self.meshes
     }
 
     /// The fitted layout while planning continues past the fit.
@@ -1367,6 +1469,101 @@ impl MosaicPlanner {
         self.step_with_resident_pixels(sources, scenes, have, &ResidentPixels::default(), budget)
     }
 
+    /// Budgeted step for a [`Self::paged`] planner (never touches legacy per-tile fit or overlap DAG).
+    pub fn step_paged(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        budget: u64,
+    ) -> Result<StepOutcome, PlanError> {
+        let mut cost = 0u64;
+        loop {
+            let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
+            let (unit, fitted, ready) =
+                match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
+                    PlannerStage::Paged {
+                        mut remaining,
+                        mut layout,
+                    } => {
+                        if let Some(id) = remaining.pop() {
+                            let (view, mesh) = plan_paged_scene_with_masks(
+                                sources,
+                                &scenes[id].inputs,
+                                self.camera,
+                                self.analytics,
+                            )?;
+                            let step_cost = view.proj_points.max(tiles_area(&view.tiles));
+                            if let Some(mesh) = mesh {
+                                layout.view.proj_points += view.proj_points;
+                                layout.view.row_streaming &= view.row_streaming;
+                                layout.resolved.insert(id, view.resolved_ifd);
+                                layout.view.mesh_cells =
+                                    layout.view.mesh_cells.max(u32::from(mesh.cells));
+                                layout.view.max_err_micro_px = layout
+                                    .view
+                                    .max_err_micro_px
+                                    .max((mesh.error * 1e6).ceil() as u32);
+                                self.meshes.push((id, mesh));
+                                for mut tile in view.tiles {
+                                    tile.tile.tile_id = layout.scene_ids.len() as u32;
+                                    layout.scene_ids.push(id);
+                                    layout.view.tiles.push(tile);
+                                }
+                            }
+                            self.stage = PlannerStage::Paged { remaining, layout };
+                            (step_cost.max(1), false, None)
+                        } else if self.analytics {
+                            let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
+                            self.stage = PlannerStage::Masks { layout, job };
+                            (1, true, None)
+                        } else {
+                            (
+                                1,
+                                true,
+                                Some(MosaicReady {
+                                    layout,
+                                    masks: None,
+                                    overlap: None,
+                                }),
+                            )
+                        }
+                    }
+                    PlannerStage::Masks {
+                        mut layout,
+                        mut job,
+                    } => {
+                        let done = job.advance(&layout, sources, scenes)?;
+                        let step_cost = job.last_step_cost();
+                        if !done {
+                            self.stage = PlannerStage::Masks { layout, job };
+                            (step_cost, false, None)
+                        } else {
+                            let (masks, proj_points) = job.finish();
+                            layout.view.proj_points += proj_points;
+                            (
+                                step_cost,
+                                false,
+                                Some(MosaicReady {
+                                    layout,
+                                    masks: Some(masks),
+                                    overlap: None,
+                                }),
+                            )
+                        }
+                    }
+                    _ => panic!("MosaicPlanner::step_paged called on non-paged planner"),
+                };
+            cost = cost.saturating_add(unit.max(1));
+            if scene_step || fitted || ready.is_some() || cost >= budget {
+                return Ok(StepOutcome {
+                    cost,
+                    fitted,
+                    ready,
+                });
+            }
+        }
+    }
+
     /// As [`Self::step`], with the opacity of resident textures (see
     /// [`MosaicFit::advance_with_resident_pixels`]).
     pub fn step_with_resident_pixels(
@@ -1379,9 +1576,10 @@ impl MosaicPlanner {
     ) -> Result<StepOutcome, PlanError> {
         let mut cost = 0u64;
         loop {
+            let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
             let (unit, fitted, ready) = self.unit(sources, scenes, have, pixels)?;
             cost = cost.saturating_add(unit.max(1));
-            if fitted || ready.is_some() || cost >= budget {
+            if scene_step || fitted || ready.is_some() || cost >= budget {
                 return Ok(StepOutcome {
                     cost,
                     fitted,
@@ -1400,6 +1598,45 @@ impl MosaicPlanner {
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
             PlannerStage::Finished => panic!("MosaicPlanner::step after completion"),
+            PlannerStage::Paged {
+                mut remaining,
+                mut layout,
+            } => {
+                if let Some(id) = remaining.pop() {
+                    let (view, mesh) = plan_paged_scene_with_masks(
+                        sources,
+                        &scenes[id].inputs,
+                        self.camera,
+                        self.analytics,
+                    )?;
+                    let cost = view.proj_points.max(tiles_area(&view.tiles));
+                    if let Some(mesh) = mesh {
+                        layout.view.proj_points += view.proj_points;
+                        layout.view.row_streaming &= view.row_streaming;
+                        layout.resolved.insert(id, view.resolved_ifd);
+                        layout.view.mesh_cells = layout.view.mesh_cells.max(u32::from(mesh.cells));
+                        layout.view.max_err_micro_px = layout
+                            .view
+                            .max_err_micro_px
+                            .max((mesh.error * 1e6).ceil() as u32);
+                        self.meshes.push((id, mesh));
+                        for mut tile in view.tiles {
+                            tile.tile.tile_id = layout.scene_ids.len() as u32;
+                            layout.scene_ids.push(id);
+                            layout.view.tiles.push(tile);
+                        }
+                    }
+                    self.stage = PlannerStage::Paged { remaining, layout };
+                    return Ok((cost.max(1), false, None));
+                }
+                if self.analytics {
+                    let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
+                    self.stage = PlannerStage::Masks { layout, job };
+                    Ok((1, true, None))
+                } else {
+                    Ok((1, true, self.after_masks(layout, None)))
+                }
+            }
             PlannerStage::Fit(mut fit) => {
                 let advanced = fit.advance_with_resident_pixels(sources, scenes, have, pixels)?;
                 let cost = fit.last_step_cost();
@@ -1785,8 +2022,8 @@ mod tests {
         fn hidden(&self, tile: &TileMesh) -> Option<rg_mesh::Occlusion> {
             (tile.level == MeshLevel::Underlay).then_some(self.0)
         }
-        fn gutter(&self, _: &TileMesh, _: i32, _: i32) -> rg_mesh::Gutter {
-            rg_mesh::Gutter::Unused
+        fn filtered(&self) -> bool {
+            false
         }
     }
 
@@ -2444,14 +2681,69 @@ mod tests {
         assert!(layout.resolved.is_empty());
 
         // The planner publishes at once and needs one more step for empty masks.
-        let mut planner =
-            MosaicPlanner::new(&[], flat_camera(), 1 << 20, false, true, true).unwrap();
+        let mut planner = MosaicPlanner::new(
+            &[],
+            flat_camera(),
+            1 << 20,
+            false,
+            true,
+            true,
+            CompositeKind::FirstValid,
+        )
+        .unwrap();
         let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
         assert!(out.fitted && out.ready.is_none());
         let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
         let ready = out.ready.expect("masks of nothing are done in one step");
         assert!(!out.fitted && ready.overlap.is_none());
         assert!(ready.masks.is_some_and(|m| m.is_empty()));
+    }
+
+    #[test]
+    fn reductions_preserve_duplicate_scenes_and_disable_painter_ownership() {
+        let camera = flat_camera();
+        let source = SourceId(4);
+        let inputs = vec![InputBinding::auto(source, 0)];
+        let scenes = vec![
+            MosaicScene {
+                inputs: inputs.clone(),
+                bounds: None
+            };
+            3
+        ];
+        let sources = BTreeMap::from([(source, raster(3857, [0., 1000.], 64, 16, 15.625, 1))]);
+        let have = BTreeMap::from([(inputs, BTreeSet::from([key(0, 0, 0)]))]);
+        let pixels = ResidentPixels {
+            opaque: have.clone(),
+            bilinear: true,
+        };
+        for kind in [
+            CompositeKind::Count,
+            CompositeKind::Mean,
+            CompositeKind::Min,
+            CompositeKind::Max,
+            CompositeKind::BestByKey { maximize: false },
+        ] {
+            let mut planner =
+                MosaicPlanner::new(&scenes, camera, 1 << 30, true, true, true, kind).unwrap();
+            let mut ready = loop {
+                let step = planner
+                    .step_with_resident_pixels(&sources, &scenes, &have, &pixels, 1)
+                    .unwrap();
+                if let Some(ready) = step.ready {
+                    break ready;
+                }
+            };
+            assert_eq!(
+                ready.layout.resolved.keys().copied().collect::<Vec<_>>(),
+                vec![0, 1, 2]
+            );
+            assert_eq!(ready.layout.resident_skipped, 0);
+            assert!(!ready.layout.filter_donors_omitted && !ready.layout.needs_draw_floor);
+            assert!(ready.overlap.is_none() && ready.masks.is_none());
+            // The public path cannot build painter footprint masks for a reduction.
+            assert!(ready.layout.clip_masks(camera, &sources, &scenes).is_err());
+        }
     }
 
     #[test]
@@ -2491,113 +2783,6 @@ mod tests {
         };
         let built = MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &have).unwrap();
         assert_eq!(layout.scene_ids, built.scene_ids);
-        assert_eq!(
-            layout.view.pack_scenes(&layout.scene_ids),
-            built.view.pack_scenes(&built.scene_ids)
-        );
+        assert_eq!(layout.view, built.view);
     }
-}
-
-/// A tile minified ~11x reads up to 11 owner texels into its neighbour's
-/// gutter, so an upper scene whose boundary falls inside that band must
-/// not cull the neighbour, even though it covers the first texel.
-#[test]
-fn culling_uses_the_mesh_gutter_band() {
-    use rg_core::Rect;
-    use rg_mesh::MeshVertex;
-    use rg_plan::NativeTileSpec;
-    let vertex = |x: f32, y: f32, u: f32, v: f32| MeshVertex {
-        off_hi: [x, y],
-        off_lo: [0.; 2],
-        px: [u, v],
-    };
-    let mesh = |tx: u32, [x0, y0, x1, y1]: [f32; 4], us: &[f32]| {
-        let w = x1 - x0;
-        let vertices: Vec<_> = us
-            .iter()
-            .flat_map(|&u| {
-                let x = x0 + u * w / 32.;
-                [vertex(x, y0, u, 0.), vertex(x, y1, u, 32.)]
-            })
-            .collect();
-        let indices: Vec<u16> = (0..us.len() as u16 - 1)
-            .flat_map(|c| {
-                let a = 2 * c;
-                [a, a + 2, a + 3, a, a + 3, a + 1]
-            })
-            .collect();
-        TileMesh::from_parts(
-            NativeTileSpec {
-                tile_id: tx,
-                primary_ifd: 0,
-                tx,
-                ty: 0,
-                valid_rect: Rect::new(0, 0, 32, 32),
-            },
-            MeshLevel::Fine,
-            [0.; 2],
-            vertices,
-            indices,
-        )
-    };
-    let camera = Camera3857 {
-        bounds: [0., 0., 100., 100.],
-        width: 10,
-        height: 10,
-    };
-    // Retained lower tile; columns break at texels 2 and 16.
-    let mut tile = mesh(1, [10., 10., 42., 42.], &[0., 2., 16., 32.]);
-    // The sampler-enforced owner band of a minified tile (see
-    // `rg_mesh::cover::owner_band`), carried by the mesh.
-    tile.gutter_band = [11; 2];
-    // The upper scene ends at x = 30: inside the 11-texel band (x < 21,
-    // plus one screen pixel), outside a 1-texel band (x < 11).
-    let upper_tile = mesh(0, [-100., -100., 30., 200.], &[0., 32.]);
-    let upper = SceneView {
-        id: 1,
-        view: NativeView {
-            tiles: vec![upper_tile],
-            mesh_cells: 0,
-            max_err_micro_px: 0,
-            row_streaming: false,
-            resolved_ifd: 0,
-            proj_points: 0,
-        },
-        coverage: Some(Coverage {
-            fine: vec![0],
-            barriers: vec![[30., -100., 30., 200.]],
-            screen_pixel: [10.; 2],
-            max_projection_error: 0.,
-        }),
-        resident: None,
-        skipped: Default::default(),
-        rank: 0,
-        scales: vec![],
-        footprint: EMPTY,
-        weight: 0.,
-    };
-    let covers = |b: Bounds| upper.coverage.as_ref().unwrap().covers(&upper.view, b);
-    let mut one = mesh(1, [10., 10., 42., 42.], &[0., 2., 16., 32.]);
-    one.gutter_band = [1; 2];
-    let one_texel = gutter_footprint(&one, -1, 0).unwrap();
-    assert!(covers(one_texel), "a 1-texel band is covered");
-    assert!(!covers(gutter_footprint(&tile, -1, 0).unwrap()));
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
-    let lower = CogIndexBuilder::from_ifd(IfdMetaBuilder::new(32, 32).build()).build();
-    let occluders = UpperViews {
-        camera,
-        upper: std::slice::from_ref(&upper),
-        same: vec![false],
-        common_crs: vec![false],
-        has_resident: false,
-        lower_grids: rg_georef::SourceGrids::new(&lower),
-        bilinear: true,
-        analytics: false,
-    };
-    use rg_mesh::MeshOcclusion;
-    assert_eq!(occluders.gutter(&tile, -1, 0), rg_mesh::Gutter::Needed);
-    assert_eq!(occluders.gutter(&one, -1, 0), rg_mesh::Gutter::Covered);
-    // An uncapped band (zero) reaches across the whole tile.
-    tile.gutter_band = [0; 2];
-    assert_eq!(occluders.gutter(&tile, -1, 0), rg_mesh::Gutter::Needed);
 }

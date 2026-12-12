@@ -71,17 +71,15 @@ and labels on top). It works with MapLibre v4 (`render(gl, matrix)`) and v5 (`re
 
 How it fits together:
 
-- **Worker relay.** `host/worker.js` keeps planning, Range-fetching and decoding exactly as in standalone mode, but in
-  relay mode it holds no tile cache: Rust's residency ledger decides every evict/alloc/commit, and `host/relay.js`
-  forwards the engine's Manifest v3 command stream, strips and LUT as ordered ops. The main thread executes them with
-  the same `NativeRenderer` code on MapLibre's `gl` (R32UI/RGBA8 strips, one-texel gutters, LUT); v3 sequence numbers
-  reject out-of-order commands; epochs plus `relayResync` rebuild the cache after an error or context loss.
+- **Worker relay.** Rust plans the view, requests ranges and assigns GPU pages. The worker sends ordered
+  Manifest v4 commands, strips and LUT updates. MapLibre executes them on its WebGL2 context. Sequence
+  numbers detect out-of-order commands and a new relay epoch starts with a fresh pool after context loss.
 - **Bounded uploads, no spin.** Replay is limited per `render()` call (default 4 MiB / 4 ms, `uploadBudget`). The layer
   calls `map.triggerRepaint()` only while ops remain queued, when tiles arrive or when a setting changes. Acked bytes
   are the worker's backpressure (`relayWindow`, default 8 MiB), so decoding never outruns the GPU. An idle map schedules
   zero repaints.
 - **State hygiene.** Every GL section runs inside `GLStateGuard`. It saves and restores program, VAO, array/element
-  buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D texture and sampler bindings of each touched unit, every
+  buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D, 2D-array and sampler bindings of each touched unit (0–2), every
   `UNPACK_*` pixel-store value, BLEND/DEPTH/CULL/SCISSOR/STENCIL/RASTERIZER_DISCARD, blend func/equation, depth and
   color masks. For the GLSL self-test (run at add and again after every context restore) it also covers the
   framebuffers, transform feedback, viewport, `PIXEL_PACK_BUFFER` and every `PACK_*` value. Restores are
@@ -89,8 +87,13 @@ How it fits together:
 - **Precision.** Tile origins are made camera-relative in doubles. The camera ground point is solved from the matrix
   itself, so this holds under pitch and bearing. MapLibre's Mercator matrix is composed with the EPSG:3857 → [0,1]
   Y-flip in float64, and the GPU only sees the df64 `(hi, lo)` offsets via the existing TwoSum vertex path. z18–z22
-  scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian, and the
-  Mercator cap is clipped per fragment.
+  scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian as
+  instances of one data draw per visible scene (`getTelemetry()` reports `drawCalls` and `instances`), and the Mercator cap
+  is clipped per fragment.
+- **Page pool.** Single views and mosaics share one page array, one page table and one LUT. Each
+  scene has its own mesh and page-table windows. MapLibre mosaics claim a private RGBA8/D24S8 target
+  front-to-back and composite the result once. Telemetry reports `claimTarget: "budget-exceeded"`
+  when the target exceeds the GPU budget. [Page pool architecture](docs/page-pool.md)
 - **Planner bounds** come from unprojecting the screen corners and edges onto the ground (horizon-clamped for steep
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which
@@ -132,7 +135,7 @@ SwiftShader pixel oracle, which is skipped when Chrome is absent.
 
 Send the worker a `nativeMosaic3857` query with the same camera, expression and style fields as `nativeTiles3857`. Supply `scenes` in bottom-to-top painter order. For a single input, give the scene a `url` and optional zero-based `band` (default 0) and `revision`. For an expression with multiple inputs, give each scene an ordered `inputs` array. For example, `{ inputs: [{ url: redUrl }, { url: nirUrl }] }` binds red to `b0` and NIR to `b1`. Inputs within a scene must share a compatible affine grid at the chosen overview. Each scene can also supply a `bounds3857` envelope in `[west, south, east, north]` order. A conservative catalog envelope lets the scheduler reject an offscreen scene before any HTTP request. Without an envelope, the planner uses the TIFF metadata.
 
-Texture residency follows ordered source IDs, bands and expression bytes across pans and scene reordering. The worker uses the v3 mosaic geometry (inside the Manifest v3 `0x52474d33` command stream) with an eight-word header and 88-byte tile records. The first two words are the magic `0x52474d32` and version `3`. Each record stores the level at byte 72 (fine `0`, underlay `1`), painter index at byte 80 and gutter owner band at byte 84 (`x | y << 16`; `0` leaves an axis uncapped). The scalar sampler lets a fragment read a gutter texel only while its owning texel lies within that band of the gutter's edge, so dynamic overlap cancellation certifies only those neighbour strips. On receiving a mosaic manifest the host reports the coarse tiles it drops (`Cmd::DropMosaicTiles`, even when none) before polling again, and holds the drawable at 1/8 of the planned camera size while `Cmd::MosaicDrawFlags` reports the draw floor. Single-scene callers and the original mosaic WASM export retain their original layouts.
+The Manifest v4 page pool retains pages across pans and scene reordering. The renderer visits the submitted scenes from top to bottom. A valid fragment claims the pixel in stencil. Nodata leaves it available to the next scene. Rust can omit a lower page when completed opaque upper pages cover its entire filter footprint at the funded levels. Viewport analytics retain their exact native pixel-center masks.
 
 Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential and mosaic execution on the same HTTP/1.1 link. The WebGL2 readback instructions are in [native_mosaic.mjs](js/tests/native_mosaic.mjs).
 

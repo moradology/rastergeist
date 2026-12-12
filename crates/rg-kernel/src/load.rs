@@ -19,6 +19,38 @@ pub enum RowView<'a> {
     },
 }
 
+/// A borrowed run of pixels from one logical band. Selecting a plane in
+/// plane-major storage yields consecutive samples; interleaved bands retain
+/// their native stride. Both feed the same numeric and validity kernels.
+#[derive(Clone, Copy)]
+pub struct BandSamples<'a> {
+    pub bytes: &'a [u8],
+    pub stride: u16,
+    pub plane: u16,
+}
+impl<'a> BandSamples<'a> {
+    #[inline]
+    pub fn byte_offset(self, pixel: usize, bytes_per_sample: usize) -> usize {
+        (pixel * usize::from(self.stride) + usize::from(self.plane)) * bytes_per_sample
+    }
+
+    pub fn view(
+        self,
+        sample_type: SampleType,
+        byte_order: ByteOrder,
+        nodata: Option<f64>,
+    ) -> RowView<'a> {
+        RowView::Raw {
+            bytes: self.bytes,
+            sample_type,
+            byte_order,
+            samples_per_pixel: self.stride,
+            band_offset: self.plane,
+            nodata,
+        }
+    }
+}
+
 // A rounded f64 sentinel can accidentally match a different, valid f32 sample.
 #[inline]
 pub(crate) fn exact_f32(value: f64) -> Option<f32> {
@@ -109,11 +141,16 @@ fn load_band_values(
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
-                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
+                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut())
+                            {
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     SampleType::Float32 => {
@@ -127,7 +164,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (!raw.is_nan()) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -142,7 +180,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (raw != nd_f32) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -152,11 +191,18 @@ fn load_band_values(
                             }
                             _ => {
                                 // Unrepresentable f64 sentinel can never equal any f32 sample.
-                                for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                for (quad, dst_f) in
+                                    slice.chunks_exact(4).zip(out_f[..len].iter_mut())
+                                {
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     *dst_f = transform(raw);
                                 }
-                                return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                                return if len > 0 {
+                                    Summary::AllValid
+                                } else {
+                                    Summary::NoneValid
+                                };
                             }
                         }
                     }
@@ -182,7 +228,11 @@ fn load_band_values(
                             for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     _ => {}
@@ -226,7 +276,7 @@ fn load_strided(
     for i in 0..len {
         let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
         let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
-        let missing = nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+        let missing = nodata_matches(sample_type, nodata, raw);
         mask[i] = u8::from(!missing).wrapping_neg();
         values[i] = if missing { 0. } else { transform(raw as f32) };
         valid += usize::from(!missing);
@@ -245,6 +295,156 @@ pub(crate) fn summary_from_counts(valid_cnt: usize, len: usize) -> Summary {
     }
 }
 
+/// `raw` is the decoded source value widened to f64. All supported sample
+/// types widen exactly, so equality here cannot invent a rounded sentinel.
+#[inline]
+pub fn nodata_matches(_sample_type: SampleType, nodata: Option<f64>, raw: f64) -> bool {
+    nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan())
+}
+
+/// Exact sample counts and extrema for one in-image block plane. The indexer
+/// checks the plane's pixel count fits u32 before feeding its samples here.
+#[derive(Debug, Clone, Copy)]
+pub struct RawBlockSummary {
+    pub min: f64,
+    pub max: f64,
+    pub valid_count: u32,
+    pub sentinel_count: u32,
+    pub has_valid_nan: bool,
+}
+
+impl Default for RawBlockSummary {
+    fn default() -> Self {
+        Self {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            valid_count: 0,
+            sentinel_count: 0,
+            has_valid_nan: false,
+        }
+    }
+}
+
+impl RawBlockSummary {
+    /// Returns the validity of the raw sample under the indexed sentinel.
+    pub fn record(&mut self, ty: SampleType, nodata: Option<f64>, raw: f64) -> bool {
+        if nodata_matches(ty, nodata, raw) {
+            self.sentinel_count += 1;
+            return false;
+        }
+        self.valid_count += 1;
+        if raw.is_nan() {
+            self.has_valid_nan = true;
+        } else {
+            self.min = self.min.min(raw);
+            self.max = self.max.max(raw);
+        }
+        true
+    }
+}
+
+/// Whether `nodata` can equal any decoded sample of `ty` (under `nodata_matches`).
+#[inline]
+pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
+    match ty {
+        SampleType::Uint8 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u8::MAX)).contains(&v)
+        }
+        SampleType::Int8 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&v)
+        }
+        SampleType::Uint16 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&v)
+        }
+        SampleType::Int16 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&v)
+        }
+        SampleType::Uint32 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&v)
+        }
+        SampleType::Int32 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v)
+        }
+        SampleType::Float32 => v.is_nan() || f64::from(v as f32) == v,
+        SampleType::Float64 => true,
+        _ => true,
+    }
+}
+
+/// Recover the raw value hull before applying a different runtime sentinel.
+/// A changed sentinel inside the hull can introduce invalid lanes. Counts alone
+/// cannot distinguish their exact number.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_nodata(
+    sample_type: SampleType,
+    mut min: f64,
+    mut max: f64,
+    mut valid: u32,
+    total: u32,
+    sentinels: u32,
+    mut has_nan: bool,
+    indexed: Option<f64>,
+    runtime: Option<f64>,
+) -> rg_expr::AbsVal {
+    use rg_expr::{AbsVal, Validity3::*};
+    if total == 0
+        || valid.checked_add(sentinels) != Some(total)
+        || sentinels != 0 && indexed.is_none()
+    {
+        return AbsVal::UNKNOWN;
+    }
+    let same = match (indexed, runtime) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b || a.is_nan() && b.is_nan(),
+        _ => false,
+    };
+    if valid == 0 {
+        min = f64::INFINITY;
+        max = f64::NEG_INFINITY;
+        has_nan = false;
+    } else if min.is_nan()
+        || max.is_nan()
+        || min > max && !(has_nan && min == f64::INFINITY && max == f64::NEG_INFINITY)
+    {
+        return AbsVal::UNKNOWN;
+    }
+    if !same && sentinels != 0 {
+        if let Some(s) = indexed {
+            valid += sentinels;
+            if s.is_nan() {
+                has_nan = true;
+            } else {
+                min = min.min(s);
+                max = max.max(s);
+            }
+        }
+    }
+    if valid == 0 {
+        return AbsVal::INVALID;
+    }
+    let may_match = !same
+        && runtime.is_some_and(|v| {
+            nodata_representable(sample_type, v)
+                && ((has_nan && v.is_nan()) || (min <= v && v <= max))
+        });
+    AbsVal {
+        validity: if valid == total && !may_match {
+            AllValid
+        } else {
+            Mixed
+        },
+        lo: min as f32,
+        hi: max as f32,
+        nan: has_nan,
+    }
+}
+
 /// Public helper to decode a single sample from raw block bytes into `f64` (used by window assembly).
 #[inline]
 pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
@@ -254,7 +454,7 @@ pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 #[inline]
 fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
     match (st, bo) {
-        (SampleType::Uint8, _) => bytes[0] as f64,
+        (SampleType::Uint1 | SampleType::Uint8, _) => bytes[0] as f64,
         (SampleType::Int8, _) => (bytes[0] as i8) as f64,
         (SampleType::Uint16, ByteOrder::Little) => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
         (SampleType::Uint16, ByteOrder::Big) => u16::from_be_bytes([bytes[0], bytes[1]]) as f64,
@@ -316,7 +516,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "u16 nodata={nd} must not match any sample");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "u16 nodata={nd} must not match any sample"
+            );
             assert_eq!(&out_f[..4], &[0.0, 1.0, 100.0, 65535.0]);
         }
 
@@ -342,7 +546,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "f32 nodata={nd} must not invent match");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "f32 nodata={nd} must not invent match"
+            );
         }
     }
 }

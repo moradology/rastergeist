@@ -11,14 +11,18 @@
 //! header (16): tag:i32 | query:u32 | payload_len:u32 | 0:u32
 //! payload (payload_len bytes, already padded to 8):
 //!   Idle, Yield : empty
-//!   Fetch       : id:u64 offset:u64 len:u64 source:u32 0:u32
+//!   Fetch       : id:u64 offset:u64 len:u64 source:u32 class:u32
+//!   ReadCredit  : id:u64 bytes:u32 0:u32
 //!   CancelFetch : id:u64
 //!   Emit        : x,y,w,h,format:u32 0:u32 | token:u64 | len:u64
 //!   NativeStrip : tile_id,ifd,tx,ty,row_start,row_count,tile_w,tile_h,format:u32 0:u32
 //!                 | token:u64 | len:u64
 //!   NativeView  : len:u64
 //!   ResidentAnalytics : tile,first_row,rows,width:u32
-//!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n] (+pad)
+//!   SeriesSample: 1:u32 flags:u32 fields:[f64;8]
+//!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
+//!                 | decode_paths:[u32;3] | optional series | optional key_first:[u64;2] | pad
+//!   series      : count:u32 flags:u32 records:[[f64;8];count]
 //!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
 //! ```
 //!
@@ -27,18 +31,26 @@
 //! order). Tags use the legacy `rg_poll` codes.
 
 use crate::cmd::{Outcome, RunKind, Terminal};
-use rg_core::QueryId;
+use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    ReadCredit,
+    SeriesSample,
+    ProvisionalStretch,
     Idle,
     Fetch,
     Emit,
     Done,
     Yield,
     CancelFetch,
+    DecodeFetch,
+    ExternalDecode,
+    ExtendDecode,
     NativeView,
     NativeStrip,
+    NativeBandStrip,
+    GpuLayer,
     /// Supply rows of a committed texture for viewport analytics
     /// ([`crate::Cmd::SupplyResidentAnalytics`]).
     ResidentAnalytics,
@@ -50,6 +62,9 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::ReadCredit => 21,
+            Self::SeriesSample => 20,
+            Self::ProvisionalStretch => 19,
             Self::Idle => 0,
             Self::Fetch => 1,
             Self::Emit => 2,
@@ -58,7 +73,12 @@ impl PollTag {
             Self::CancelFetch => 5,
             Self::NativeView => 6,
             Self::NativeStrip => 7,
+            Self::GpuLayer => 9,
+            Self::NativeBandStrip => 10,
             Self::ResidentAnalytics => 8,
+            Self::DecodeFetch => 16,
+            Self::ExternalDecode => 17,
+            Self::ExtendDecode => 18,
             Self::Failed => -1,
             Self::GridMismatch => -2,
         }
@@ -66,6 +86,9 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            21 => Self::ReadCredit,
+            20 => Self::SeriesSample,
+            19 => Self::ProvisionalStretch,
             0 => Self::Idle,
             1 => Self::Fetch,
             2 => Self::Emit,
@@ -74,7 +97,12 @@ impl PollTag {
             5 => Self::CancelFetch,
             6 => Self::NativeView,
             7 => Self::NativeStrip,
+            9 => Self::GpuLayer,
+            10 => Self::NativeBandStrip,
             8 => Self::ResidentAnalytics,
+            16 => Self::DecodeFetch,
+            17 => Self::ExternalDecode,
+            18 => Self::ExtendDecode,
             -1 => Self::Failed,
             -2 => Self::GridMismatch,
             _ => return None,
@@ -85,7 +113,13 @@ impl PollTag {
 /// Completion counters in compact form (full stats stay in the run's `RunRecord`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DoneSummary {
+    /// IEEE 754 words of each eight-field sample, in submitted scene order.
+    pub series: Option<Vec<[u64; 8]>>,
     pub counters: [u64; 8],
+    /// Skipped value blocks and their compressed bytes. A nonzero extension
+    /// follows the series payload (an empty series header for composites).
+    pub key_first: [u64; 2],
+    pub decode_paths: [u32; 3],
     pub resolved_ifd: u32,
     /// Histogram bins saturated to `u32`; empty when the query had no histogram.
     pub histogram: Vec<u32>,
@@ -93,12 +127,43 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
+    ReadCredit {
+        id: u64,
+        bytes: u32,
+    },
+    SeriesSample([u64; 8]),
+    ProvisionalStretch {
+        p02: f32,
+        p98: f32,
+    },
     None,
     Fetch {
+        class: rg_exec::FetchClass,
         id: u64,
         source: u32,
         offset: u64,
         len: u64,
+    },
+    /// A descriptor and optional TIFF tables are available in the session's decode attachment.
+    DecodeFetch {
+        worker: u8,
+        epoch: u32,
+        id: u64,
+        len: u64,
+    },
+    /// A spliced image and its spec are available in the session's decode attachment.
+    ExternalDecode {
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        len: u64,
+    },
+    ExtendDecode {
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        stop_row: u32,
     },
     CancelFetch {
         id: u64,
@@ -111,6 +176,7 @@ pub enum Payload {
         len: u64,
     },
     NativeStrip {
+        group: u32,
         tile_id: u32,
         ifd: u32,
         tx: u32,
@@ -128,6 +194,10 @@ pub enum Payload {
     },
     /// `[tile, first row, rows, width]` of the requested texture rows.
     ResidentAnalytics([u32; 4]),
+    PageAnalytics {
+        request: [u32; 4],
+        address: [u32; 4],
+    },
     Done(DoneSummary),
     Failed {
         message: String,
@@ -169,6 +239,11 @@ impl Writer<'_> {
     fn u32(&mut self, v: u32) {
         self.bytes(&v.to_le_bytes());
     }
+    fn key(&mut self, key: BlockKey) {
+        self.u32(key.source.0);
+        self.u32(key.ifd.into());
+        self.u32(key.block_idx);
+    }
     fn u64(&mut self, v: u64) {
         self.bytes(&v.to_le_bytes());
     }
@@ -189,6 +264,16 @@ impl Reader<'_> {
     fn u32(&mut self) -> Result<u32, WireError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn worker(&mut self) -> Result<u8, WireError> {
+        self.u32()?.try_into().map_err(|_| WireError::BadPayload)
+    }
+    fn key(&mut self) -> Result<BlockKey, WireError> {
+        Ok(BlockKey {
+            source: SourceId(self.u32()?),
+            ifd: self.u32()?.try_into().map_err(|_| WireError::BadPayload)?,
+            block_idx: self.u32()?,
+        })
+    }
     fn u64(&mut self) -> Result<u64, WireError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
@@ -200,6 +285,20 @@ impl PollRecord {
             tag: PollTag::Idle,
             query: 0,
             payload: Payload::None,
+        }
+    }
+
+    /// Planning events use the poll stream so that their position relative to
+    /// fetch dispatch is preserved for a native host as well as the WASM ABI.
+    pub fn event(&self) -> Option<crate::Event> {
+        match self.payload {
+            Payload::ProvisionalStretch { p02, p98 } => Some(crate::Event::ProvisionalStretch {
+                query: QueryId(self.query),
+                p02,
+                p98,
+                approx: "block-footprint",
+            }),
+            _ => None,
         }
     }
 
@@ -224,13 +323,26 @@ impl PollRecord {
 
     fn payload_len(&self) -> usize {
         pad8(match &self.payload {
+            Payload::ProvisionalStretch { .. } => 8,
+            Payload::SeriesSample(_) => 72,
             Payload::None => 0,
+            Payload::DecodeFetch { .. } => 24,
+            Payload::ExternalDecode { .. } | Payload::ExtendDecode { .. } => 32,
+            Payload::ReadCredit { .. } => 16,
             Payload::Fetch { .. } => 32,
             Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
             Payload::ResidentAnalytics(_) => 16,
+            Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
-            Payload::Done(d) => 64 + 8 + 4 * d.histogram.len(),
+            Payload::Done(d) => {
+                let extension = d.key_first != [0; 2];
+                let series = d
+                    .series
+                    .as_ref()
+                    .map_or(if extension { 8 } else { 0 }, |v| 8 + 64 * v.len());
+                84 + 4 * d.histogram.len() + series + if extension { 16 } else { 0 }
+            }
             Payload::Failed { message } => 4 + message.len(),
         })
     }
@@ -254,8 +366,24 @@ impl PollRecord {
         w.u32(plen as u32);
         w.u32(0);
         match &self.payload {
+            Payload::ProvisionalStretch { p02, p98 } => {
+                w.u32(p02.to_bits());
+                w.u32(p98.to_bits());
+            }
+            Payload::SeriesSample(sample) => {
+                w.u32(1);
+                w.u32(0);
+                for word in sample {
+                    w.u64(*word);
+                }
+            }
+            Payload::ReadCredit { id, bytes } => {
+                w.u64(*id);
+                w.u32(*bytes);
+            }
             Payload::None => {}
             Payload::Fetch {
+                class,
                 id,
                 source,
                 offset,
@@ -265,9 +393,51 @@ impl PollRecord {
                 w.u64(*offset);
                 w.u64(*len);
                 w.u32(*source);
+                w.u32(u32::from(*class == rg_exec::FetchClass::Speculative));
+            }
+            Payload::DecodeFetch {
+                worker,
+                epoch,
+                id,
+                len,
+            } => {
+                w.u32((*worker).into());
+                w.u32(*epoch);
+                w.u64(*id);
+                w.u64(*len);
+            }
+            Payload::ExternalDecode {
+                epoch,
+                key,
+                generation,
+                len,
+            } => {
+                w.u32(*epoch);
+                w.key(*key);
+                w.u32(*generation);
+                w.u32(0);
+                w.u64(*len);
+            }
+            Payload::ExtendDecode {
+                worker,
+                epoch,
+                key,
+                generation,
+                stop_row,
+            } => {
+                w.u32((*worker).into());
+                w.u32(*epoch);
+                w.key(*key);
+                w.u32(*generation);
+                w.u32(*stop_row);
             }
             Payload::CancelFetch { id } => w.u64(*id),
             Payload::NativeView { len } => w.u64(*len),
+            Payload::PageAnalytics { request, address } => {
+                for v in request.iter().chain(address) {
+                    w.u32(*v);
+                }
+            }
             Payload::ResidentAnalytics(request) => {
                 for v in request {
                     w.u32(*v);
@@ -288,6 +458,7 @@ impl PollRecord {
                 w.u64(*len);
             }
             Payload::NativeStrip {
+                group,
                 tile_id,
                 ifd,
                 tx,
@@ -305,7 +476,7 @@ impl PollRecord {
                 ] {
                     w.u32(*v);
                 }
-                w.at += 4;
+                w.u32(*group);
                 w.u64(*token);
                 w.u64(*len);
             }
@@ -317,6 +488,24 @@ impl PollRecord {
                 w.u32(d.histogram.len() as u32);
                 for b in &d.histogram {
                     w.u32(*b);
+                }
+                for count in d.decode_paths {
+                    w.u32(count);
+                }
+                if d.series.is_some() || d.key_first != [0; 2] {
+                    let samples = d.series.as_deref().unwrap_or_default();
+                    w.u32(samples.len() as u32);
+                    w.u32(0);
+                    for sample in samples {
+                        for word in sample {
+                            w.u64(*word);
+                        }
+                    }
+                }
+                if d.key_first != [0; 2] {
+                    for counter in d.key_first {
+                        w.u64(counter);
+                    }
                 }
             }
             Payload::Failed { message } => {
@@ -346,20 +535,74 @@ impl PollRecord {
         let body = bytes.get(HEADER..end).ok_or(WireError::Truncated)?;
         let mut r = Reader { buf: body, at: 0 };
         let payload = match tag {
+            PollTag::ProvisionalStretch => Payload::ProvisionalStretch {
+                p02: f32::from_bits(r.u32()?),
+                p98: f32::from_bits(r.u32()?),
+            },
+            PollTag::SeriesSample => {
+                if r.u32()? != 1 || r.u32()? != 0 {
+                    return Err(WireError::BadPayload);
+                }
+                let mut sample = [0; 8];
+                for v in &mut sample {
+                    *v = r.u64()?;
+                }
+                Payload::SeriesSample(sample)
+            }
             PollTag::Idle | PollTag::Yield => Payload::None,
+            PollTag::ReadCredit => Payload::ReadCredit {
+                id: r.u64()?,
+                bytes: r.u32()?,
+            },
             PollTag::Fetch => {
                 let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);
                 Payload::Fetch {
                     id,
                     source: r.u32()?,
+                    class: match r.u32()? {
+                        0 => rg_exec::FetchClass::Foreground,
+                        1 => rg_exec::FetchClass::Speculative,
+                        _ => return Err(WireError::BadPayload),
+                    },
                     offset,
                     len,
                 }
             }
+            PollTag::DecodeFetch => Payload::DecodeFetch {
+                worker: r.worker()?,
+                epoch: r.u32()?,
+                id: r.u64()?,
+                len: r.u64()?,
+            },
+            PollTag::ExternalDecode => {
+                let (epoch, key, generation) = (r.u32()?, r.key()?, r.u32()?);
+                r.u32()?;
+                Payload::ExternalDecode {
+                    epoch,
+                    key,
+                    generation,
+                    len: r.u64()?,
+                }
+            }
+            PollTag::ExtendDecode => Payload::ExtendDecode {
+                worker: r.worker()?,
+                epoch: r.u32()?,
+                key: r.key()?,
+                generation: r.u32()?,
+                stop_row: r.u32()?,
+            },
             PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
-            PollTag::NativeView => Payload::NativeView { len: r.u64()? },
+            PollTag::NativeView | PollTag::GpuLayer => Payload::NativeView { len: r.u64()? },
             PollTag::ResidentAnalytics => {
-                Payload::ResidentAnalytics([r.u32()?, r.u32()?, r.u32()?, r.u32()?])
+                let request = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+                if body.len() == 32 {
+                    Payload::PageAnalytics {
+                        request,
+                        address: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                    }
+                } else {
+                    Payload::ResidentAnalytics(request)
+                }
             }
             PollTag::Emit => {
                 let rect = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
@@ -372,10 +615,11 @@ impl PollRecord {
                     len: r.u64()?,
                 }
             }
-            PollTag::NativeStrip => {
+            PollTag::NativeStrip | PollTag::NativeBandStrip => {
                 let f: [u32; 9] = std::array::from_fn(|_| r.u32().unwrap_or(0));
-                r.u32()?;
+                let group = r.u32()?;
                 Payload::NativeStrip {
+                    group,
                     tile_id: f[0],
                     ifd: f[1],
                     tx: f[2],
@@ -400,10 +644,37 @@ impl PollRecord {
                 for _ in 0..n {
                     histogram.push(r.u32()?);
                 }
+                let decode_paths = [r.u32()?, r.u32()?, r.u32()?];
+                let series = if body.len() - r.at >= 8 {
+                    let n = r.u32()?;
+                    if n > crate::MAX_SERIES_SCENES || r.u32()? != 0 {
+                        return Err(WireError::BadPayload);
+                    }
+                    let mut samples = Vec::with_capacity(n as usize);
+                    for _ in 0..n {
+                        let mut sample = [0; 8];
+                        for word in &mut sample {
+                            *word = r.u64()?;
+                        }
+                        samples.push(sample);
+                    }
+                    Some(samples)
+                } else {
+                    None
+                };
+                let key_first = if body.len() - r.at >= 16 {
+                    [r.u64()?, r.u64()?]
+                } else {
+                    [0; 2]
+                };
+                let series = series.filter(|s| !s.is_empty() || key_first == [0; 2]);
                 Payload::Done(DoneSummary {
+                    key_first,
+                    series,
                     counters,
                     resolved_ifd,
                     histogram,
+                    decode_paths,
                 })
             }
             PollTag::Failed | PollTag::GridMismatch => {

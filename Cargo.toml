@@ -4,6 +4,7 @@ exclude = ["vendor/ruzstd"]
 members = [
     "crates/rg-core",
     "crates/rg-format",
+    "crates/rg-index",
     "crates/rg-georef",
     "crates/rg-expr",
     "crates/rg-kernel",
@@ -11,6 +12,7 @@ members = [
     "crates/rg-plan",
     "crates/rg-mosaic",
     "crates/rg-transport",
+    "crates/rg-decode",
     "crates/rg-exec",
     "crates/rg-session",
     "crates/rg-wasm",
@@ -34,6 +36,7 @@ rg-mesh = { path = "crates/rg-mesh" }
 rg-plan = { path = "crates/rg-plan" }
 rg-mosaic = { path = "crates/rg-mosaic" }
 rg-transport = { path = "crates/rg-transport" }
+rg-decode = { path = "crates/rg-decode" }
 rg-exec = { path = "crates/rg-exec" }
 rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
@@ -61,3 +64,51 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Size-optimize the WASM control plane while keeping hot loops at full speed.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+
+[profile.wasm-release.package.rg-core]
+opt-level = 3
+
+[profile.wasm-release.package.rg-kernel]
+opt-level = 3
+
+[profile.wasm-release.package.rg-expr]
+opt-level = 3
+
+[profile.wasm-release.package.rg-decode]
+opt-level = 3
+
+[profile.wasm-release.package.rg-format]
+opt-level = 3
+
+[profile.wasm-release.package.rg-transport]
+opt-level = 3
+
+[profile.wasm-release.package.cogzilla-codec]
+opt-level = 3
+
+[profile.wasm-release.package.flate2]
+opt-level = 3
+
+[profile.wasm-release.package.zlib-rs]
+opt-level = 3
+
+[profile.wasm-release.package.zune-jpeg]
+opt-level = 3
+
+[profile.wasm-release.package.ruzstd]
+opt-level = 3
+
+# Decode events cross this ABI for every published slab.
+[profile.wasm-release.package.rg-wasm]
+opt-level = 3
+
+[profile.wasm-release.package.rg-exec]
+opt-level = "z"
+
+[profile.wasm-release.package.rg-session]
+opt-level = "z"

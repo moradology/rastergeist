@@ -1,13 +1,13 @@
 // Rastergeist × MapLibre GL JS — a `CustomLayerInterface` that draws Rastergeist's
-// native-TIFF-tile curved meshes directly inside MapLibre's own WebGL2 context.
+// georeferenced raster meshes directly inside MapLibre's own WebGL2 context.
 //
 // Architecture
 //   worker (host/worker.js, relay mode)          main thread (this module)
 //   ───────────────────────────────────          ─────────────────────────
 //   WASM planner + HTTP 206 range streaming      RastergeistLayer.render(gl, …)
 //   push decoders → R32UI / RGBA8 strips    ──▶  FIFO of cache ops, drained under a
-//   Rust residency ledger → Manifest v3          per-frame byte/ms upload budget into
-//   evict/alloc/commit stream, forwarded         the same NativeRenderer code on `gl`
+//   Rust ledger → v4 page commands           per-frame byte/ms upload budget into
+//   ordered manifest and texture updates         the same NativeRenderer code on `gl`
 //                                           ◀──  acks (backpressure), resyncs (epochs)
 //
 // Every GL state the layer touches is snapshotted and restored (GLStateGuard), the
@@ -19,7 +19,9 @@
 // Zero runtime dependencies. MapLibre GL JS v4 (`render(gl, matrix)`) and v5
 // (`render(gl, { defaultProjectionData: { mainMatrix } })`) are both supported.
 
-import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
+import { Abi } from "../host/abi.js";
+import { DecodeWorkerBridge } from "../host/decode_pool.js";
+import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
   CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
@@ -62,6 +64,33 @@ const TELEMETRY_STATES = {
   "removed-lost": "context-lost",
 };
 
+// Store the ground points under the viewport corners when submitting a plan. The
+// cross product of the clip.x = nx*w and clip.y = ny*w planes at ground z = 0
+// gives homogeneous Mercator (x, y, w), including directions on the horizon.
+function plannedCamera(m, width, height) {
+  const corners = [];
+  for (const nx of [-1, 1]) {
+    for (const ny of [-1, 1]) {
+      const a = m[0] - nx * m[3], b = m[4] - nx * m[7], c = m[12] - nx * m[15];
+      const d = m[1] - ny * m[3], e = m[5] - ny * m[7], f = m[13] - ny * m[15];
+      corners.push([b * f - c * e, c * d - a * f, a * e - b * d, nx, ny]);
+    }
+  }
+  return { width, height, corners };
+}
+
+// A half-drawable-pixel deadband is relative to the *submitted* camera. Tiny
+// deltas accumulate into a replan on a slow drag. Testing each corner retains
+// pitch and bearing, including rotations that leave the axis-aligned bounds equal.
+function coversCamera(plan, m, width, height) {
+  if (!plan || width !== plan.width || height !== plan.height) return false;
+  return plan.corners.every(([x, y, w, nx, ny]) => {
+    const cw = m[3] * x + m[7] * y + m[15] * w;
+    const cx = m[0] * x + m[4] * y + m[12] * w, cy = m[1] * x + m[5] * y + m[13] * w;
+    return Math.abs(cx / cw - nx) * width <= 1 && Math.abs(cy / cw - ny) * height <= 1;
+  });
+}
+
 /**
  * MapLibre GL JS custom layer streaming a Cloud-Optimized GeoTIFF through Rastergeist.
  *
@@ -76,6 +105,7 @@ export class RastergeistLayer {
     this.type = "custom";
     this.renderingMode = "2d";
     const o = options;
+    this._decodeBridge = new DecodeWorkerBridge(o);
     this._workerUrl = o.workerUrl ?? new URL("../host/worker.js", import.meta.url);
     this._workerFactory = o.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._uploadBudget = { ...DEFAULT_UPLOAD_BUDGET, ...(o.uploadBudget ?? {}) };
@@ -89,6 +119,10 @@ export class RastergeistLayer {
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
+    // Views and mosaics use the Manifest v4 page pool after the WebGL2 probe succeeds.
+    // An explicit false or an unavailable pool disables paged native rendering.
+    this._gpuExpr = o.gpuExpr ?? true;
+    this._pagedNative = o.pagedNative ?? true;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
     this._listeners = new Map();
     this._source = null;
@@ -102,17 +136,21 @@ export class RastergeistLayer {
       colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1, autoRange: range.auto,
       resample: normalizeResample(o.filter ?? o.resample ?? "bilinear"),
     };
-    // Range intent: manual | awaitingSketch(rev) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
+    // Range intent: manual | awaitingSketch(rev) | provisional(rev, range) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
     this._range = range.auto ? { kind: "awaitingSketch", rev: this._sourceRev } : { kind: "manual" };
     this._opacity = 1;
     this.setOpacity(o.opacity ?? 1);
     this._hillshade = normalizeHillshade(DEFAULT_HILLSHADE, o.hillshade ?? { enabled: false });
     this._showMesh = Boolean(o.showMesh);
     this._resetRuntime();
-    if (o.url || o.urls || o.sources) this._source = normalizeSource(o);
+    if (o.url || o.urls || o.sources || o.scenes || o.mosaic) this._source = normalizeSource(o);
+    this._composite = o.composite ?? "first-valid";
+    const {op} = compositeOptions(this._composite, this._source?.env);
+    if (op && (!this._source?.scenes || this._source.rgb)) throw new TypeError("A composite requires a scalar mosaic");
   }
 
   _resetRuntime() {
+    this._cursor = this._cursorModule = null;
     this._state = "detached"; // see LAYER_TRANSITIONS; afterwards written only by _transition()
     this.map = null;
     this._gl = null;
@@ -127,7 +165,6 @@ export class RastergeistLayer {
     this._queuedBytes = 0;
     this._pendingAck = 0;
     this._matrix = null;
-    this._cameraKey = "";
     this._viewport = [1, 1];
     this._planTimer = 0;
     this._lastPlanAt = -Infinity;
@@ -141,8 +178,9 @@ export class RastergeistLayer {
     this._mapHandlers = [];
     this._lastEmit = -Infinity;
     this._stats = null;
+    this._claimBudgetExceeded = false;
     this._t = {
-      bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
+      bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, pageTableBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
       repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
       lastError: null, lastUploadMs: 0, lastDrawMs: 0, maxUploadBytesPerFrame: 0, done: 0, lastDone: null,
       sketch: null, ifd: null, droppedOps: 0,
@@ -225,20 +263,25 @@ export class RastergeistLayer {
     this._apiVersion = extracted.version;
     if (extracted.projection !== "mercator") return; // Globe: Mercator meshes would be misplaced.
     const m = extracted.matrix;
-    const width = gl.drawingBufferWidth || 1, height = gl.drawingBufferHeight || 1;
+    const vp = gl.getParameter(gl.VIEWPORT);
+    const width = (vp?.[2] > 0 ? vp[2] : gl.drawingBufferWidth) || 1;
+    const height = (vp?.[3] > 0 ? vp[3] : gl.drawingBufferHeight) || 1;
     this._observeCamera(m, width, height);
     const renderer = this._renderer;
     const pending = this._queue.length - this._queueHead;
-    if (!pending && !renderer.drawTiles.length) return; // Nothing to do: touch no GL state at all.
+    if (!pending && !renderer.drawsData) return; // Nothing to do: touch no GL state at all.
     const verify = this._verifyState === true || this._verifyState === "always" ||
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
-    this._guard.save();
+    this._guard.save(Boolean(this._source?.scenes || renderer.mosaicClaims));
     try {
       if (pending) this._drainUploads();
-      if (this._renderer && renderer.drawTiles.length) {
+      if (this._renderer && renderer.drawsData) {
         flashing = this._draw(m, width, height);
         this._noteHealthy();
+      } else {
+        renderer.releaseClaimTarget();
+        this._stats = null;
       }
     } catch (error) {
       this._onRenderError(error);
@@ -254,6 +297,13 @@ export class RastergeistLayer {
   }
 
   onRemove(map, gl) {
+    if (this._cursor) {
+      const a=this._cursor;
+      a.x.rg_engine_free(a.handle);
+      a.x.rg_free(a.inPtr,a.inCap);
+      a.x.rg_free(a.outPtr,a.outCap);
+      this._cursor=this._cursorModule=null;
+    }
     const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
     const beforeId = lost && this._restoreOnContextLoss ? this._layerAbove(map) : undefined;
     clearTimeout(this._planTimer);
@@ -288,6 +338,9 @@ export class RastergeistLayer {
     // Validate the whole candidate (source, colormap, filter, range) into locals first: a throw
     // leaves the layer exactly as it was.
     const next = normalizeSource(source);
+    const spec = source?.composite ?? (next.scenes ? this._composite : "first-valid");
+    const {op} = compositeOptions(spec,next.env);
+    if (op && (!next.scenes || next.rgb)) throw new TypeError("A composite requires a scalar mosaic");
     const wasRgb = Boolean(this._source?.rgb);
     let colormap = null, resample = null, range = null;
     if (source && typeof source === "object") {
@@ -301,21 +354,27 @@ export class RastergeistLayer {
       // keeps the current scalar stretch, or goes "auto" when switching away from RGB.
       if (source.range !== undefined) range = normalizeRange(source.range);
       else if (next.rgb) range = normalizeRange(RGB_DEFAULT_RANGE);
-      else if (wasRgb || this._range.kind === "awaitingSketch") range = normalizeRange("auto");
+      else if (wasRgb || ["awaitingSketch", "provisional"].includes(this._range.kind)) range = normalizeRange("auto");
     }
-    // Commit.
+    // The relay FIFO includes Rust's page-table commits. Keep it in order when only
+    // the formula or stretch changes over the same physical inputs.
+    const old = this._source;
+    const reuseBands = (this._renderer?.gpuLayer || (old?.scenes && spec !== this._composite)) && old &&
+      JSON.stringify(old.scenes ?? old.urls) === JSON.stringify(next.scenes ?? next.urls);
+    this._composite = spec;
     this._source = next;
+    this._claimBudgetExceeded = false;
     this._sourceRev++;
     if (colormap) Object.assign(this._style, colormap);
     if (resample !== null) this._style.resample = resample;
     if (range) this._setRange(next.rgb || !range.auto ? { kind: "manual" } : { kind: "awaitingSketch", rev: this._sourceRev }, range);
-    else if (this._range.kind === "awaitingSketch") this._range = { kind: "awaitingSketch", rev: this._sourceRev };
+    else if (["awaitingSketch", "provisional"].includes(this._range.kind)) this._range = { kind: "awaitingSketch", rev: this._sourceRev };
     this._t.sketch = null;
     this._sketchStamp = null;
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
     // byte window and residency ledger), drop the host cache, then stream the new source.
     // A lost context has no cache or queue, and a resync would wake the suspended worker.
-    if (this._worker && this._state === "ready") this._resync("source changed", false);
+    if (!reuseBands && this._worker && this._state === "ready") this._resync("source changed", false);
     this._plan(true);
     this._requestRepaint();
     return this;
@@ -340,10 +399,20 @@ export class RastergeistLayer {
     return m.viewportId === this._viewportId && this._planRev === this._sourceRev;
   }
 
+  /** Replace the per-pixel reduction and replan the current stack. */
+  setComposite(spec) {
+    const s = this._source;
+    if (!s?.scenes) throw new TypeError("setComposite requires a mosaic source");
+    return this.setSource({scenes:s.scenes,formula:s.formula,env:s.env,rgb:s.rgb,gamma:s.gamma,composite:spec});
+  }
+
+  getComposite() { return structuredClone(this._composite); }
+
   /** Current source (normalized URLs and expression). */
+
   getSource() {
     const s = this._source;
-    return s && { urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
+    return s && { ...(s.scenes ? {scenes: structuredClone(s.scenes)} : {}), urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
   }
 
   _colormapStyle(ramp, opts = {}) {
@@ -375,7 +444,7 @@ export class RastergeistLayer {
       return this;
     }
     this._setRange({ kind: "manual" }, range);
-    if (this._source?.rgb) this._plan(true); // RGB stretch is baked into RGBA8 strips by the worker.
+    if (this._source?.rgb) this._plan(true); // The manifest carries the RGB stretch.
     else this._sendStyle({ vmin: range.vmin, vmax: range.vmax });
     return this;
   }
@@ -434,6 +503,16 @@ export class RastergeistLayer {
    * being drawn (`source: "gpu"`) and the engine's exact readout from its warm cache (`exact`);
    * `null` where nothing is loaded. Never fetches.
    */
+  async inspectSeries(lngLat, scenes, opts = {}) {
+    const point = toLngLat(lngLat);
+    if (!point || Math.abs(point[1]) > MAX_LAT) throw new RangeError("Expected longitude and Mercator latitude");
+    const [x,y] = lonLatTo3857(...point);
+    const msg = seriesRequest(x,y,{...opts,scenes},this._source?.irBytes);
+    const reply = await this._request(msg,opts.timeoutMs ?? 20000,opts.onSample);
+    if (!reply?.result) throw new Error(reply?.message ?? "Series request did not complete");
+    return reply.result;
+  }
+
   async inspect(lngLat, { timeoutMs = 2000 } = {}) {
     const ll = toLngLat(lngLat);
     if (!ll) throw new TypeError("inspect() takes { lng, lat } or [lng, lat]");
@@ -454,7 +533,8 @@ export class RastergeistLayer {
     const ll = toLngLat(lngLat);
     if (!ll || Math.abs(ll[1]) > MAX_LAT) return null;
     const [x, y] = lonLatTo3857(ll[0], ll[1]);
-    return composeInspection(ll[0], ll[1], x, y, this._lookup(x, y), null);
+    const gpu = this._lookup(x, y);
+    return composeInspection(ll[0], ll[1], x, y, gpu, null);
   }
 
   /**
@@ -490,6 +570,12 @@ export class RastergeistLayer {
   /** Snapshot of streaming, upload, GPU and state-hygiene counters. */
   getTelemetry() {
     const t = this._t, r = this._renderer, g = this._guard;
+    const pools = r?.pools?.size ? [...r.pools.values()] : r?.pool ? [r.pool] : [];
+    let mappedPages = 0, residentPages = 0;
+    for (const p of pools) {
+      mappedPages += (p.used ?? 0) - (p.parked ?? 0);
+      residentPages += p.used ?? 0;
+    }
     return {
       state: this._state !== "ready" ? TELEMETRY_STATES[this._state]
         : this._queue.length > this._queueHead ? "uploading" : t.inFlight ? "streaming" : "idle",
@@ -497,14 +583,20 @@ export class RastergeistLayer {
       projection: this._projection ?? null,
       bytesFetched: t.bytesFetched + this._run.bytes,
       httpRequests: t.httpRequests + this._run.gets,
-      activeTiles: r ? r.drawTiles.length : 0,
-      residentTiles: r ? r.tiles.size : 0,
+      mappedPages,
+      residentPages,
+      // Manifest v4 executor, page pool and page table counters (null unless `pagedNative` is active).
+      paged: r?.pagedEnabled ? r.pagedStats : null,
+      scenesDrawn: this._stats?.scenesDrawn ?? 0,
+      claimTarget: this._claimBudgetExceeded ? "budget-exceeded" : (this._stats?.claimTarget ?? "direct"),
       drawCalls: this._stats?.draws ?? 0,
+      instances: this._stats?.instances ?? 0,
       culledCopies: this._stats?.culled ?? 0,
       worldCopies: this._stats ? [...this._stats.copies].sort((a, b) => a - b) : [],
       queuedUploads: this._queue.length - this._queueHead,
       queuedBytes: this._queuedBytes,
       uploadedBytes: t.uploadedBytes,
+      pageTableBytes: t.pageTableBytes,
       uploadedOps: t.uploadedOps,
       strips: t.strips,
       maxUploadBytesPerFrame: t.maxUploadBytesPerFrame,
@@ -555,7 +647,7 @@ export class RastergeistLayer {
     let caps;
     if (this._selfTest) {
       // Runs the native renderer's GLSL decode/LUT readback and df64 TwoSum probes on this context.
-      caps = NativeRenderer.capabilities(gl, {}, new GpuLedger());
+      caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: Boolean(this._pagedNative) });
     } else {
       // Budget tiering only; no shader probes.
       const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -567,12 +659,49 @@ export class RastergeistLayer {
   }
 
   _createGpu() {
+    if (!this._pagedActive()) throw Error(this._caps.pagedReason ?? "MapLibre requires a verified GPU page pool");
     this._guard.run(() => {
       // Texture creation binds on the active unit; keep it on a guarded unit (MapLibre may leave TEXTURE3+ active).
       this._gl.activeTexture(this._gl.TEXTURE0);
-      this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger());
+      this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger(), { pagedNative: this._pagedActive() });
+      if (this._gpuExpr && this._caps.gpuExpr) {
+        this._renderer.enableRaw();
+        this._renderer.evalLane = (samples,scene) => this._cursorLane(samples,scene.rawLayer);
+      }
       this._renderer.byteCap = this._caps.gpuBudgetBytes;
     }, { verify: true });
+  }
+
+  /** Whether this layer's renderer executes Manifest v4: asked for, and verified by the self-test. */
+  _pagedActive() { return Boolean(this._pagedNative) && this._caps?.pagedNative === true; }
+
+  /** The device limits and probe results the worker's engine plans against. */
+  _relayCapabilities() {
+    const caps = this._caps;
+    const out = { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
+      df64Verified: caps.df64Verified ?? false };
+    // A successful probe supplies the limits for the page pool.
+    if (this._pagedActive()) Object.assign(out, { pagedNative: true, stackLimit:caps.stackLimit ?? 0, gpuExpr: this._gpuExpr && caps.gpuExpr, rawFixedBytes:this._renderer?.rawPass?.ring.size, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
+    return out;
+  }
+
+  _cursorLane(samples, layer) {
+    if (!this._cursor) {
+      if (!this._cursorModule) return null;
+      const wasm = new WebAssembly.Instance(this._cursorModule).exports;
+      this._cursor = new Abi(wasm, wasm.rg_engine_new(0,1));
+    }
+    const abi = this._cursor;
+    if (abi.layer !== layer) {
+      const bytes = layer.wire;
+      const ptr = abi.x.rg_alloc(bytes.length);
+      try {
+        new Uint8Array(abi.memory.buffer,ptr,bytes.length).set(bytes);
+        if (abi.x.rg_cursor_layer(abi.handle,1,ptr,bytes.length)<0) throw Error("Invalid cursor expression");
+        abi.layer = layer;
+      } finally { abi.x.rg_free(ptr,bytes.length); }
+    }
+    return abi.evalLane(1,samples);
   }
 
   _disposeGpu() {
@@ -700,8 +829,12 @@ export class RastergeistLayer {
     this._t.resyncs++;
     this._t.lastResync = reason;
     const r = this._renderer, gl = this._gl;
-    if (r && r.tiles.size && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
-    this._post({ type: "relayResync", epoch: this._epoch, resubmit });
+    if (r && r.holdsResidency && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
+    // The capabilities ride along: a restored context may have come back with other limits,
+    // and the engine sizes the page pool for them before it plans again.
+    const resync = { type: "relayResync", epoch: this._epoch, resubmit };
+    if (this._pagedNative && this._caps) resync.capabilities = this._relayCapabilities();
+    this._post(resync);
   }
 
   // ------------------------------------------------------------------ uploads (bounded per frame)
@@ -711,17 +844,27 @@ export class RastergeistLayer {
     const renderer = this._renderer, gl = this._gl;
     this._guard.prepareUploads();
     gl.activeTexture(gl.TEXTURE0);
-    let bytes = 0, ops = 0, strips = 0;
+    // `bytes` is charged to the budget (a pool allocation included); `wire` is what was uploaded.
+    let bytes = 0, wire = 0, ops = 0, strips = 0;
     while (this._queueHead < this._queue.length) {
       if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
       const item = this._queue[this._queueHead];
+      if (ops > 0 && item.cost + bytes > budget.bytes) break;
       this._queue[this._queueHead++] = undefined;
       this._queuedBytes -= item.cost;
       this._pendingAck += item.wire;
-      renderer.apply(item.op);
+      if (item.op.op === "stackAnalytics") {
+        const {query, request, address} = item.op;
+        const [tile, first, rows, width] = request;
+        this._guard.prepareReadback();
+        const words = renderer.readAnalytics(address, first, width, rows);
+        this._guard.prepareUploads();
+        if (words) this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
+      } else renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip") strips++;
       bytes += item.cost;
+      wire += item.wire;
       ops++;
     }
     if (this._queueHead === this._queue.length) {
@@ -734,7 +877,9 @@ export class RastergeistLayer {
     const rec = this._recovery;
     if (strips && rec && rec.epoch === this._epoch) rec.sawStrip = true;
     const t = this._t;
-    t.uploadedBytes += bytes;
+    // The page table rows the ops changed go up here, once, before the frame's draw.
+    t.pageTableBytes += renderer.flushPages();
+    t.uploadedBytes += wire;
     t.uploadedOps += ops;
     t.maxUploadBytesPerFrame = Math.max(t.maxUploadBytesPerFrame, bytes);
     t.lastUploadMs = performance.now() - start;
@@ -768,26 +913,34 @@ export class RastergeistLayer {
     this._stats = stats;
     this._t.drawFrames++;
     this._t.lastDrawMs = performance.now() - start;
-    return stats.flashing;
+    return stats.flashing || (this._renderer.drawsPaged && this._renderer.gpuLayer && this._renderer.rawPass.pending);
   }
 
   _lookup(x, y) {
     const r = this._renderer;
-    if (!r || this._lost) return null;
-    return r.lookup(x, y);
+    if (!r || this._lost || this._composite !== "first-valid") return null;
+    if (!r.pagedView && !r.viewportComposite) return r.lookup(x, y);
+    if (r.gpuLayer) return r.lookup(x, y);
+    // The evaluated scalar path reads the texture through the read framebuffer.
+    return this._guard.run(() => {
+      this._guard.prepareReadback();
+      return r.lookup(x, y);
+    }, { full: true });
   }
 
   // ------------------------------------------------------------------ camera → planner
 
   _observeCamera(m, width, height) {
-    let key = `${width}x${height}`;
-    for (let i = 0; i < 16; i++) key += "," + m[i];
+    if (width === this._viewport[0] && height === this._viewport[1] &&
+        this._matrix && m.every((v, i) => v === this._matrix[i])) return;
+    // extractMatrix gives us an owned copy, even if MapLibre reuses its input.
     this._matrix = m;
     this._viewport = [width, height];
-    if (key === this._cameraKey) return;
-    this._cameraKey = key;
     clearTimeout(this._planTimer);
-    const wait = performance.now() - this._lastPlanAt >= this._planMaxWait ? 0 : this._planDelay;
+    this._planTimer = 0;
+    if (coversCamera(this._lastPlan, m, width, height)) return;
+    const remaining = this._planMaxWait - (performance.now() - this._lastPlanAt);
+    const wait = Math.max(0, Math.min(this._planDelay, remaining));
     this._planTimer = setTimeout(() => this._plan(), wait);
   }
 
@@ -798,17 +951,21 @@ export class RastergeistLayer {
     if (this._lost) this._replanOnRestore = true;
     if (this._state !== "ready" || !this._source || !this._matrix) return false;
     const [width, height] = this._viewport;
+    if (!force && coversCamera(this._lastPlan, this._matrix, width, height)) return false;
     const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
     if (!plan) return false;
-    const key = plan.bounds.map((v) => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
-    if (!force && key === this._lastPlan) return false;
-    this._lastPlan = key;
+    const boundsKey = this._pagedActive() ? null : plan.bounds.map(v => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
+    const sameBounds = boundsKey !== null && boundsKey === this._lastPlan?.boundsKey;
+    this._lastPlan = { ...plannedCamera(this._matrix, width, height), boundsKey };
+    if (!force && sameBounds) return false;
     this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
     const s = this._source, st = this._style;
     const msg = {
-      type: "nativeTiles3857",
+      type: s.scenes ? "nativeMosaic3857" : "nativeTiles3857",
+      ...(s.scenes ? {scenes:s.scenes,claimSize:[width,height]} : {}),
       sources: s.urls,
+      ...(s.scenes && this._composite !== "first-valid" ? {composite:compositeOptions(this._composite,s.env)} : {}),
       irBytes: s.irBytes,
       bounds: plan.bounds,
       width: plan.width,
@@ -825,6 +982,7 @@ export class RastergeistLayer {
       slowMo: "off",
       viewportId: ++this._viewportId,
     };
+    if (this._pagedActive()) msg.projection = { width, height, matrix: Array.from(this._matrix) };
     if (st.paletteBytes) msg.paletteBytes = st.paletteBytes;
     if (s.rgb) {
       msg.rgbIrBytes = s.rgbIrBytes;
@@ -882,15 +1040,20 @@ export class RastergeistLayer {
       e?.preventDefault?.();
       this._fail(new Error("Rastergeist worker error: " + (e?.message ?? e)));
     };
-    const caps = this._caps;
-    worker.postMessage({
-      type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
-      capabilities: { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
-        df64Verified: caps.df64Verified ?? false },
-    });
+    const init = { type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
+      capabilities: this._relayCapabilities() };
+    Object.assign(init,this._decodeBridge.options);
+    if (globalThis.document) init.deviceProfile = {
+      hardwareConcurrency: navigator.hardwareConcurrency, deviceMemory: navigator.deviceMemory,
+      mobile: navigator.userAgentData?.mobile, coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
+    };
+    init.gpuExpr = this._gpuExpr;
+    init.pagedNative = this._pagedNative;
+    worker.postMessage(init);
   }
 
   _terminateWorker() {
+    this._decodeBridge.close();
     if (this._worker) {
       this._worker.onmessage = null;
       this._worker.onerror = null;
@@ -904,6 +1067,15 @@ export class RastergeistLayer {
     this._waiters.clear();
   }
 
+  /** Install an explicitly configured page before submitting its scenes. */
+  installHeaderPack(bytes, trust = "verified") {
+    return this._post({ type: "installHeaderPack", bytes, trust });
+  }
+
+  attachBlockStats(source, bytes, revision) {
+    return this._post({ type: "attachBlockStats", source, bytes, revision });
+  }
+
   _post(msg, transfer) {
     if (!this._worker) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
@@ -911,16 +1083,17 @@ export class RastergeistLayer {
     return true;
   }
 
-  _request(msg, timeoutMs) {
+  _request(msg, timeoutMs, onSample) {
     if (!this._worker) return Promise.resolve(null);
     const seq = ++this._seq;
     return new Promise((resolve) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         if (!this._waiters.delete(seq)) return;
+        if (msg.type === "inspectSeries") this._post({type:"cancelSeries",seq});
         if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
         resolve(null);
       }, timeoutMs) : 0;
-      this._waiters.set(seq, { resolve, timer });
+      this._waiters.set(seq, { resolve, timer, onSample });
       this._post({ ...msg, seq });
     });
   }
@@ -944,8 +1117,10 @@ export class RastergeistLayer {
   _onWorkerMessage(m) {
     if (!m || typeof m !== "object" || !this.map) return;
     const t = this._t;
+    if (this._decodeBridge.handle(m,this._worker)) return;
     switch (m.type) {
       case "ready":
+        this._cursorModule = m.cursorModule;
         if (this._state === "starting") this._transition("ready");
         else if (this._state === "starting-lost") this._transition("ready-lost");
         this._emit("ready", { renderer: m.renderer, capabilities: this._caps });
@@ -958,7 +1133,7 @@ export class RastergeistLayer {
         }
         for (const op of m.ops) {
           const cost = SharedTileRenderer.cost(op);
-          this._queue.push({ op, cost, wire: cost });
+          this._queue.push({ op, cost, wire: SharedTileRenderer.wireBytes(op) });
           this._queuedBytes += cost;
         }
         this._requestRepaint();
@@ -966,6 +1141,7 @@ export class RastergeistLayer {
       }
       case "nativeView":
         if (!this._isCurrent(m, true)) return; // superseded plan or source
+        this._claimBudgetExceeded = false;
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
@@ -974,6 +1150,15 @@ export class RastergeistLayer {
         this._run = { bytes: m.bytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
         this._emit("progress", m);
         break;
+      case "provisionalStretch": {
+        if (!this._isCurrent(m, true) || !this._style.autoRange || this._range.rev !== this._sourceRev ||
+            !Number.isFinite(m.p02) || !Number.isFinite(m.p98) || !(m.p02 < m.p98)) return;
+        this._range = { kind: "provisional", rev: this._sourceRev, range: [m.p02, m.p98] };
+        this._style.vmin = m.p02;
+        this._style.vmax = m.p98;
+        this._sendStyle({ vmin: m.p02, vmax: m.p98 });
+        break;
+      }
       case "done": {
         // A late result must neither end the current plan nor restretch it.
         if (!this._isCurrent(m, true)) return;
@@ -987,7 +1172,7 @@ export class RastergeistLayer {
           t.sketch = { ...m.sketch, bins: [...(m.sketch.bins ?? [])], rampColors: m.rampColors ?? [] };
           this._sketchStamp = { rev: this._sourceRev, viewportId: m.viewportId };
           const r = this._range;
-          if (r.kind === "awaitingSketch" && r.rev === this._sourceRev) this._applyAutoRange(m.sketch);
+          if (["awaitingSketch", "provisional"].includes(r.kind) && r.rev === this._sourceRev) this._applyAutoRange(m.sketch);
         }
         this._emit("done", m);
         this._emitTelemetry();
@@ -1002,6 +1187,19 @@ export class RastergeistLayer {
         if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
         this._emit("styled", m);
         break;
+      case "seriesSample": {
+        const waiter = this._waiters.get(m.seq);
+        try { waiter?.onSample?.(m.sample); }
+        catch (error) {
+          this._waiters.delete(m.seq);
+          clearTimeout(waiter.timer);
+          this._post({type:"cancelSeries", seq:m.seq});
+          waiter.resolve({message:String(error)});
+        }
+        return;
+      }
+      case "inspectedSeries":
+      case "seriesError":
       case "inspected":
       case "probed":
       case "probeError": {
@@ -1023,6 +1221,7 @@ export class RastergeistLayer {
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;
+        this._claimBudgetExceeded = m.claimTarget === "budget-exceeded";
         this._emit("error", { message: m.message, fatal: false });
         this._emitTelemetry();
         break;
@@ -1062,11 +1261,11 @@ function composeInspection(lng, lat, x, y, gpu, exact) {
   return {
     lng, lat, x, y,
     source: gpu ? "gpu" : "engine",
-    kind: gpu ? "scalar" : exact.kind,
+    kind: gpu ? (gpu.rgb ? "rgb" : "scalar") : exact.kind,
     valid: Boolean(primary.valid),
     value: primary.valid ? primary.value : NaN,
-    rgb: exact?.rgb ?? null,
-    rgba: exact?.rgba ?? null,
+    rgb: gpu?.rgb ?? exact?.rgb ?? null,
+    rgba: gpu?.rgba ?? exact?.rgba ?? null,
     ifd: primary.ifd ?? null,
     tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
     gpu: gpu ?? null,

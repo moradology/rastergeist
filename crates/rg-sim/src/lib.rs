@@ -7,6 +7,15 @@
 //! 3. Exact agreement with `cogzilla-tiff` whole-block oracle
 //! 4. Hard bounded memory (`peak_arena <= arena_bytes`)
 
+pub mod pool;
+#[cfg(test)]
+mod prefetch_tests;
+pub mod timed;
+pub mod trajectory;
+
+#[cfg(test)]
+mod pool_tests;
+
 use std::collections::BTreeMap;
 
 use rg_core::{FetchId, SourceId, WorkBudget};
@@ -47,12 +56,14 @@ struct InflightStream {
 
 /// Deterministic simulated object-store network driving `Engine` with arbitrary chunking & reordering.
 pub struct SimNet {
-    files: BTreeMap<SourceId, Vec<u8>>,
+    files: BTreeMap<SourceId, std::sync::Arc<Vec<u8>>>,
     etags: BTreeMap<SourceId, String>,
     inflight: BTreeMap<FetchId, InflightStream>,
     rng: Rng,
     min_chunk: usize,
     max_chunk: usize,
+    #[cfg(test)]
+    truncate_once: bool,
     /// Work budget of every `Engine::poll` (default unlimited).
     poll_budget: WorkBudget,
 }
@@ -72,14 +83,20 @@ impl SimNet {
             etags: BTreeMap::new(),
             inflight: BTreeMap::new(),
             rng: Rng::new(seed),
+            #[cfg(test)]
+            truncate_once: false,
             min_chunk: min_chunk.max(1),
             max_chunk: max_chunk.max(min_chunk.max(1)),
         }
     }
 
     pub fn add_source(&mut self, id: SourceId, bytes: Vec<u8>, etag: &str) {
+        self.add_shared_source(id, std::sync::Arc::new(bytes), etag);
+    }
+
+    fn add_shared_source(&mut self, id: SourceId, bytes: std::sync::Arc<Vec<u8>>, etag: &str) {
         self.files.insert(id, bytes);
-        self.etags.insert(id, etag.to_string());
+        self.etags.insert(id, etag.to_owned());
     }
 
     /// Run `query` to completion on `engine`, returning `(assembled_image_bytes, stats)`.
@@ -136,6 +153,7 @@ impl SimNet {
                         source,
                         offset,
                         len,
+                        ..
                     } => {
                         let file_len = self.files[&source].len() as u64;
                         let end = (offset + len).min(file_len);
@@ -150,12 +168,17 @@ impl SimNet {
                             },
                         );
                     }
+                    Action::ProvisionalStretch { .. } => {}
                     Action::Cancel { id } => {
                         self.inflight.remove(&id);
                     }
-                    action @ (Action::Emit { .. }
+                    action @ (Action::SeriesSample { .. }
+                    | Action::Emit { .. }
                     | Action::NativeStrip { .. }
-                    | Action::NativeView(_)) => on_output(engine, action)?,
+                    | Action::NativeBandStrip { .. }
+                    | Action::GpuLayer(_)
+                    | Action::NativeView(_)
+                    | Action::PlannedGeometry(_)) => on_output(engine, action)?,
                     Action::Done { stats, .. } => {
                         return Ok(stats);
                     }
@@ -165,6 +188,11 @@ impl SimNet {
                     // The host supplies resident texture words for analytics.
                     Action::Yield if engine.resident_analytics_request().is_some() => {
                         on_output(engine, Action::Yield)?;
+                    }
+                    Action::DecodeFetch { .. }
+                    | Action::ExternalDecode { .. }
+                    | Action::ExtendDecode { .. } => {
+                        return Err("remote action requires SimPool".into());
                     }
                     Action::Yield => continue,
                     Action::Idle => break,
@@ -176,7 +204,15 @@ impl SimNet {
             }
 
             // Pick a seeded random in-flight fetch and deliver one random-sized chunk.
-            let keys: Vec<FetchId> = self.inflight.keys().copied().collect();
+            let keys: Vec<FetchId> = self
+                .inflight
+                .keys()
+                .copied()
+                .filter(|id| engine.read_credit(*id, self.max_chunk) > 0)
+                .collect();
+            if keys.is_empty() {
+                return Err("deadlock: no fetch has read credit".into());
+            }
             let chosen = keys[self.rng.range(0, keys.len())];
             let stream = self.inflight.get_mut(&chosen).unwrap();
 
@@ -187,6 +223,7 @@ impl SimNet {
                     content_range_start: Some(stream.offset),
                     content_range_end_inclusive: Some(stream.end.saturating_sub(1)),
                     content_length: Some(stream.end - stream.offset),
+                    complete_length: Some(self.files[&stream.source].len() as u64),
                     validator: self.etags.get(&stream.source).cloned(),
                 };
                 engine
@@ -194,13 +231,22 @@ impl SimNet {
                     .map_err(|e| format!("response_begin error: {e}"))?;
             }
 
-            let chunk_size = self.rng.range(self.min_chunk, self.max_chunk + 1) as u64;
+            let chunk_size = engine
+                .read_credit(chosen, self.rng.range(self.min_chunk, self.max_chunk + 1))
+                as u64;
             let next_cursor = (stream.cursor + chunk_size).min(stream.end);
             let bytes = &self.files[&stream.source][stream.cursor as usize..next_cursor as usize];
             engine
                 .ingest_bytes(chosen, bytes)
                 .map_err(|e| format!("ingest_bytes error: {e}"))?;
             stream.cursor = next_cursor;
+            #[cfg(test)]
+            if self.truncate_once && stream.cursor < stream.end {
+                self.truncate_once = false;
+                self.inflight.remove(&chosen);
+                engine.fetch_end(chosen, Ok(()));
+                continue;
+            }
 
             if stream.cursor >= stream.end {
                 self.inflight.remove(&chosen);
@@ -235,12 +281,15 @@ mod tests {
         let mut raw = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for y in 0..height {
             for x in 0..width {
-                let v = bias + ((x as f32) * 0.5 + (y as f32) * 0.25).sin() * 200.0 + (x as f32) * 0.1;
+                let v =
+                    bias + ((x as f32) * 0.5 + (y as f32) * 0.25).sin() * 200.0 + (x as f32) * 0.1;
                 raw.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let mut opts = GeoTiffWriteOptions::default();
-        opts.tile_size = Some(256);
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(256),
+            ..GeoTiffWriteOptions::default()
+        };
         encode_geotiff_f32_with_options(width, height, &raw, bbox, epsg, false, opts).to_vec()
     }
 
@@ -278,7 +327,9 @@ mod tests {
             },
         };
 
-        let (out, stats) = net.run_query(&mut engine, query).expect("run streaming query");
+        let (out, stats) = net
+            .run_query(&mut engine, query)
+            .expect("run streaming query");
 
         // 1. Sub-block streaming proof: first output fragment emitted BEFORE the first compressed
         //    tile finished downloading!
@@ -296,7 +347,10 @@ mod tests {
         );
 
         // 3. Exact match against cogzilla-tiff whole-block oracle on tile (0, 0).
-        let oracle_block = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+        let oracle_block = cog
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap();
         let oracle_decoded = oracle_block.decode_from_slice(&bytes).unwrap();
         let tw = cog.ifds[0].tile_width as usize;
         let th = cog.ifds[0].tile_height as usize;
@@ -400,7 +454,13 @@ mod tests {
     #[test]
     fn reproject_albers5070_zstd_p3_to_web_mercator_bilinear() {
         let bytes = read_fixture_or_synth("albers5070_2k_zstd_p3.tif", || {
-            synth_f32_cog(512, 512, [-2_300_000.0, 1_800_000.0, -2_200_000.0, 1_900_000.0], 5070, 500.0)
+            synth_f32_cog(
+                512,
+                512,
+                [-2_300_000.0, 1_800_000.0, -2_200_000.0, 1_900_000.0],
+                5070,
+                500.0,
+            )
         });
         let cog = parse_cog(&bytes).expect("parse albers5070");
         let src_crs = CrsModel::from_epsg(cog.epsg().unwrap()).unwrap();
@@ -408,8 +468,12 @@ mod tests {
 
         // Compute destination Web Mercator bbox covering the center 50% of the Albers raster.
         let ifd = &cog.ifds[0];
-        let (x0_src, y0_src) = ifd.pixel_to_crs.forward(ifd.width as f64 * 0.25, ifd.height as f64 * 0.25);
-        let (x1_src, y1_src) = ifd.pixel_to_crs.forward(ifd.width as f64 * 0.75, ifd.height as f64 * 0.75);
+        let (x0_src, y0_src) = ifd
+            .pixel_to_crs
+            .forward(ifd.width as f64 * 0.25, ifd.height as f64 * 0.25);
+        let (x1_src, y1_src) = ifd
+            .pixel_to_crs
+            .forward(ifd.width as f64 * 0.75, ifd.height as f64 * 0.75);
         let (mx0, my0) = src_crs.transform_point(&dst_crs, x0_src, y0_src).unwrap();
         let (mx1, my1) = src_crs.transform_point(&dst_crs, x1_src, y1_src).unwrap();
         let min_x = mx0.min(mx1);
@@ -476,11 +540,17 @@ mod tests {
             assert!(stats.native.warp_calls > 0 && stats.native.warp_px > 0);
             let hist = stats.histogram.expect("histogram");
             assert!(hist.valid_count > 0, "expected valid reprojected pixels");
-            assert_eq!(hist.valid_count + hist.invalid_count, (out_w * out_h) as u64);
+            assert_eq!(
+                hist.valid_count + hist.invalid_count,
+                (out_w * out_h) as u64
+            );
 
             if let Some((ref exp_out, ref exp_hist)) = first_out {
                 assert_eq!(&out, exp_out, "reprojected output diverged on seed {seed}");
-                assert_eq!(&hist, exp_hist, "reprojected histogram diverged on seed {seed}");
+                assert_eq!(
+                    &hist, exp_hist,
+                    "reprojected histogram diverged on seed {seed}"
+                );
             } else {
                 // Exercise the warped R32UI fragment path against the raw f32 output.
                 let mut compact = query;
@@ -565,6 +635,7 @@ mod tests {
                 content_range_start: None,
                 content_range_end_inclusive: None,
                 content_length: Some(999_999),
+                complete_length: None,
                 validator: Some("\"v1\"".to_string()),
             },
         );
@@ -615,14 +686,19 @@ mod tests {
         };
 
         // Run 1: cold
-        let (cold_out, cold_stats) = net.run_query(&mut engine, make_query(ndvi_prog.clone())).unwrap();
+        let (cold_out, cold_stats) = net
+            .run_query(&mut engine, make_query(ndvi_prog.clone()))
+            .unwrap();
         assert!(cold_stats.http_block_fetches > 0);
         assert!(cold_stats.bytes_ingested_blocks > 0);
         assert!(cold_stats.peak_arena_bytes <= cfg.arena_bytes);
 
         // Run 2: warm identical query -> ZERO fetches, ZERO bytes, bit-identical output & histogram!
         let (warm_out, warm_stats) = net.run_query(&mut engine, make_query(ndvi_prog)).unwrap();
-        assert_eq!(warm_stats.http_block_fetches, 0, "warm re-query must issue 0 HTTP fetches");
+        assert_eq!(
+            warm_stats.http_block_fetches, 0,
+            "warm re-query must issue 0 HTTP fetches"
+        );
         assert_eq!(warm_stats.blocks_fetched, 0);
         assert_eq!(warm_stats.bytes_ingested_blocks, 0);
         assert_eq!(warm_stats.bytes_ingested_metadata, 0);
@@ -637,8 +713,9 @@ mod tests {
             Expr::constant(-0.5),
         );
         let alt_prog = Program::compile(&alt_expr).unwrap();
-        let (warm_alt_out, warm_alt_stats) =
-            net.run_query(&mut engine, make_query(alt_prog.clone())).unwrap();
+        let (warm_alt_out, warm_alt_stats) = net
+            .run_query(&mut engine, make_query(alt_prog.clone()))
+            .unwrap();
         assert_eq!(warm_alt_stats.http_block_fetches, 0);
         assert_eq!(warm_alt_stats.bytes_ingested_blocks, 0);
 
@@ -646,8 +723,13 @@ mod tests {
         let mut fresh_net = SimNet::new(777, 512, 8192);
         fresh_net.add_source(SourceId(10), b3, "\"b3-v1\"");
         fresh_net.add_source(SourceId(11), b4, "\"b4-v1\"");
-        let (fresh_alt_out, _) = fresh_net.run_query(&mut fresh_engine, make_query(alt_prog)).unwrap();
-        assert_eq!(warm_alt_out, fresh_alt_out, "warm expression change must match fresh cold engine");
+        let (fresh_alt_out, _) = fresh_net
+            .run_query(&mut fresh_engine, make_query(alt_prog))
+            .unwrap();
+        assert_eq!(
+            warm_alt_out, fresh_alt_out,
+            "warm expression change must match fresh cold engine"
+        );
     }
 
     #[test]
@@ -690,11 +772,15 @@ mod tests {
         let _q2 = engine.submit(make_q());
         loop {
             match engine.poll(WorkBudget::UNLIMITED) {
-                Action::Fetch { id, offset, len, .. } => {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
                     if offset == 0 {
                         // Feed metadata probe cleanly.
                         let end = (offset + len).min(bytes.len() as u64) as usize;
-                        engine.ingest_bytes(id, &bytes[offset as usize..end]).unwrap();
+                        engine
+                            .ingest_bytes(id, &bytes[offset as usize..end])
+                            .unwrap();
                         engine.fetch_end(id, Ok(()));
                     } else {
                         // Simulate mid-block network failure!
@@ -708,12 +794,18 @@ mod tests {
                 other => panic!("unexpected action during error test: {other:?}"),
             }
         }
-        assert_eq!(engine.arena_used(), 0, "failed query must release all Decoding blocks");
+        assert_eq!(
+            engine.arena_used(),
+            0,
+            "failed query must release all Decoding blocks"
+        );
 
         // 3. Re-query on the SAME persistent engine must now succeed cleanly!
         let mut net = SimNet::new(42, 256, 2048);
         net.add_source(SourceId(7), bytes, "\"v1\"");
-        let (_out, stats) = net.run_query(&mut engine, make_q()).expect("recovery query must succeed");
+        let (_out, stats) = net
+            .run_query(&mut engine, make_q())
+            .expect("recovery query must succeed");
         assert!(stats.units_emitted > 0);
         assert!(stats.peak_arena_bytes <= cfg.arena_bytes);
     }
@@ -769,31 +861,52 @@ mod tests {
         };
 
         // 1. In-footprint tile (z=12, x=655, y=1583 from cogzilla manifest)
-        let (_out_in, stats_in) = net.run_query(&mut engine, make_tile_q(12, 655, 1583)).unwrap();
+        let (_out_in, stats_in) = net
+            .run_query(&mut engine, make_tile_q(12, 655, 1583))
+            .unwrap();
         let hist_in = stats_in.histogram.expect("hist");
-        assert!(hist_in.valid_count > 0, "expected valid pixels inside geo4326 footprint");
+        assert!(
+            hist_in.valid_count > 0,
+            "expected valid pixels inside geo4326 footprint"
+        );
         assert!(stats_in.peak_arena_bytes <= cfg.arena_bytes);
 
         // 2. Wholly out-of-footprint tile (z=12, x=0, y=0) on SAME warm engine -> 0 GETs, 0 valid!
         let (out_empty, stats_empty) = net.run_query(&mut engine, make_tile_q(12, 0, 0)).unwrap();
-        assert_eq!(stats_empty.http_block_fetches, 0, "outside tile must issue 0 block fetches");
+        assert_eq!(
+            stats_empty.http_block_fetches, 0,
+            "outside tile must issue 0 block fetches"
+        );
         assert_eq!(stats_empty.bytes_ingested_blocks, 0);
         assert_eq!(stats_empty.bytes_ingested_metadata, 0);
         assert_eq!(stats_empty.histogram.unwrap().valid_count, 0);
-        assert!(out_empty.iter().all(|&b| b == 0), "outside tile must be fully transparent");
+        assert!(
+            out_empty.iter().all(|&b| b == 0),
+            "outside tile must be fully transparent"
+        );
     }
 
     #[test]
     fn pan_half_viewport_3857_reuses_warm_blocks_and_matches_cold() {
         let bytes = read_fixture_or_synth("albers5070_2k_zstd_p3.tif", || {
-            synth_f32_cog(512, 512, [-2_300_000.0, 1_800_000.0, -2_200_000.0, 1_900_000.0], 5070, 500.0)
+            synth_f32_cog(
+                512,
+                512,
+                [-2_300_000.0, 1_800_000.0, -2_200_000.0, 1_900_000.0],
+                5070,
+                500.0,
+            )
         });
         let cog = parse_cog(&bytes).unwrap();
         let src_crs = CrsModel::from_epsg(cog.epsg().unwrap()).unwrap();
         let dst_crs = CrsModel::from_epsg(3857).unwrap();
         let ifd = &cog.ifds[0];
-        let (x0_s, y0_s) = ifd.pixel_to_crs.forward(ifd.width as f64 * 0.25, ifd.height as f64 * 0.25);
-        let (x1_s, y1_s) = ifd.pixel_to_crs.forward(ifd.width as f64 * 0.65, ifd.height as f64 * 0.65);
+        let (x0_s, y0_s) = ifd
+            .pixel_to_crs
+            .forward(ifd.width as f64 * 0.25, ifd.height as f64 * 0.25);
+        let (x1_s, y1_s) = ifd
+            .pixel_to_crs
+            .forward(ifd.width as f64 * 0.65, ifd.height as f64 * 0.65);
         let (mx0, my0) = src_crs.transform_point(&dst_crs, x0_s, y0_s).unwrap();
         let (mx1, my1) = src_crs.transform_point(&dst_crs, x1_s, y1_s).unwrap();
         let (min_x, max_x) = (mx0.min(mx1), mx0.max(mx1));
@@ -854,8 +967,13 @@ mod tests {
         let mut fresh_net = SimNet::new(99, 512, 8192);
         fresh_net.add_source(SourceId(30), bytes, "\"alb-v1\"");
         let mut fresh_engine = Engine::new(cfg);
-        let (out_b_cold, _) = fresh_net.run_query(&mut fresh_engine, make_vp(128.0)).unwrap();
-        assert_eq!(out_b_warm, out_b_cold, "warm panned render must match cold render bit-for-bit");
+        let (out_b_cold, _) = fresh_net
+            .run_query(&mut fresh_engine, make_vp(128.0))
+            .unwrap();
+        assert_eq!(
+            out_b_warm, out_b_cold,
+            "warm panned render must match cold render bit-for-bit"
+        );
     }
 }
 
@@ -863,7 +981,7 @@ mod tests {
 mod native_tests;
 
 #[cfg(test)]
-mod residency_tests;
+mod page_pool_tests;
 
 #[cfg(test)]
 mod camera_tests;
@@ -880,7 +998,36 @@ mod registration_tests;
 mod inspect_tests;
 
 #[cfg(test)]
+mod series_tests;
+
+#[cfg(test)]
 mod session_tests;
 
 #[cfg(test)]
 mod early_stop_tests;
+
+#[cfg(test)]
+mod pruning_tests;
+
+#[cfg(test)]
+mod pack_tests;
+
+#[cfg(test)]
+mod sentinel2_tests;
+
+#[cfg(test)]
+mod zarr_tests;
+
+#[cfg(test)]
+mod zarr_pack_tests;
+
+#[cfg(test)]
+mod composite_memory_tests;
+#[cfg(test)]
+mod ring_transport_tests;
+
+#[cfg(test)]
+mod composite_tests;
+
+#[cfg(test)]
+mod key_first_tests;

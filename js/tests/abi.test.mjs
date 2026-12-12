@@ -3,13 +3,19 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { Abi, AbiError, POLL } from "../host/abi.js";
+import { Abi, AbiError, POLL, decodePoll } from "../host/abi.js";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url));
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const wasm = instance.exports;
+test("ABI 4 exposes planner and shared-nothing decoder entry points", () => {
+  assert.equal(wasm.rg_abi_version(), 4);
+  for (const name of ["ingest_rows","action_blob_ptr","action_blob_len","dec_new","dec_free","dec_tables",
+    "dec_begin","dec_response","dec_ingest","dec_next","dec_rows_ptr","dec_rows_len","dec_ack","dec_extend",
+    "dec_cancel","dec_end","dec_fallback_zune","dec_ycbcr_to_rgb"]) assert.equal(typeof wasm["rg_" + name], "function", name);
+});
 const ir = compileFormula("b0", { b0: 0 });
 
 function engine(t) {
@@ -163,7 +169,164 @@ test("engine QueryIds are disjoint across engines and mailboxes are query-scoped
   assert.notEqual(a.nativeStats(qa), null);
   assert.equal(a.nativeStats(qb), null, "another query's counters are never returned");
   assert.equal(a.residentStats(qb), null);
-  assert.equal(a.mosaicDrawFlags(qb), null);
   assert.deepEqual(a.completedTiles(qb, 8), []);
   assert.equal(a.view(qb).length, 0);
+});
+
+test("typed native strips and scalar/RGB cursor evaluation through WASM", async (t) => {
+  const {readV4} = await import("../host/gl/manifest_codec.js");
+  const {poolGeometry, poolBytes} = await import("../host/gl/page_pool.js");
+  const abi = engine(t);
+  abi.setGpuExpr(true);
+  const source = abi.resolveSource("https://t/raw-seam.tif");
+  const camera = {bindings: [source, 0], bounds: [1016, 1952, 1048, 1984], width: 192, height: 192};
+  const scratch = wasm.rg_alloc(tiff.length);
+  t.after(() => wasm.rg_free(scratch, tiff.length));
+  let seq = 0;
+  for (const rgb of [false, true]) {
+    const channels = ["b0", "b0 + 1", "b0 * 2"].map(f => compileFormula(f, {b0: 0}));
+    const q = abi.submit(rgb ? "nativeCameraRgb" : "nativeCamera",
+      {...camera, ir: rgb ? channels : ir, vmin: 0, vmax: 255, gamma: 1});
+    let layers = 0, uploads = 0, done = false, gets = 0;
+    for (let i = 0; i < 10000 && !done; i++) {
+      const r = abi.poll(1000000);
+      switch (r.code) {
+        case POLL.fetch: {
+          gets++;
+          const part = tiff.subarray(Number(r.offset), Number(r.offset + r.len));
+          abi.responseBegin(r.fetchId, 206, r.offset);
+          new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);
+          assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, scratch, part.length), 0);
+          abi.fetchEnd(r.fetchId, true);
+          break;
+        }
+        case POLL.gpuLayer: {
+          layers++;
+          const plan = readV4(abi.view(q), seq);
+          seq = plan.seq;
+          const {bindings, segments, stretch} = plan.gpuLayer;
+          assert.equal(bindings[0].source, source);
+          assert.equal(bindings[0].windows.length, plan.scenes[0].levels.length);
+          assert.equal(segments.length, 1);
+          assert.equal(segments[0].outputs.length, rgb ? 3 : 1);
+          assert.equal(segments[0].words.length % 4, 0);
+          if (rgb) assert.deepEqual(stretch, {min:[0,0,0], max:[255,255,255], gamma:1});
+          else {
+            const geometry = poolGeometry(plan.commands.find(c => (c[0] & 255) === 1));
+            assert.equal(geometry.poolId, bindings[0].poolId);
+            assert.equal(poolBytes(geometry), abi.pagePoolStats().poolBytes);
+          }
+          const dtype = bindings[0].dtype;
+          const raw = dtype === 6 ? new Uint32Array(new Float32Array([7]).buffer)[0] : 7;
+          const result = abi.evalLane(q, [raw]);
+          const values = new Float32Array(Uint32Array.from(result, w => w ^ 0x7f800000).buffer);
+          assert.deepEqual([...values], rgb ? [7,8,14] : [7]);
+          assert.throws(() => abi.evalLane(q, []), AbiError);
+          break;
+        }
+        case POLL.nativeBandStrip: {
+          uploads++;
+          const strip = abi.bandStrip(r);
+          assert.equal(strip.byteOffset % 4, 0);
+          assert.equal(strip.length, r.tileWidth * r.rowCount);
+          abi.releaseFrag(r.token);
+          break;
+        }
+        case POLL.done: done = true; break;
+        case POLL.idle: case POLL.yield: break;
+        default: assert.fail(JSON.stringify(r));
+      }
+    }
+    assert.ok(done);
+    assert.equal(layers, 1);
+    if (rgb) { assert.equal(uploads, 0); assert.equal(gets, 0); }
+    else assert.ok(uploads > 0 && gets > 0);
+  }
+});
+
+test("ABI 4 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
+  const abi = engine(t);
+  const id = abi.resolveSource("https://test/series.tif");
+  const args = {bindings:[id,0,id,0],counts:[1,1],nScenes:2,x:1020.5,y:1980.5,level:0,ir};
+  const sceneValues = [compileFormula("b0",{b0:0}),compileFormula("b0",{b0:{idx:0,scale:2,addOffset:1}})];
+  assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}).map(s=>s.status),["not-resident","not-resident"]);
+  const qid = abi.submit("pointSeries",args,{sceneValues});
+  const received = [];
+  let done, gets=0;
+  const ptr = wasm.rg_alloc(tiff.length);
+  t.after(()=>wasm.rg_free(ptr,tiff.length));
+  for (let i=0;i<1000 && !done;i++) {
+    const r = abi.poll(1000000);
+    assert.ok(r.code >= 0,r.message);
+    if (r.code === POLL.fetch) {
+      const data = tiff.subarray(Number(r.offset),Number(r.offset+r.len));
+      new Uint8Array(wasm.memory.buffer,ptr,data.length).set(data);
+      abi.responseBegin(r.fetchId,206,r.offset);
+      assert.equal(wasm.rg_ingest_bytes(abi.handle,r.fetchId,ptr,data.length),0);
+      abi.fetchEnd(r.fetchId,true);
+      gets++;
+    } else if (r.code === POLL.seriesSample) received.push(r.sample);
+    else if (r.code === POLL.done) done=r;
+  }
+  assert.ok(gets>0);
+  assert.equal(done.query,qid);
+  assert.deepEqual(done.series,received.sort((a,b)=>a.scene-b.scene));
+  const [a,b]=done.series;
+  assert.equal(a.status,"ok");
+  assert.equal(a.raw,b.raw);
+  assert.equal(b.value,(a.value+1)*2);
+  assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}),done.series);
+});
+
+test("Done decodes key-first counters after the compatible empty series header", () => {
+  const bytes = new Uint8Array(16 + 112);
+  const view = new DataView(bytes.buffer);
+  view.setInt32(0, POLL.done, true);
+  view.setUint32(8, 112, true);
+  view.setBigUint64(16 + 92, 4n, true);
+  view.setBigUint64(16 + 100, 2048n, true);
+  const rec = decodePoll(bytes);
+  assert.equal(rec.stats.keyFirstValueBlocksSkipped, 4);
+  assert.equal(rec.stats.keyFirstBytesSaved, 2048);
+  assert.equal(rec.series, undefined);
+});
+
+test("Done validates payload length before decoding series and key-first fields", () => {
+  const makeDone = (payloadLen, bufLen = 16 + payloadLen) => {
+    const bytes = new Uint8Array(bufLen);
+    const view = new DataView(bytes.buffer);
+    view.setInt32(0, POLL.done, true);
+    view.setUint32(8, payloadLen, true);
+    return bytes;
+  };
+  // Header claims more bytes than buffer holds.
+  assert.throws(() => decodePoll(makeDone(112, 16 + 84)), RangeError);
+  // Payload shorter than base Done record.
+  assert.throws(() => decodePoll(makeDone(64)), RangeError);
+  // 8-byte aligned base Done record (tail=84 padded to 88) succeeds without series or key-first.
+  const base = decodePoll(makeDone(88));
+  assert.equal(base.series, undefined);
+  assert.equal(base.stats.keyFirstValueBlocksSkipped, 0);
+  // Truncated series count exceeding end throws even if buffer has trailing bytes.
+  const badSeries = makeDone(92, 16 + 200);
+  new DataView(badSeries.buffer).setUint32(16 + 84, 1, true);
+  assert.throws(() => decodePoll(badSeries), RangeError);
+  // Truncated key_first (< ext + 16) is not read out of bounds.
+  const shortKeyFirst = makeDone(100);
+  const rec = decodePoll(shortKeyFirst);
+  assert.equal(rec.stats.keyFirstValueBlocksSkipped, 0);
+  assert.equal(rec.stats.keyFirstBytesSaved, 0);
+});
+
+test("bitmapTile degrades when WASM export is absent and throws AbiError on negative status", (t) => {
+  const abi = engine(t);
+  const rec = { key: [1, 0, 0], gen: 1, epoch: 1 };
+  // Absent export degrades gracefully.
+  const withoutExport = new Abi({ ...wasm, rg_bitmap_tile: undefined }, abi.handle);
+  assert.equal(withoutExport.bitmapTile(1, rec, false), null);
+  assert.equal(withoutExport.bitmapTile(1, rec, true), false);
+  // Negative status throws AbiError with code.
+  const failing = new Abi({ ...wasm, rg_bitmap_tile: () => -4 }, abi.handle);
+  assert.throws(() => failing.bitmapTile(1, rec, false), e => e instanceof AbiError && e.code === -4);
+  assert.throws(() => failing.bitmapTile(1, rec, true), e => e instanceof AbiError && e.code === -4);
 });

@@ -1,0 +1,2073 @@
+//! The GPU virtual page pool (issue #68 PR 2): a host that only executes
+//! Manifest v4 commands and routes strips into pages stays in lockstep with
+//! the engine's ledger over randomized pans, zooms, aborts, budget and device
+//! limit changes, context losses and failed installs.
+//!
+//! [`Host`] is the model of `js/host/gl/page_pool.js`: a pool of slots, a
+//! page-table texture with its windows, and each page's row frontier, advanced
+//! from the strips it receives. It never searches, budgets or reports what it
+//! holds. After every manifest and every strip the test checks the invariants
+//! of RFC #68 section 5.2:
+//!
+//! 1. **slot uniqueness** — no two pages share a slot, `free + owned` is the pool;
+//! 2. **lockstep** — the host's page table equals the ledger's projection, entry for entry;
+//! 3. **monotone frontier** — `ready` never decreases while a page keeps its slot;
+//! 4. **root coverage** — a finished view leaves every mapped page complete;
+//! 5. **bytes** — `ledger.gpu_bytes() == host GpuLedger.bytes`, and a `POOL`
+//!    re-init peaks at `max(old, new)`;
+//! 6. **windows** — every `MAP` lies inside its window, a moved window keeps no entry outside;
+//! 7. **routing** — no strip segment lands in an unmapped slot or another page's slot;
+//! 8. **rollback** — a failed install restores the pool bit for bit.
+use super::*;
+use cogzilla_tiff::{geotiff::*, parse_cog};
+use rg_exec::manifest_v4::{self, *};
+use rg_exec::{Config, ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry, PoolGeometry};
+use rg_expr::{Expr, Program};
+use rg_format::TiffCompression as Compression;
+use rg_plan::{Camera3857, InputBinding};
+use std::collections::BTreeSet;
+
+/// Bytes the model host holds outside the pool (its LUT and origin buffer).
+const FIXED: u64 = 1024 + 4096;
+const MIB: u64 = 1 << 20;
+
+/// A square EPSG:3857 raster of `dim` texels with overviews, one metre per texel.
+fn cog(dim: u32, tile: u32) -> Vec<u8> {
+    make_cog(dim, tile, true, |x, y| ((x * 7 + y * 13) % 4000 + 1) as u16)
+}
+
+fn make_cog(dim: u32, tile: u32, overviews: bool, value: impl Fn(u32, u32) -> u16) -> Vec<u8> {
+    let spec = GeoTiffSpec {
+        width: dim,
+        height: dim,
+        bands: 1,
+        sample: GeoTiffSample::U16,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        sample_format_tag: true,
+        nodata: Some("65535"),
+        bbox: [0., 0., f64::from(dim), f64::from(dim)],
+        epsg: 3857,
+    };
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(tile),
+        overviews,
+        ..Default::default()
+    };
+    write_geotiff_with_options(&spec, options, |buf| {
+        for y in 0..dim {
+            for x in 0..dim {
+                buf.extend_from_slice(&value(x, y).to_le_bytes());
+            }
+        }
+    })
+    .to_vec()
+}
+
+fn camera(x: f64, y: f64, size: u32, res: f64) -> Camera3857 {
+    let half = f64::from(size) * res / 2.;
+    Camera3857 {
+        bounds: [x - half, y - half, x + half, y + half],
+        width: size,
+        height: size,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PageId {
+    group: u32,
+    ifd: u16,
+    px: u32,
+    py: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostPage {
+    id: PageId,
+    ready: u32,
+    /// Rows of the page inside the raster.
+    rows: u32,
+    /// The window addressing the page; `None` while it is parked.
+    win: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostLevel {
+    dims: [u32; 2],
+    tile: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostWindow {
+    group: u32,
+    ifd: u16,
+    origin: [i32; 2],
+}
+
+/// The command-only host.
+#[derive(Default)]
+struct Host {
+    seq: u32,
+    pool: Option<(PoolGeometry, PageTableGeometry)>,
+    slots: Vec<Option<HostPage>>,
+    by_page: BTreeMap<PageId, u16>,
+    windows: Vec<Option<HostWindow>>,
+    /// The page-table texture's CPU mirror.
+    table: Vec<u32>,
+    /// Levels of the installed scene, by IFD, and its group.
+    levels: BTreeMap<(u32, u16), HostLevel>,
+    group: u32,
+    /// Row prefix of each tile that streamed into the installed view.
+    prefix: BTreeMap<(u32, u16, u32, u32), u32>,
+    /// Vertices and indices of the scene mesh.
+    mesh_bytes: u64,
+    /// The model `GpuLedger`.
+    bytes: u64,
+    peak: u64,
+    divergences: usize,
+    manifests: usize,
+    pools: usize,
+    warm_maps: usize,
+    cold_maps: usize,
+    evicts: usize,
+    unmaps: usize,
+    window_moves: usize,
+    segments: usize,
+    segments_skipped: usize,
+    /// Slots the installed manifest mapped.
+    mapped_now: Vec<u16>,
+}
+
+fn scene_bytes((vertices, indices): (u64, u64)) -> u64 {
+    vertices * 24 + indices * if vertices <= 0xffff { 2 } else { 4 }
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            bytes: FIXED,
+            peak: FIXED,
+            ..Self::default()
+        }
+    }
+
+    fn account(&mut self, delta: i64) {
+        self.bytes = self
+            .bytes
+            .checked_add_signed(delta)
+            .expect("negative bytes");
+        self.peak = self.peak.max(self.bytes);
+    }
+
+    /// The host dropped everything it holds (context loss, forced replay).
+    fn clear(&mut self) {
+        self.drop_pool();
+        let mesh = std::mem::take(&mut self.mesh_bytes);
+        self.account(-(mesh as i64));
+        self.levels.clear();
+        self.prefix.clear();
+    }
+
+    fn drop_pool(&mut self) {
+        if let Some((pool, table)) = self.pool.take() {
+            self.account(-((pool.bytes() + table.bytes()) as i64));
+        }
+        self.slots.clear();
+        self.by_page.clear();
+        self.windows.clear();
+        self.table.clear();
+    }
+
+    fn geometry(&self) -> (PoolGeometry, PageTableGeometry) {
+        self.pool.expect("a command needs the pool")
+    }
+
+    fn texel(&self, win: u16, px: u32, py: u32) -> usize {
+        let table = self.geometry().1;
+        let [x, y] = table.texel(win, px, py);
+        (y * table.size()[0] + x) as usize
+    }
+
+    fn inside(&self, win: u16, px: u32, py: u32) -> bool {
+        let side = i64::from(self.geometry().1.side());
+        let Some(Some(w)) = self.windows.get(usize::from(win)) else {
+            return false;
+        };
+        let within = |p: u32, o: i32| (i64::from(o)..i64::from(o) + side).contains(&i64::from(p));
+        within(px, w.origin[0]) && within(py, w.origin[1])
+    }
+
+    /// Every page stays in its slot but leaves the table.
+    fn free_pages(&mut self) {
+        self.slots.iter_mut().for_each(|s| *s = None);
+        self.by_page.clear();
+        self.windows.iter_mut().for_each(|w| *w = None);
+        self.table.iter_mut().for_each(|e| *e = 0);
+    }
+
+    fn unmap(&mut self, slot: u16) {
+        let page = self.slots[usize::from(slot)]
+            .as_mut()
+            .expect("an owned slot");
+        if let Some(win) = page.win.take() {
+            let id = page.id;
+            let at = self.texel(win, id.px, id.py);
+            self.table[at] = 0;
+        }
+    }
+
+    /// Execute one Manifest v4, asserting everything a host may assume of it.
+    fn execute(&mut self, blob: &[u8]) -> u32 {
+        let d = manifest_v4::decode(blob).expect("a well-formed Manifest v4");
+        assert!(d.seq > self.seq, "sequence must be strictly increasing");
+        self.seq = d.seq;
+        self.manifests += 1;
+        self.prefix.clear();
+        self.mapped_now.clear();
+        let mut rank = 0;
+        for [op, a, b, c, e] in d.commands {
+            let at = match op {
+                OP_CLEAR_LAYER | OP_DROP_PAGES => 0,
+                OP_POOL => 1,
+                OP_COMMIT => 2,
+                OP_EVICT => 3,
+                OP_UNMAP => 4,
+                OP_WIN_FREE => 5,
+                OP_WIN => 6,
+                OP_MAP => 7,
+                _ => panic!("unknown op {op}"),
+            };
+            assert!(at >= rank, "commands out of order");
+            rank = at;
+            match op {
+                OP_CLEAR_LAYER | OP_DROP_PAGES => {
+                    self.free_pages();
+                    if op == OP_CLEAR_LAYER {
+                        let mesh = std::mem::take(&mut self.mesh_bytes);
+                        self.account(-(mesh as i64));
+                        self.levels.clear();
+                    }
+                }
+                OP_POOL => {
+                    let pool = PoolGeometry {
+                        page_log2: a as u8,
+                        atlas_log2: (a >> 8) as u8,
+                        layers: b as u16,
+                        format: (a >> 16 & 1 != 0).into(),
+                    };
+                    let table = PageTableGeometry {
+                        side_log2: c as u8,
+                        cols_log2: (c >> 16) as u8,
+                        rows: e as u16,
+                    };
+                    // Delete, then allocate: the peak is max(old, new).
+                    self.drop_pool();
+                    self.account((pool.bytes() + table.bytes()) as i64);
+                    self.pool = Some((pool, table));
+                    self.slots = vec![None; pool.slots() as usize];
+                    self.windows = vec![None; table.windows() as usize];
+                    let [w, h] = table.size();
+                    self.table = vec![0; (w * h) as usize];
+                    self.pools += 1;
+                }
+                OP_COMMIT => match self.slots.get(a as usize) {
+                    Some(Some(page)) if page.ready == page.rows => {}
+                    _ => self.divergences += 1,
+                },
+                OP_EVICT => {
+                    if !matches!(self.slots.get(a as usize), Some(Some(_))) {
+                        self.divergences += 1;
+                        continue;
+                    }
+                    self.unmap(a as u16);
+                    let page = self.slots[a as usize].take().expect("checked");
+                    self.by_page.remove(&page.id);
+                    self.evicts += 1;
+                }
+                OP_UNMAP => {
+                    let id = self.window_page(a as u16, b, c);
+                    match self.by_page.get(&id).copied() {
+                        Some(slot)
+                            if self.slots[usize::from(slot)].unwrap().win == Some(a as u16) =>
+                        {
+                            self.unmap(slot);
+                            self.unmaps += 1;
+                        }
+                        _ => self.divergences += 1,
+                    }
+                }
+                OP_WIN_FREE => {
+                    let slots: Vec<u16> = (0..self.slots.len() as u16)
+                        .filter(|&s| {
+                            self.slots[usize::from(s)].is_some_and(|p| p.win == Some(a as u16))
+                        })
+                        .collect();
+                    for slot in slots {
+                        self.unmap(slot);
+                    }
+                    self.windows[a as usize] = None;
+                }
+                OP_WIN => {
+                    let win = (a & 0xffff) as u16;
+                    if self.windows[usize::from(win)].is_some() {
+                        self.window_moves += 1;
+                    }
+                    self.windows[usize::from(win)] = Some(HostWindow {
+                        group: b,
+                        ifd: (a >> 16) as u16,
+                        origin: [c as i32, e as i32],
+                    });
+                    // Invariant 6: a moved window keeps no entry outside its range.
+                    for page in self.slots.iter().flatten() {
+                        if page.win == Some(win) {
+                            assert!(
+                                self.inside(win, page.id.px, page.id.py),
+                                "{:?} was left mapped outside window {win}",
+                                page.id
+                            );
+                        }
+                    }
+                }
+                OP_MAP => {
+                    let (win, slot, ready) = (a as u16, (e & 0xffff) as u16, e >> 16);
+                    let id = self.window_page(win, b, c);
+                    // Invariant 6: every MAP lies inside its window.
+                    assert!(self.inside(win, b, c), "{id:?} mapped outside window {win}");
+                    let at = self.texel(win, b, c);
+                    assert_eq!(self.table[at], 0, "two pages share a page-table texel");
+                    let level = self.levels_of(&d.scenes, id.group, id.ifd);
+                    let page_size = self.geometry().0.page();
+                    let rows = (level.dims[1] - c * page_size).min(page_size);
+                    match self.slots[usize::from(slot)] {
+                        // A warm map: the parked page returns with the rows it kept.
+                        Some(page) if page.id == id && page.win.is_none() => {
+                            assert_eq!(
+                                page.ready, ready,
+                                "a warm map names the rows the host holds"
+                            );
+                            self.warm_maps += 1;
+                        }
+                        None if !self.by_page.contains_key(&id) => {
+                            assert_eq!(ready, 0, "a cold map starts empty");
+                            self.cold_maps += 1;
+                            self.by_page.insert(id, slot);
+                            self.slots[usize::from(slot)] = Some(HostPage {
+                                id,
+                                ready: 0,
+                                rows,
+                                win: None,
+                            });
+                        }
+                        _ => {
+                            self.divergences += 1;
+                            continue;
+                        }
+                    }
+                    self.slots[usize::from(slot)].as_mut().unwrap().win = Some(win);
+                    self.mapped_now.push(slot);
+                    self.table[at] = u32::from(slot) | ready << ENTRY_READY_SHIFT | ENTRY_VALID;
+                }
+                _ => unreachable!(),
+            }
+        }
+        // The scene: its mesh replaces the old one, its levels route the strips.
+        let bytes = d
+            .scenes
+            .iter()
+            .map(|s| scene_bytes((s.vertices.len() as u64, s.indices.len() as u64)))
+            .sum::<u64>();
+        self.account(bytes as i64 - self.mesh_bytes as i64);
+        self.mesh_bytes = bytes;
+        self.levels.clear();
+        for scene in &d.scenes {
+            self.group = scene.group;
+            for l in &scene.levels {
+                self.levels.insert(
+                    (scene.group, l.ifd),
+                    HostLevel {
+                        dims: l.dims,
+                        tile: l.tile,
+                    },
+                );
+            }
+            // Each level names the window the commands gave it.
+            for level in &scene.levels {
+                let held = (0..self.windows.len() as u16).find(|&w| {
+                    self.windows[usize::from(w)]
+                        .is_some_and(|x| (x.group, x.ifd) == (scene.group, level.ifd))
+                });
+                assert_eq!(
+                    level.window, held,
+                    "level {} names the wrong window",
+                    level.ifd
+                );
+            }
+        }
+        d.seq
+    }
+
+    fn window_page(&self, win: u16, px: u32, py: u32) -> PageId {
+        let w = self.windows[usize::from(win)].expect("a command names a live window");
+        PageId {
+            group: w.group,
+            ifd: w.ifd,
+            px,
+            py,
+        }
+    }
+
+    fn levels_of(&self, scenes: &[DecodedScene], group: u32, ifd: u16) -> HostLevel {
+        scenes
+            .iter()
+            .filter(|s| s.group == group)
+            .flat_map(|s| &s.levels)
+            .find(|l| l.ifd == ifd)
+            .map(|l| HostLevel {
+                dims: l.dims,
+                tile: l.tile,
+            })
+            .or_else(|| self.levels.get(&(group, ifd)).copied())
+            .expect("a mapped level is a level of the scene")
+    }
+
+    fn ready(&self, ifd: u16, px: u32, py: u32) -> u32 {
+        let id = PageId {
+            group: self.group,
+            ifd,
+            px,
+            py,
+        };
+        self.by_page
+            .get(&id)
+            .map_or(0, |&slot| self.slots[usize::from(slot)].unwrap().ready)
+    }
+
+    /// Rows of a tile the pool holds, from the pages it overlaps.
+    fn tile_rows(&self, ifd: u16, [x0, y0, x1, y1]: [u32; 4]) -> u32 {
+        let log2 = self.geometry().0.page_log2;
+        let mut rows = 0;
+        for py in y0 >> log2..=(y1 - 1) >> log2 {
+            let top = py << log2;
+            let band_end = ((py + 1) << log2).min(y1);
+            let have = (x0 >> log2..=(x1 - 1) >> log2)
+                .map(|px| top + self.ready(ifd, px, py))
+                .min()
+                .unwrap()
+                .min(band_end);
+            if have <= y0 + rows {
+                break;
+            }
+            rows = have - y0;
+            if have < band_end {
+                break;
+            }
+        }
+        rows
+    }
+
+    fn tile_rect(level: HostLevel, tx: u32, ty: u32) -> [u32; 4] {
+        let [tw, th] = level.tile;
+        [
+            tx * tw,
+            ty * th,
+            ((tx + 1) * tw).min(level.dims[0]),
+            ((ty + 1) * th).min(level.dims[1]),
+        ]
+    }
+
+    fn tile_prefix(&self, level: HostLevel, ifd: u16, tx: u32, ty: u32) -> u32 {
+        match self.prefix.get(&(self.group, ifd, tx, ty)) {
+            Some(&rows) => rows,
+            None => self.tile_rows(ifd, Self::tile_rect(level, tx, ty)),
+        }
+    }
+
+    /// The contiguous rows of a page every tile overlapping it has filled.
+    fn page_ready(&self, level: HostLevel, page: HostPage) -> u32 {
+        let log2 = self.geometry().0.page_log2;
+        let (top, left) = (page.id.py << log2, page.id.px << log2);
+        let right = (left + (1 << log2)).min(level.dims[0]);
+        let [tw, th] = level.tile;
+        let (mut ready, mut ty) = (0, top / th);
+        while ready < page.rows {
+            let band_end = Self::tile_rect(level, 0, ty)[3].min(top + page.rows);
+            let have = (left / tw..=(right - 1) / tw)
+                .map(|tx| ty * th + self.tile_prefix(level, page.id.ifd, tx, ty))
+                .min()
+                .unwrap()
+                .min(band_end);
+            if have <= top + ready {
+                break;
+            }
+            ready = have - top;
+            if have < band_end {
+                break;
+            }
+            ty += 1;
+        }
+        ready
+    }
+
+    /// `upload()`: cut the strip at page boundaries, write each segment into the
+    /// slot its page is mapped to, and advance that page's row frontier.
+    #[allow(clippy::too_many_arguments)]
+    fn upload(&mut self, ifd: u16, tx: u32, ty: u32, start: u32, count: u32, w: u32, h: u32) {
+        let level = *self
+            .levels
+            .get(&(self.group, ifd))
+            .expect("a strip of a level of the scene");
+        let rect = Self::tile_rect(level, tx, ty);
+        assert_eq!(
+            (rect[2] - rect[0], rect[3] - rect[1]),
+            (w, h),
+            "strip differs from the level"
+        );
+        let prefix = self.tile_prefix(level, ifd, tx, ty);
+        assert!(
+            start <= prefix,
+            "strip at row {start} skips rows after {prefix}"
+        );
+        let end = start + count;
+        if end <= prefix {
+            return;
+        }
+        self.prefix.insert((self.group, ifd, tx, ty), end);
+        let log2 = self.geometry().0.page_log2;
+        for py in rect[1] >> log2..=(rect[3] - 1) >> log2 {
+            for px in rect[0] >> log2..=(rect[2] - 1) >> log2 {
+                let id = PageId {
+                    group: self.group,
+                    ifd,
+                    px,
+                    py,
+                };
+                self.segments += 1;
+                let Some(&slot) = self.by_page.get(&id) else {
+                    self.segments_skipped += 1;
+                    continue;
+                };
+                let page = self.slots[usize::from(slot)].expect("an owned slot");
+                // Invariant 7: a segment lands only in the slot its page is mapped to.
+                assert_eq!(page.id, id, "a segment was routed to another page's slot");
+                let Some(win) = page.win.filter(|_| page.ready < page.rows) else {
+                    self.segments_skipped += 1;
+                    continue;
+                };
+                let ready = self.page_ready(level, page).max(page.ready);
+                // Invariant 3: the frontier is monotone while the page keeps its slot.
+                assert!(ready >= page.ready && ready <= page.rows);
+                self.slots[usize::from(slot)].as_mut().unwrap().ready = ready;
+                let at = self.texel(win, px, py);
+                self.table[at] = u32::from(slot) | ready << ENTRY_READY_SHIFT | ENTRY_VALID;
+            }
+        }
+    }
+
+    /// Every mapped page's entry, as the texture holds it.
+    fn projection(&self) -> BTreeMap<(u16, u32, u32), u32> {
+        let mut out = BTreeMap::new();
+        for (slot, page) in self.slots.iter().enumerate() {
+            let Some(page) = page else { continue };
+            let Some(win) = page.win else { continue };
+            let entry = self.table[self.texel(win, page.id.px, page.id.py)];
+            assert_eq!(entry & 0x7fff, slot as u32, "the texel names another slot");
+            out.insert((win, page.id.px, page.id.py), entry);
+        }
+        // Nothing else is mapped: every other texel is zero.
+        assert_eq!(
+            self.table.iter().filter(|e| **e != 0).count(),
+            out.len(),
+            "the page table holds an entry no page owns"
+        );
+        out
+    }
+
+    /// Invariants 1, 2 and 5 against the engine's ledger.
+    fn check(&self, engine: &Engine, what: &str) {
+        engine
+            .check_page_pool()
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let stats = engine.page_pool_stats();
+        assert_eq!(
+            stats.pool.zip(stats.table),
+            self.pool,
+            "{what}: pool geometry"
+        );
+        if self.pool.is_some() {
+            assert_eq!(
+                engine.page_table_projection(),
+                self.projection(),
+                "{what}: lockstep"
+            );
+        }
+        let owned = self.slots.iter().flatten().count();
+        assert_eq!(
+            (stats.resident as usize, self.by_page.len()),
+            (owned, owned),
+            "{what}: slots"
+        );
+        assert_eq!(
+            engine.residency_gpu_bytes(),
+            self.bytes,
+            "{what}: byte accounting"
+        );
+        assert_eq!(self.divergences, 0, "{what}: divergences");
+    }
+}
+
+/// How a step ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Finish,
+    /// Supersede the query after this many strips.
+    Abort(usize),
+    /// The host cannot install the manifest.
+    FailInstall,
+}
+
+struct Sim {
+    engine: Engine,
+    net: SimNet,
+    host: Host,
+    inputs: Vec<InputBinding>,
+    program: Program,
+    strips: usize,
+    failed_installs: usize,
+}
+
+impl Sim {
+    fn new(seed: u64, file: Vec<u8>, page_size: u32) -> Self {
+        let mut engine = Engine::new(Config {
+            paged_native: true,
+            page_size,
+            ..Config::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        engine.set_native_fixed_gpu_bytes(FIXED);
+        let mut net = SimNet::new(seed, 64, 4096);
+        net.add_source(SourceId(1), file, "paged");
+        Self {
+            engine,
+            net,
+            host: Host::new(),
+            inputs: vec![InputBinding::auto(SourceId(1), 0)],
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            strips: 0,
+            failed_installs: 0,
+        }
+    }
+
+    /// Submit a camera and drive it to `end`. True if the query finished.
+    fn step(&mut self, camera: impl Into<rg_plan::PageCamera>, end: End) -> bool {
+        let before = self.engine.page_pool_fingerprint();
+        self.engine
+            .submit_native_camera(self.inputs.clone(), camera, self.program.clone(), vec![]);
+        let (host, strips, failed) = (&mut self.host, &mut self.strips, &mut self.failed_installs);
+        let mut streamed = 0;
+        let result = self.net.drive(&mut self.engine, |e, action| {
+            match action {
+                Action::NativeView(blob) => {
+                    if end == End::FailInstall {
+                        // The host mutates nothing and reports the failure.
+                        let seq = manifest_v4::decode(&blob).expect("a Manifest v4").seq;
+                        assert!(seq > host.seq);
+                        host.seq = seq;
+                        assert!(e.manifest_failed(seq), "the latest manifest rolls back");
+                        // Invariant 8: exactly the pool from before the view.
+                        assert_eq!(e.page_pool_fingerprint(), before, "rollback is bit for bit");
+                        *failed += 1;
+                        host.check(e, "failed install");
+                        return Err("stop".into());
+                    }
+                    host.execute(&blob);
+                    host.check(e, "manifest");
+                }
+                Action::NativeStrip {
+                    token,
+                    ifd,
+                    tx,
+                    ty,
+                    row_start,
+                    row_count,
+                    tile_w,
+                    tile_h,
+                    ..
+                } => {
+                    host.upload(ifd, tx, ty, row_start, row_count, tile_w, tile_h);
+                    e.release(token);
+                    host.check(e, "strip");
+                    *strips += 1;
+                    streamed += 1;
+                    if end == End::Abort(streamed) {
+                        return Err("stop".into());
+                    }
+                }
+                a => panic!("{a:?}"),
+            }
+            Ok(())
+        });
+        match result {
+            Ok(_) => {
+                // Invariant 4: a finished view left no tile waiting on a mapped page,
+                // and every page its manifest mapped is complete on the host.
+                assert_eq!(self.engine.page_pool_stats().streaming, 0);
+                let host = &self.host;
+                let incomplete = host.mapped_now.iter().filter(|&&slot| {
+                    host.slots[usize::from(slot)]
+                        .is_some_and(|p| p.win.is_some() && p.ready < p.rows)
+                });
+                assert_eq!(
+                    incomplete.count(),
+                    0,
+                    "a finished view left a page it mapped incomplete"
+                );
+                true
+            }
+            Err(e) if e == "stop" => false,
+            Err(e) => panic!("query failed: {e}"),
+        }
+    }
+
+    /// Both sides drop everything (context loss, hidden page, forced replay).
+    fn lose_context(&mut self) {
+        self.host.clear();
+        self.engine.clear_native_residency();
+        self.host.check(&self.engine, "context loss");
+    }
+}
+
+/// A random walk of cameras over a raster of `dim` texels.
+fn random_walk(seed: u64, dim: u32, tile: u32, page_size: u32, cap: u64, steps: usize) -> Sim {
+    let mut sim = Sim::new(seed, cog(dim, tile), page_size);
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    sim.engine.set_native_residency_cap(cap);
+    sim.engine.set_gpu_limits(4096, 256);
+    let extent = f64::from(dim);
+    let (mut x, mut y, mut res) = (extent / 2., extent / 2., 1.);
+    for step in 0..steps {
+        match rng.range(0, 10) {
+            // Pan by up to a third of the raster.
+            0..=5 => {
+                let reach = extent / 3.;
+                x = (x + (rng.range(0, 2001) as f64 / 1000. - 1.) * reach).clamp(0., extent);
+                y = (y + (rng.range(0, 2001) as f64 / 1000. - 1.) * reach).clamp(0., extent);
+            }
+            // Zoom through the overview levels.
+            6 | 7 => res = [0.5, 1., 2., 4., 8.][rng.range(0, 5)],
+            // The budget or the device changes under the pool.
+            8 => match rng.range(0, 4) {
+                0 => sim.engine.set_native_residency_cap(cap / 2),
+                1 => sim.engine.set_native_residency_cap(cap),
+                2 => sim.engine.set_gpu_limits(2048, 4),
+                _ => sim.engine.set_gpu_limits(4096, 256),
+            },
+            _ => {
+                if rng.range(0, 3) == 0 {
+                    sim.lose_context();
+                }
+            }
+        }
+        let end = match rng.range(0, 8) {
+            0 => End::FailInstall,
+            1 | 2 => End::Abort(rng.range(1, 6)),
+            _ => End::Finish,
+        };
+        sim.step(camera(x, y, 96 + 32 * rng.range(0, 5) as u32, res), end);
+        assert_eq!(sim.engine.residency_overflows(), 0, "step {step}");
+        assert!(sim.host.bytes <= cap.max(sim.host.peak), "step {step}");
+    }
+    sim
+}
+
+#[test]
+fn a_command_only_host_stays_in_lockstep_over_a_random_walk() {
+    // 256-texel tiles under a low cap: 128-texel pages, and a pool far smaller than the layer.
+    // Whole-view overview fitting reduces churn; keep testing at least 100 evictions.
+    let sim = random_walk(11, 2048, 256, 0, 8 * MIB, 360);
+    let h = &sim.host;
+    assert!(
+        h.manifests > 150 && sim.strips > 1500,
+        "{} manifests, {} strips",
+        h.manifests,
+        sim.strips
+    );
+    assert_eq!(sim.engine.page_pool_stats().pool.unwrap().page(), 128);
+    assert!(h.pools > 3, "the cap and the limits rebuilt the pool");
+    assert!(
+        h.evicts > 100 && h.segments_skipped > 0,
+        "{} evictions",
+        h.evicts
+    );
+    assert!(sim.failed_installs > 5);
+    assert!(
+        h.peak <= 8 * MIB,
+        "a POOL re-init peaks at max(old, new): {}",
+        h.peak
+    );
+}
+
+#[test]
+fn moving_windows_park_pages_and_map_them_back_in_lockstep() {
+    // 16-texel pages: a window spans 1024 of the raster's 2048 texels, so pans move it.
+    let sim = random_walk(5, 2048, 64, 16, 8 * MIB, 220);
+    let h = &sim.host;
+    assert!(
+        h.manifests > 150 && sim.strips > 1500,
+        "{} manifests, {} strips",
+        h.manifests,
+        sim.strips
+    );
+    assert!(
+        h.window_moves > 10 && h.unmaps > 100 && h.warm_maps > 10,
+        "{} moves, {} unmaps, {} warm maps",
+        h.window_moves,
+        h.unmaps,
+        h.warm_maps
+    );
+}
+
+#[test]
+fn pages_shared_by_several_small_tiles_stay_in_lockstep() {
+    // 32-texel tiles on forced 64-texel pages: every page aggregates four tiles.
+    let sim = random_walk(23, 512, 32, 64, 6 * MIB, 260);
+    let h = &sim.host;
+    assert!(
+        h.manifests > 180 && sim.strips > 2000,
+        "{} manifests, {} strips",
+        h.manifests,
+        sim.strips
+    );
+    assert!(h.evicts > 0 && h.cold_maps > 100);
+    assert!(h.segments > h.segments_skipped);
+}
+
+#[test]
+fn tiles_that_no_page_size_divides_stay_in_lockstep() {
+    // 48-texel tiles on forced 32-texel pages: tiles straddle pages on both axes.
+    let sim = random_walk(37, 432, 48, 32, 6 * MIB, 220);
+    let h = &sim.host;
+    assert!(
+        h.manifests > 150 && sim.strips > 1500,
+        "{} manifests, {} strips",
+        h.manifests,
+        sim.strips
+    );
+    assert!(h.cold_maps > 1000 && h.pools > 3);
+}
+
+#[test]
+fn pitched_camera_streams_local_mip_bands_and_a_coarse_fallback() {
+    // Ground-plane pinhole projection. At y=512 the pixel footprint is
+    // 1x1 texel; near y=2048 its minor axis spans more than three texels.
+    let width = 1024.;
+    let world = rg_core::mercator::WORLD;
+    let mut m = [0.; 16];
+    m[0] = 2. * world / width;
+    m[5] = -2. * world / width;
+    m[12] = -m[0] * 0.5 - 2. * 1024. / width;
+    m[13] = -m[5] * 0.5 - 2. * 512. / width;
+    m[7] = -world * 0.0015;
+    m[15] = 1. - m[7] * 0.5 - 512. * 0.0015;
+
+    let display = rg_plan::PageCamera {
+        camera: Camera3857 {
+            bounds: [0., 0., 2048., 2048.],
+            width: 1024,
+            height: 1024,
+        },
+        projection: Some(rg_plan::GroundProjection {
+            matrix: m,
+            viewport: [1024; 2],
+        }),
+        nearest: false,
+    };
+    let mut sim = Sim::new(5, cog(2048, 256), 128);
+    assert!(sim.step(display, End::Finish));
+    let has = |ifd, px, py| {
+        sim.host
+            .by_page
+            .keys()
+            .any(|p| (p.ifd, p.px, p.py) == (ifd, px, py))
+    };
+    // Compare the same two world positions at each physical resolution.
+    assert!(has(0, 8, 13), "fine foreground");
+    assert!(!has(0, 8, 1), "no fine I/O at the horizon");
+    assert!(has(1, 4, 0), "coarser horizon");
+    assert!(!has(1, 4, 6), "no intermediate I/O in the foreground");
+    assert!(
+        has(3, 1, 0),
+        "root is always available for streaming fallback"
+    );
+}
+
+#[test]
+fn a_warm_view_streams_nothing_and_a_pan_streams_only_new_pages() {
+    let mut sim = Sim::new(5, cog(2048, 256), 0);
+    sim.engine.set_native_residency_cap(64 * MIB);
+    let view = camera(1024., 1024., 300, 1.);
+    assert!(sim.step(view, End::Finish));
+    let cold = sim.strips;
+    assert!(cold > 0 && sim.host.pools == 1);
+    // The same camera again: no command touches a page, no strip streams.
+    assert!(sim.step(view, End::Finish));
+    assert_eq!(
+        (sim.strips, sim.host.cold_maps),
+        (cold, sim.host.by_page.len())
+    );
+    // A one-tile pan maps and streams only the new column.
+    let before = sim.host.cold_maps;
+    assert!(sim.step(camera(1024. + 256., 1024., 300, 1.), End::Finish));
+    let mapped = sim.host.cold_maps - before;
+    assert!(
+        mapped > 0 && mapped < before,
+        "{mapped} new pages after {before}"
+    );
+    assert!(sim.strips - cold < cold);
+    // An aborted view resumes: its pages keep their rows, and nothing is uploaded twice.
+    let far = camera(300., 300., 300, 1.);
+    assert!(!sim.step(far, End::Abort(3)));
+    let partial = sim.strips;
+    assert!(sim.step(far, End::Finish));
+    let resumed = sim.strips - partial;
+    let mut fresh = Sim::new(5, cog(2048, 256), 0);
+    fresh.engine.set_native_residency_cap(64 * MIB);
+    assert!(fresh.step(far, End::Finish));
+    assert!(
+        resumed < fresh.strips,
+        "{resumed} strips resumed vs {} cold",
+        fresh.strips
+    );
+    // The whole session ran in one pool: 64 pages for the layer's 64 + 16 + 4 + 1.
+    assert_eq!(sim.host.pools, 1);
+    assert_eq!(sim.engine.page_pool_stats().pool.unwrap().slots(), 85);
+}
+
+#[test]
+fn a_pool_sized_to_its_layer_maps_every_wanted_page() {
+    // A 64-texel raster in 16-texel pages: 16 fine pages and 4 root pages. The pool is capped
+    // by that demand (20 slots with one page per layer), far below any limit or budget.
+    for layers in [2048, 4] {
+        let mut sim = Sim::new(3, cog(64, 32), 16);
+        sim.engine.set_native_residency_cap(64 * MIB);
+        sim.engine.set_gpu_limits(8192, layers);
+        assert!(sim.step(camera(32., 32., 80, 1.), End::Finish));
+        let stats = sim.engine.page_pool_stats();
+        assert!(stats.pool.unwrap().slots() >= 20, "{layers} layers");
+        assert_eq!(stats.truncated, 0, "every wanted page has a slot");
+        // The pool is as small as the layer, yet it does not shrink the planner's
+        // budget: the view keeps its fine level and its root.
+        assert_eq!(
+            (stats.mapped, stats.complete),
+            (20, 20),
+            "16 fine pages over 4 root pages"
+        );
+        assert_eq!(sim.host.cold_maps, 20);
+    }
+}
+
+/// Invariant 9. Warm a randomized upper scene, then insert a new lower
+/// scene. Render from the words actually streamed to mapped slots.
+#[test]
+fn invariant_9_frontier_matches_all_fetch_and_preserves_bytes() {
+    const DIM: u32 = 96;
+    for seed in 1..=8 {
+        let mut rng = Rng::new(seed);
+        let hole = [rng.range(10, 80) as u32, rng.range(10, 80) as u32];
+        let file = |upper| {
+            make_cog(DIM, 16, false, |x, y| {
+                if upper && x.abs_diff(hole[0]) <= 3 && y.abs_diff(hole[1]) <= 3 {
+                    u16::MAX
+                } else {
+                    (if upper { 1000 } else { 2000 }) + ((x + 3 * y + seed as u32) % 511) as u16
+                }
+            })
+        };
+        let render = |skip| {
+            let mut net = SimNet::new(seed, 64, 8192);
+            let mut engine = Engine::new(Config {
+                dynamic_coverage: skip,
+                page_size: 16,
+                ..Default::default()
+            });
+            engine.set_ledger_residency(true);
+            engine.set_gpu_limits(4096, 256);
+            engine.set_native_residency_cap(32 * MIB);
+            let mut host = Host::new();
+            let ring = u64::from(DIM * DIM * 8);
+            engine.set_native_fixed_gpu_bytes(FIXED + ring);
+            host.account(ring as i64);
+            let scenes: Vec<_> = [false, false, true]
+                .into_iter()
+                .enumerate()
+                .map(|(i, upper)| {
+                    let id = SourceId(i as u32 + 1);
+                    let bytes = file(upper);
+                    engine.register_source_index(id, parse_cog(&bytes).unwrap());
+                    net.add_source(id, bytes, "mosaic");
+                    rg_exec::MosaicScene {
+                        inputs: vec![InputBinding::auto(id, 0)],
+                        bounds: None,
+                    }
+                })
+                .collect();
+            let program = Program::compile(&Expr::band(0)).unwrap();
+            let mut frames = Vec::new();
+            let mut samples = 0;
+            let mut cold_samples = 0;
+            let mut fetched_blocks = 0;
+            for restore in 0..2 {
+                if restore > 0 {
+                    engine.clear_native_residency();
+                    host.clear();
+                    host.check(&engine, "context restore");
+                }
+                let mut words = BTreeMap::new();
+                for full in [false, true] {
+                    let camera = camera(48., 48., DIM, 1.);
+                    engine.submit_native_mosaic(
+                        vec![
+                            scenes[2].clone(),
+                            scenes[usize::from(full)].clone(),
+                            scenes[2].clone(),
+                        ],
+                        camera,
+                        program.clone(),
+                        Default::default(),
+                    );
+                    let mut groups = Vec::new();
+                    let stats = net
+                        .drive(&mut engine, |e, action| {
+                            match action {
+                                Action::NativeView(blob) => {
+                                    let manifest = decode(&blob).unwrap();
+                                    if !full {
+                                        assert_eq!(manifest.commands[0][0], OP_POOL);
+                                    }
+                                    groups = manifest.scenes.iter().map(|s| s.group).collect();
+                                    host.execute(&blob);
+                                }
+                                Action::NativeStrip {
+                                    query,
+                                    tile_id,
+                                    ifd,
+                                    tx,
+                                    ty,
+                                    row_start,
+                                    row_count,
+                                    tile_w,
+                                    tile_h,
+                                    token,
+                                    data,
+                                    ..
+                                } => {
+                                    let group = e.strip_group(query, tile_id);
+                                    host.group = group;
+                                    host.upload(ifd, tx, ty, row_start, row_count, tile_w, tile_h);
+                                    for (i, w) in data.chunks_exact(4).enumerate() {
+                                        let x = tx * 16 + i as u32 % tile_w;
+                                        let y = ty * 16 + row_start + i as u32 / tile_w;
+                                        let id = PageId {
+                                            group,
+                                            ifd,
+                                            px: x / 16,
+                                            py: y / 16,
+                                        };
+                                        if host.by_page.get(&id).is_some_and(|s| {
+                                            host.slots[*s as usize].unwrap().win.is_some()
+                                        }) {
+                                            words.insert(
+                                                (group, x, y),
+                                                u32::from_le_bytes(w.try_into().unwrap()),
+                                            );
+                                        }
+                                    }
+                                    samples += data.len() / 4;
+                                    if !full {
+                                        cold_samples += data.len() / 4;
+                                    }
+                                    e.release(token);
+                                }
+                                a => panic!("{a:?}"),
+                            }
+                            host.check(e, "mosaic command or strip");
+                            Ok(())
+                        })
+                        .unwrap();
+                    fetched_blocks += stats.blocks_fetched;
+                    if full {
+                        let mut frame = vec![0; (DIM * DIM) as usize];
+                        assert_eq!(
+                            groups.len(),
+                            2,
+                            "the planner coalesces the repeated binding"
+                        );
+                        for y in 0..DIM {
+                            for x in 0..DIM {
+                                frame[(y * DIM + x) as usize] = groups
+                                    .iter()
+                                    .find_map(|g| {
+                                        let id = PageId {
+                                            group: *g,
+                                            ifd: 0,
+                                            px: x / 16,
+                                            py: y / 16,
+                                        };
+                                        let slot = *host.by_page.get(&id)?;
+                                        let page = host.slots[slot as usize]?;
+                                        page.win?;
+                                        if y % 16 >= page.ready {
+                                            return None;
+                                        }
+                                        words.get(&(*g, x, y)).copied().filter(|&w| w != 0)
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        frames.push(frame);
+                    }
+                }
+            }
+            assert_eq!(frames[0], frames[1], "restoring changed the visible mosaic");
+            (frames.pop().unwrap(), samples, cold_samples, fetched_blocks)
+        };
+        let (all, reference_count, cold_reference, all_blocks) = render(false);
+        let (skipped, count, cold_count, blocks) = render(true);
+        assert!(
+            cold_count < cold_reference,
+            "cold admission must skip witnessed pages"
+        );
+        assert!(
+            blocks < all_blocks,
+            "the frontier must save physical block fetches"
+        );
+        eprintln!(
+            "seed {seed}: {blocks}/{all_blocks} blocks, {cold_count}/{cold_reference} cold samples"
+        );
+        assert_eq!(skipped, all, "seed {seed}");
+        assert!(all.iter().all(|&w| w != 0));
+        assert!(
+            count < reference_count,
+            "the witness must skip real lower-scene samples"
+        );
+    }
+}
+
+#[test]
+fn native_band_strips_cursor_and_analytics_match_cpu() {
+    use rg_core::{ByteOrder, SampleType};
+    use rg_kernel::{Frame, RowView};
+    for (sample, ty, nd) in [
+        (GeoTiffSample::U8, SampleType::Uint8, 255.0),
+        (GeoTiffSample::U16, SampleType::Uint16, 65535.5),
+        (GeoTiffSample::I16, SampleType::Int16, -32768.0),
+        (GeoTiffSample::F32, SampleType::Float32, 0.0),
+        (GeoTiffSample::U32, SampleType::Uint32, 16777217.0),
+    ] {
+        let width = 37;
+        let height = 31;
+        let nd_string = nd.to_string();
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands: 1,
+            sample,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: Some(&nd_string),
+            bbox: [0., 0., 37., 31.],
+            epsg: 3857,
+        };
+        let mut raw = Vec::new();
+        let bpp = sample.byte_width();
+        for i in 0..(width * height) {
+            let bits = match sample {
+                GeoTiffSample::F32 => [
+                    -0f32,
+                    0.,
+                    f32::from_bits(1),
+                    f32::NAN,
+                    f32::INFINITY,
+                    -30.25,
+                    i as f32,
+                ][i as usize % 7]
+                    .to_bits(),
+                GeoTiffSample::U32 => [1 << 24, (1 << 24) + 1, u32::MAX, i][i as usize % 4],
+                _ => [0, 255, 65535, 32768, i][i as usize % 5],
+            };
+            raw.extend_from_slice(&bits.to_le_bytes()[..bpp]);
+        }
+        let bytes = write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| buf.extend_from_slice(&raw),
+        )
+        .to_vec();
+        let mut engine = Engine::new(Config {
+            gpu_expr: true,
+            page_size: 16,
+            ..Default::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.register_source_index(SourceId(1), parse_cog(&bytes).unwrap());
+        let mut net = SimNet::new(91, 64, 4096);
+        net.add_source(SourceId(1), bytes, "band");
+        let program = Program::compile(&Expr::band_scaled(0, 0.5, -2.0)).unwrap();
+        let camera = Camera3857 {
+            bounds: spec.bbox,
+            width,
+            height,
+        };
+        let render = |e: &mut Engine| {
+            e.submit_native_camera_with_histogram(
+                vec![InputBinding::auto(SourceId(1), 0)],
+                camera,
+                program.clone(),
+                vec![],
+                Some((-100., 100., 64)),
+            )
+        };
+        let q = render(&mut engine);
+        let mut seen = vec![false; (width * height) as usize];
+        let mut frame = Frame::default();
+        let stats = net
+            .drive(&mut engine, |e, a| {
+                match a {
+                    Action::GpuLayer(_) => {}
+                    Action::NativeBandStrip {
+                        tile,
+                        row_start,
+                        row_count,
+                        data,
+                        token,
+                        ..
+                    } => {
+                        assert_eq!(data.as_ptr() as usize % 4, 0);
+                        let w = tile.valid_rect.width() as usize;
+                        assert_eq!(data.len(), row_count as usize * w * bpp);
+                        for (dy, row) in data.chunks_exact(w * bpp).enumerate() {
+                            let at = ((tile.valid_rect.y0 + row_start + dy as u32) * width
+                                + tile.valid_rect.x0) as usize;
+                            let reference = &raw[at * bpp..(at + w) * bpp];
+                            assert_eq!(row, reference);
+                            let reg = frame.eval_chunk(
+                                &program,
+                                &[RowView::Raw {
+                                    bytes: reference,
+                                    sample_type: ty,
+                                    byte_order: ByteOrder::Little,
+                                    samples_per_pixel: 1,
+                                    band_offset: 0,
+                                    nodata: Some(nd),
+                                }],
+                                0,
+                                w,
+                            );
+                            let mut packed = vec![0; 4 * w];
+                            frame.pack_r32ui(reg, w, &mut packed);
+                            for (x, px) in row.chunks_exact(bpp).enumerate() {
+                                let mut word = [0; 4];
+                                word[..bpp].copy_from_slice(px);
+                                let actual = e.eval_lane(q, &[u32::from_le_bytes(word)]).unwrap();
+                                assert_eq!(
+                                    actual[0].to_le_bytes(),
+                                    packed[x * 4..x * 4 + 4],
+                                    "{sample:?} at {}",
+                                    at + x
+                                );
+                                assert!(!std::mem::replace(&mut seen[at + x], true));
+                            }
+                        }
+                        e.release(token);
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(seen.iter().all(|v| *v));
+        engine.set_gpu_expr(false);
+        render(&mut engine);
+        let cpu = net
+            .drive(&mut engine, |e, a| {
+                match a {
+                    Action::NativeView(_) => {}
+                    Action::NativeStrip { token, .. } => e.release(token),
+                    a => panic!("{a:?}"),
+                };
+                Ok(())
+            })
+            .unwrap();
+        let (h, c) = (stats.histogram.unwrap(), cpu.histogram.unwrap());
+        assert_eq!(h.bins, c.bins);
+        assert_eq!(h.sum.to_bits(), c.sum.to_bits());
+        assert_eq!(stats.sketch, cpu.sketch);
+    }
+}
+
+#[test]
+fn native_band_pool_byte_ratios_on_one_view() {
+    fn bytes(sample: GeoTiffSample, bands: u8, raw: bool) -> (u64, u64) {
+        let dim = 256;
+        let spec = GeoTiffSpec {
+            width: dim,
+            height: dim,
+            bands: u16::from(bands),
+            sample,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox: [0., 0., 256., 256.],
+            epsg: 3857,
+        };
+        let file = write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(128),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| {
+                buf.resize(
+                    (dim * dim * u32::from(bands)) as usize * sample.byte_width(),
+                    17,
+                )
+            },
+        )
+        .to_vec();
+        let mut e = Engine::new(Config {
+            gpu_expr: raw,
+            page_size: 128,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let id = SourceId(1);
+        e.register_source_index(id, parse_cog(&file).unwrap());
+        let mut net = SimNet::new(5, 64, 4096);
+        net.add_source(id, file, "ratio");
+        let expr = if bands == 1 {
+            Expr::band(0)
+        } else {
+            Expr::norm_diff(Expr::band(0), Expr::band(1))
+        };
+        e.submit_native_camera(
+            (0..bands)
+                .map(|b| InputBinding::auto(id, b.into()))
+                .collect(),
+            camera(128., 128., dim, 1.),
+            Program::compile(&expr).unwrap(),
+            vec![],
+        );
+        net.drive(&mut e, |e, a| {
+            match a {
+                Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                    e.release(token)
+                }
+                Action::GpuLayer(_) | Action::NativeView(_) => {}
+                a => panic!("{a:?}"),
+            };
+            Ok(())
+        })
+        .unwrap();
+        let pool = if raw {
+            e.band_pool_stats().map(|p| p.pool.unwrap().bytes()).sum()
+        } else {
+            e.page_pool_stats().pool.unwrap().bytes()
+        };
+        (pool, e.residency_gpu_bytes())
+    }
+    let (base, total) = bytes(GeoTiffSample::U16, 1, false);
+    for (sample, bands, limit) in [
+        (GeoTiffSample::U8, 1, 0.26),
+        (GeoTiffSample::U16, 1, 0.51),
+        (GeoTiffSample::U16, 2, 1.0),
+    ] {
+        let (native, all) = bytes(sample, bands, true);
+        eprintln!("{bands}x{sample:?}: pool {native}/{base}, total {all}/{total}");
+        assert_eq!(
+            native * 4,
+            base * sample.byte_width() as u64 * u64::from(bands)
+        );
+        assert!(all as f64 / total as f64 <= limit);
+    }
+}
+
+#[test]
+fn failed_band_replacement_restores_warm_pages_mirrors_and_lru() {
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 128,
+        retain_warm: false,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(101, 64, 8192);
+    for id in 1..=3 {
+        let file = make_cog(256, 128, false, |x, y| (x + 2 * y + id * 10) as u16);
+        e.register_source_index(SourceId(id), parse_cog(&file).unwrap());
+        net.add_source(SourceId(id), file, "raw");
+    }
+    // Two whole u16 arrays plus both tables and the scene fit, three cannot.
+    e.set_native_residency_cap(290000);
+    let submit = |e: &mut Engine, ids: [u32; 2], bias: f32| {
+        let p = Program::compile(&Expr::norm_diff(
+            Expr::band_scaled(0, 1., bias),
+            Expr::band(1),
+        ))
+        .unwrap();
+        e.submit_native_camera_with_histogram(
+            ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
+            camera(128., 128., 256, 1.),
+            p,
+            vec![],
+            Some((-1., 1., 16)),
+        )
+    };
+    let first = submit(&mut e, [1, 2], 0.);
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::GpuLayer(_) => {}
+            Action::NativeBandStrip { token, .. } => e.release(token),
+            a => panic!("{a:?}"),
+        };
+        Ok(())
+    })
+    .unwrap();
+    let bytes = e.residency_gpu_bytes();
+    let before = e.page_pool_fingerprint();
+    let lane = e.eval_lane(first, &[177, 23]);
+    submit(&mut e, [3, 1], 0.);
+    let seq = loop {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::GpuLayer(blob) => {
+                let view = manifest_v4::decode(&blob).unwrap();
+                let freed: Vec<_> = view
+                    .commands
+                    .iter()
+                    .filter(|w| w[0] & 255 == OP_FREE_POOL)
+                    .map(|w| w[0] >> 8)
+                    .collect();
+                assert_eq!(freed, [2], "only the unreferenced band is evicted");
+                assert!(view.commands.iter().any(|w| w[0] & 255 == OP_MAP));
+                break view.seq;
+            }
+            Action::Yield => {}
+            a => panic!("{a:?}"),
+        }
+    };
+    assert!(e.manifest_failed(seq));
+    assert_eq!(e.page_pool_fingerprint(), before);
+    assert_eq!(e.residency_gpu_bytes(), bytes);
+    assert_eq!(e.eval_lane(first, &[177, 23]), lane);
+    assert!(!e.manifest_failed(seq));
+    submit(&mut e, [1, 2], 0.5);
+    let mut layers = 0;
+    let stats = net
+        .drive(&mut e, |_, a| {
+            match a {
+                Action::GpuLayer(_) => layers += 1,
+                a => panic!("resident inputs require no strips: {a:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        (layers, stats.http_block_fetches, stats.blocks_fetched),
+        (1, 0, 0)
+    );
+    assert_eq!(stats.histogram.unwrap().valid_count, 256 * 256);
+    // The raw VM reads B08's mirror while B03 streams from a cold block cache.
+    submit(&mut e, [3, 1], 0.);
+    let mut strip_pools = BTreeSet::new();
+    let stats = net
+        .drive(&mut e, |e, a| {
+            match a {
+                Action::NativeBandStrip { pool, token, .. } => {
+                    strip_pools.insert(pool);
+                    e.release(token);
+                }
+                Action::GpuLayer(_) => {}
+                a => panic!("{a:?}"),
+            };
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(strip_pools, BTreeSet::from([3]));
+    assert_eq!(stats.blocks_fetched, 4);
+    assert_eq!(stats.histogram.unwrap().valid_count, 256 * 256);
+}
+
+#[test]
+fn scalar_mosaic_gpu_expr_with_analytics_and_warm_formula_switch() {
+    let make_band = |bbox: [f64; 4], value: fn(u32, u32) -> u16| {
+        let spec = GeoTiffSpec {
+            width: 256,
+            height: 256,
+            bands: 1,
+            sample: GeoTiffSample::U16,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox,
+            epsg: 3857,
+        };
+        write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(128),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| {
+                for y in 0..256 {
+                    for x in 0..256 {
+                        buf.extend_from_slice(&value(x, y).to_le_bytes());
+                    }
+                }
+            },
+        )
+        .to_vec()
+    };
+    let files = [
+        (
+            SourceId(1),
+            make_band([0., 0., 256., 256.], |x, y| (x + y + 10) as u16),
+        ),
+        (
+            SourceId(2),
+            make_band([0., 0., 256., 256.], |x, _y| (2 * x + 30) as u16),
+        ),
+        (
+            SourceId(3),
+            make_band([128., 0., 384., 256.], |_x, y| (3 * y + 50) as u16),
+        ),
+        (
+            SourceId(4),
+            make_band([128., 0., 384., 256.], |x, y| (x + 2 * y + 70) as u16),
+        ),
+    ];
+    let scenes = || {
+        vec![
+            rg_exec::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(1), 0),
+                    InputBinding::auto(SourceId(2), 0),
+                ],
+                bounds: Some([0., 0., 256., 256.]),
+            },
+            rg_exec::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(3), 0),
+                    InputBinding::auto(SourceId(4), 0),
+                ],
+                bounds: Some([128., 0., 384., 256.]),
+            },
+        ]
+    };
+    let cam = camera(192., 128., 384, 1.);
+    let p1 = Program::compile(&Expr::norm_diff(Expr::band(0), Expr::band(1))).unwrap();
+    let p2 = Program::compile(&Expr::norm_diff(
+        Expr::band_scaled(0, 1., 50.),
+        Expr::band(1),
+    ))
+    .unwrap();
+    let hist_spec = Some((-1., 1., 16));
+
+    let run =
+        |gpu_expr: bool| {
+            let mut e = Engine::new(Config {
+                gpu_expr,
+                page_size: 128,
+                retain_warm: false,
+                ..Default::default()
+            });
+            e.set_ledger_residency(true);
+            let mut net = SimNet::new(77, 64, 8192);
+            for (id, file) in &files {
+                e.register_source_index(*id, parse_cog(file).unwrap());
+                net.add_source(*id, file.clone(), "mosaic");
+            }
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                p1.clone(),
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            let mut gpu_layers_1 = 0;
+            let stats1 = net
+                .drive(&mut e, |e, a| {
+                    match a {
+                        Action::GpuLayer(_) => gpu_layers_1 += 1,
+                        Action::NativeView(_) => {
+                            assert!(!gpu_expr, "expected GpuLayer, not NativeView")
+                        }
+                        Action::NativeBandStrip { token, .. }
+                        | Action::NativeStrip { token, .. } => e.release(token),
+                        a => panic!("{a:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            // Warm formula switch on the same scenes and camera.
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                p2.clone(),
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            let mut gpu_layers_2 = 0;
+            let stats2 = net
+                .drive(&mut e, |e, a| {
+                    match a {
+                        Action::GpuLayer(_) => gpu_layers_2 += 1,
+                        Action::NativeView(_) => {
+                            assert!(!gpu_expr, "expected GpuLayer, not NativeView")
+                        }
+                        Action::NativeBandStrip { .. } if gpu_expr => {
+                            panic!("warm formula switch should not emit band strips")
+                        }
+                        Action::NativeBandStrip { token, .. }
+                        | Action::NativeStrip { token, .. } => e.release(token),
+                        a => panic!("{a:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (gpu_layers_1, stats1, gpu_layers_2, stats2)
+        };
+
+    let (_, ref1, _, ref2) = run(false);
+    let (layers1, raw1, layers2, raw2) = run(true);
+    assert_eq!(layers1, 1);
+    assert_eq!(layers2, 1);
+    assert_eq!(raw1.histogram, ref1.histogram);
+    assert_eq!(raw2.histogram, ref2.histogram);
+    assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+}
+
+#[test]
+fn aliased_uint8_band_gpu_expr_warm_switch_histogram_parity() {
+    let spec = GeoTiffSpec {
+        width: 256,
+        height: 256,
+        bands: 1,
+        sample: GeoTiffSample::U8,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        sample_format_tag: true,
+        nodata: None,
+        bbox: [0., 0., 256., 256.],
+        epsg: 3857,
+    };
+    let file = write_geotiff_with_options(
+        &spec,
+        GeoTiffWriteOptions {
+            tile_size: Some(128),
+            overviews: false,
+            ..Default::default()
+        },
+        |buf| {
+            for y in 0..256 {
+                for x in 0..256 {
+                    buf.extend_from_slice(&[((x * 3 + y * 5) % 120 + 1) as u8]);
+                }
+            }
+        },
+    )
+    .to_vec();
+    let scenes = || {
+        vec![rg_exec::MosaicScene {
+            inputs: vec![
+                InputBinding::auto(SourceId(1), 0),
+                InputBinding::auto(SourceId(1), 0),
+            ],
+            bounds: Some([0., 0., 256., 256.]),
+        }]
+    };
+    let cam = camera(128., 128., 256, 1.);
+    let p_add = Program::compile(&Expr::add(Expr::band(0), Expr::band(1))).unwrap();
+    let p_sub = Program::compile(&Expr::sub(Expr::band(0), Expr::band(1))).unwrap();
+    let hist_spec = Some((-256., 512., 32));
+
+    let run = |gpu_expr: bool| {
+        let mut e = Engine::new(Config {
+            gpu_expr,
+            page_size: 128,
+            retain_warm: false,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(91, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "aliased");
+
+        e.submit_native_mosaic_with_sketch(
+            scenes(),
+            cam,
+            p_add.clone(),
+            Default::default(),
+            true,
+            hist_spec,
+        );
+        let stats1 = net
+            .drive(&mut e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        e.submit_native_mosaic_with_sketch(
+            scenes(),
+            cam,
+            p_sub.clone(),
+            Default::default(),
+            true,
+            hist_spec,
+        );
+        let stats2 = net
+            .drive(&mut e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { .. } if gpu_expr => {
+                        panic!("warm formula switch should not emit band strips")
+                    }
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        (stats1, stats2)
+    };
+
+    let (ref1, ref2) = run(false);
+    let (raw1, raw2) = run(true);
+    assert_eq!(raw1.histogram, ref1.histogram);
+    assert_eq!(raw2.histogram, ref2.histogram);
+    assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+}
+
+#[test]
+fn warm_count_composite_with_duplicate_stack_entries_preserves_multiplicity() {
+    let file = make_cog(256, 128, false, |x, y| ((x + y) % 100 + 1) as u16);
+    let cam = camera(128., 128., 256, 1.);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let scene = rg_exec::MosaicScene {
+        inputs: vec![InputBinding::auto(SourceId(1), 0)],
+        bounds: Some([0., 0., 256., 256.]),
+    };
+
+    let mut e = Engine::new(Config {
+        gpu_expr: false,
+        page_size: 128,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_stack_limit(16);
+    let mut net = SimNet::new(93, 64, 8192);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    net.add_source(SourceId(1), file.clone(), "dup");
+
+    // Warm the mosaic residency ledger with a single scene.
+    e.submit_native_mosaic_with_sketch(
+        vec![scene.clone()],
+        cam,
+        prog.clone(),
+        Default::default(),
+        true,
+        None,
+    );
+    net.drive(&mut e, |e, a| {
+        if let Action::NativeStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Submit a Count composite with two identical (source, band) stack entries.
+    e.submit_composite(
+        vec![scene.clone(), scene],
+        cam,
+        prog,
+        rg_exec::CompositeOp::Count,
+        false,
+        false,
+        None,
+    );
+    let mut manifests = 0;
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::NativeView(blob) => {
+                manifests += 1;
+                let view = manifest_v4::decode(&blob).expect("well-formed Manifest v4");
+                assert!(view.stack.is_some());
+                assert_eq!(view.scenes.len(), 2);
+            }
+            Action::NativeStrip { token, .. } | Action::Emit { token, .. } => e.release(token),
+            Action::PlannedGeometry(_) | Action::ProvisionalStretch { .. } => {}
+            a => panic!("{a:?}"),
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(manifests, 1);
+    let readout = e
+        .inspect_point_3857(64.5, 64.5)
+        .expect("two-entry duplicate Count readout");
+    assert!(readout.valid);
+    assert_eq!(readout.value, 2.0);
+}
+
+#[test]
+fn duplicate_scene_slot_formula_switch_matches_evaluated_histogram() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let p_b0 = Program::compile(&Expr::band(0)).unwrap();
+    let p_add = Program::compile(&Expr::add(Expr::band(0), Expr::band(1))).unwrap();
+    let p_inc = Program::compile(&Expr::add(Expr::band(0), Expr::constant(1.0))).unwrap();
+    let hist_spec = Some((0.0, 200.0, 32));
+    let scenes = || {
+        vec![rg_exec::MosaicScene {
+            inputs: vec![
+                InputBinding::auto(SourceId(1), 0),
+                InputBinding::auto(SourceId(1), 0),
+            ],
+            bounds: Some([0., 0., 128., 128.]),
+        }]
+    };
+
+    let run = |gpu_expr| {
+        let mut e = Engine::new(Config {
+            gpu_expr,
+            page_size: 64,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(94, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "dup-slot");
+
+        let mut drive = |e: &mut Engine, prog: Program| {
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                prog,
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            net.drive(e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        let s1 = drive(&mut e, p_b0.clone());
+        let s2 = drive(&mut e, p_add.clone());
+        let s3 = drive(&mut e, p_inc.clone());
+        (s1.histogram, s2.histogram, s3.histogram)
+    };
+
+    let (ref1, ref2, ref3) = run(false);
+    let (raw1, raw2, raw3) = run(true);
+    assert_eq!(raw1, ref1);
+    assert_eq!(raw2, ref2);
+    assert_eq!(raw3, ref3);
+}
+
+#[test]
+fn clear_native_residency_after_gpu_layer_does_not_poison_histogram_cache() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let p_b0 = Program::compile(&Expr::band(0)).unwrap();
+    let p_inc = Program::compile(&Expr::add(Expr::band(0), Expr::constant(1.0))).unwrap();
+    let hist_spec = Some((0.0, 200.0, 32));
+    let inputs = vec![InputBinding::auto(SourceId(1), 0)];
+
+    // Reference healthy histogram for b0 + 1.
+    let expected = {
+        let mut e = Engine::new(Config {
+            gpu_expr: false,
+            page_size: 64,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(95, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "clear-ref");
+        e.submit_native_camera_with_sketch(
+            inputs.clone(),
+            cam,
+            p_inc.clone(),
+            Vec::new(),
+            hist_spec,
+        );
+        net.drive(&mut e, |e, a| {
+            if let Action::NativeStrip { token, .. } = a {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap()
+        .histogram
+        .unwrap()
+    };
+    assert_eq!(expected.valid_count, 128 * 128);
+
+    // 1. Warm b0 in raw GPU band pool.
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 64,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(96, 64, 8192);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    net.add_source(SourceId(1), file.clone(), "clear-gpu");
+    e.submit_native_camera_with_sketch(
+        inputs.clone(),
+        cam,
+        p_b0,
+        Vec::new(),
+        hist_spec,
+    );
+    net.drive(&mut e, |e, a| {
+        if let Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // 2. Submit b0 + 1, consume GpuLayer, then clear_native_residency() before evaluation.
+    e.submit_native_camera_with_sketch(
+        inputs.clone(),
+        cam,
+        p_inc.clone(),
+        Vec::new(),
+        hist_spec,
+    );
+    let mut cleared = false;
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::GpuLayer(_) => {
+                e.clear_native_residency();
+                cleared = true;
+            }
+            Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                e.release(token);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(cleared, "expected GpuLayer before clearing residency");
+
+    // 3. Submit the exact same b0 + 1 again: must NOT return a cached 0-count histogram!
+    e.submit_native_camera_with_sketch(inputs, cam, p_inc, Vec::new(), hist_spec);
+    let stats3 = net
+        .drive(&mut e, |e, a| {
+            if let Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } = a {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let hist3 = stats3.histogram.unwrap();
+    assert_eq!(hist3.valid_count, expected.valid_count);
+    assert_eq!(hist3, expected);
+}
+
+#[test]
+fn shrinking_arena_budget_below_block_size_fails_instead_of_idling() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let mut e = Engine::new(Config {
+        arena_bytes: 8 << 20,
+        gpu_expr: false,
+        page_size: 64,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    e.submit_native_camera(
+        vec![InputBinding::auto(SourceId(1), 0)],
+        cam,
+        prog,
+        Vec::new(),
+    );
+
+    // Advance until the NativeView manifest is delivered.
+    let mut got_manifest = false;
+    for _ in 0..256 {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::NativeView(_) => {
+                got_manifest = true;
+                break;
+            }
+            Action::Yield => {}
+            other => panic!("unexpected action before manifest: {other:?}"),
+        }
+    }
+    assert!(got_manifest, "expected NativeView manifest");
+
+    // Shrink arena budget below a single block's storage size.
+    assert!(e.try_set_budget(512, 16).is_ok());
+
+    // Subsequent poll must fail with BudgetInfeasible instead of returning Idle forever.
+    let mut failed = None;
+    for _ in 0..64 {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::Failed { err, .. } => {
+                failed = Some(err);
+                break;
+            }
+            Action::Yield => {}
+            Action::Idle => panic!("engine returned Idle instead of Action::Failed"),
+            other => panic!("unexpected action after budget shrink: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            failed,
+            Some(rg_exec::ExecError::Plan(rg_plan::PlanError::BudgetInfeasible { .. }))
+        ),
+        "expected BudgetInfeasible failure, got {failed:?}"
+    );
+}

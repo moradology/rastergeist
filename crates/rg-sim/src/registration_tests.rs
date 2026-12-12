@@ -18,8 +18,8 @@ use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
 use rg_plan::{
-    Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget, ResolvedBinding,
-    plan_native_view, resolve_common_grid,
+    Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget,
+    ResolvedBinding, plan_native_view, resolve_common_grid,
 };
 
 /// Decode a little-endian R32UI output word as a `(value, validity)` pair.
@@ -53,10 +53,13 @@ fn patch_raster_type_geokey(file: &mut Vec<u8>, raster_type: u16) {
         let tag = u16::from_le_bytes(file[entry..entry + 2].try_into().unwrap());
         if tag == 34735 {
             // GeoKeyDirectoryTag (array of SHORTs)
-            let n_shorts = u32::from_le_bytes(file[entry + 4..entry + 8].try_into().unwrap()) as usize;
-            let offset = u32::from_le_bytes(file[entry + 8..entry + 12].try_into().unwrap()) as usize;
+            let n_shorts =
+                u32::from_le_bytes(file[entry + 4..entry + 8].try_into().unwrap()) as usize;
+            let offset =
+                u32::from_le_bytes(file[entry + 8..entry + 12].try_into().unwrap()) as usize;
             assert!(n_shorts >= 4);
-            let num_keys = u16::from_le_bytes(file[offset + 6..offset + 8].try_into().unwrap()) as usize;
+            let num_keys =
+                u16::from_le_bytes(file[offset + 6..offset + 8].try_into().unwrap()) as usize;
             for k in 0..num_keys {
                 let ko = offset + 8 + k * 8;
                 let key_id = u16::from_le_bytes(file[ko..ko + 2].try_into().unwrap());
@@ -69,7 +72,9 @@ fn patch_raster_type_geokey(file: &mut Vec<u8>, raster_type: u16) {
             }
             // Key 1025 absent: append a new GeoKeyDirectoryTag with key 1025 inserted in sorted order.
             let mut shorts: Vec<u16> = (0..n_shorts)
-                .map(|j| u16::from_le_bytes(file[offset + j * 2..offset + j * 2 + 2].try_into().unwrap()))
+                .map(|j| {
+                    u16::from_le_bytes(file[offset + j * 2..offset + j * 2 + 2].try_into().unwrap())
+                })
                 .collect();
             let mut entries: Vec<[u16; 4]> = shorts[4..]
                 .chunks_exact(4)
@@ -237,36 +242,20 @@ fn measure_native_mesh_outer_edge_error(
 
     let mut max_err_m = 0.0f64;
     let mut underlay_ifd = None;
-    let packed = view.pack();
-    let vertex_base = 24 + 80 * view.tiles.len();
     let mut checked = 0;
     let mut coarse = BTreeMap::new();
     let mut shared = 0;
-    for (tile_idx, m) in view.tiles.iter().enumerate() {
-        let record = 24 + 80 * tile_idx;
-        let start =
-            u32::from_le_bytes(packed[record + 40..record + 44].try_into().unwrap()) as usize;
-        let data = &packed[vertex_base + 24 * start..][..24 * m.vertices.len()];
-        let origin: [f64; 2] = std::array::from_fn(|axis| {
-            f64::from_le_bytes(
-                packed[record + 24 + 8 * axis..record + 32 + 8 * axis]
-                    .try_into()
-                    .unwrap(),
-            )
-        });
+    for m in &view.tiles {
+        let origin = m.origin;
         if m.level == MeshLevel::Underlay {
             underlay_ifd = Some(m.tile.primary_ifd);
         }
         let ifd = &cog.ifds[usize::from(m.tile.primary_ifd)];
         let r = m.tile.valid_rect;
-        for vertex in data.chunks_exact(24) {
-            // MeshVertex wire layout: offset hi.xy, offset lo.xy, pixel.xy.
-            let w: [f32; 6] = std::array::from_fn(|i| {
-                f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
-            });
-            let (hi, lo) = ([w[0], w[1]], [w[2], w[3]]);
-            let u_global = f64::from(r.x0) + f64::from(w[4]);
-            let v_global = f64::from(r.y0) + f64::from(w[5]);
+        for vertex in &m.vertices {
+            let (hi, lo) = (vertex.off_hi, vertex.off_lo);
+            let u_global = f64::from(r.x0) + f64::from(vertex.px[0]);
+            let v_global = f64::from(r.y0) + f64::from(vertex.px[1]);
             let fraction = [
                 (u_global / f64::from(ifd.width)).to_bits(),
                 (v_global / f64::from(ifd.height)).to_bits(),
@@ -345,7 +334,9 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
     let (x1_0, y1_0) = ifd0.pixel_to_crs.forward(1005.0, 1005.0);
     for (idx, ifd) in cog.ifds.iter().enumerate() {
         let (x0, y0) = ifd.pixel_to_crs.forward(0.0, 0.0);
-        let (x1, y1) = ifd.pixel_to_crs.forward(f64::from(ifd.width), f64::from(ifd.height));
+        let (x1, y1) = ifd
+            .pixel_to_crs
+            .forward(f64::from(ifd.width), f64::from(ifd.height));
         let err_tl = (x0 - x0_0).hypot(y0 - y0_0);
         let err_br = (x1 - x1_0).hypot(y1 - y1_0);
         assert!(
@@ -364,7 +355,10 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
             height: ((60_550.0 - 49_500.0) / res).round() as u32,
         };
         let (fine, underlay, err_m, err_px) = measure_native_mesh_outer_edge_error(&cog, cam);
-        assert_eq!(fine, expected_fine, "expected IFD {expected_fine} at res={res}");
+        assert_eq!(
+            fine, expected_fine,
+            "expected IFD {expected_fine} at res={res}"
+        );
         assert!(
             err_px <= 1e-4,
             "odd 1005 pyramid native mesh corner error too high at fine={fine}, underlay={underlay:?}: {err_m:.6}m ({err_px:.6} IFD0 px)"
@@ -443,7 +437,10 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
         valid_oob, 0.0,
         "Screen Patches Bilinear painted outside raster footprint at u=-0.25!"
     );
-    assert_eq!(valid_in, 1.0, "In-bounds bilinear pixel at u=+0.25 must be valid");
+    assert_eq!(
+        valid_in, 1.0,
+        "In-bounds bilinear pixel at u=+0.25 must be valid"
+    );
 }
 
 #[test]
@@ -454,8 +451,12 @@ fn odd_pyramid_10020_arcticdem_overview_and_corner_tile_2505() {
         let ifd0 = &cog.ifds[0];
         let (x0, y0) = ifd0.pixel_to_crs.forward(0.0, 0.0);
         let (x1, y1) = ifd0.pixel_to_crs.forward(10020.0, 10020.0);
-        let tl = src_crs.transform_point(&CrsModel::Epsg3857, x0, y0).unwrap();
-        let br = src_crs.transform_point(&CrsModel::Epsg3857, x1, y1).unwrap();
+        let tl = src_crs
+            .transform_point(&CrsModel::Epsg3857, x0, y0)
+            .unwrap();
+        let br = src_crs
+            .transform_point(&CrsModel::Epsg3857, x1, y1)
+            .unwrap();
         let (min_x, max_x) = (tl.0.min(br.0), tl.0.max(br.0));
         let (min_y, max_y) = (tl.1.min(br.1), tl.1.max(br.1));
         let pad = (max_x - min_x) * 0.05;
@@ -552,8 +553,9 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
         (SourceId(0), area_cog.clone()),
         (SourceId(1), point_aligned_cog.clone()),
     ]);
-    let level = resolve_common_grid(&aligned_sources, &inputs, 0)
-        .expect("half-pixel-shifted PixelIsPoint matching PixelIsArea pixel-edge grid must be accepted!");
+    let level = resolve_common_grid(&aligned_sources, &inputs, 0).expect(
+        "half-pixel-shifted PixelIsPoint matching PixelIsArea pixel-edge grid must be accepted!",
+    );
     assert_eq!(level.bindings.len(), 2);
 
     // Also verify plan_native_view accepts the aligned Point + Area pair cleanly.
@@ -595,7 +597,13 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
     });
     assert!(
         matches!(
-            Plan::build(&unaligned_sources, &fixed_inputs, Rect::new(0, 0, 64, 64), 16, 4 << 20),
+            Plan::build(
+                &unaligned_sources,
+                &fixed_inputs,
+                Rect::new(0, 0, 64, 64),
+                16,
+                4 << 20
+            ),
             Err(PlanError::GridMismatch { .. })
         ),
         "Plan::build must reject unaligned Point vs Area with GridMismatch"
@@ -605,10 +613,7 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
     let mut bad_bytes = area_bytes.clone();
     patch_raster_type_geokey(&mut bad_bytes, 3);
     let bad_cog = parse_cog(&bad_bytes).unwrap();
-    let bad_sources = BTreeMap::from([
-        (SourceId(0), area_cog),
-        (SourceId(1), bad_cog),
-    ]);
+    let bad_sources = BTreeMap::from([(SourceId(0), area_cog), (SourceId(1), bad_cog)]);
     assert!(
         matches!(
             resolve_common_grid(&bad_sources, &inputs, 0),
@@ -674,7 +679,10 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
     let (val, mask) = texel(&out[last_px_off..last_px_off + 4]);
     let expected = 900.0 + 2504.0 * 0.01 + 2504.0 * 0.001;
     assert_eq!(mask, 1.0);
-    assert!((val - expected).abs() < 1e-3, "corner pixel mismatch: got {val}, expected {expected}");
+    assert!(
+        (val - expected).abs() < 1e-3,
+        "corner pixel mismatch: got {val}, expected {expected}"
+    );
 
     // Verify invalid band returns PlanError::InvalidBand cleanly in Screen Patches (no panic/trap!).
     let mut engine2 = Engine::new(Config::default());
@@ -721,11 +729,22 @@ fn report_alignment_metrics() {
     let cog_10020_pt = synthetic_arcticdem_10020_index(2);
     let src_crs = CrsModel::from_geo_keys(&cog_10020_area.geo_keys).unwrap();
     let (x0, y0) = cog_10020_area.ifds[0].pixel_to_crs.forward(0.0, 0.0);
-    let (x1, y1) = cog_10020_area.ifds[0].pixel_to_crs.forward(10020.0, 10020.0);
-    let tl = src_crs.transform_point(&CrsModel::Epsg3857, x0, y0).unwrap();
-    let br = src_crs.transform_point(&CrsModel::Epsg3857, x1, y1).unwrap();
+    let (x1, y1) = cog_10020_area.ifds[0]
+        .pixel_to_crs
+        .forward(10020.0, 10020.0);
+    let tl = src_crs
+        .transform_point(&CrsModel::Epsg3857, x0, y0)
+        .unwrap();
+    let br = src_crs
+        .transform_point(&CrsModel::Epsg3857, x1, y1)
+        .unwrap();
     let cam_10020 = Camera3857 {
-        bounds: [tl.0.min(br.0), tl.1.min(br.1), tl.0.max(br.0), tl.1.max(br.1)],
+        bounds: [
+            tl.0.min(br.0),
+            tl.1.min(br.1),
+            tl.0.max(br.0),
+            tl.1.max(br.1),
+        ],
         width: 256,
         height: 256,
     };
@@ -733,9 +752,15 @@ fn report_alignment_metrics() {
     let (f3, u3, em3, ep3) = measure_native_mesh_outer_edge_error(&cog_10020_pt, cam_10020);
 
     eprintln!("=== TRACK #8 ALIGNMENT METRICS ===");
-    eprintln!("1005x1005 (3857, Area):   fine={f1} underlay={u1:?} corner_err={em1:.9}m ({ep1:.9} IFD0 px)");
-    eprintln!("10020x10020 (3413, Area): fine={f2} underlay={u2:?} corner_err={em2:.9}m ({ep2:.9} IFD0 px)");
-    eprintln!("10020x10020 (3413, Pt):   fine={f3} underlay={u3:?} corner_err={em3:.9}m ({ep3:.9} IFD0 px)");
+    eprintln!(
+        "1005x1005 (3857, Area):   fine={f1} underlay={u1:?} corner_err={em1:.9}m ({ep1:.9} IFD0 px)"
+    );
+    eprintln!(
+        "10020x10020 (3413, Area): fine={f2} underlay={u2:?} corner_err={em2:.9}m ({ep2:.9} IFD0 px)"
+    );
+    eprintln!(
+        "10020x10020 (3413, Pt):   fine={f3} underlay={u3:?} corner_err={em3:.9}m ({ep3:.9} IFD0 px)"
+    );
 }
 
 /// Replace the writer's scale and tiepoint with a rotated ModelTransformationTag.
@@ -839,7 +864,6 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
             camera,
         )
         .unwrap();
-        let manifest = view.pack();
         let mut net = SimNet::new(8, 512, 4096);
         net.add_source(SourceId(1), bytes, "v1");
         for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
@@ -868,7 +892,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                 )
                 .unwrap();
             shader::compare(
-                &manifest,
+                &view.tiles,
                 camera,
                 ifd.tile_width,
                 &texture,
@@ -883,13 +907,68 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                     .chunks_exact(4)
                     .flat_map(|v| <[f32; 2]>::from(texel(v)))
                     .collect();
-                cases.push(format!("{{name:'{registration} {mode:?}',width:{width},height:{height},bounds:{bounds:?},manifest:{manifest:?},texels:{texture:?},nodata:{nodata:?},rasterWidth:{w},tileSize:{tile_size},bilinear:{bilinear},reference:{reference:?}}}",
-                    registration=if point {"Point"} else {"Area"},  tile_size=ifd.tile_width, bilinear=mode==ResampleMode::Bilinear));
+                let mut native = Engine::new(Config::default());
+                native.set_ledger_residency(true);
+                native.register_source_index(SourceId(1), cog.clone());
+                native.submit_native_camera(
+                    vec![InputBinding::fixed(SourceId(1), 1, 0)],
+                    camera,
+                    Program::compile(&Expr::band(0)).unwrap(),
+                    vec![],
+                );
+                let mut manifest = Vec::new();
+                let mut strips = Vec::new();
+                net.drive(&mut native, |engine, action| {
+                    match action {
+                        Action::NativeView(bytes) => manifest = bytes,
+                        Action::NativeStrip {
+                            query,
+                            tile_id,
+                            ifd,
+                            tx,
+                            ty,
+                            row_start,
+                            row_count,
+                            tile_w,
+                            tile_h,
+                            data,
+                            token,
+                            ..
+                        } => {
+                            let desc = [
+                                query.0,
+                                tile_id,
+                                u32::from(ifd),
+                                tx,
+                                ty,
+                                row_start,
+                                row_count,
+                                tile_w,
+                                tile_h,
+                                3,
+                                engine.strip_group(query, tile_id),
+                            ];
+                            let values: Vec<_> = data
+                                .chunks_exact(4)
+                                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                                .collect();
+                            strips.push(format!("[{desc:?},{values:?}]"));
+                            engine.release(token);
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let strips = strips.join(",");
+                cases.push(format!("{{name:'{registration} {mode:?}',width:{width},height:{height},bounds:{bounds:?},manifest:{manifest:?},strips:[{strips}],bilinear:{bilinear},reference:{reference:?}}}",
+                    registration=if point {"Point"} else {"Area"}, bilinear=mode==ResampleMode::Bilinear));
             }
         }
     }
     if let Some(path) = readback_file {
-        let renderer = include_str!("../../../js/host/gl_native.js");
+        let renderer =
+            r#"import { NativeRenderer, createTexture } from "../js/host/gl_native.js";"#;
         let oracle = include_str!("../../../js/tests/registration_webgl.js");
         let cases = cases.join(",\n");
         std::fs::write(path, format!(r#"<!doctype html><meta charset="utf-8"><title>Registration readback</title><pre id="result"></pre>
@@ -947,14 +1026,18 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
     .unwrap();
     for (u, v) in [(0., 0.), (0., 19.), (24., 0.), (24., 19.)] {
         let expected = base.forward(u * 95. / 24., v * 75. / 19.);
-        assert!(view.tiles.iter().any(|m| (0..m.vertices.len() as u16).any(|i| {
-            let p = world(m, i);
-            (
-                p[2] + f64::from(m.tile.valid_rect.x0),
-                p[3] + f64::from(m.tile.valid_rect.y0),
-            ) == (u, v)
-                && (p[0], p[1]) == expected
-        })));
+        assert!(
+            view.tiles
+                .iter()
+                .any(|m| (0..m.vertices.len() as u16).any(|i| {
+                    let p = world(m, i);
+                    (
+                        p[2] + f64::from(m.tile.valid_rect.x0),
+                        p[3] + f64::from(m.tile.valid_rect.y0),
+                    ) == (u, v)
+                        && (p[0], p[1]) == expected
+                }))
+        );
     }
 }
 

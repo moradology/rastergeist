@@ -1,14 +1,11 @@
 //! Header-only probes, `EPSG:3857` source footprints, and exact `value @ cursor` inspection
 //! served from the engine's warm decoded block cache (no fetches, no re-render).
 
-use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::mercator::WORLD;
-use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
+use rg_core::mercator::wrap_x;
+use rg_core::{F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
-use rg_format::tile_block_index;
-use rg_georef::{IfdChoice, InputBinding, source_point_to_pixel};
+use rg_georef::{IfdChoice, InputBinding, PointBlock, PointRead, point_block};
 pub use rg_georef::{SourceBounds3857, footprint_3857};
 use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
 
@@ -34,7 +31,9 @@ pub struct PointInspection {
     /// Primary input's raw decoded sample at full `f64` precision. Equals the nodata sentinel when
     /// that pixel is nodata; `NaN` when its block is sparse.
     pub raw: f64,
-    /// Painter index of the mosaic scene that produced this readout (0 for a single layer).
+    /// Valid contributions used by the readout. A short-circuiting painter reports its winner.
+    pub contributors: u16,
+    /// Canonical winner, or u32::MAX for reductions without a winning scene.
     pub scene: u32,
     /// RGB queries only: the three channel expression outputs before the display stretch
     /// (`NaN` for an invalid channel).
@@ -70,67 +69,12 @@ impl PointInspection {
     }
 }
 
-/// Covering pixel of one input in one IFD. `block == None` means a sparse/missing block (the
-/// input slot evaluates as invalid without any bytes).
-#[derive(Clone, Copy)]
-struct Located {
-    ifd: u16,
-    px: u32,
-    py: u32,
-    /// `(key, row in block, column in block, band offset within the pixel)`.
-    block: Option<(BlockKey, u32, u32, u16)>,
-}
-
-/// Locate `(sx, sy)` (in the input's own CRS) through the planner's canonical [`GeoGrid`]
-/// registration, so overview lookups hit exactly the texel the renderers sample.
-///
-/// [`GeoGrid`]: rg_plan::source_point_to_pixel
-fn locate(
-    cog: &CogIndex,
-    crs: &CrsModel,
-    binding: &InputBinding,
-    ifd_idx: u16,
-    sx: f64,
-    sy: f64,
-) -> Option<Located> {
-    let ifd = cog.ifds.get(usize::from(ifd_idx))?;
-    let (u, v) = source_point_to_pixel(cog, ifd_idx, crs, sx, sy)?;
-    if !(u >= 0.0 && v >= 0.0 && u < f64::from(ifd.width) && v < f64::from(ifd.height)) {
-        return None;
-    }
-    let (px, py) = (u as u32, v as u32);
-    let (tw, th) = (ifd.tile_width.max(1), ifd.tile_height.max(1));
-    let (tx, ty) = (px / tw, py / th);
-    let block = if binding.band < ifd.samples_per_pixel {
-        match tile_block_index(ifd, tx, ty, binding.band) {
-            Some((block_idx, TileLocation::Data { .. })) => {
-                let band_offset = match ifd.planar_config {
-                    PlanarConfig::Chunky => binding.band,
-                    PlanarConfig::Planar => 0,
-                };
-                let key = BlockKey {
-                    source: binding.source,
-                    ifd: ifd_idx,
-                    block_idx,
-                };
-                Some((key, py - ty * th, px - tx * tw, band_offset))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    Some(Located {
-        ifd: ifd_idx,
-        px,
-        py,
-        block,
+pub(super) fn resident(blocks: &impl BlockRows, loc: &PointBlock) -> bool {
+    loc.block.is_none_or(|read| {
+        blocks
+            .retained_rows(&read.key)
+            .is_some_and(|rows| rows.contains(&read.row))
     })
-}
-
-fn resident(blocks: &impl BlockRows, loc: &Located) -> bool {
-    loc.block
-        .is_none_or(|(key, row, ..)| blocks.watermark(&key).is_some_and(|w| w > row))
 }
 
 /// One lane of an evaluated register: `Some(value)` when valid and finite.
@@ -149,6 +93,7 @@ fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     sources: &crate::sources::SourceTable,
+    zarr: &crate::zarr::ZarrSources,
     blocks: &impl BlockRows,
     frame: &mut Frame,
     inputs: &[InputBinding],
@@ -178,7 +123,7 @@ fn inspect(
         IfdChoice::Auto => (0..primary_cog.ifds.len() as u16).collect(),
     };
     'level: for k in levels {
-        let Some(primary) = locate(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
+        let Some(primary) = point_block(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
             continue;
         };
         let pd = &primary_cog.ifds[usize::from(k)];
@@ -198,81 +143,102 @@ fn inspect(
             locs.push(
                 point
                     .as_ref()
-                    .and_then(|(crs, (sx, sy))| locate(cog, crs, b, idx, *sx, *sy)),
+                    .and_then(|(crs, (sx, sy))| point_block(cog, crs, b, idx, *sx, *sy)),
             );
+        }
+        for (binding, loc) in inputs.iter().zip(&mut locs) {
+            if let Some(index) = zarr.ready.get(&binding.source)
+                && let Some(read) = loc.as_mut().and_then(|l| l.block.as_mut())
+            {
+                read.key.block_idx = index.physical_block(read.key.ifd, read.key.block_idx)?;
+                read.band_offset = index.plane_for(read.key.ifd, binding.band)?;
+            }
         }
         if !locs.iter().flatten().all(|l| resident(blocks, l)) {
             continue 'level;
         }
 
-        let mut views = vec![RowView::Invalid; inputs.len()];
-        let mut raw = f64::NAN;
-        for (i, loc) in locs.iter().enumerate() {
-            let Some(Located {
-                block: Some((key, row, col, band_offset)),
-                ..
-            }) = *loc
-            else {
-                continue;
-            };
-            let spec = blocks.spec(&key);
-            let bps = spec.bytes_per_sample();
-            let off = col as usize * usize::from(spec.samples_per_pixel) * bps;
-            let bytes = &blocks.row_bytes(&key, row)[off..];
-            if i == 0 {
-                let s = usize::from(band_offset) * bps;
-                raw = decode_sample_f64(&bytes[s..s + bps], spec.sample_type, spec.byte_order);
-            }
-            views[i] = RowView::Raw {
-                bytes,
-                sample_type: spec.sample_type,
-                byte_order: spec.byte_order,
-                samples_per_pixel: spec.samples_per_pixel,
-                band_offset,
-                nodata: spec.nodata,
-            };
-        }
-        let mut hit = PointInspection {
-            valid: false,
-            value: f64::NAN,
-            src_x: primary.px,
-            src_y: primary.py,
-            ifd: primary.ifd,
-            raw,
-            scene: 0,
-            rgb: None,
-            rgba: None,
-        };
-        match program {
-            QueryProgram::Scalar(prog) => {
-                let reg = frame.eval_chunk(prog, &views, 0, 1);
-                // Pack exactly as native strips are packed so the readout is the rendered texel.
-                let mut word = [0u8; 4];
-                frame.pack_r32ui(reg, 1, &mut word);
-                if let Some(v) = r32ui::decode(u32::from_le_bytes(word)) {
-                    hit.valid = true;
-                    hit.value = f64::from(v);
-                }
-            }
-            QueryProgram::Rgb { programs, stretch } => {
-                let mut regs = [(F32Reg::default(), Mask::default(), Summary::NoneValid); 3];
-                let mut channels = [f64::NAN; 3];
-                for (c, prog) in programs.iter().enumerate() {
-                    let reg = frame.eval_chunk(prog, &views, 0, 1);
-                    regs[c] = (frame.f[reg], frame.m[reg], frame.s[reg]);
-                    channels[c] = lane0(frame, reg).map_or(f64::NAN, f64::from);
-                }
-                let mut px = [0u8; 4];
-                let [(rf, rm, rs), (gf, gm, gs), (bf, bm, bs)] = &regs;
-                pack_rgb_rgba8(rf, rm, *rs, gf, gm, *gs, bf, bm, *bs, 1, stretch, &mut px);
-                hit.valid = channels.iter().all(|c| c.is_finite());
-                hit.rgb = Some(channels);
-                hit.rgba = Some(px);
-            }
-        }
-        return Some(hit);
+        return Some(evaluate_point(blocks, frame, &locs, primary, program));
     }
     None
+}
+
+pub(super) fn evaluate_point(
+    blocks: &impl BlockRows,
+    frame: &mut Frame,
+    locs: &[Option<PointBlock>],
+    primary: PointBlock,
+    program: &QueryProgram,
+) -> PointInspection {
+    let mut views = vec![RowView::Invalid; locs.len()];
+    let mut raw = f64::NAN;
+    for (i, loc) in locs.iter().enumerate() {
+        let Some(PointBlock {
+            block:
+                Some(PointRead {
+                    key,
+                    row,
+                    col,
+                    band_offset,
+                    ..
+                }),
+            ..
+        }) = *loc
+        else {
+            continue;
+        };
+        let spec = blocks.spec(&key);
+        let bps = spec.bytes_per_sample();
+        let mut band = blocks.plane_rows(&key, row..row + 1, band_offset, spec);
+        let off = col as usize * usize::from(band.stride) * bps;
+        band.bytes = &band.bytes[off..];
+        if i == 0 {
+            let s = band.byte_offset(0, bps);
+            raw = decode_sample_f64(&band.bytes[s..s + bps], spec.sample_type, spec.byte_order);
+        }
+        views[i] = band.view(spec.sample_type, spec.byte_order, spec.nodata);
+    }
+    let mut hit = PointInspection {
+        valid: false,
+        value: f64::NAN,
+        src_x: primary.px,
+        src_y: primary.py,
+        ifd: primary.ifd,
+        raw,
+        contributors: 0,
+        scene: 0,
+        rgb: None,
+        rgba: None,
+    };
+    match program {
+        QueryProgram::Scalar(prog) | QueryProgram::Composite { value: prog, .. } => {
+            let reg = frame.eval_chunk(prog, &views, 0, 1);
+            // Pack exactly as native strips are packed so the readout is the rendered texel.
+            let mut word = [0u8; 4];
+            frame.pack_r32ui(reg, 1, &mut word);
+            if let Some(v) = r32ui::decode(u32::from_le_bytes(word)) {
+                hit.valid = true;
+                hit.value = f64::from(v);
+            }
+        }
+        QueryProgram::Rgb { programs, stretch } => {
+            let mut regs = [(F32Reg::default(), Mask::default(), Summary::NoneValid); 3];
+            let mut channels = [f64::NAN; 3];
+            for (c, prog) in programs.iter().enumerate() {
+                let reg = frame.eval_chunk(prog, &views, 0, 1);
+                regs[c] = (frame.f[reg], frame.m[reg], frame.s[reg]);
+                channels[c] = lane0(frame, reg).map_or(f64::NAN, f64::from);
+            }
+            let mut px = [0u8; 4];
+            let [(rf, rm, rs), (gf, gm, gs), (bf, bm, bs)] = &regs;
+            pack_rgb_rgba8(rf, rm, *rs, gf, gm, *gs, bf, bm, *bs, 1, stretch, &mut px);
+            hit.valid = channels.iter().all(|c| c.is_finite());
+            hit.rgb = Some(channels);
+            hit.rgba = Some(px);
+        }
+    }
+    hit.contributors = u16::from(hit.valid);
+    hit
 }
 
 impl Engine {
@@ -322,7 +288,10 @@ impl Engine {
         if !x.is_finite() || !y.is_finite() || y.abs() >= MERCATOR_CAP {
             return None;
         }
-        let x = (x + MERCATOR_CAP).rem_euclid(WORLD) - MERCATOR_CAP;
+        if let Some((_, QueryProgram::Composite { op, .. })) = &self.last_rendered_layers {
+            return self.inspect_composite(x, y, op.clone());
+        }
+        let x = wrap_x(x);
         let fallback;
         let (groups, program) = match &self.last_rendered_layers {
             Some((groups, program)) => (groups.as_slice(), program),
@@ -338,12 +307,17 @@ impl Engine {
         // report the topmost scene covering the point (an invalid hit).
         let mut covering = None;
         for (scene, inputs) in groups.iter().enumerate().rev() {
+            let calibrated = self
+                .scene_programs
+                .get(scene)
+                .map(|p| QueryProgram::Scalar(p.clone()));
             let Some(mut hit) = inspect(
                 &self.sources,
+                &self.zarr,
                 &self.blocks,
                 &mut self.frame,
                 inputs,
-                program,
+                calibrated.as_ref().unwrap_or(program),
                 x,
                 y,
             ) else {

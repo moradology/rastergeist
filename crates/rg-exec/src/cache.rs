@@ -76,6 +76,9 @@ pub(super) struct Limits<V, P> {
 
 type Key = (LayerId, TileCoord);
 
+/// Immutable forecast shared by the validity, histogram and page caches.
+pub(super) type TilePriority = std::sync::Arc<dyn Fn(SourceId, TileCoord) -> i8 + Send + Sync>;
+
 /// Tiles are evicted least recently used first. A layer goes with its last
 /// tile unless a query holds a lease on it.
 pub(super) struct TileCache<V, P = ()> {
@@ -90,6 +93,7 @@ pub(super) struct TileCache<V, P = ()> {
     /// Weight of all tiles and layer records.
     pub bytes: usize,
     limits: Limits<V, P>,
+    pub priority: Option<TilePriority>,
 }
 
 impl<V: Clone, P: PartialEq> TileCache<V, P> {
@@ -102,6 +106,7 @@ impl<V: Clone, P: PartialEq> TileCache<V, P> {
             clock: 0,
             bytes: 0,
             limits,
+            priority: None,
         }
     }
 
@@ -242,8 +247,29 @@ impl<V: Clone, P: PartialEq> TileCache<V, P> {
     fn trim(&mut self, scope: LayerId) {
         while self.over_budget(scope) {
             // Only leased layer records may remain: they are never evicted.
-            let Some((&oldest, &key)) = self.lru.range((scope, 0)..=(scope, u64::MAX)).next()
-            else {
+            let mut candidates = self.lru.range((scope, 0)..=(scope, u64::MAX));
+            let victim = if let Some(score) = &self.priority {
+                let mut best: Option<((i8, u64, LayerId, TileCoord), (&(LayerId, u64), &Key))> =
+                    None;
+                for entry @ (&(_, tick), &(layer, coord)) in candidates {
+                    let bucket = self.layers.layers[&layer]
+                        .inputs
+                        .first()
+                        .map_or(i8::MIN, |b| score(b.source, coord));
+                    let rank = (bucket, tick, layer, coord);
+                    if bucket == i8::MIN {
+                        best = Some((rank, entry));
+                        break;
+                    }
+                    if best.is_none_or(|(b, _)| rank < b) {
+                        best = Some((rank, entry));
+                    }
+                }
+                best.map(|(_, entry)| entry)
+            } else {
+                candidates.next()
+            };
+            let Some((&oldest, &key)) = victim else {
                 break;
             };
             self.lru.remove(&oldest);

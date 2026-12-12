@@ -707,7 +707,7 @@
       $("hBytes").textContent = fmtBytes(t.bytesFetched);
       $("hReq").textContent = t.httpRequests;
       $("hDraws").textContent = t.worldCopies.length > 1 ? `${t.drawCalls} · ${t.worldCopies.length} worlds` : `${t.drawCalls}`;
-      $("hDraws").title = `${t.activeTiles} active / ${t.residentTiles} resident tiles · world copies [${t.worldCopies.join(", ")}]`;
+      $("hDraws").title = `${t.mappedPages} active / ${t.residentPages} resident pages · world copies [${t.worldCopies.join(", ")}]`;
       $("hQueue").textContent = t.queuedUploads ? `${t.queuedUploads} · ${fmtBytes(t.queuedBytes)}` : "0";
       $("hUp").textContent = fmtBytes(t.uploadedBytes);
       $("hGpu").textContent = `${(t.gpuBytes / 1048576).toFixed(1)} / ${((t.gpuBudgetBytes ?? 0) / 1048576).toFixed(0)} MB`;

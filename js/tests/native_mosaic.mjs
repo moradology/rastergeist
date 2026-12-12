@@ -4,22 +4,34 @@
 import { runBrowser } from "./native_stage3.mjs";
 
 export async function verifyMosaic(worker, canvas, compileFormula, base) {
+  let renders = 0;
   async function request(expect, message, transfer = []) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error("Timed out waiting for " + expect)), 30000);
+      if (expect === "done") renders++;
+      let strips = 0;
+      // Synchronous readPixels drains queued full-resolution draws on the
+      // software GPU. Keep the streaming deadline independent of that drain.
+      const timeoutMs = expect === "pixels" ? 120_000 : 30_000;
+      const timer = setTimeout(() => reject(Error(
+        `Timed out waiting for ${expect} on render ${renders} (${message.type}, ${strips} strips)`
+      )), timeoutMs);
       worker.onmessage = ({ data }) => {
-        if (data.type !== expect && data.type !== "error") return;
+        if (data.type === "progress") strips = data.fragsEmitted;
+        if (data.type !== expect && data.type !== "error" && data.type !== "pixelsUnavailable") return;
         clearTimeout(timer);
-        if (data.type === "error") reject(Error(data.message));
+        if (data.type !== expect) reject(Error(data.message ?? data.reason));
         else resolve(data);
       };
       worker.postMessage(message, transfer);
     });
   }
-  await request("ready", { type: "init", canvas, testHooks: true }, [canvas]);
+  await request("ready", { type: "init", canvas, testHooks: true, settledFramesOnly: true }, [canvas]);
   const catalog = await (await fetch(base + "/fixtures/mosaic.json")).json();
   const scenes = catalog.scenes.map(s => ({ url: base + "/fixtures/" + s.file, bounds3857: s.bounds3857 }));
+  // This oracle compares settled pixels. Batch uploads to avoid repainting
+  // the full 1024² SwiftShader canvas for every small strip during setup.
   const query = {
+    bandRows: 256, sliceMs: 50,
     bounds: catalog.bounds, width: 1024, height: 1024, irBytes: compileFormula("b0", { b0: 0 }),
     resample: 0, vmin: 1000, vmax: 5000, rampKind: 0, arenaBytes: 16 << 20, mesh: false,
   };
@@ -28,6 +40,7 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const frame = async () => {
     for (let i = 0; ; i++) {
       const f = await request("pixels", { type: "readPixels" });
+      if (f.glError) throw Error("Mosaic readback GL error " + f.glError);
       const taps = f.counters?.maxTaps;
       if ((taps === undefined || taps === 24) && f.width === query.width) return f.pixels;
       if (i >= 100) throw Error(`Renderer did not recover full quality (maxTaps ${taps}, width ${f.width})`);
@@ -82,9 +95,16 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   if (back.httpGets || back.fragsEmitted) throw Error("Existing sources lost residency after insertion");
   const gpuBytes = 8 << 20;
   const limited = await request("done", { ...message, gpuBytes });
-  if (limited.proof.gpuBytes > gpuBytes || limited.proof.visible >= resident.proof.visible) {
-    throw Error("Shared GPU budget failed to downgrade the visible mosaic");
+  // Smaller pages or coarser levels can satisfy the cap without truncating any requests.
+  const pool = limited.proof.pagedLedger;
+  if (limited.proof.gpuBytes > gpuBytes || limited.proof.gpuBytes !== pool.gpuBytes ||
+      pool.poolBytes >= resident.proof.pagedLedger.poolBytes || !pool.mapped || pool.complete < pool.mapped) {
+    throw Error("Invalid limited mosaic allocation: " + JSON.stringify({ gpuBytes, host: limited.proof.gpuBytes,
+      pool, original: resident.proof.pagedLedger }));
   }
+  // Restoring the budget must recover the original full-quality painter.
+  await request("done", message);
+  await check();
   // Each scene binds two distinct URLs on the same physical grid. Equal bands
   // produce NDVI zero at every valid pixel, with the original validity mask.
   const ndviScenes = scenes.map(({ url, bounds3857 }) => ({

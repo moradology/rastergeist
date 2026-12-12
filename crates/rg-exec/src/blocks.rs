@@ -68,6 +68,10 @@ impl Arena {
 /// `BlockState::allocated_bytes`) until the prefix has been decoded.
 pub(crate) enum Feed {
     Single,
+    /// Retry a stream whose declared codec window exceeded worker credit.
+    LocalOnly,
+    /// Query-local, bounded decode destination and one credited compressed suffix.
+    Window(RowFeed),
     Split {
         middle: u64,
         end: u64,
@@ -75,11 +79,70 @@ pub(crate) enum Feed {
     },
 }
 
+pub(crate) struct RowFeed {
+    pub(super) pending: Vec<u8>,
+    /// Absolute source row below which no remaining unit reads.
+    floor: u32,
+    eof: bool,
+    validated: bool,
+}
+
+impl RowFeed {
+    pub(crate) fn new(lookahead: u32, floor: u32) -> Self {
+        Self {
+            pending: Vec::with_capacity(lookahead as usize),
+            floor,
+            eof: false,
+            validated: false,
+        }
+    }
+
+    /// Drain both the pending input and any already-inflated codec output, releasing
+    /// skipped source rows on the way to the first outstanding dependency.
+    fn advance(&mut self, decoder: &mut StreamBlockDecoder) -> Result<(), FormatError> {
+        if self.validated {
+            return Ok(());
+        }
+        let mut used = 0;
+        loop {
+            decoder.ack_rows(self.floor.min(decoder.watermark()));
+            if decoder.window_full() {
+                break;
+            }
+            let before = decoder.watermark();
+            let n = decoder.push_partial(&self.pending[used..])?;
+            used += n;
+            if decoder.is_stopped() || (n == 0 && before == decoder.watermark()) {
+                break;
+            }
+        }
+        self.pending.drain(..used);
+        if self.eof && self.pending.is_empty() && !decoder.window_full() {
+            decoder.finish_in_place()?;
+            self.validated = true;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum BlockState {
     Decoding {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
         feed: Feed,
+    },
+    Remote {
+        native_jpeg: bool,
+        worker: u8,
+        fetch: FetchId,
+        dest: DecodedBlock,
+        stop_row: u32,
+    },
+    External {
+        dest: DecodedBlock,
+        compressed: Vec<u8>,
+        ready: bool,
+        extra: usize,
     },
     /// Settled: no more bytes will be decoded. For a [`BlockExtent::Prefix`] block, rows
     /// at or past its length are undefined and never readable, so a later query that
@@ -101,7 +164,7 @@ pub(crate) enum BlockExtent {
 }
 
 impl BlockExtent {
-    fn of(block: &DecodedBlock) -> Self {
+    pub(super) fn of(block: &DecodedBlock) -> Self {
         if block.rows < block.height {
             Self::Prefix(block.rows)
         } else {
@@ -115,16 +178,43 @@ impl BlockState {
     pub(crate) fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
+            // JPEG decodes as a whole tile. Transferring it in several slabs
+            // must preserve the local 0 -> height publication boundary.
+            Self::Remote { dest, .. } | Self::External { dest, .. }
+                if dest.spec.compression == cogzilla_codec::Compression::Jpeg
+                    && dest.rows < dest.height =>
+            {
+                0
+            }
+            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.rows,
             Self::Settled { block, .. } => block.rows,
         }
     }
 
     /// Whether this block can still provide `rows` rows. A settled block stopped short
     /// of them, or a decoder that already stopped short, never can.
+    pub(crate) fn row_window(&self) -> Option<(&RowFeed, &StreamBlockDecoder)> {
+        match self {
+            Self::Decoding {
+                decoder,
+                feed: Feed::Window(r),
+                ..
+            } => Some((r, decoder)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retained_rows(&self) -> std::ops::Range<u32> {
+        self.row_window()
+            .map_or_else(|| 0..self.watermark(), |(_, d)| d.exportable_rows())
+    }
+
     #[inline]
     pub(crate) fn can_reach(&self, rows: u32) -> bool {
         match self {
             Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
+            Self::Remote { stop_row, .. } => rows <= *stop_row,
+            Self::External { dest, .. } => rows <= dest.height,
             Self::Settled { extent, .. } => match extent {
                 BlockExtent::Full => true,
                 BlockExtent::Prefix(have) => *have >= rows,
@@ -142,10 +232,12 @@ impl BlockState {
             } => {
                 *allocated_bytes
                     + match feed {
-                        Feed::Single => 0,
+                        Feed::Single | Feed::LocalOnly | Feed::Window(_) => 0,
                         Feed::Split { tail, .. } => tail.capacity(),
                     }
             }
+            Self::Remote { dest, .. } => dest.buf.len(),
+            Self::External { dest, extra, .. } => dest.buf.len() + extra,
             Self::Settled {
                 allocated_bytes, ..
             } => *allocated_bytes,
@@ -153,10 +245,13 @@ impl BlockState {
     }
 
     #[inline]
-    pub(crate) fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+    pub(crate) fn plane_rows_bytes(&self, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
-            Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
-            Self::Settled { block, .. } => block.rows_bytes(rows),
+            Self::Decoding { decoder, .. } => decoder.plane_rows_bytes(plane, rows),
+            Self::Remote { dest, .. } | Self::External { dest, .. } => {
+                dest.plane_rows_bytes(plane, rows)
+            }
+            Self::Settled { block, .. } => block.plane_rows_bytes(plane, rows),
         }
     }
 
@@ -164,6 +259,7 @@ impl BlockState {
     pub(crate) fn spec(&self) -> rg_format::BlockSpec {
         match self {
             Self::Decoding { decoder, .. } => decoder.spec(),
+            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.spec,
             Self::Settled { block, .. } => block.spec,
         }
     }
@@ -179,7 +275,7 @@ impl BlockState {
                 feed,
             } => {
                 debug_assert!(
-                    matches!(feed, Feed::Single),
+                    !matches!(feed, Feed::Split { .. }),
                     "split tail outlived its block"
                 );
                 let block = decoder.finish()?;
@@ -222,7 +318,7 @@ pub(crate) struct CachedBlock {
 impl CachedBlock {
     /// `remaining_uses` and `pins` come from the active query's [`Liveness`] ledger.
     pub(crate) fn residency(&self, remaining_uses: u32, pins: u32) -> Residency {
-        if matches!(self.state, BlockState::Decoding { .. }) {
+        if !matches!(self.state, BlockState::Settled { .. }) {
             Residency::Streaming
         } else if pins > 0 {
             Residency::Pinned
@@ -270,6 +366,9 @@ impl Engine {
             return None;
         }
         let cb = self.blocks.remove(key)?;
+        if matches!(cb.state, BlockState::External { .. }) {
+            self.pending_actions.retain(|a| !matches!(a,Action::ExternalDecode {key:k,generation,..} if k==key && *generation==cb.generation));
+        }
         self.arena.release(cb.state.allocated_bytes());
         Some(cb)
     }
@@ -282,13 +381,72 @@ impl Engine {
                 .map(|b| b.state.allocated_bytes())
                 .sum::<usize>()
                 + self.unreleased_frags.values().sum::<usize>()
-                + self.pool_bytes,
+                + self.pool_bytes
+                + self.readout_cache.bytes
+                + self
+                    .query
+                    .as_ref()
+                    .map_or(0, |q| q.accumulators.charged() + q.codec_headers.charged),
         );
+    }
+
+    /// Maximum bytes that the host can presently deliver. A successful read reserves
+    /// only the undecoded suffix in the ring's prepaid lookahead. All other unread
+    /// response bytes stay outside engine memory.
+    pub fn read_credit(&self, id: FetchId, limit: usize) -> usize {
+        let Some(fetch) = self.fetches.get(&id) else {
+            return limit;
+        };
+        let mut credit = limit;
+        for share in fetch.pending_shares() {
+            let Some((ring, decoder)) = self
+                .blocks
+                .get(&share.block.key)
+                .and_then(|cb| cb.state.row_window())
+            else {
+                continue;
+            };
+            let capacity = ring.pending.capacity();
+            if decoder.window_full() && fetch.range.end - fetch.range.start > capacity as u64 {
+                return 0;
+            }
+            credit = credit.min(capacity - ring.pending.len());
+        }
+        credit
+    }
+
+    pub(crate) fn release_ring_rows(&mut self, key: BlockKey) -> Result<(), FormatError> {
+        let Some(cb) = self.blocks.get_mut(&key) else {
+            return Ok(());
+        };
+        let BlockState::Decoding {
+            decoder,
+            feed: Feed::Window(ring),
+            ..
+        } = &mut cb.state
+        else {
+            return Ok(());
+        };
+        ring.floor = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .and_then(|run| run.units.liveness().row_floor(&key))
+            .unwrap_or(u32::MAX);
+        let before = decoder.watermark();
+        ring.advance(decoder)?;
+        if ring.floor == u32::MAX && ring.validated {
+            self.drop_if(&key, |_| true);
+        } else if before != decoder.watermark() {
+            self.notify_watermark_advanced(key);
+        }
+        Ok(())
     }
 
     /// Demux one chunk of a coalesced GET into each overlapping block decoder.
     /// Gap bytes are discarded in O(1).
     pub(crate) fn ingest_blocks(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
+        let background = self.fetches.get(&id).is_some_and(Fetch::is_background);
         let blocks = &self.blocks;
         let ingest = self
             .fetches
@@ -296,13 +454,18 @@ impl Engine {
                 blocks.get(key).map(|cb| cb.generation)
             })
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
-        let background = self.fetches.get(&id).is_some_and(Fetch::is_background);
         if let Some(q) = self.query.as_mut() {
             q.stats.bytes_ingested_blocks += ingest.block_bytes;
         }
 
         let mut advanced_keys = Vec::new();
         for slice in ingest.slices {
+            if self.append_compressed(id, &slice, chunk) {
+                if slice.finishes_share {
+                    self.fetches.mark_share_delivered(id, slice.share);
+                }
+                continue;
+            }
             let advanced = match self.ingest_block_slice(
                 slice.key,
                 slice.offset,
@@ -351,7 +514,53 @@ impl Engine {
             self.tick += 1;
             cb.last_ingest = self.tick;
             generation = cb.generation;
+            if let BlockState::External {
+                compressed,
+                dest,
+                ready,
+                ..
+            } = &mut cb.state
+            {
+                compressed.extend_from_slice(data);
+                if completes_now {
+                    *ready = true;
+                    let tables = self
+                        .sources
+                        .index(key.source)
+                        .and_then(|i| i.ifds.get(key.ifd as usize))
+                        .and_then(|i| i.jpeg_tables.as_deref());
+                    let bytes =
+                        rg_format::splice_jpeg_tables(tables, compressed, dest.spec.photometric)
+                            .into_owned();
+                    self.pending_actions.push_back(Action::ExternalDecode {
+                        epoch: self.epoch,
+                        key,
+                        generation,
+                        spec: dest.spec,
+                        bytes,
+                    });
+                }
+                return Ok(false);
+            }
             let prev_wm = cb.state.watermark();
+            if let BlockState::Decoding {
+                decoder,
+                feed: Feed::Window(ring),
+                ..
+            } = &mut cb.state
+            {
+                if data.len() > ring.pending.capacity() - ring.pending.len() {
+                    return Err(FormatError::InvalidWindow);
+                }
+                ring.pending.extend_from_slice(data);
+                ring.eof |= completes_now;
+                ring.advance(decoder)?;
+                let advanced = decoder.watermark() != prev_wm;
+                if ring.validated && ring.floor == u32::MAX {
+                    self.drop_if(&key, |_| true);
+                }
+                return Ok(advanced);
+            }
             if let BlockState::Decoding { decoder, .. } = &mut cb.state {
                 wm_advanced = decoder.push_bytes(data)? > prev_wm;
                 stopped = decoder.is_stopped();
@@ -371,16 +580,13 @@ impl Engine {
             cb.state = cb.state.finish_decoding().inspect_err(|_| {
                 self.arena.release(allocated_bytes);
             })?;
-            if let BlockState::Settled { block, extent, .. } = &cb.state
-                && let Some(q) = self.query.as_mut()
-                && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
-            {
-                let es = &mut q.stats.early_stop;
-                es.rows_decoded += u64::from(block.rows);
-                if let BlockExtent::Prefix(rows) = *extent {
-                    es.early_stop_blocks += 1;
-                    es.rows_saved += u64::from(block.height - rows);
+            if let BlockState::Settled { block, extent, .. } = &cb.state {
+                if block.spec.compression == cogzilla_codec::Compression::Jpeg
+                    && let Some(q) = self.query.as_mut()
+                {
+                    q.stats.decode_paths.zune_jpeg += 1;
                 }
+                self.record_block_extent(key, block, *extent);
             }
             self.blocks.insert(key, cb);
             if stopped {
@@ -390,6 +596,23 @@ impl Engine {
         Ok(wm_advanced || completes_now)
     }
 
+    pub(super) fn record_block_extent(
+        &mut self,
+        key: BlockKey,
+        block: &DecodedBlock,
+        extent: BlockExtent,
+    ) {
+        if let Some(q) = self.query.as_mut()
+            && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
+        {
+            let es = &mut q.stats.early_stop;
+            es.rows_decoded += u64::from(block.rows);
+            if let BlockExtent::Prefix(rows) = extent {
+                es.early_stop_blocks += 1;
+                es.rows_saved += u64::from(block.height - rows);
+            }
+        }
+    }
     /// The decoder `(key, generation)` reached its row horizon: drop the rest of its bytes
     /// from every range carrying it, and cancel each range none of whose blocks still
     /// needs a byte. A coalesced range with any block still short of its horizon keeps
@@ -449,7 +672,11 @@ impl Engine {
             .fetches
             .get(&id)
             .and_then(|f| f.live_end(|key| share_is_live(run, key)));
-        self.fetches.reassign(id, live_end)
+        if self.decode_pool.is_active(id) {
+            self.fetches.reassign_remote(id, live_end)
+        } else {
+            self.fetches.reassign(id, live_end)
+        }
     }
 
     /// Replace a cached block settled short of the active plan's row horizon. No unit of
@@ -593,7 +820,7 @@ impl Engine {
         // A GET still queued for the host has no network progress to keep.
         for id in unissued {
             self.pending_actions
-                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } if *fid == id));
+                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } | Action::DecodeFetch {id:fid,..} if *fid == id));
             self.discard_fetch(id, false);
         }
         if changed {
@@ -614,6 +841,13 @@ impl Engine {
     ) -> bool {
         // First reclaim any idle pooled buffers before evicting live cached blocks.
         self.trim_pools_for(needed);
+        let reclaim = needed
+            .saturating_add(self.arena.used())
+            .saturating_sub(self.arena.budget());
+        self.readout_cache.trim(
+            &mut self.arena,
+            self.readout_cache.bytes.saturating_sub(reclaim),
+        );
         while self.arena.used() > self.arena.budget().saturating_sub(needed)
             || needed > self.arena.budget()
         {
@@ -631,7 +865,13 @@ impl Engine {
                     .filter(|(k, _)| {
                         self.residency(k) == Some(Residency::Warm) && !protected.contains(k)
                     })
-                    .min_by_key(|(key, cb)| (cb.last_touch, **key))
+                    .min_by_key(|(key, cb)| {
+                        (
+                            self.score_bucket(key, cb.state.allocated_bytes(), true),
+                            cb.last_touch,
+                            **key,
+                        )
+                    })
                     .map(|(k, _)| *k);
                 if warm.is_some() {
                     warm
@@ -639,7 +879,21 @@ impl Engine {
                     self.blocks
                         .iter()
                         .filter(|(k, _)| {
-                            matches!(self.residency(k), Some(Residency::Live | Residency::Warm))
+                            // The composite simulation keeps a block from its first use to
+                            // its last. Pause admission until outstanding pins drain rather
+                            // than evicting a block the remaining contributors will reuse.
+                            let keep = plan.is_some_and(|p| {
+                                !p.accumulators.is_empty()
+                                    && p.blocks.get(k).is_some_and(|b| {
+                                        let left = self.remaining_uses(k);
+                                        left != 0 && left < b.total_uses
+                                    })
+                            });
+                            !keep
+                                && matches!(
+                                    self.residency(k),
+                                    Some(Residency::Live | Residency::Warm)
+                                )
                                 && !protected.contains(k)
                         })
                         .max_by_key(|(k, _)| {
@@ -682,35 +936,51 @@ pub(crate) type BlockStore = BTreeMap<BlockKey, CachedBlock>;
 /// point inspection (`inspect.rs`). Keys must be resident.
 pub(crate) trait BlockRows {
     /// Rows decoded so far, or `None` when the block is not cached.
-    fn watermark(&self, key: &BlockKey) -> Option<u32>;
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>>;
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec;
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8];
-    fn row_bytes(&self, key: &BlockKey, row: u32) -> &[u8] {
-        self.rows_bytes(key, row..row + 1)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8];
+    fn plane_rows(
+        &self,
+        key: &BlockKey,
+        rows: std::ops::Range<u32>,
+        plane: u16,
+        spec: rg_format::BlockSpec,
+    ) -> rg_kernel::load::BandSamples<'_> {
+        use rg_format::SampleLayout;
+        use rg_kernel::load::BandSamples;
+        let (stride, offset) = match spec.layout {
+            SampleLayout::Interleaved { spp } => (spp, plane),
+            SampleLayout::PlaneSequential { .. } => (1, 0),
+        };
+        BandSamples {
+            bytes: self.plane_rows_bytes(key, plane, rows),
+            stride,
+            plane: offset,
+        }
     }
 }
 
 impl BlockRows for BlockStore {
-    fn watermark(&self, key: &BlockKey) -> Option<u32> {
-        self.get(key).map(|cb| cb.state.watermark())
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>> {
+        self.get(key).map(|cb| cb.state.retained_rows())
     }
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self[key].state.spec()
     }
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
-        self[key].state.rows_bytes(rows)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        self[key].state.plane_rows_bytes(plane, rows)
     }
 }
 
 impl BlockRows for Engine {
-    fn watermark(&self, key: &BlockKey) -> Option<u32> {
-        self.blocks.watermark(key)
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>> {
+        self.blocks.retained_rows(key)
     }
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self.blocks.spec(key)
     }
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
-        self.blocks.rows_bytes(key, rows)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        self.blocks.plane_rows_bytes(key, plane, rows)
     }
 }
 

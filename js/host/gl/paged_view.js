@@ -1,0 +1,549 @@
+// Paged single views of the native renderer (js/host/gl_native.js): Manifest v4 execution,
+// strip routing into the page pool (./page_pool.js) and the scene pass that draws a whole
+// view with one instanced call.
+//
+// "Rust decides, host executes": the manifest names the pool geometry, every slot, every
+// window and the scene mesh. Nothing here sizes, searches or releases on its own account.
+import { stackRanks } from "./stack.js";
+import { CAP, WORLD } from "../../geo/mercator.js";
+import { BG, MAX_LEVELS } from "./programs.js";
+import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FREE_POOL, V4_POOL, readV4 } from "./manifest_codec.js";
+import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, poolBytes, pageTableBytes, poolGeometry } from "./page_pool.js";
+import { RawPass } from "./raw_pass.js";
+import { SceneGeometry } from "./scene_geometry.js";
+import { decodeR32ui, meshFromVertices, meshPixel } from "./coverage.js";
+
+const RGBA8_FORMAT = 0, R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
+
+/**
+ * Point a freshly linked paged pass at its texture units. Samplers of different types may
+ * never share a unit at draw time, so this precedes the pass's first draw.
+ */
+export function initPagedPass(gl, pass) {
+  gl.useProgram(pass.p);
+  gl.uniform1i(pass.u_pool, POOL_UNIT);
+  gl.uniform1i(pass.u_pt, PAGE_TABLE_UNIT);
+  if (pass.u_lut) gl.uniform1i(pass.u_lut, LUT_UNIT);
+  if (pass.u_bg) gl.uniform3fv(pass.u_bg, BG);
+  return pass;
+}
+
+// NativeRenderer methods for paged views, installed on its prototype by gl_native.js.
+// `this` is the renderer. Its paged state:
+//   pool        the PagePool (created with the first Manifest v4; its textures by POOL)
+//   paged       the installed scene, or null: mesh, anchor levels and their windows
+//   pagedView   whether the installed view is a Manifest v4 view
+//   v4          executor counters
+export class PagedView {
+  /** Whether frames have a resident Manifest v4 paged scene ready to draw. */
+  get drawsPaged() { return this.pagedView && !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry); }
+
+  /** Counters of the Manifest v4 executor and the pool (RFC #68 section 5.3). */
+  get pagedStats() {
+    const pool = this.pool, g = pool?.geometry;
+    const stats = {...this.v4};
+    for (const p of this.pools.values()) {
+      for (const [k,n] of Object.entries(p.stats)) stats[k] = (stats[k] ?? 0) + n;
+    }
+    return {
+      ...stats,
+      bandPools: Array.from(this.pools, ([id,p]) => ({id,format:p.geometry?.format,
+        storageBytes:p.geometry ? poolBytes(p.geometry) : 0, cpuSampleBytes:p.sampleBytes})).filter(p=>p.id),
+      pool: g ? { pageSize: 1 << g.pageLog2, atlas: 1 << g.atlasLog2, layers: g.layers, slots: pool.slotCount,
+        used: pool.used, parked: pool.parked, rgba: g.rgba } : null,
+      pageTable: g ? { windows: pool.windows.length, bytes: pageTableBytes(g) } : null,
+    };
+  }
+
+  // The scene mesh leaves the GPU (CLEAR_LAYER, a view without a mesh, clear()).
+  _dropPagedScene() {
+    for (const scene of this.pagedScenes) this._releaseScene(scene);
+    this.pagedScenes = [];
+    this.paged = null;
+  }
+
+  _releaseScene(scene) {
+    this.invalidatePan("geometry");
+    this.cpuBytes -= scene.mesh.byteLength + scene.vertices.byteLength + scene.indices.byteLength;
+    scene.geometry.dispose();
+  }
+
+  // Everything paged leaves the GPU: the pool, the page table and the scene mesh.
+  _releasePool(pool) {
+    for (const [k,n] of Object.entries(pool.stats)) this.v4[k] = (this.v4[k] ?? 0) + n;
+    pool.release();
+  }
+
+  releasePaged() {
+    this._dropPagedScene();
+    for (const pool of this.pools.values()) this._releasePool(pool);
+    this.pools.clear();
+    this.pool = null;
+    this.gpuLayer = null;
+    this.pagedView = false;
+    this.stack = null;
+  }
+
+  // Install a Manifest v4 in one step: the commands in wire order, then the scene. A failure
+  // after the first command leaves nothing paged behind (`residencyLost`), since a partially
+  // applied stream cannot be rolled back to what the ledger's snapshot describes.
+  *_installV4(bytes) {
+    if (!this.pagedEnabled) throw Error("This renderer was not created with pagedNative: it cannot execute Manifest v4");
+    this.syncDrawable();
+    // Parsed and validated before anything changes.
+    const plan = readV4(bytes, this.lastSeq);
+    if (!plan.mosaic && plan.scenes.length > 1) throw Error("Multiple scenes require a mosaic manifest");
+    if ((plan.gpuLayer ? Boolean(plan.gpuLayer.stretch) : plan.rgba) !== this.isRgba) throw Error("Manifest v4 pixel format differs from the layer");
+    const record = plan.scenes[0] ?? null;
+    for (const record of plan.scenes) if (!record.levels.length || record.levels.length > MAX_LEVELS) {
+      throw Error("Manifest v4 scene lists " + record.levels.length + " levels");
+    }
+    this.streaming = true;
+    this.lastSeq = plan.seq;
+    this.v4.manifests++;
+    try {
+      const layer = plan.gpuLayer;
+      const physical = new Map(), bindings = new Map();
+      for (const scene of plan.scenes) {
+        scene.rawLayer = plan.sceneLayers?.get(scene.index) ?? layer;
+        for (const b of scene.rawLayer?.bindings ?? []) {
+          bindings.set(b.poolId, b);
+          const levels = scene.levels.map((level, l) => ({ ...level, ...b.windows[l] }));
+          let groups = physical.get(b.poolId);
+          if (!groups) {
+            groups = [{ group: 0, levels: [] }];
+            physical.set(b.poolId, groups);
+          }
+          const existing = groups[0].levels;
+          for (const lvl of levels) {
+            const idx = existing.findIndex(e => e.ifd === lvl.ifd);
+            if (idx < 0) existing.push(lvl);
+            else if (existing[idx].window < 0 && lvl.window >= 0) existing[idx] = lvl;
+          }
+        }
+      }
+      this.rawBindings = bindings;
+      const configure = (id,pool) => pool.setScenes(id ? physical.get(id) ?? [] : plan.scenes);
+      for (const [id, pool] of this.pools) configure(id, pool);
+      this.v4.commands += plan.commands.length;
+      for (const [i, cmd] of plan.commands.entries()) {
+        const id = cmd[0] >>> 8, op = cmd[0] & 255;
+        let pool = this.pools.get(id);
+        if (op === V4_FREE_POOL) {
+          if (pool) this._releasePool(pool);
+          this.pools.delete(id);
+          this.invalidatePan("pool");
+        } else if (op === V4_CLEAR_LAYER || op === V4_DROP_PAGES) {
+          pool?.freePages();
+          this.invalidatePan("layer");
+          if (op === V4_CLEAR_LAYER) this._dropPagedScene();
+        } else if (op === V4_POOL) {
+          const geometry = poolGeometry(cmd);
+          if (!id && geometry.rgba !== this.isRgba) throw Error("Manifest v4 pool format differs from the layer");
+          if (!pool) {
+            const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
+            pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
+              delta => this.accountFixed(delta));
+            this.pools.set(id, pool);
+          }
+          this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);
+          this.invalidatePan("pool");
+          pool.create(geometry);
+          configure(id, pool);
+          yield;
+        } else {
+          if (!pool?.geometry) throw Error("Manifest v4 names pages before any POOL");
+          pool.execute([op, ...cmd.slice(1)]);
+          if ((i & 63) === 63) yield;
+        }
+      }
+      this.pool = this.pools.get(record?.rawLayer?.bindings[0].poolId ?? layer?.bindings[0].poolId ?? 0) ?? null;
+      if (record && !this.pool) throw Error("Manifest v4 names pages before any POOL");
+      this.gpuLayer = layer;
+      if (layer && record) {
+        this.invalidatePan("layer");
+        this.enableRaw();
+        this.rawPass.install(layer, plan.scenes.map(s => s.rawLayer).filter(Boolean));
+      }
+      // GPU composite stacks may reference the same physical group multiple times (different logical indices).
+      const keyOf = scene => plan.stack ? `${scene.group}:${scene.index}` : scene.group;
+      const keys = new Set(plan.scenes.map(keyOf));
+      if (keys.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
+      const prior = this.pagedScenes;
+      const byExact = new Map(prior.map(scene => [`${scene.group}:${scene.index}`, scene]));
+      const byGroup = new Map();
+      for (const scene of prior) {
+        if (!byGroup.has(scene.group)) byGroup.set(scene.group, scene);
+      }
+      const consumed = new Set();
+      const matches = plan.scenes.map(record => {
+        let candidate = byExact.get(`${record.group}:${record.index}`);
+        if (!candidate && !plan.stack) candidate = byGroup.get(record.group);
+        const old = candidate && !consumed.has(candidate) ? candidate : undefined;
+        if (old) consumed.add(old);
+        return old;
+      });
+      for (const old of prior) if (!consumed.has(old)) this._releaseScene(old);
+      this.pagedScenes = prior.filter(scene => consumed.has(scene));
+      const ordered = [];
+      for (let i = 0; i < plan.scenes.length; i++) {
+        const old = matches[i];
+        const scene = this._installScene(plan.scenes[i], old);
+        ordered.push(scene);
+        if (old !== scene) this.pagedScenes.push(scene);
+        if (ordered.length < plan.scenes.length) yield;
+      }
+      this.pagedScenes = ordered;
+      this.paged = ordered[0] ?? null;
+      if (this.stack?.op !== plan.stack?.op || this.stack?.q !== plan.stack?.q) this.invalidatePan("layer");
+      this.stack = plan.stack ? {
+        ...plan.stack,
+        ranks: stackRanks(plan.stack.op, plan.stack.q),
+        windows: Int32Array.from(ordered.flatMap(scene => Array.from(scene.uniforms.window.subarray(0, 4)))),
+      } : null;
+      this.mosaicClaims = plan.mosaic && !this.stack;
+      this.installedSceneKeys = this.sceneKeys;
+    } catch (error) {
+      this.clear();
+      this.residencyLost = true;
+      throw error;
+    }
+    this.pagedView = true;
+    this.pagedVersion++;
+    this.rowStreaming = plan.rowStreaming;
+    this.ifd = record ? record.levels[record.refLevel]?.ifd ?? record.levels[0].ifd : undefined;
+    this.cells = record?.cells ?? 0;
+    this.viewSerial++;
+    this.settled = false;
+    // The manifest was accepted under the layer the renderer now holds.
+    this.installedLayer = this.layerKey();
+    this.stale = false;
+
+  }
+
+  // The manifest's scene replaces the installed one. An unchanged mesh keeps its buffers;
+  // its levels and their windows are always the manifest's.
+  _installScene(record, old) {
+    const pool = record.rawLayer ? this.pools.get(record.rawLayer.bindings[0].poolId) : this.pool, g = pool.geometry;
+    for (const level of record.levels) {
+      if (level.window >= 0 && !pool.windows[level.window]) throw Error("Manifest v4 scene names a window no command placed");
+    }
+    const same = old && old.key === record.key && old.origin[0] === record.origin[0] && old.origin[1] === record.origin[1] &&
+      old.vertices.length === record.vertices.length && old.indices.length === record.indices.length;
+    if (old && !same) {
+      this._releaseScene(old);
+      this.pagedScenes = this.pagedScenes.filter(scene => scene !== old);
+    }
+    const scene = same ? old : {
+      key: record.key, origin: record.origin, vertices: record.vertices, indices: record.indices,
+      ni: record.indices.length, mesh: meshFromVertices(record.vertices), indexOffset: 0,
+    };
+    if (!same) {
+      this.invalidatePan("geometry");
+      const geometry = scene.geometry ?? new SceneGeometry(this.gl, this.origins, (delta) => this.accountTiles(delta));
+      try {
+        geometry.add(scene);
+        geometry.upload();
+      } catch (error) {
+        geometry.dispose();
+        throw error;
+      }
+      this.cpuBytes += scene.mesh.byteLength + scene.vertices.byteLength + scene.indices.byteLength;
+
+    }
+    Object.assign(scene, {rawLayer:record.rawLayer, index: record.index, group: record.group, bbox: record.bounds, size: record.size, cells: record.cells,
+      refLevel: record.refLevel, levels: record.levels, lodBias: record.lodBias });
+    // Level uniforms, finest first (see PAGED_ADDRESSING_GLSL).
+    const n = record.levels.length;
+    const anchor = new Int32Array(4 * n), map = new Float32Array(4 * n), window = new Int32Array(4 * n);
+    record.levels.forEach((level, l) => {
+      anchor.set([level.anchor[0], level.anchor[1], level.dims[0], level.dims[1]], 4 * l);
+      map.set([level.phase[0], level.phase[1], level.scale[0], level.scale[1]], 4 * l);
+      const win = level.window, w = win < 0 ? null : pool.windows[win];
+      window.set(w ? [(win & ((1 << g.colsLog2) - 1)) << g.sideLog2, (win >> g.colsLog2) << g.sideLog2, w.ox, w.oy]
+        : [-1, 0, 0, 0], 4 * l);
+    });
+    scene.uniforms = { anchor, map, window, octave: Float32Array.from(record.levels, (l) => l.octave) };
+    // A toroidal window can slide with every visible entry still mapped.
+    // Its origin is immaterial; a change to the sampling lattice isn't.
+    scene.levelKey = record.lodBias + "|" + record.levels.map(({ ifd, dims, anchor, phase, scale, octave, window }) =>
+      [ifd, ...dims, ...anchor, ...phase, ...scale, octave, window].join(",")).join(";");
+    return scene;
+  }
+
+  // Analytics go back through the engine. A stack request returns the scene words in
+  // manifest order, which is also the order of Rust's reduction slots.
+  readAnalytics([group, ifd, x, y], first, width, rows) {
+    if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
+    const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
+    for (const [t, scene] of this.pagedScenes.entries()) {
+      const part = this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows);
+      if (!part) return null;
+      words.set(part, t * n);
+    }
+    return words;
+  }
+
+  enableRaw() {
+    if (!this.rawPass) {
+      this.rawPass = new RawPass(this.gl, this.rawSources);
+      this.accountFixed(this.rawPass.ring.size);
+    }
+  }
+
+  // A strip of the installed paged view: the pool cuts it at page boundaries.
+  _uploadPaged(desc, values) {
+    const [, , ifd, tx, ty, start, count, w, h, format] = desc;
+    if (this.gpuLayer) {
+      const pool = this.pools.get(desc[10]);
+      const binding = this.rawBindings.get(desc[10]);
+      if (!pool || binding?.dtype !== format || values.length !== w * count) throw Error("Invalid native band strip");
+      return pool.upload(ifd, tx, ty, start, count, w, h, values);
+    }
+    const comps = this.isRgba ? 4 : 1;
+    if (format !== (this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT) || values.length !== count * w * comps || !this.pool?.geometry) {
+      throw Error("Native strip differs from manifest or row sequence");
+    }
+    const uploaded = this.pool.upload(ifd, tx, ty, start, count, w, h, values, desc[10]);
+    if (uploaded) {
+      const scene = this.pagedScenes.find(s => s.group === (desc[10] ?? this.paged.group));
+      const level = scene?.levels.find(l => l.ifd === ifd);
+      if (level) {
+        const y = (ty*level.tile[1]+start-level.anchor[1]-level.phase[1])/level.scale[1];
+        scene.flash = {at:performance.now(), y, end:y+count/level.scale[1]};
+      }
+    }
+    return uploaded;
+  }
+
+  /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */
+  flushPages() { let bytes = 0; for (const pool of this.pools.values()) bytes += pool.flush(); return bytes; }
+
+  // Bind the pool, the page table and the scene's uniforms for `pass`, a paged data program
+  // in use. Uniforms are per program: only what changed since its last draw is sent.
+  bindPagedPass(pass, scene = this.paged) {
+    const gl = this.gl, pool = scene?.rawLayer ? this.pools.get(scene.rawLayer.bindings[0].poolId) : this.pool, g = pool.geometry;
+    if (pass.u_lut) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.lut);
+    }
+    if (this.gpuLayer) {
+      this.flushPages();
+    } else pool.bind();
+    const state = this.passContext.stateFor(pass);
+    if (state.sceneVersion !== this.pagedVersion) {
+      state.sceneVersion = this.pagedVersion;
+      if (this.stack) {
+        gl.uniform1i(pass.u_stack_size, this.pagedScenes.length);
+        gl.uniform1i(pass.u_stack_op, this.stack.op);
+        gl.uniform4iv(pass.u_stack_rank, this.stack.ranks);
+        gl.uniform4iv(pass.u_stack_window, this.stack.windows);
+      }
+      gl.uniform3i(pass.u_pool_geometry, g.pageLog2, g.atlasLog2, g.sideLog2);
+
+      gl.uniform1i(pass.u_slots, pool.slotCount);
+      gl.uniform1i(pass.u_pool_layers, g.layers);
+    }
+    this._bindScene(pass, scene);
+    const style = state.style ?? [];
+
+    const tapBudget = Math.max(1, Math.floor(this.maxTaps / (scene?.rawLayer?.bindings.length ?? this.gpuLayer?.bindings.length ?? 1)));
+    const next = [+Boolean(this.bilinear), tapBudget, +Boolean(this.discrete), this.ramp?.[0] ?? 0, this.ramp?.[1] ?? 0,
+      this.fixedLevel];
+    if (next.some((v, i) => !Object.is(v, style[i]))) {
+      state.style = next;
+      gl.uniform1i(pass.u_bilinear, next[0]);
+      gl.uniform1i(pass.u_max_taps, next[1]);
+      if (pass.u_discrete) gl.uniform1i(pass.u_discrete, next[2]);
+      if (pass.u_ramp) gl.uniform2f(pass.u_ramp, next[3], next[4]);
+      gl.uniform1i(pass.u_fixed_level, next[5]);
+    }
+  }
+
+  _bindScene(pass, scene) {
+    if (scene.rawLayer) this.rawPass.bind(pass, this.pools, scene, this.lut);
+    const state = this.passContext.stateFor(pass);
+    if (state.levelUniforms === scene.uniforms) return;
+    state.levelUniforms = scene.uniforms;
+    const gl = this.gl;
+    gl.uniform1i(pass.u_levels, scene.levels.length);
+    gl.uniform1fv(pass.u_octave, scene.uniforms.octave);
+    gl.uniform1f(pass.u_lod_bias, scene.lodBias);
+    gl.uniform4iv(pass.u_level_anchor, scene.uniforms.anchor);
+    gl.uniform4fv(pass.u_level_map, scene.uniforms.map);
+    gl.uniform4iv(pass.u_level_window, scene.uniforms.window);
+  }
+
+  beginClaims(target) {
+    const gl = this.gl;
+    this.frame.claimTarget = target;
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilMask(0xff);
+    gl.clearStencil(0);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+    gl.stencilFunc(gl.EQUAL, 0, 0xff);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+  }
+
+  // Uniforms of the standalone paged data pass for a camera span of spanX × spanY.
+  _beginPagedPass(pass, spanX, spanY) {
+    this.passContext.beginFrame({ scale: [2 / spanX, 2 / spanY] });
+    this.passContext.usePass(pass);
+    if (this.drawsPaged) this.bindPagedPass(pass);
+  }
+
+  // Draw the scene at every world copy that meets `cull`, relative to the camera centre
+  // (mx, my): one instanced draw whatever the number of tiles, levels or copies.
+  drawScenesInView(pass, dataPass, mx, my, cull, now) {
+    if (!this.drawsPaged) return false;
+    let flashing = false;
+    for (const scene of (this.stack ? [this.paged] : this.pagedScenes)) {
+      flashing = this._drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) || flashing;
+    }
+    return flashing;
+  }
+
+  _drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) {
+    const gl = this.gl, origins = this.origins;
+    const [ox, oy] = scene.origin, [left, bottom, right, top] = scene.bbox;
+    origins.begin();
+    if (oy + top < cull[1] || oy + bottom > cull[3]) return false;
+    const first = Math.ceil((cull[0] - ox - right) / WORLD), last = Math.floor((cull[2] - ox - left) / WORLD);
+    if (first > last) return false;
+    for (let k = first; k <= last; k++) {
+      const dx = ox + k * WORLD - mx, dy = oy - my;
+      const hx = Math.fround(dx), hy = Math.fround(dy);
+      origins.push(hx, hy, Math.fround(dx - hx), Math.fround(dy - hy));
+    }
+    origins.bind();
+    gl.bindVertexArray(scene.geometry.vao);
+    let fade = 0, active = pass;
+    if (pass !== dataPass) {
+      // The mesh overlay: the scene's tessellation, every row counted as arrived.
+      gl.uniform2f(pass.u_size, scene.size[0], scene.size[1]);
+      gl.uniform1f(pass.u_ready, scene.size[1]);
+      gl.uniform1f(pass.u_cells, scene.cells);
+      fade = scene.flash ? Math.max(0, 1 - (now - scene.flash.at) / 300) : 0;
+      gl.uniform3f(pass.u_strip, scene.flash?.y ?? 0, scene.flash?.end ?? 0, fade);
+    } else {
+      if (scene.rawLayer && scene.rawLayer !== this.gpuLayer) active = this.rawPass.pass(scene.rawLayer);
+      if (this.passContext.usePass(active)) {
+        this.bindPagedPass(active, scene);
+      } else {
+        this._bindScene(active, scene);
+      }
+      this.frame.scenesDrawn++;
+    }
+    this.drawCopies(scene, origins.run(0), last - first + 1, active);
+    return fade > 0;
+  }
+
+  frameLabels() {
+    const labels = [], bounds = this.drawBounds;
+    if (!bounds || !this.drawsPaged) return labels;
+    const emit = (scene, level, page, size) => {
+      const center = [page.px, page.py].map((p, i) => {
+        const lo = p * size, hi = Math.min(lo + size, level.dims[i]);
+        return ((lo + hi) / 2 - level.anchor[i] - level.phase[i]) / level.scale[i];
+      });
+      const point = meshPixel(scene.mesh, scene.indices, scene.ni, ...center, true);
+      if (!point) return;
+      const x = point[0] + scene.origin[0], y = point[1] + scene.origin[1];
+      if (y < bounds[1] || y > bounds[3]) return;
+      const key = [scene.group, level.ifd, page.px, page.py].join("/");
+      for (let k = Math.ceil((bounds[0] - x) / WORLD); x + k * WORLD <= bounds[2]; k++) {
+        labels.push({key, x: x + k * WORLD, y, rows: page.ready, h: page.rows});
+      }
+    };
+    if (this.gpuLayer) {
+      for (const scene of this.pagedScenes) {
+        const primary = scene.rawLayer?.bindings?.[0];
+        const pool = primary ? this.pools.get(primary.poolId) : null;
+        if (!pool) continue;
+        const size = pool.pageSize;
+        for (const page of pool.slots) {
+          if (!page || page.win < 0 || !page.ready) continue;
+          const l = primary.windows.findIndex(w => w.window === page.win);
+          if (l >= 0) emit(scene, scene.levels[l], page, size);
+        }
+      }
+      return labels;
+    }
+    const size = this.pool.pageSize;
+    for (const page of this.pool.slots) {
+      if (!page || page.win < 0 || !page.ready) continue;
+      const scene = this.pagedScenes.find(s => s.group === page.group);
+      const level = scene?.levels.find(l => l.window === page.win);
+      if (level) emit(scene, level, page, size);
+    }
+    return labels;
+  }
+
+  // Inspect the exact source value at the finest resident level (or the pinned
+  // overview). An arrived nodata texel is an opaque hit with `valid: false`. The texel is
+  // evaluated from native mirrors or read back from the legacy scalar pool.
+  _pagedLookup(x, y) {
+    if (!this.drawsPaged || this.stack || (this.isRgba && !this.gpuLayer) || !(Math.abs(y) < CAP)) return null;
+    let top = null;
+    for (const scene of this.pagedScenes) {
+      const hit = this._sceneLookup(scene, x, y);
+      if (hit && this.mosaicClaims) {
+        hit.scene = scene.index;
+        hit.sceneKey = this.installedSceneKeys?.[scene.index];
+      }
+      if (hit?.valid) return hit;
+      top ??= hit;
+    }
+    return top;
+  }
+
+  _sceneLookup(scene, x, y) {
+    const [left, bottom, right, top] = scene.bbox;
+    const ly = y - scene.origin[1];
+    if (ly < bottom || ly > top) return null;
+    let lx = x - scene.origin[0];
+    lx -= Math.round((lx - (left + right) / 2) / WORLD) * WORLD;
+    if (lx < left || lx > right) return null;
+    const q = meshPixel(scene.mesh, scene.indices, scene.ni, lx, ly);
+    if (!q) return null;
+    const first = this.fixedLevel >= 0 ? this.fixedLevel : 0;
+    const end = this.fixedLevel >= 0 ? Math.min(first + 1, scene.levels.length) : scene.levels.length;
+    for (let l = first; l < end; l++) {
+      const level = scene.levels[l], f = Math.fround;
+      // The shader's float32 arithmetic: phi + s * q, then the integer anchor.
+      const at = [0, 1].map((i) => Math.min(level.dims[i] - 1, Math.max(0,
+        level.anchor[i] + Math.floor(f(level.phase[i] + f(level.scale[i] * f(q[i])))))));
+      const [tw, th] = level.tile;
+      const tx = Math.floor(at[0] / tw), ty = Math.floor(at[1] / th);
+      const hit = {ifd: level.ifd, tx, ty, col: at[0] - tx * tw, row: at[1] - ty * th};
+      if (this.gpuLayer) {
+        const samples = scene.rawLayer.bindings.map(b =>
+          this.pools.get(b.poolId).rawWord(b.windows[l].ifd, at[0], at[1], 0));
+        if (samples.includes(null)) continue;
+        if (!this.evalLane) return null;
+        const words = this.evalLane(samples,scene);
+        if (!words) return null;
+        const valid = words.every(Boolean);
+        if (words.length === 1) return {...hit,valid,value:decodeR32ui(words[0])};
+        const rgb = Array.from(words,decodeR32ui);
+        const {min,max,gamma} = scene.rawLayer.stretch;
+        const rgba = [0,0,0,0], f = Math.fround;
+        if (valid) {
+          for (let i=0;i<3;i++) {
+            const inv = max[i]>min[i] ? f(1/f(max[i]-min[i])) : 0;
+            let t = Math.min(1,Math.max(0,f(f(rgb[i]-min[i])*inv)));
+            if (Number.isFinite(gamma) && gamma>0 && Math.abs(gamma-1)>1e-6) t=f(Math.pow(t,f(1/gamma)));
+            // Rust casts NaN to 0 (an overflowing difference times a zero reciprocal).
+            rgba[i]=Number.isNaN(t) ? 0 : Math.floor(f(f(255*t)+0.5));
+          }
+          rgba[3]=255;
+        }
+        return {...hit,valid,value:NaN,rgb,rgba};
+      }
+      const word = this.pool.read(level.ifd, at[0], at[1], scene.group);
+      if (word === null) continue;
+      return {...hit, value:decodeR32ui(word), valid:word !== 0};
+    }
+    return null;
+  }
+}

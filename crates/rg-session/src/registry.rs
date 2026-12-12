@@ -11,6 +11,9 @@ use rg_core::SourceId;
 pub struct Registry {
     sources: BTreeMap<(String, String), SourceId>,
     urls: BTreeMap<u32, String>,
+    /// IDs reserved by spatial pages, claimed by the first matching signed href.
+    packed: BTreeMap<String, SourceId>,
+    latest: BTreeMap<String, SourceId>,
     origins: BTreeMap<String, u32>,
 }
 
@@ -20,11 +23,35 @@ impl Registry {
         if let Some(&id) = self.sources.get(&(url.to_owned(), revision.to_owned())) {
             return id;
         }
-        let id = SourceId(self.urls.len() as u32 + 1);
+        let key = url.split(['?', '#']).next().unwrap_or(url);
+        let id = self
+            .packed
+            .remove(key)
+            .unwrap_or_else(|| SourceId(self.urls.len() as u32 + 1));
+        self.latest.insert(key.to_owned(), id);
         self.sources
             .insert((url.to_owned(), revision.to_owned()), id);
         self.urls.insert(id.0, url.to_owned());
         id
+    }
+
+    pub(crate) fn pack_source(&mut self, url: &str) -> SourceId {
+        let key = url.split(['?', '#']).next().unwrap_or(url);
+        if let Some(id) = self.latest.get(key).or_else(|| self.packed.get(key)) {
+            return *id;
+        }
+        let id = SourceId(self.urls.len() as u32 + 1);
+        self.packed.insert(key.to_owned(), id);
+        self.urls.insert(id.0, key.to_owned());
+        id
+    }
+
+    /// Intern a transport URL independently of the parent source's block identity.
+    pub(crate) fn object(&mut self, source: SourceId, key: &str) -> Option<SourceId> {
+        let base = self.url(source)?;
+        let (path, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+        let url = format!("{}/{}{}", path.trim_end_matches('/'), key, suffix);
+        Some(self.source(&url, ""))
     }
 
     pub fn url(&self, source: SourceId) -> Option<&str> {
@@ -37,4 +64,13 @@ impl Registry {
         let next = self.origins.len() as u32 + 1;
         *self.origins.entry(origin.to_owned()).or_insert(next)
     }
+}
+
+pub(crate) fn zarr_base(url: &str) -> String {
+    let (path, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    let path = path.trim_end_matches('/');
+    format!(
+        "{}{suffix}",
+        path.strip_suffix("/zarr.json").unwrap_or(path)
+    )
 }

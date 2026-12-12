@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 use cogzilla_tiff::{CogIndex, Compression, parse_cog};
 use rg_core::{FetchId, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, Engine, NativeQuerySpec, OutputSpec, QuerySpec, ResponseMeta, Transport};
+use rg_exec::{
+    Action, Config, Engine, NativeQuerySpec, OutputSpec, QuerySpec, ResponseMeta, Transport,
+};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, NativeTileSpec};
@@ -119,11 +121,22 @@ impl TimedSimNet {
         loop {
             loop {
                 match engine.poll(WorkBudget::UNLIMITED) {
-                    Action::Fetch { id, source, offset, len } => {
+                    Action::Fetch {
+                        id,
+                        source,
+                        offset,
+                        len,
+                        ..
+                    } => {
                         fetch_timing.insert(id, (self.now_ms, None));
                         let file_len = self.files[&source].len() as u64;
                         let end = (offset + len).min(file_len);
-                        queue.push_back(QueuedFetch { id, source, offset, end });
+                        queue.push_back(QueuedFetch {
+                            id,
+                            source,
+                            offset,
+                            end,
+                        });
                     }
                     Action::Cancel { id } => {
                         fetch_timing.remove(&id);
@@ -145,7 +158,8 @@ impl TimedSimNet {
                         }
                         engine.release(token);
                     }
-                    Action::NativeView(_) => {}
+                    Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_) => {}
+                    Action::NativeBandStrip { token, .. } => engine.release(token),
                     Action::Done { stats, .. } => {
                         let wasted = stats
                             .bytes_ingested_blocks
@@ -162,7 +176,13 @@ impl TimedSimNet {
                     Action::Failed { err, .. } => {
                         return Err(format!("query failed: {err}"));
                     }
-                    Action::Yield => continue,
+                    Action::SeriesSample { .. } => unreachable!("benchmark submits image queries"),
+                    Action::ProvisionalStretch { .. } | Action::Yield => continue,
+                    Action::DecodeFetch { .. }
+                    | Action::ExtendDecode { .. }
+                    | Action::ExternalDecode { .. } => {
+                        unreachable!("local benchmark has no decode pool")
+                    }
                     Action::Idle => break,
                 }
             }
@@ -216,6 +236,7 @@ impl TimedSimNet {
                         content_range_start: Some(a.offset),
                         content_range_end_inclusive: Some(a.end.saturating_sub(1)),
                         content_length: Some(a.end - a.offset),
+                        complete_length: None,
                         validator: self.etags.get(&a.source).cloned(),
                     };
                     engine
@@ -246,8 +267,12 @@ impl TimedSimNet {
                     if a.cursor >= a.end {
                         let (start, headers) = fetch_timing.remove(&a.id).unwrap();
                         let headers = headers.unwrap();
-                        engine.observe_fetch(a.id, (headers - start).round() as u32,
-                            headers.round() as u64, self.now_ms.round() as u64);
+                        engine.observe_fetch(
+                            a.id,
+                            (headers - start).round() as u32,
+                            headers.round() as u64,
+                            self.now_ms.round() as u64,
+                        );
                         completed.push(a.id);
                     }
                 }
@@ -265,7 +290,8 @@ fn synth_tiled_cog(width: u32, height: u32, tile_size: u32) -> Vec<u8> {
     for y in 0..height {
         for x in 0..width {
             let coarse = ((x as f32) * 0.05 + (y as f32) * 0.03).sin() * 500.0;
-            let noise = (((x / 2).wrapping_mul(2654435761) ^ (y / 2).wrapping_mul(2246822519)) & 0xFF) as f32;
+            let noise = (((x / 2).wrapping_mul(2654435761) ^ (y / 2).wrapping_mul(2246822519))
+                & 0xFF) as f32;
             let v = (coarse + noise).round();
             raw.extend_from_slice(&v.to_le_bytes());
         }
@@ -315,7 +341,11 @@ fn synth_reversed_overview_cog(gap_bytes: usize) -> (CogIndex, Vec<u8>) {
 
     // Place IFD1 (coarse overview) tile at HIGHER byte offset!
     let mut new_coarse_offs = Vec::with_capacity(coarse_ifd.tile_offsets.len());
-    for (&off, &len) in coarse_ifd.tile_offsets.iter().zip(&coarse_ifd.tile_byte_counts) {
+    for (&off, &len) in coarse_ifd
+        .tile_offsets
+        .iter()
+        .zip(&coarse_ifd.tile_byte_counts)
+    {
         new_coarse_offs.push(buf.len() as u64);
         buf.extend_from_slice(&coarse_bytes[off as usize..(off + len as u64) as usize]);
     }
@@ -330,7 +360,9 @@ fn configure_transport(engine: &mut Engine, source: SourceId, profile: NetProfil
     // Preserve the baseline probe, concurrency and span limits for comparison.
     let transport = if profile.is_h1() {
         engine.set_coalescing(262_144, 4 * 1024 * 1024, 6, 131_072);
-        Transport::Http1 { connections: profile.max_active() }
+        Transport::Http1 {
+            connections: profile.max_active(),
+        }
     } else {
         engine.set_coalescing(65_536, 2 * 1024 * 1024, 8, 65_536);
         Transport::Multiplexed
@@ -342,7 +374,9 @@ fn configure_transport(engine: &mut Engine, source: SourceId, profile: NetProfil
 fn main() {
     let prog = Program::compile(&Expr::band(0)).unwrap();
 
-    println!("| Profile | Query | TTFP (ms) | Coarse TTFP (ms) | Total (ms) | HTTP GETs | Planned (KiB) | Wasted Gap (KiB) | Waste % |");
+    println!(
+        "| Profile | Query | TTFP (ms) | Coarse TTFP (ms) | Total (ms) | HTTP GETs | Planned (KiB) | Wasted Gap (KiB) | Waste % |"
+    );
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
 
     // Profile 1: Fiber + 80 ms S3 HTTP/1.1
@@ -372,9 +406,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m1 = net.run_query(&mut engine, |e| { e.submit(q1); }, None).unwrap();
+        let m1 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q1);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Cold", &m1);
 
         // Steady-state pan (zero tile overlap): cols 0..4, rows 8..16
@@ -384,9 +430,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m2 = net.run_query(&mut engine, |e| { e.submit(q2); }, None).unwrap();
+        let m2 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q2);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Steady (pan)", &m2);
     }
 
@@ -417,9 +475,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m1 = net.run_query(&mut engine, |e| { e.submit(q1); }, None).unwrap();
+        let m1 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q1);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Cold", &m1);
 
         // Steady-state pan (zero overlap): cols 0..4, rows 4..8
@@ -429,9 +499,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m2 = net.run_query(&mut engine, |e| { e.submit(q2); }, None).unwrap();
+        let m2 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q2);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Steady (pan)", &m2);
     }
 
@@ -461,9 +543,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m1 = net.run_query(&mut engine, |e| { e.submit(q1); }, None).unwrap();
+        let m1 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q1);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Cold", &m1);
 
         // Steady-state pan (zero overlap): cols 0..4, rows 6..12
@@ -473,9 +567,21 @@ fn main() {
             reproj: None,
             resample: ResampleMode::Nearest,
             program: prog.clone(),
-            output: OutputSpec { format: PixelFormat::F32, ramp: None, histogram: None },
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
         };
-        let m2 = net.run_query(&mut engine, |e| { e.submit(q2); }, None).unwrap();
+        let m2 = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit(q2);
+                },
+                None,
+            )
+            .unwrap();
         print_row(profile.name, "Steady (pan)", &m2);
     }
 
@@ -531,7 +637,15 @@ fn main() {
             have: vec![],
             band_rows: 16,
         };
-        let m = net.run_query(&mut engine, |e| { e.submit_native(spec); }, Some(1)).unwrap();
+        let m = net
+            .run_query(
+                &mut engine,
+                |e| {
+                    e.submit_native(spec);
+                },
+                Some(1),
+            )
+            .unwrap();
         print_row(profile.name, "Coarse+Fine", &m);
     }
 }

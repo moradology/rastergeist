@@ -7,14 +7,20 @@
 mod quad;
 pub use quad::{R32uiPlan, WriteRowOutcome};
 
-mod sketch;
-pub use sketch::DdSketch;
+pub mod sketch;
+pub use sketch::{CoarseSketch, DdSketch};
+pub mod stretch;
+pub use stretch::{Affine1, mixture_quantile};
 
+pub mod composite;
 mod histogram;
 pub use histogram::{Histogram, HistogramStrip};
 
-mod load;
-pub use load::{RowView, decode_sample_f64};
+pub mod load;
+pub use load::{
+    RawBlockSummary, RowView, decode_sample_f64, nodata_matches, nodata_representable,
+    reconcile_nodata,
+};
 
 mod pack;
 pub use pack::{RgbStretch, pack_rgb_rgba8};
@@ -30,11 +36,14 @@ pub use vm::{Frame, Validity};
 
 // Shared names that `quad` and `r32ui_tests` resolve through `super`.
 use load::exact_f32;
-use rg_core::{ByteOrder, LANES, SampleType, Summary};
 #[cfg(test)]
 use load::summary_from_counts;
+use rg_core::{ByteOrder, LANES, SampleType, Summary};
 #[cfg(test)]
 use rg_expr::{F32Bits, Insn, Op, Program};
 
 #[cfg(test)]
 mod r32ui_tests;
+
+#[cfg(test)]
+mod interval_tests;

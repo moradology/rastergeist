@@ -4,6 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PlanError {
+    #[error("native renderer disabled: enable the page pool for a GPU view")]
+    NativeRendererDisabled,
     #[error("query has no input bands")]
     NoInputs,
     #[error("source {0:?} metadata missing")]
@@ -26,6 +28,8 @@ pub enum PlanError {
     InvalidBand(SourceId, u16, u16),
     #[error("invalid native tile: {0}")]
     InvalidNativeTile(&'static str),
+    #[error("invalid composite: {0}")]
+    InvalidComposite(&'static str),
     #[error("invalid native camera")]
     InvalidCamera,
     #[error("native mesh exceeds the 0.25 framebuffer-pixel geometry limit")]

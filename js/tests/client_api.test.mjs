@@ -69,6 +69,39 @@ const BASE = {
 };
 
 describe("RastergeistClient lifecycle", () => {
+  test("reports pack statuses and only the current viewport's provisional range", async () => {
+    const { client, worker } = await readyClient();
+    const events = [];
+    for (const event of ["packInstalled", "provisionalStretch"]) client.on(event, m => events.push(m));
+    client.render(BASE);
+    const { viewportId } = worker.posted.at(-1);
+    const pack = { type: "packInstalled", entries: ["Installed", "Partial", "Rejected"] };
+    const stretch = { type: "provisionalStretch", viewportId, qid: 1, p02: 4, p98: 20, approx: "block-footprint" };
+    worker.emit(pack);
+    worker.emit({ ...stretch, viewportId: viewportId - 1 });
+    worker.emit(stretch);
+    assert.deepEqual(events, [pack, stretch]);
+    client.dispose();
+  });
+
+  test("packError and statsError emit scoped events without killing init or clearing dedup key", async () => {
+    const { client, worker } = makeClient();
+    const events = [];
+    for (const event of ["packError", "statsError", "error"]) client.on(event, m => events.push(m));
+    const initPromise = client.init(new MockHtmlCanvas());
+    worker.emit({ type: "packError", message: "bad pack" });
+    worker.emit({ type: "statsError", message: "bad stats" });
+    assert.equal(client.failed, false, "packError/statsError before ready must not fail init()");
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await initPromise;
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    worker.emit({ type: "packError", message: "bad pack 2" });
+    worker.emit({ type: "statsError", message: "bad stats 2" });
+    assert.equal(client.requestRender(BASE).status, "deduped", "packError/statsError must not clear dedup key");
+    assert.deepEqual(events.map(e => e.type), ["packError", "statsError", "packError", "statsError"]);
+    client.dispose();
+  });
+
   test("init with HTMLCanvasElement transfers control and resolves on ready", async () => {
     const { client, worker } = makeClient({ testHooks: true });
     const canvas = new MockHtmlCanvas();
@@ -79,7 +112,7 @@ describe("RastergeistClient lifecycle", () => {
     const p = client.init(canvas);
     assert.equal(canvas.transfers, 1);
     const init = worker.posted[0];
-    assert.deepEqual(init, { type: "init", canvas: canvas.offscreen, testHooks: true });
+    assert.deepEqual(init, { type: "init", canvas: canvas.offscreen, testHooks: true, pagedNative: true });
     assert.deepEqual(worker.transfers[0], [canvas.offscreen]);
     assert.ok(String(worker.url).endsWith("/host/worker.js"));
     worker.emit({ type: "ready", renderer: "webgl2" });
@@ -737,6 +770,25 @@ describe("inspection", () => {
     assert.equal(r.exact.ifd, 1);
   });
 
+  test("resident RGB cursor channels survive the public inspect API", async () => {
+    const { client, worker } = await readyClient();
+    const read = client.inspect(1, 2);
+    const gpu = {value: NaN, valid: true, rgb: [12, 34, 56], rgba: [12, 34, 56, 255], scene: 1};
+    worker.emit({type: "inspected", seq: worker.last("inspect").seq, x: 1, y: 2, gpu});
+    const hit = await read;
+    assert.deepEqual([hit.kind, hit.rgb, hit.rgba, hit.scene], ["rgb", gpu.rgb, gpu.rgba, 1]);
+  });
+
+  test("a derived texel carries its exact winner only in the active view", async () => {
+    const { client, worker } = await readyClient();
+    for (const fallback of [false, true]) {
+      const read = client.inspect(1, 2);
+      const gpu = { valid: true, value: 12.5, fallback };
+      worker.emit({ type: "inspected", seq: worker.last("inspect").seq, x: 1, y: 2, gpu, exact: exact({ scene: 3 }) });
+      assert.equal((await read).scene, fallback ? null : 3);
+    }
+  });
+
   test("engine readouts: nodata, RGB triples, and nothing resident", async () => {
     const { client, worker } = await readyClient();
     const a = client.inspect(1, 2), b = client.inspect(3, 4), c = client.inspect(5, 6);
@@ -806,17 +858,18 @@ describe("native mosaic", () => {
     assert.equal(worker.last("nativeMosaic3857").coldReload, true);
   });
 
-  test("mosaic rejects RGB, patches mode, other types and malformed scenes synchronously", async () => {
+  test("mosaic accepts RGB and rejects patches mode, other types and malformed scenes synchronously", async () => {
     const { client, worker } = await readyClient();
     const mosaic = ["https://example.com/a.tif"];
-    assert.throws(() => client.render({ ...scalar, mosaic, rgb: ["b0", "b0", "b0"] }), /RGB is not supported for mosaics/);
+    client.render({ ...scalar, mosaic, rgb: ["b0", "b0", "b0"], env: {b0:0} });
+    assert.equal(worker.last("nativeMosaic3857").rgbIrBytes.length, 3);
     assert.throws(() => client.render({ ...scalar, mosaic, mode: "patches" }), /native mode/);
     assert.throws(() => client.render({ ...scalar, mosaic, type: "viewport3857" }), /requires render type/);
     assert.throws(() => client.render({ ...BASE, type: "nativeMosaic3857" }), /requires `mosaic`/);
     assert.throws(() => client.render({ ...scalar, mosaic: [] }), /1\.\.256 scenes/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ inputs: [] }] }), /scene 0/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ url: "a", bounds3857: [1, 0, 0, 1] }] }), /bounds3857/);
-    assert.equal(worker.count("nativeMosaic3857"), 0);
+    assert.equal(worker.count("nativeMosaic3857"), 1);
     assert.equal(MAX_MOSAIC_SCENES, 256);
     assert.throws(() => normalizeMosaic(Array(257).fill("https://example.com/a.tif")), /1\.\.256/);
   });
@@ -1135,4 +1188,51 @@ describe("revision-scoped messages, ready flush order and transport death", () =
     assert.equal(client._probeWaiters.size, 0);
     assert.equal(client._inspectWaiters.size, 0);
   });
+});
+
+test("warm series and streaming series preserve request identity and scene labels", async () => {
+  const {client,worker} = await readyClient();
+  const scenes = [{id:"acquisition", datetime:"2020-01-01", url:"https://example.test/a"}];
+  const samples = [{scene:0,status:"ok",value:1,valid:true,id:"acquisition"}];
+  for (const fetch of [false,true]) {
+    const delivered = [];
+    const pending = client.inspectSeries(1,2,{scenes,fetch,onSample:s => delivered.push(s)});
+    const req = worker.last("inspectSeries");
+    assert.equal(req.fetch,fetch);
+    assert.equal(req.scenes[0].id,scenes[0].id);
+    worker.emit({type:"seriesSample",seq:req.seq,sample:samples[0]});
+    const result = {samples, x:1,y:2,httpGets:Number(fetch),bytesFetched:Number(fetch)*23,fromCache:Number(!fetch),ms:2};
+    worker.emit({type:"inspectedSeries",seq:req.seq,result});
+    assert.deepEqual(await pending,result);
+    assert.deepEqual(delivered,samples);
+  }
+  client.dispose();
+});
+
+test("composite options compile the key and participate in render deduplication", async () => {
+  const {client,worker} = await readyClient();
+  const opts = {mosaic:["https://t/a","https://t/b"],formula:"b0",env:{b0:0},bounds:[0,0,2,2],width:2,height:2};
+  client.requestRender({...opts,composite:"min"});
+  assert.deepEqual(worker.last("nativeMosaic3857").composite,{op:1});
+  client.requestRender({...opts,composite:{op:"best",key:"b0",maximize:false}});
+  const composite = worker.last("nativeMosaic3857").composite;
+  assert.deepEqual(composite,{op:5,keyIr:compileFormula("b0",opts.env),maximize:false});
+  client.dispose();
+});
+
+test("order statistic renders preserve q through canonicalization and deduplication", async () => {
+  const {client, worker} = await readyClient();
+  const opts = {mosaic:["https://t/a","https://t/b"],formula:"b0",env:{b0:0},
+    bounds:[0,0,2,2],width:2,height:2};
+  client.requestRender({...opts,composite:"median"});
+  assert.deepEqual(worker.last("nativeMosaic3857").composite, {op:6});
+  for (const q of [0, 0.25, 0.9, 1]) {
+    const composite = {op:"percentile", q};
+    assert.equal(client.requestRender({...opts, composite}).status, "submitted");
+    assert.deepEqual(worker.last("nativeMosaic3857").composite, {op:7,q:Math.fround(q)});
+  }
+  for (const q of [NaN, -0.01, Infinity, 1.01, "0.5"]) {
+    assert.throws(() => client.requestRender({...opts, composite:{op:"percentile", q}}), /Percentile q/);
+  }
+  client.dispose();
 });

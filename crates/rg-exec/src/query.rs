@@ -1,12 +1,27 @@
 //! Moved verbatim from `lib.rs`.
 
 use super::*;
+use crate::page_residency::PageCoverage;
 
+#[derive(Clone)]
 pub(crate) enum Target {
+    Composite {
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        force_viewport: bool,
+        analytics: bool,
+    },
+    PointSeries {
+        scenes: Vec<MosaicScene>,
+        x: f64,
+        y: f64,
+        level: SeriesLevel,
+    },
     /// Painter-ordered scenes, each binding the expression slots independently.
     Mosaic {
         analytics: bool,
         camera: Camera3857,
+        projection: Option<rg_plan::GroundProjection>,
         scenes: Vec<MosaicScene>,
         have: MosaicResidency,
         /// Opacity of resident textures and the host's sampler state.
@@ -14,7 +29,7 @@ pub(crate) enum Target {
     },
     Camera {
         analytics: bool,
-        camera: Camera3857,
+        display: rg_plan::PageCamera,
         have: Vec<TileCoord>,
     },
     Window {
@@ -31,7 +46,11 @@ pub(crate) enum Target {
 }
 
 #[derive(Clone)]
-pub(crate) enum QueryProgram {
+pub enum QueryProgram {
+    Composite {
+        value: Program,
+        op: CompositeOp,
+    },
     Scalar(Program),
     Rgb {
         programs: [Program; 3],
@@ -39,11 +58,24 @@ pub(crate) enum QueryProgram {
     },
 }
 
+impl From<Program> for QueryProgram {
+    fn from(program: Program) -> Self {
+        Self::Scalar(program)
+    }
+}
+
 impl QueryProgram {
+    pub fn programs(&self) -> &[Program] {
+        match self {
+            Self::Scalar(p) | Self::Composite { value: p, .. } => std::slice::from_ref(p),
+            Self::Rgb { programs, .. } => programs,
+        }
+    }
+
     /// Histograms are scalar-only; RGB queries never configure one.
     pub(crate) fn scalar(&self) -> Option<&Program> {
         match self {
-            Self::Scalar(p) => Some(p),
+            Self::Scalar(p) | Self::Composite { value: p, .. } => Some(p),
             Self::Rgb { .. } => None,
         }
     }
@@ -51,6 +83,8 @@ impl QueryProgram {
     pub(crate) fn max_inputs(&self) -> usize {
         match self {
             Self::Scalar(p) => p.num_inputs() as usize,
+            Self::Composite { value, op } => usize::from(value.num_inputs())
+                .max(op.key().map_or(0, |k| usize::from(k.num_inputs()))),
             Self::Rgb { programs, .. } => programs
                 .iter()
                 .map(|p| p.num_inputs() as usize)
@@ -76,14 +110,118 @@ pub(crate) enum StagedView {
     Camera(rg_plan::NativeView),
 }
 
-/// Everything only planning needs: the target (with its residency `have`,
-/// camera and scenes) and the in-progress staged geometry. Dropped when the
-/// query starts running.
+/// The tiles of a paged view as its installed manifest left them. The ledger
+/// decides after planning: a view that rebuilt the pool holds none of the
+/// tiles the submit-time `have` listed.
+pub(crate) struct PagedTiles {
+    /// Independently funded coarsest level, admitted before refinement.
+    pub root_ifd: Option<u16>,
+    /// Tiles streamed besides the visible ones (each shares an incomplete
+    /// page with one of them), with manifest tile ids after theirs.
+    pub extra: Vec<rg_plan::NativeTileSpec>,
+    /// Tiles that need no display strip: complete, or with every page left unmapped.
+    pub settled: BTreeSet<TileCoord>,
+}
+
+/// Everything scoped to one planning attempt: the target (with its residency
+/// `have`, camera and scenes), staged geometry, and intermediate planning
+/// scratch. Replaced wholesale on `restart_stale_plan()`, and dropped (with
+/// deferred `pack_actions` moved into `RunState`) when the query starts running.
 pub(crate) struct PlanStage {
     pub(crate) target: Target,
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     pub(crate) staged: Option<StagedView>,
+    /// Manifest tile id -> display rows the host already holds: a partial
+    /// prefix to resume, or the full height of a complete texture whose words
+    /// the host supplies for viewport analytics.
+    pub(crate) retained_rows: BTreeMap<u32, u32>,
+    /// What the page pool asks of a paged view (Manifest v4); `None` for a
+    /// non-paged view.
+    pub(crate) paged: Option<PagedTiles>,
+    pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
+    pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
+    pub(crate) pack_actions: VecDeque<Action>,
+    pub(crate) pack_plan_error: Option<PlanError>,
+}
+
+impl PlanStage {
+    pub(crate) fn new(target: Target) -> Self {
+        Self {
+            target,
+            staged: None,
+            retained_rows: BTreeMap::new(),
+            paged: None,
+            mosaic_extra: Vec::new(),
+            mosaic_raw_work: None,
+            pack_actions: VecDeque::new(),
+            pack_plan_error: None,
+        }
+    }
+}
+
+/// Reason an active query is torn down and replayed under its original `QueryId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayCause {
+    /// A packed TIFF source's validator or geometry disagreed with the server.
+    StalePack { source: SourceId },
+    /// A speculative or tee-replayed source's validator changed on the server.
+    SpeculativeValidatorChanged { source: SourceId },
+    /// A speculative stream failed to decode or terminated early; retry against fresh bytes.
+    SpeculativeStreamFailed { source: SourceId },
+    /// A packed Zarr shard's validator or size disagreed with the server.
+    StaleZarrShard { source: SourceId },
+}
+
+impl ReplayCause {
+    pub(crate) fn source(self) -> SourceId {
+        match self {
+            Self::StalePack { source }
+            | Self::SpeculativeValidatorChanged { source }
+            | Self::SpeculativeStreamFailed { source }
+            | Self::StaleZarrShard { source } => source,
+        }
+    }
+
+    /// True when the source's on-server bytes or metadata may have changed, so
+    /// submit-time residency (`have` / `pixels.opaque`) must be cleared for it.
+    pub(crate) fn invalidates_residency(self) -> bool {
+        matches!(
+            self,
+            Self::StalePack { .. }
+                | Self::SpeculativeValidatorChanged { .. }
+                | Self::StaleZarrShard { .. }
+        )
+    }
+}
+
+/// Complete snapshot of an active query captured *before* teardown so it can
+/// be restarted under its original `QueryId` with preserved calibration.
+pub(crate) struct ReplayRequest {
+    pub(crate) id: QueryId,
+    pub(crate) inputs: Vec<InputBinding>,
+    pub(crate) program: QueryProgram,
+    pub(crate) output: OutputSpec,
+    pub(crate) resample: ResampleMode,
+    pub(crate) target: Target,
+    pub(crate) calibration: (Vec<Program>, Vec<Program>),
+    pub(crate) missing_shards: u64,
+}
+
+impl ReplayRequest {
+    /// Drop cached residency evidence for `source` uniformly across all targets.
+    pub(crate) fn invalidate_source(&mut self, source: SourceId) {
+        match &mut self.target {
+            Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
+            Target::Mosaic { have, pixels, .. } => {
+                have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+                pixels
+                    .opaque
+                    .retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Histogram accumulation for a running query.
@@ -117,7 +255,9 @@ impl Analytics {
 
 /// State that exists only once a plan is installed.
 pub(crate) struct RunState {
+    pub(crate) series_slots: Vec<rg_plan::SeriesSlot>,
     pub(crate) plan: Plan,
+    pub(crate) peak_band_streams: usize,
     pub(crate) units: UnitTable,
     pub(crate) analytics: Analytics,
     /// Partial-order mosaic admission with dynamic coverage early-cancellation.
@@ -126,6 +266,11 @@ pub(crate) struct RunState {
     pub(crate) scenes: Vec<MosaicScene>,
     /// Which units admission may currently consider.
     pub(crate) admission: Admission,
+    page_waiters: BTreeMap<u32, Vec<usize>>,
+    evidence_revision: u64,
+    await_page_evidence: bool,
+    /// Deferred manifest / stretch actions held until packed source identity is confirmed.
+    pub(crate) pack_actions: VecDeque<Action>,
 }
 
 /// Admission gate over the coarse underlay prefix of a plan.
@@ -211,13 +356,39 @@ impl RunState {
                 }
             }
         }
+        let mut peak_band_streams = 0;
+        if !units.liveness.ring_starts.is_empty() {
+            // A full GET parks between bands. Only lifetimes spanning the
+            // same unit demand simultaneous transport slots; a tall export
+            // can recycle those slots for each disjoint set of tiles.
+            let mut changes = BTreeMap::<usize, isize>::new();
+            for block in plan.blocks.values() {
+                if let (Some(first), Some(last)) =
+                    (block.use_positions.first(), block.use_positions.last())
+                {
+                    *changes.entry(*first).or_default() += 1;
+                    *changes.entry(last + 1).or_default() -= 1;
+                }
+            }
+            let mut live = 0;
+            for delta in changes.into_values() {
+                live += delta;
+                peak_band_streams = peak_band_streams.max(live as usize);
+            }
+        }
         Self {
+            series_slots: Vec::new(),
+            peak_band_streams,
             plan,
             units,
             analytics,
             frontier,
             scenes,
             admission,
+            page_waiters: BTreeMap::new(),
+            evidence_revision: 0,
+            await_page_evidence: true,
+            pack_actions: VecDeque::new(),
         }
     }
 
@@ -277,12 +448,22 @@ impl QueryPhase {
         }
     }
 
+    pub(crate) fn planning_mut(&mut self) -> Option<&mut PlanStage> {
+        match self {
+            Self::Planning(stage) => Some(stage),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_planning(&self) -> bool {
         matches!(self, Self::Discovering(_) | Self::Planning(_))
     }
 }
 
 pub(crate) struct ActiveQuery {
+    pub(crate) accumulators: composite::AccPool,
+    pub(crate) shard_pages: zarr::ShardPages,
+    pub(crate) codec_headers: crate::codec_headers::CodecHeaders,
     pub(crate) id: QueryId,
     pub(crate) inputs: Vec<InputBinding>,
     pub(crate) program: QueryProgram,
@@ -300,51 +481,13 @@ pub(crate) struct ActiveQuery {
     pub(crate) warmup: Warmup,
     /// Host clock at submission, when the host supplies one.
     pub(crate) submitted_ms: Option<f64>,
-    /// Manifest tile id -> display rows the host already holds: a partial
-    /// prefix to resume, or the full height of a complete texture whose words
-    /// the host supplies for viewport analytics.
-    pub(crate) retained_rows: BTreeMap<u32, u32>,
-    /// The host supplies complete textures' words for viewport analytics.
-    pub(crate) resident_words: bool,
-    /// Where this query's mosaic manifest stands in the coarse-drop protocol.
-    pub(crate) drops: DropProtocol,
     /// The ledger generation the submitted `have` / opaque evidence came from.
     pub(crate) residency_gen: ResidencyGeneration,
+    pub(crate) retry_target: Option<Target>,
+    pub(crate) retrying_pack: bool,
+    pub(crate) series_programs: Vec<Program>,
+    pub(crate) is_view: bool,
     pub(crate) phase: QueryPhase,
-}
-
-/// The host reports the coarse tiles it dropped from a mosaic manifest
-/// ([`Engine::drop_mosaic_tiles`]) after receiving it, even when it drops none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DropProtocol {
-    /// No manifest published yet (or planning failed or restarted): reports
-    /// are refused.
-    #[default]
-    Unpublished,
-    /// The manifest is out; the frontier is not built. `pending` are the
-    /// reported IDs (sorted, deduplicated): never coverage witnesses. Until
-    /// `acked`, silence cannot be told from "no coarse tile dropped", so no
-    /// coarse tile witnesses another.
-    Published { acked: bool, pending: Vec<u32> },
-    /// The frontier consumed the reports; later ones go straight to it.
-    Frontier,
-}
-
-impl DropProtocol {
-    pub(crate) fn published() -> Self {
-        Self::Published {
-            acked: false,
-            pending: Vec::new(),
-        }
-    }
-
-    /// Reports taken for the frontier and whether the host acknowledged.
-    pub(crate) fn take_for_frontier(&mut self) -> (Vec<u32>, bool) {
-        match std::mem::replace(self, Self::Frontier) {
-            Self::Published { acked, pending } => (pending, acked),
-            _ => (Vec::new(), false),
-        }
-    }
 }
 
 impl ActiveQuery {
@@ -444,11 +587,39 @@ struct Uses {
 pub(crate) struct Liveness {
     unit_keys: Vec<BTreeSet<BlockKey>>,
     uses: BTreeMap<BlockKey, Uses>,
+    /// Ordered multiset of outstanding row starts for each ring.
+    ring_starts: BTreeMap<BlockKey, BTreeMap<u32, usize>>,
+    unit_rows: BTreeMap<usize, Vec<(BlockKey, u32)>>,
 }
 
 impl Liveness {
     fn new(plan: &Plan) -> Self {
+        let mut ring_starts = BTreeMap::<_, BTreeMap<u32, usize>>::new();
+        let mut unit_rows = BTreeMap::<_, Vec<_>>::new();
+        for b in plan
+            .blocks
+            .values()
+            .filter(|b| b.storage != rg_plan::BlockStorage::Whole)
+        {
+            for &pos in &b.use_positions {
+                let start = plan.units[pos]
+                    .deps
+                    .iter()
+                    .filter(|d| d.block == b.key)
+                    .map(|d| d.row_start)
+                    .min()
+                    .expect("planned use");
+                *ring_starts
+                    .entry(b.key)
+                    .or_default()
+                    .entry(start)
+                    .or_default() += 1;
+                unit_rows.entry(pos).or_default().push((b.key, start));
+            }
+        }
         Self {
+            ring_starts,
+            unit_rows,
             unit_keys: plan.units.iter().map(|u| u.block_keys()).collect(),
             uses: plan
                 .blocks
@@ -464,6 +635,10 @@ impl Liveness {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn row_floor(&self, key: &BlockKey) -> Option<u32> {
+        self.ring_starts.get(key)?.keys().next().copied()
     }
 
     /// Unexecuted, uncancelled uses of `key`.
@@ -493,6 +668,16 @@ impl Liveness {
     }
 
     fn consume(&mut self, pos: usize, executed: bool) {
+        if let Some(rows) = self.unit_rows.remove(&pos) {
+            for (key, row) in rows {
+                let starts = self.ring_starts.get_mut(&key).unwrap();
+                let n = starts.get_mut(&row).unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    starts.remove(&row);
+                }
+            }
+        }
         let Some(keys) = self.unit_keys.get(pos) else {
             return;
         };
@@ -549,7 +734,19 @@ impl UnitTable {
         table.unit_tiles = plan
             .units
             .iter()
-            .map(|u| u.native_tile().map(|t| t.tile_id))
+            .map(|u| {
+                u.native_tile()
+                    .filter(|_| {
+                        !matches!(
+                            u.kind,
+                            UnitKind::Native {
+                                output: rg_plan::NativeOutput::Band { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .map(|t| t.tile_id)
+            })
             .collect();
         for tile in table.unit_tiles.iter().flatten() {
             *table.strips_left.entry(*tile).or_default() += 1;
@@ -617,6 +814,15 @@ impl UnitTable {
         self.eligible.range(self.low..limit).next().copied()
     }
 
+    /// Replaying a lost decoder invalidates queued work until its rows return.
+    pub(crate) fn wait_for_replay(&mut self, pos: usize) {
+        self.resident.remove(&pos);
+        if self.state[pos] == UnitState::Ready {
+            self.ready.retain(|&p| p != pos);
+            self.state[pos] = UnitState::Admitted;
+        }
+    }
+
     /// Mark an eligible unit's dependencies as resident.
     pub(crate) fn mark_resident(&mut self, pos: usize) {
         debug_assert_eq!(self.state[pos], UnitState::Eligible);
@@ -637,13 +843,14 @@ impl UnitTable {
         };
         for &step in path {
             let from = self.state[pos];
-            let legal = match (from, step) {
-                (Gated, Eligible) | (Eligible, Admitted) | (Admitted, Ready) | (Ready, Done) => {
-                    true
-                }
-                (Gated, Skipped) => true,
-                _ => false,
-            };
+            let legal = matches!(
+                (from, step),
+                (Gated, Eligible)
+                    | (Eligible, Admitted)
+                    | (Admitted, Ready)
+                    | (Ready, Done)
+                    | (Gated, Skipped)
+            );
             if legal {
                 self.transition(pos, step);
             }
@@ -662,15 +869,21 @@ impl UnitTable {
                 (from, to),
                 (Gated, Eligible)
                     | (Gated, Skipped)
+                    | (Eligible, Skipped)
+                    | (Eligible, Gated)
                     | (Eligible, Admitted)
                     | (Admitted, Ready)
+                    | (Admitted, Done) // direct bitmap upload needs no CPU ready queue
                     | (Ready, Done)
             ),
             "illegal unit transition {from:?} -> {to:?} at {pos}"
         );
         self.state[pos] = to;
         match to {
-            Gated => unreachable!("units are born gated"),
+            Gated => {
+                self.eligible.remove(&pos);
+                self.resident.remove(&pos);
+            }
             Eligible => {
                 self.eligible.insert(pos);
             }
@@ -696,6 +909,10 @@ impl UnitTable {
                 }
             }
             Done | Skipped => {
+                if from == Eligible {
+                    self.eligible.remove(&pos);
+                    self.resident.remove(&pos);
+                }
                 if to == Done {
                     self.live -= 1;
                     self.done += 1;
@@ -719,13 +936,254 @@ pub(crate) fn deps_ready(
     unit: &rg_plan::PlannedUnit,
 ) -> bool {
     unit.deps.iter().all(|dep| {
-        blocks
-            .get(&dep.block)
-            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+        blocks.get(&dep.block).is_some_and(|cb| {
+            let rows = cb.state.retained_rows();
+            rows.start <= dep.row_start && rows.end >= dep.row_end
+        })
     })
 }
 
 impl Engine {
+    /// Install per-scene value and key calibrations before the submitted stack begins planning.
+    /// Empty vectors retain the shared program. A malformed set fails the pending query.
+    fn set_scene_programs(&mut self, values: Vec<Program>, keys: Vec<Program>) {
+        let Some(q) = self.query.as_mut() else { return };
+        let QueryPhase::Discovering(target) = &q.phase else {
+            return;
+        };
+        let is_series = matches!(target, Target::PointSeries { .. });
+        let scenes = match target {
+            Target::PointSeries { scenes, .. }
+            | Target::Composite { scenes, .. }
+            | Target::Mosaic { scenes, .. } => scenes,
+            _ => {
+                q.fail(ExecError::InvalidInputs);
+                return;
+            }
+        };
+        let valid = |programs: &[Program]| {
+            programs.is_empty()
+                || programs.len() == scenes.len()
+                    && programs
+                        .iter()
+                        .zip(scenes)
+                        .all(|(p, s)| usize::from(p.num_inputs()) <= s.inputs.len())
+        };
+        if !valid(&values)
+            || !valid(&keys)
+            || (!keys.is_empty()
+                && !matches!(
+                    q.program,
+                    QueryProgram::Composite {
+                        op: CompositeOp::BestByKey { .. },
+                        ..
+                    }
+                ))
+        {
+            q.fail(ExecError::InvalidInputs);
+            return;
+        }
+        if is_series {
+            q.series_programs = values;
+        } else {
+            self.scene_programs = values;
+            self.scene_keys = keys;
+        }
+    }
+
+    /// A metadata probe or point-series drill retains the preceding render's warm inspection context.
+    /// Only a restarted stack takes ownership of that stack's calibration.
+    pub(super) fn take_replay_calibration(
+        &mut self,
+        target: &Target,
+    ) -> (Vec<Program>, Vec<Program>) {
+        match target {
+            Target::PointSeries { .. } => (
+                self.query
+                    .as_mut()
+                    .map(|q| std::mem::take(&mut q.series_programs))
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
+            Target::Composite { .. } => (
+                std::mem::take(&mut self.scene_programs),
+                std::mem::take(&mut self.scene_keys),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Capture the active query's replay snapshot (including calibration) *before* teardown.
+    fn capture_replay_request(
+        &mut self,
+        source: SourceId,
+        consume_target: bool,
+    ) -> Option<ReplayRequest> {
+        let (id, inputs, program, output, resample, target, missing_shards) = {
+            let q = self.query.as_mut()?;
+            if !q.inputs.iter().any(|b| b.source == source) {
+                return None;
+            }
+            let target = if consume_target {
+                q.retry_target.take()?
+            } else {
+                q.retry_target.clone()?
+            };
+            (
+                q.id,
+                q.inputs.clone(),
+                q.program.clone(),
+                q.output.clone(),
+                q.resample,
+                target,
+                q.stats.missing_shards,
+            )
+        };
+        let calibration = self.take_replay_calibration(&target);
+        Some(ReplayRequest {
+            id,
+            inputs,
+            program,
+            output,
+            resample,
+            target,
+            calibration,
+            missing_shards,
+        })
+    }
+
+    /// Unified replay state transition for stale packed TIFFs, speculative
+    /// validator changes / stream failures, and stale packed Zarr shards.
+    ///
+    /// Always captures [`ReplayRequest`] (including per-scene calibration)
+    /// *before* teardown, invalidates residency uniformly across `Target`
+    /// variants, tears down the active query/source cleanly, and restarts
+    /// under the original [`QueryId`].
+    pub(crate) fn replay_active_query(&mut self, cause: ReplayCause) -> Result<bool, ExecError> {
+        let source = cause.source();
+        // A pack retry verifies remaining packed participants before planning.
+        // More than one stale entry can therefore fall back within the same restart.
+        if matches!(cause, ReplayCause::StalePack { .. })
+            && self.query.as_ref().is_some_and(|q| {
+                q.retrying_pack
+                    && matches!(q.phase, QueryPhase::Discovering(_))
+                    && q.inputs.iter().any(|input| input.source == source)
+            })
+        {
+            self.sources.remove(source);
+            self.invalidate_source_state(source);
+            self.sources.want_parse(source);
+            return Ok(true);
+        }
+
+        if matches!(cause, ReplayCause::StaleZarrShard { .. })
+            && !self
+                .query
+                .as_ref()
+                .is_some_and(|q| q.inputs.iter().any(|i| i.source == source))
+        {
+            self.invalidate_source_state(source);
+            return Ok(false);
+        }
+
+        let consume_target = matches!(
+            cause,
+            ReplayCause::StalePack { .. } | ReplayCause::StaleZarrShard { .. }
+        );
+        let request = self.capture_replay_request(source, consume_target);
+
+        if matches!(cause, ReplayCause::StaleZarrShard { .. }) && request.is_none() {
+            return Err(ExecError::DecodeProtocol(
+                "shard changed during live replay",
+            ));
+        }
+
+        let Some(mut req) = request else {
+            match cause {
+                ReplayCause::StalePack { .. } => {
+                    self.sources.remove(source);
+                    self.source_replaced(source);
+                }
+                ReplayCause::SpeculativeValidatorChanged { .. } => {
+                    self.sources.remove(source);
+                    self.invalidate_source_state(source);
+                    if self
+                        .query
+                        .as_ref()
+                        .is_some_and(|q| q.inputs.iter().any(|b| b.source == source))
+                    {
+                        self.sources.want_parse(source);
+                    }
+                }
+                ReplayCause::SpeculativeStreamFailed { .. } | ReplayCause::StaleZarrShard { .. } => {
+                }
+            }
+            return Ok(false);
+        };
+
+        if cause.invalidates_residency() {
+            req.invalidate_source(source);
+        }
+
+        match cause {
+            ReplayCause::StalePack { .. } => {
+                self.sources.remove(source);
+                self.source_replaced(source);
+                self.pending_actions.retain(|a| {
+                    !matches!(
+                        a,
+                        Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. }
+                            if *query == req.id
+                    )
+                });
+            }
+            ReplayCause::SpeculativeValidatorChanged { .. } => {
+                self.finish_query(QueryExit::Cancelled);
+                self.sources.remove(source);
+                self.invalidate_source_state(source);
+            }
+            ReplayCause::SpeculativeStreamFailed { .. } => {
+                self.finish_query(QueryExit::Cancelled);
+                self.invalidate_source_state(source);
+            }
+            ReplayCause::StaleZarrShard { .. } => {
+                self.invalidate_source_state(source);
+            }
+        }
+
+        self.start_query_with_id(
+            req.id,
+            req.inputs,
+            req.program,
+            req.output,
+            req.resample,
+            req.target,
+            req.calibration,
+        );
+
+        match cause {
+            ReplayCause::StalePack { .. } => {
+                let q = self.query.as_mut().expect("restarted query");
+                q.retrying_pack = true;
+                q.retry_target = None;
+                for input in &q.inputs {
+                    self.sources.queue_identity(input.source);
+                }
+                self.sources.want_parse(source);
+            }
+            ReplayCause::StaleZarrShard { .. } => {
+                self.native_stats.missing_shards = req.missing_shards;
+                if let Some(q) = &mut self.query {
+                    q.stats.missing_shards = req.missing_shards;
+                }
+            }
+            ReplayCause::SpeculativeValidatorChanged { .. }
+            | ReplayCause::SpeculativeStreamFailed { .. } => {}
+        }
+
+        Ok(true)
+    }
+
     pub(crate) fn start_query(
         &mut self,
         inputs: Vec<InputBinding>,
@@ -734,20 +1192,58 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
+        self.start_stack_query(
+            inputs,
+            program,
+            output,
+            resample,
+            target,
+            (Vec::new(), Vec::new()),
+        )
+    }
+
+    pub(crate) fn start_stack_query(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        program: QueryProgram,
+        output: OutputSpec,
+        resample: ResampleMode,
+        target: Target,
+        calibration: (Vec<Program>, Vec<Program>),
+    ) -> QueryId {
+        let id = QueryId(self.next_query_id);
+        self.next_query_id += 1;
+        self.start_query_with_id(id, inputs, program, output, resample, target, calibration)
+    }
+
+    pub(crate) fn start_query_with_id(
+        &mut self,
+        id: QueryId,
+        inputs: Vec<InputBinding>,
+        program: QueryProgram,
+        output: OutputSpec,
+        resample: ResampleMode,
+        target: Target,
+        calibration: (Vec<Program>, Vec<Program>),
+    ) -> QueryId {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
         self.detach_query();
+        let retry_target = (self.prefetch.policy.enabled
+            || inputs.iter().any(|input| {
+                self.sources.packed(input.source) || self.zarr.contains(input.source)
+            }))
+        .then(|| target.clone());
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
-
-        let id = QueryId(self.next_query_id);
-        self.next_query_id += 1;
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
             Target::Window { .. }
+            | Target::Composite { .. }
             | Target::Camera { .. }
             | Target::Mosaic { .. }
+            | Target::PointSeries { .. }
             | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
@@ -756,16 +1252,47 @@ impl Engine {
         };
         if needs_sources {
             for inp in &inputs {
-                if !self.sources.is_ready(inp.source) {
+                if !self.sources.is_ready(inp.source) && !self.zarr.contains(inp.source) {
                     self.sources.want_parse(inp.source);
                 }
             }
         }
-        if !matches!(target, Target::Probe) {
+        let is_view = !matches!(target, Target::Probe | Target::PointSeries { .. });
+        if is_view {
+            self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
+            self.prefetch.previous_view = std::mem::take(&mut self.prefetch.recent);
+            if !self.prefetch.previous_complete {
+                self.prefetch.previous_view.clear();
+            }
+            if self.prefetch.forecast.is_some() {
+                self.refresh_tile_priority();
+            }
+            self.prefetch.reset_scene_predictions();
+            self.prefetch.native = matches!(
+                target,
+                Target::Camera { .. } | Target::Mosaic { .. } | Target::Native { .. }
+            );
+            self.prefetch.combined_grid = false;
+            self.prefetch.resident_delta = match &target {
+                Target::Native { have, .. } | Target::Camera { have, .. } => !have.is_empty(),
+                Target::Mosaic { have, .. } => have.values().any(|s| !s.is_empty()),
+                _ => false,
+            };
             let groups = match &target {
-                Target::Mosaic { scenes, .. } => scenes.iter().map(|s| s.inputs.clone()).collect(),
+                Target::Mosaic { scenes, .. } | Target::Composite { scenes, .. } => {
+                    scenes.iter().map(|s| s.inputs.clone()).collect()
+                }
                 _ => vec![inputs.clone()],
             };
+            self.readout_cache.trim(&mut self.arena, 0);
+            self.readout_cache.enabled = false;
+            self.last_rendered_levels = Vec::new();
+            self.scene_programs.clear();
+            self.scene_keys.clear();
+            self.composite_mask_only = false;
+            self.composite_key_first = false;
+            self.composite_key_first_skipped.clear();
+            self.composite_viewport = None;
             self.last_rendered_layers = Some((groups, program.clone()));
         }
         let stats = QueryStats::default();
@@ -773,24 +1300,35 @@ impl Engine {
 
         self.native_stats = NativeStats::default();
         let invalid = match &target {
-            Target::Mosaic { scenes, .. } => scenes.iter().any(|s| {
+            Target::Mosaic { scenes, .. }
+            | Target::Composite { scenes, .. }
+            | Target::PointSeries { scenes, .. } => scenes.iter().any(|s| {
                 s.inputs.is_empty() || s.inputs.len() > 256 || s.inputs.len() < program.max_inputs()
             }),
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
         let mosaic_slots = match &target {
-            Target::Mosaic { scenes, camera, .. } => Some(MosaicSlots::new(scenes, *camera)),
+            Target::PointSeries { scenes, .. } => Some(MosaicSlots::series(scenes)),
+            Target::Mosaic { scenes, camera, .. } | Target::Composite { scenes, camera, .. } => {
+                Some(MosaicSlots::new(scenes, *camera))
+            }
             _ => None,
         };
         // A manifest published for a superseded query is never delivered.
-        self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_)));
-        let phase = if invalid {
+        self.clear_pending_manifests();
+        let invalid_quantile = matches!(&program, QueryProgram::Composite {
+            op: CompositeOp::Percentile(q), .. } if !(0.0..=1.0).contains(q));
+        let phase = if invalid_quantile {
+            QueryPhase::Failed(PlanError::InvalidComposite("percentile must be in [0, 1]").into())
+        } else if invalid {
             QueryPhase::Failed(ExecError::InvalidInputs)
         } else {
             QueryPhase::Discovering(target)
         };
         self.query = Some(ActiveQuery {
+            accumulators: Default::default(),
+            shard_pages: BTreeMap::new(),
+            codec_headers: Default::default(),
             id,
             inputs,
             program,
@@ -803,18 +1341,30 @@ impl Engine {
             stats,
             warmup: Warmup::Cold,
             submitted_ms: self.clock_ms,
-            retained_rows: BTreeMap::new(),
-            resident_words: self.resident_words,
-            drops: DropProtocol::Unpublished,
+            retry_target,
+            retrying_pack: false,
+            series_programs: Vec::new(),
+            is_view,
             residency_gen: self.residency.generation(),
             phase,
         });
+        if !calibration.0.is_empty() || !calibration.1.is_empty() {
+            self.set_scene_programs(calibration.0, calibration.1);
+        }
         if self
             .fetches
             .values()
             .any(rg_transport::Fetch::is_background)
         {
-            if !self.sources.any_poll_needed()
+            if !self.query.as_ref().is_some_and(|q| {
+                q.inputs
+                    .iter()
+                    .any(|i| self.sources.needs_identity(i.source))
+            }) && !self.sources.any_poll_needed()
+                && self
+                    .query
+                    .as_ref()
+                    .is_some_and(|q| q.inputs.iter().all(|i| !self.zarr.discovering(i.source)))
                 && self.query.as_ref().is_some_and(|q| q.phase.is_planning())
             {
                 match self.prepare_plan(1) {
@@ -825,7 +1375,7 @@ impl Engine {
                     | StepOutcome::Planned {
                         manifest: Some(blob),
                         ..
-                    } => self.pending_actions.push_back(Action::NativeView(blob)),
+                    } => self.pending_actions.push_back(blob),
                     StepOutcome::Failed(err) => self.apply_step_failure(err),
                     _ => {}
                 }
@@ -868,10 +1418,26 @@ impl Engine {
             }
         }
 
+        if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
+            let pages = self.residency.pages();
+            if run.evidence_revision != pages.evidence_revision && !run.page_waiters.is_empty() {
+                run.page_waiters.retain(|id, positions| {
+                    if pages.coverage(*id) == PageCoverage::Pending {
+                        return true;
+                    }
+                    for &pos in positions.iter() {
+                        run.units.transition(pos, UnitState::Eligible);
+                    }
+                    false
+                });
+            }
+            run.evidence_revision = pages.evidence_revision;
+        }
+
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
         let max_blocks_this_wave = max_new_fetches.saturating_mul(8);
         'admit: loop {
-            let (index, order_idx, level, missing, headroom, all_deps) = {
+            let (index, order_idx, level, missing, headroom, all_deps, acc_bytes) = {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(run) = q.phase.run_mut() else { break };
                 let plan = &run.plan;
@@ -889,18 +1455,56 @@ impl Engine {
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. Only
                 // eligible units are candidates; a frontier gates the rest.
-                let candidate = run
-                    .units
-                    .first_resident()
-                    .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
+                let candidate = run.units.first_resident().filter(|&index| {
+                    plan.accumulators.is_empty() && !self.planned_ranges.is_empty() && index < limit
+                });
                 let index = match candidate {
                     Some(index) => index,
                     None => match run.units.first_eligible(limit) {
                         Some(index) => index,
+                        None if run.units.none_live() && !run.page_waiters.is_empty() => {
+                            // No witness can advance: release the waiters and fetch conservatively.
+                            run.await_page_evidence = false;
+                            for positions in std::mem::take(&mut run.page_waiters).into_values() {
+                                for pos in positions {
+                                    run.units.transition(pos, UnitState::Eligible);
+                                }
+                            }
+                            continue;
+                        }
                         None => break,
                     },
                 };
                 let unit = &plan.units[index];
+                let Some(acc_bytes) = q.accumulators.admission(unit, plan) else {
+                    break;
+                };
+                if plan.accumulators.is_empty()
+                    && self.ledger_residency
+                    && !run.scenes.is_empty()
+                    && let Some(t) = unit.native_tile()
+                    && run.analytics.native().is_none_or(|h| {
+                        matches!(
+                            h.masks.get(t.tile_id as usize),
+                            None | Some(rg_plan::ClipMask::Empty)
+                        )
+                    })
+                {
+                    match self.residency.pages().coverage(t.tile_id) {
+                        PageCoverage::Opaque => {
+                            self.skip_units(vec![index..index + 1]);
+                            continue;
+                        }
+                        PageCoverage::Pending
+                            if run.await_page_evidence && limit == plan.units.len() =>
+                        {
+                            run.page_waiters.entry(t.tile_id).or_default().push(index);
+                            run.units.transition(index, UnitState::Gated);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if candidate.is_some() && !deps_ready(&self.blocks, unit) {
                     run.units.unmark_resident(index);
                     continue;
@@ -914,23 +1518,29 @@ impl Engine {
                 let usable = |key: &BlockKey| {
                     self.blocks.get(key).is_some_and(|cb| {
                         run.units.liveness().pins(key) > 0
-                            || cb.state.can_reach(plan.blocks[key].needed_rows)
+                            || (cb.state.can_reach(plan.blocks[key].needed_rows)
+                                && (plan.blocks[key].storage == rg_plan::BlockStorage::Whole
+                                    || cb.state.row_window().is_some()))
                     })
                 };
                 for key in all_deps.iter().filter(|key| !usable(key)) {
-                    if block_count >= max_blocks_this_wave {
+                    if block_count >= max_blocks_this_wave
+                        && !(q.retry_target.is_some()
+                            && self.prefetch.policy.enabled
+                            && self.draining_enabled
+                            && self.link.is_adaptive()
+                            && !self.prefetch.policy.source_opt_out.contains(&key.source)
+                            && self
+                                .prefetch
+                                .store
+                                .entries
+                                .get(key)
+                                .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
+                        && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
+                    {
                         break 'admit;
                     }
-                    let pb = &plan.blocks[key];
-                    missing.push((
-                        CoalescedBlock {
-                            key: *key,
-                            offset: pb.offset,
-                            len: pb.compressed_len,
-                        },
-                        pb.spec,
-                        self.cfg.early_stop.then_some(pb.needed_rows),
-                    ));
+                    missing.push(*key);
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
                 (
@@ -942,44 +1552,133 @@ impl Engine {
                     missing,
                     frag_bytes.max(q.largest_admitted_output),
                     all_deps,
+                    acc_bytes,
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
-                sum.checked_add(spec.total_decoded_bytes()?)
+            let plan = self.query.as_ref().unwrap().plan().unwrap();
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, key| {
+                sum.checked_add(plan.blocks[key].storage_bytes())
                     .ok_or(FormatError::BlockTooLarge)
             })?;
-            let total_needed = needed_block_bytes.saturating_add(headroom);
+            let total_needed = needed_block_bytes
+                .saturating_add(headroom)
+                .saturating_add(acc_bytes);
             // Stale partial blocks among `missing` are replaced, so their bytes come back.
             let reclaimed: usize = missing
                 .iter()
-                .filter_map(|(block, ..)| self.blocks.get(&block.key))
+                .filter_map(|key| self.blocks.get(key))
                 .map(|cb| cb.state.allocated_bytes())
                 .sum();
             let net_needed = total_needed.saturating_sub(reclaimed);
 
             // Protect this unit's already-resident deps so eviction never drops a block we
             // assume is present. Admission must be feasible before a partial block is dropped.
-            if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
+            // With a moving forecast, a ready unit can release a cheaper Warm
+            // victim at this same clock instant. Finish it before choosing a
+            // more expensive victim just to extend the network planning wave.
+            if net_needed > self.arena.free()
+                && self.prefetch.forecast.is_some()
+                && self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.phase.run())
+                    .is_some_and(|run| run.units.has_ready())
+                && !self.prefetch.previous_view.is_empty()
+                && all_deps.iter().any(|key| self.prefetch_allowed(key.source))
+            {
                 break;
             }
-            for (block, ..) in &missing {
-                if self.blocks.contains_key(&block.key) {
-                    self.drop_partial_block(block.key);
+            if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
+                let no_progress = self.fetches.is_empty()
+                    && self.unreleased_frags.is_empty()
+                    && self.planned_ranges.is_empty()
+                    && self.pending_actions.is_empty()
+                    && self
+                        .query
+                        .as_ref()
+                        .and_then(|q| q.phase.run())
+                        .is_some_and(|run| !run.units.has_ready() && run.units.none_live());
+                if no_progress {
+                    return Err(PlanError::BudgetInfeasible {
+                        needed: self.arena.used().saturating_add(net_needed),
+                        budget: self.arena.budget(),
+                    }
+                    .into());
+                }
+                break;
+            }
+            for &key in &missing {
+                if self.blocks.contains_key(&key) {
+                    self.drop_partial_block(key);
                 }
             }
 
-            for (block, pb_spec, stop_row) in missing {
-                let alloc_bytes = pb_spec.total_decoded_bytes()?;
-                let buf = self.take_block_buf(alloc_bytes);
+            if reclaimed != 0 {
+                self.trim_pools_for(total_needed);
+            }
+            for key in missing {
+                let run = self.query.as_ref().unwrap().phase.run().unwrap();
+                let pb = &run.plan.blocks[&key];
+                let block = CoalescedBlock {
+                    object: pb.object,
+                    key,
+                    offset: pb.offset,
+                    len: pb.compressed_len,
+                };
+                let pb_spec = pb.spec;
+                let stop_row =
+                    (self.cfg.early_stop && pb_spec.zarr_codec.is_none()).then_some(pb.needed_rows);
+                let fill = pb.fill;
+                let alloc_bytes = pb.storage_bytes();
+                let zstd_window = pb.zstd_window;
+                let storage = pb.storage;
+                let floor = run.units.liveness().row_floor(&key).unwrap_or(0);
+                let (buf, mode, feed) = match storage {
+                    rg_plan::BlockStorage::Whole => (
+                        self.take_block_buf(alloc_bytes),
+                        rg_format::SinkMode::Full,
+                        Feed::Single,
+                    ),
+                    rg_plan::BlockStorage::RowRing {
+                        rows, lookahead, ..
+                    } => (
+                        Vec::new(),
+                        rg_format::SinkMode::Window { rows },
+                        Feed::Window(crate::blocks::RowFeed::new(lookahead, floor)),
+                    ),
+                };
+                if let Some(sample) = fill {
+                    let dest = zarr::filled_block(pb_spec, buf, sample)?;
+                    self.tick += 1;
+                    self.decoder_generation += 1;
+                    self.blocks.insert(
+                        block.key,
+                        CachedBlock {
+                            bytes_seen: 0,
+                            last_ingest: 0,
+                            last_touch: self.tick,
+                            generation: self.decoder_generation,
+                            state: BlockState::Settled {
+                                block: dest,
+                                extent: BlockExtent::Full,
+                                allocated_bytes: alloc_bytes,
+                            },
+                        },
+                    );
+                    self.arena.charge(alloc_bytes);
+                    continue;
+                }
                 let jpeg_tables = self
                     .sources
                     .index(block.key.source)
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
-                let decoder =
-                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
-                        .with_stop_row(stop_row);
+                let mut decoder = StreamBlockDecoder::with_mode(pb_spec, buf, jpeg_tables, mode)?
+                    .with_stop_row(stop_row);
+                if let Some(limit) = zstd_window {
+                    decoder.set_zstd_window_limit(u64::from(limit));
+                }
                 self.tick += 1;
                 self.decoder_generation += 1;
                 let generation = self.decoder_generation;
@@ -991,14 +1690,38 @@ impl Engine {
                         state: BlockState::Decoding {
                             decoder,
                             allocated_bytes: alloc_bytes,
-                            feed: Feed::Single,
+                            feed,
                         },
                         generation,
                         last_touch: self.tick,
                     },
                 );
                 self.arena.charge(alloc_bytes);
-                if let Some((_, batch)) = batches.last_mut().filter(|(class, _)| *class == level) {
+                if self.subscribe_compressed(block, generation) {
+                    block_count += 1;
+                    continue;
+                }
+                if let Some(prefix) = self
+                    .query
+                    .as_mut()
+                    .and_then(|q| q.codec_headers.prefixes.remove(&block.key))
+                {
+                    let complete = prefix.len() == block.len as usize;
+                    self.query.as_mut().unwrap().codec_headers.charged -= prefix.len();
+                    self.arena.release(prefix.len());
+                    self.decode_block_chunk(block.key, &prefix, complete)?;
+                    if !complete {
+                        self.planned_ranges.push_back(CoalescedRange {
+                            source: block.key.source,
+                            object: block.object,
+                            start: block.offset + prefix.len() as u64,
+                            end: block.offset + u64::from(block.len),
+                            blocks: vec![block],
+                        });
+                    }
+                } else if let Some((_, batch)) =
+                    batches.last_mut().filter(|(class, _)| *class == level)
+                {
                     batch.push(block);
                 } else {
                     batches.push((level, vec![block]));
@@ -1011,6 +1734,11 @@ impl Engine {
 
             // The unit's pins are taken by its `Admitted` transition below.
             for key in all_deps {
+                if self.prefetch.policy.enabled {
+                    self.prefetch
+                        .recent
+                        .insert(key, self.clock_ms.unwrap_or(0.0));
+                }
                 if let Some(cb) = self.blocks.get_mut(&key) {
                     self.tick += 1;
                     cb.last_touch = self.tick;
@@ -1020,6 +1748,17 @@ impl Engine {
             let Some(q) = self.query.as_mut() else { break };
             q.largest_admitted_output = headroom;
             let Some(run) = q.phase.run_mut() else { break };
+            if acc_bytes != 0 {
+                let QueryProgram::Composite { op, .. } = &q.program else {
+                    unreachable!()
+                };
+                q.accumulators.open(
+                    &run.plan.units[index],
+                    &run.plan,
+                    op.kind(),
+                    &mut self.arena,
+                );
+            }
             run.units.transition(index, UnitState::Admitted);
             if deps_ready(&self.blocks, &run.plan.units[index]) {
                 run.units.transition(index, UnitState::Ready);
@@ -1043,6 +1782,7 @@ impl Engine {
                         .min()
                 });
             }
+            self.observe_wave(&spans);
             self.planned_ranges.extend(spans);
         }
         Ok(())
@@ -1058,11 +1798,11 @@ impl Engine {
         let (Some(fetch), None) = (foreground.next(), foreground.next()) else {
             return false;
         };
-        fetch.shares().len() > 0
+        !fetch.shares().is_empty()
             && fetch.cursor > fetch.range.start
             && self
                 .budget()
-                .can_dispatch(self.network.origin(fetch.source))
+                .foreground_fits(self.network.origin(fetch.source))
             && self
                 .network
                 .underlay_tail_bytes(fetch.source)
@@ -1122,6 +1862,7 @@ impl Engine {
     /// Retire units whose tile is now provably hidden. None of them has been
     /// admitted, pinned a block, or reached the ready queue.
     pub(crate) fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
+        self.native_stats.skip_units_calls += 1;
         let Some(q) = self.query.as_mut() else { return };
         let Some(run) = q.phase.run_mut() else { return };
         let mut dead = BTreeSet::new();
@@ -1135,75 +1876,6 @@ impl Engine {
         }
         self.stamp_coarse_coverage();
         self.release_dead_blocks(&dead);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Action, Config, Engine, WorkBudget};
-
-    #[test]
-    fn a_failed_query_reports_its_error_and_never_touches_run_state() {
-        let mut engine = Engine::new(Config::default());
-        let id = engine.start_query(
-            Vec::new(),
-            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
-            OutputSpec {
-                format: PixelFormat::F32,
-                ramp: None,
-                histogram: None,
-            },
-            ResampleMode::Nearest,
-            Target::Probe,
-        );
-        // A running query with an installed plan, which then fails.
-        let q = engine.query.as_mut().unwrap();
-        q.install_plan(Plan::empty(), None);
-        assert!(q.phase.run().is_some());
-        q.fail(ExecError::FetchFailed(FetchId(1), "boom".into()));
-        assert!(q.phase.run().is_none(), "failing drops the run state");
-        assert!(q.plan().is_none());
-
-        // The first poll reports the error and tears the query down.
-        let Action::Failed { query, err } = engine.poll(WorkBudget(1 << 20)) else {
-            panic!("expected Action::Failed");
-        };
-        assert_eq!(query, id);
-        assert!(matches!(err, ExecError::FetchFailed(FetchId(1), _)));
-        assert!(engine.query.is_none());
-        // Nothing was admitted, ingested or queued on the way.
-        assert_eq!(engine.arena_used(), 0);
-        assert!(engine.blocks.is_empty());
-        assert!(engine.planned_ranges.is_empty());
-        assert!(engine.fetches.is_empty());
-        assert!(engine.pending_actions.is_empty());
-        assert!(matches!(engine.poll(WorkBudget(1 << 20)), Action::Idle));
-    }
-
-    #[test]
-    fn invalid_inputs_fail_the_query_before_planning() {
-        let mut engine = Engine::new(Config::default());
-        // The program reads band 0 but no inputs are bound.
-        let id = engine.start_query(
-            Vec::new(),
-            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
-            OutputSpec {
-                format: PixelFormat::F32,
-                ramp: None,
-                histogram: None,
-            },
-            ResampleMode::Nearest,
-            Target::Window {
-                window: Rect::new(0, 0, 1, 1),
-                reproj: None,
-            },
-        );
-        assert!(engine.query.as_ref().unwrap().is_failed());
-        assert!(matches!(
-            engine.poll(WorkBudget(1)),
-            Action::Failed { query, err: ExecError::InvalidInputs } if query == id
-        ));
     }
 }
 
@@ -1293,7 +1965,7 @@ impl Engine {
     pub fn submit_native_camera(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
     ) -> QueryId {
@@ -1307,7 +1979,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: false,
             },
@@ -1319,7 +1991,7 @@ impl Engine {
     pub fn submit_native_camera_with_histogram(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
@@ -1335,7 +2007,7 @@ impl Engine {
     pub fn submit_native_camera_with_sketch(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
@@ -1350,7 +2022,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: true,
             },
@@ -1401,13 +2073,18 @@ impl Engine {
     pub fn submit_native_mosaic_with_pixels(
         &mut self,
         scenes: Vec<MosaicScene>,
-        camera: Camera3857,
-        program: Program,
+        camera: impl Into<rg_plan::PageCamera>,
+        program: impl Into<QueryProgram>,
         have: MosaicResidency,
         pixels: rg_mosaic::ResidentPixels,
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        let program = program.into();
+        let rgba = program.scalar().is_none();
+        let analytics = analytics && !rgba;
+        let display = camera.into();
+        let camera = display.camera;
         let mut inputs: Vec<InputBinding> = Vec::new();
         for input in scenes
             .iter()
@@ -1420,15 +2097,20 @@ impl Engine {
         }
         self.start_query(
             inputs,
-            QueryProgram::Scalar(program),
+            program,
             OutputSpec {
-                format: PixelFormat::R32ui,
+                format: if rgba {
+                    PixelFormat::Rgba8
+                } else {
+                    PixelFormat::R32ui
+                },
                 ramp: None,
                 histogram: histogram.filter(|_| analytics),
             },
             ResampleMode::Nearest,
             Target::Mosaic {
                 analytics,
+                projection: display.projection,
                 camera,
                 scenes,
                 have,
@@ -1441,7 +2123,7 @@ impl Engine {
     pub fn submit_native_camera_rgb(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         programs: [Program; 3],
         stretch: RgbStretch,
         have: Vec<TileCoord>,
@@ -1456,7 +2138,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: false,
             },
@@ -1475,17 +2157,13 @@ impl Engine {
         let Some(q) = self.query.as_mut() else {
             return false;
         };
-        if q.id != query
-            || !matches!(
-                q.phase,
-                QueryPhase::Discovering(_) | QueryPhase::Planning(_)
-            )
-            || rows == 0
-            || u64::from(tile) >= self.native_stats.tiles_visible
-        {
+        if q.id != query || rows == 0 || u64::from(tile) >= self.native_stats.tiles_visible {
             return false;
         }
-        q.retained_rows.insert(tile, rows);
+        let Some(stage) = q.phase.planning_mut() else {
+            return false;
+        };
+        stage.retained_rows.insert(tile, rows);
         true
     }
 
@@ -1530,15 +2208,6 @@ impl Engine {
     /// Commit what the superseded (or finished) query streamed, as the host's
     /// `commit()` does: tiles whose strips all executed.
     pub(super) fn settle_residency(&mut self) {
-        let Some(view) = self.residency.view_query() else {
-            return;
-        };
-        if self.active_query_id() == Some(view) {
-            let done: Vec<u32> = self.completed_native_tiles().collect();
-            for id in done {
-                self.residency.advance_rows(id, u32::MAX);
-            }
-        }
         self.residency.commit();
     }
 
@@ -1555,11 +2224,16 @@ impl Engine {
             return;
         }
         let (programs, stretch): (&[Program], _) = match program {
+            QueryProgram::Composite { .. } => return,
             QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
             QueryProgram::Rgb { programs, stretch } => (programs, Some(stretch)),
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {
+            Target::Camera { .. } if self.cfg.gpu_expr => {
+                self.residency.prepare_band_camera();
+                return;
+            }
             Target::Camera { .. } => {
                 self.residency
                     .select_layer(false, inputs, programs, stretch, rgba);
@@ -1585,17 +2259,9 @@ impl Engine {
                 let group = residency.group(inputs);
                 *have = residency.have_single(group);
             }
-            Target::Mosaic {
-                scenes,
-                have,
-                pixels,
-                ..
-            } => {
+            Target::Mosaic { scenes, have, .. } => {
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();
                 *have = residency.have_mosaic(&live);
-                // The ledger saw every strip of these textures: it certifies
-                // the ones without a single nodata texel.
-                pixels.opaque = residency.opaque_mosaic(&live);
             }
             _ => {}
         }
@@ -1612,17 +2278,86 @@ impl Engine {
         if q.residency_gen == generation || !self.ledger_residency {
             return;
         }
-        let target = match &mut q.phase {
-            QueryPhase::Discovering(target) => target,
+        match &mut q.phase {
+            QueryPhase::Discovering(target) => {
+                Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
+            }
             QueryPhase::Planning(stage) => {
-                stage.staged = None;
-                &mut stage.target
+                let mut target = std::mem::replace(&mut stage.target, Target::Probe);
+                Self::read_ledger_evidence(&mut self.residency, &q.inputs, &mut target);
+                *stage = PlanStage::new(target);
             }
             _ => return,
-        };
-        Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
+        }
         q.residency_gen = generation;
-        q.retained_rows.clear();
-        q.drops = DropProtocol::Unpublished;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Config, Engine, WorkBudget};
+
+    #[test]
+    fn a_failed_query_reports_its_error_and_never_touches_run_state() {
+        let mut engine = Engine::new(Config::default());
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Probe,
+        );
+        // A running query with an installed plan, which then fails.
+        let q = engine.query.as_mut().unwrap();
+        q.install_plan(Plan::empty(), None);
+        assert!(q.phase.run().is_some());
+        q.fail(ExecError::FetchFailed(FetchId(1), "boom".into()));
+        assert!(q.phase.run().is_none(), "failing drops the run state");
+        assert!(q.plan().is_none());
+
+        // The first poll reports the error and tears the query down.
+        let Action::Failed { query, err } = engine.poll(WorkBudget(1 << 20)) else {
+            panic!("expected Action::Failed");
+        };
+        assert_eq!(query, id);
+        assert!(matches!(err, ExecError::FetchFailed(FetchId(1), _)));
+        assert!(engine.query.is_none());
+        // Nothing was admitted, ingested or queued on the way.
+        assert_eq!(engine.arena_used(), 0);
+        assert!(engine.blocks.is_empty());
+        assert!(engine.planned_ranges.is_empty());
+        assert!(engine.fetches.is_empty());
+        assert!(engine.pending_actions.is_empty());
+        assert!(matches!(engine.poll(WorkBudget(1 << 20)), Action::Idle));
+    }
+
+    #[test]
+    fn invalid_inputs_fail_the_query_before_planning() {
+        let mut engine = Engine::new(Config::default());
+        // The program reads band 0 but no inputs are bound.
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Window {
+                window: Rect::new(0, 0, 1, 1),
+                reproj: None,
+            },
+        );
+        assert!(engine.query.as_ref().unwrap().is_failed());
+        assert!(matches!(
+            engine.poll(WorkBudget(1)),
+            Action::Failed { query, err: ExecError::InvalidInputs } if query == id
+        ));
     }
 }

@@ -424,6 +424,7 @@ impl Http11Link {
                 content_range_start: Some(conn.req.offset),
                 content_range_end_inclusive: Some(conn.req.end.saturating_sub(1)),
                 content_length: Some(conn.req.end.saturating_sub(conn.req.offset)),
+                complete_length: None,
                 validator: Some(format!("\"scene-{}\"", conn.req.source.0)),
             };
             engine
@@ -627,53 +628,15 @@ fn run_scenario_with(
     extra_probes: &[[f64; 2]],
     dynamic: bool,
 ) -> ScenarioReport {
-    run_scenario_dropping(
-        name,
-        fixtures,
-        camera,
-        extra_probes,
-        dynamic,
-        HostDrops::None,
-    )
-}
-
-/// How the simulated host reports the coarse tiles it drops from a mosaic
-/// manifest (`rg_mosaic_drop_coarse_tiles`).
-// Only the tests simulate older or dropping hosts.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, PartialEq)]
-enum HostDrops {
-    /// An older host that never reports, not even "none dropped".
-    Silent,
-    /// The current protocol with nothing dropped: an empty report on receipt
-    /// of the manifest.
-    None,
-    /// Scene `scene`'s coarse tiles are dropped, as a GPU budget or texture
-    /// size limit would. Reported on receipt of the manifest, or, with
-    /// `late`, acknowledged empty then and reported only once the engine has
-    /// planned the manifest and issued its first block fetch (before any
-    /// block data).
-    Scene { scene: usize, late: bool },
-}
-
-fn run_scenario_dropping(
-    name: &'static str,
-    fixtures: &[SceneFixture],
-    camera: Camera3857,
-    extra_probes: &[[f64; 2]],
-    dynamic: bool,
-    drop: HostDrops,
-) -> ScenarioReport {
     let mut link = Http11Link::new(fixtures);
     let mut engine = Engine::new(config(dynamic));
     let prog = Program::compile(&Expr::band(0)).unwrap();
-    let query = engine.submit_native_mosaic(
+    engine.submit_native_mosaic(
         fixtures.iter().map(scene_spec).collect(),
         camera,
         prog,
         BTreeMap::new(),
     );
-    let mut pending_drop: Option<Vec<u32>> = None;
 
     let mut tiles = BTreeMap::<u32, TileInfo>::new();
     let mut sharp_meshes = Vec::new();
@@ -701,61 +664,40 @@ fn run_scenario_dropping(
                 source,
                 offset,
                 len,
+                ..
             } => {
-                if let Some(ids) = pending_drop.take() {
-                    assert!(engine.drop_mosaic_tiles(query, &ids), "{name}: late drop");
-                }
                 link.enqueue(id, source, offset, len);
             }
             Action::Cancel { id } => link.cancel(id),
-            Action::NativeView(blob) => {
+            Action::NativeView(_) => panic!("planning-only benchmark received a GPU manifest"),
+            Action::PlannedGeometry(blob) => {
                 link.meta_done = true;
                 floor = Some(engine.native_stats().mosaic_needs_draw_floor);
-                let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-                assert_eq!((word(0), word(4)), (0x52474d32, 3));
-                let (header, record) = (32, 88);
-                let count = word(header - 24) as usize;
-                let vertex_start = header + record * count;
-                // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
-                let index_start = vertex_start + 24 * word(header - 4) as usize;
-                for i in 0..count {
-                    let p = header + record * i;
-                    let role = word(p + 72);
-                    let sid = word(p + 80) as usize;
-                    let (ifd, tx, ty, w, h) = (
-                        word(p + 4) as u16,
-                        word(p + 8),
-                        word(p + 12),
-                        word(p + 16),
-                        word(p + 20),
-                    );
+                for (scene, mesh) in blob {
+                    let tile = mesh.tile;
+                    let sid = scene;
+                    let (ifd, tx, ty) = (tile.primary_ifd, tile.tx, tile.ty);
+                    let (w, h) = (tile.valid_rect.width(), tile.valid_rect.height());
+                    let role = mesh.level as u32;
                     if role == 0 {
-                        let vertex = vertex_start + 24 * word(p + 40) as usize;
-                        let index = index_start + 2 * word(p + 48) as usize;
-                        let float = |offset| f64::from(f32::from_bits(word(offset)));
-                        let double = |offset| {
-                            f64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
-                        };
                         sharp_meshes.push(PackedMesh {
-                            key: (sid, TileCoord { ifd, tx, ty }),
+                            key: (sid, tile.coord()),
                             size: [w, h],
-                            origin: [double(p + 24), double(p + 32)],
-                            bounds: std::array::from_fn(|j| float(p + 56 + j * 4)),
-                            vertices: (0..word(p + 44) as usize)
-                                .map(|j| {
-                                    let at = |i: usize| float(vertex + 24 * j + 4 * i);
-                                    // The df64 offset the vertex shader reconstructs.
-                                    [at(0) + at(2), at(1) + at(3), at(4), at(5)]
+                            origin: mesh.origin,
+                            bounds: mesh.bounds.map(f64::from),
+                            vertices: mesh
+                                .vertices
+                                .iter()
+                                .map(|v| {
+                                    let [x, y] = v.offset();
+                                    [x, y, f64::from(v.px[0]), f64::from(v.px[1])]
                                 })
                                 .collect(),
-                            indices: blob[index..index + word(p + 52) as usize * 2]
-                                .chunks_exact(2)
-                                .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-                                .collect(),
+                            indices: mesh.indices,
                         });
                     }
                     tiles.insert(
-                        word(p),
+                        tile.tile_id,
                         TileInfo {
                             scene: sid,
                             ifd,
@@ -767,25 +709,6 @@ fn run_scenario_dropping(
                             rows: 0,
                         },
                     );
-                }
-                let mut report = Vec::new();
-                if let HostDrops::Scene { scene, late } = drop {
-                    let ids: Vec<u32> = tiles
-                        .iter()
-                        .filter(|(_, t)| t.scene == scene && t.coarse)
-                        .map(|(&id, _)| id)
-                        .collect();
-                    assert!(!ids.is_empty(), "{name}: scene {scene} has no coarse tiles");
-                    if late {
-                        pending_drop = Some(ids);
-                    } else {
-                        report = ids;
-                    }
-                }
-                // Every current host acknowledges the manifest's drops, even
-                // when it drops none, before polling again.
-                if drop != HostDrops::Silent {
-                    assert!(engine.drop_mosaic_tiles(query, &report), "{name}: drop");
                 }
             }
             Action::NativeStrip {
@@ -821,10 +744,18 @@ fn run_scenario_dropping(
                 engine.release(token);
             }
             Action::Done { .. } => break,
+            Action::DecodeFetch { .. }
+            | Action::ExtendDecode { .. }
+            | Action::ExternalDecode { .. } => unreachable!("local benchmark has no decode pool"),
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
-            Action::Yield => continue,
+            Action::ProvisionalStretch { .. } | Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
-            Action::Emit { .. } => unreachable!(),
+            Action::SeriesSample { .. }
+            | Action::Emit { .. }
+            | Action::GpuLayer(_)
+            | Action::NativeBandStrip { .. } => {
+                unreachable!()
+            }
         }
     }
     let scenes: BTreeSet<_> = tiles.values().map(|t| t.scene).collect();
@@ -866,7 +797,8 @@ fn run_scenario_dropping(
         #[cfg(test)]
         tile_rows: tiles
             .values()
-            .map(|t| (
+            .map(|t| {
+                (
                     (
                         t.scene,
                         TileCoord {
@@ -876,7 +808,8 @@ fn run_scenario_dropping(
                         },
                     ),
                     (t.rows, t.h),
-                ))
+                )
+            })
             .collect(),
         #[cfg(test)]
         samples: extra_probes
@@ -1105,7 +1038,17 @@ mod tests {
         let camera = camera_centered_on_utm(32610, bbox, 8000.);
         let point = world_point(&scenes[1], 511.75, 512.25);
         let result = run_scenario("border", &scenes, camera, &[point]);
-        assert_eq!(result.tile_rows[&(0, TileCoord { ifd: 0, tx: 1, ty: 2 })], (256, 256));
+        assert_eq!(
+            result.tile_rows[&(
+                0,
+                TileCoord {
+                    ifd: 0,
+                    tx: 1,
+                    ty: 2
+                }
+            )],
+            (256, 256)
+        );
         // The hole reveals a lower sample whose four taps span a tile corner.
         let sample = &result.samples[0];
         assert!(sample.source.is_some());
@@ -1113,7 +1056,10 @@ mod tests {
         assert_ne!(sample.rendered, sample.without_lower_east_gutter);
         for tx in [1, 2] {
             for ty in [1, 2] {
-                assert_eq!(result.tile_rows[&(0, TileCoord { ifd: 0, tx, ty })], (256, 256));
+                assert_eq!(
+                    result.tile_rows[&(0, TileCoord { ifd: 0, tx, ty })],
+                    (256, 256)
+                );
             }
         }
         assert!(result.pinhole_ok);
@@ -1217,69 +1163,5 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-    }
-
-    // The host drops the top scene's coarse tiles (GPU budget or texture
-    // size). Reported on receipt of the manifest or only after the engine
-    // planned it, they never witness: the next scene's coarse tiles stream
-    // in full, instead of leaving the streaming preview a hole, and still
-    // cancel the coarse tiles below them. Fine coverage is unaffected.
-    #[test]
-    fn coarse_tiles_the_host_drops_never_cancel_lower_coarse_tiles() {
-        let (fixtures, camera) = build_s1();
-        let normal = run_scenario("S1", &fixtures, camera, &[]);
-        let coarse = |r: &ScenarioReport, scene| {
-            r.tile_rows
-                .iter()
-                .filter(move |&(&(s, key), _)| s == scene && key.ifd != 0)
-                .map(|(_, &rows)| rows)
-                .collect::<Vec<_>>()
-        };
-        assert!(coarse(&normal, 2).iter().all(|&(rows, _)| rows == 0));
-        for late in [false, true] {
-            let host = HostDrops::Scene { scene: 3, late };
-            let r = run_scenario_dropping("S1", &fixtures, camera, &[], true, host);
-            assert_eq!((r.missing_pixels, r.wrong_pixels), (0, 0));
-            assert!(r.pinhole_ok);
-            let streamed = coarse(&r, 2);
-            assert!(!streamed.is_empty());
-            assert!(
-                streamed.iter().all(|&(rows, h)| rows == h),
-                "late={late}: {streamed:?}"
-            );
-            for scene in [0, 1] {
-                assert!(coarse(&r, scene).iter().all(|&(rows, _)| rows == 0));
-            }
-            // The dropped tiles still stream: only the host leaves them out.
-            assert!(coarse(&r, 3).iter().all(|&(rows, h)| rows == h));
-            // Every lower fine tile is still cancelled.
-            assert_eq!(
-                r.tiles_cancelled_or_skipped,
-                normal.tiles_cancelled_or_skipped - 4
-            );
-        }
-    }
-
-    // An older host never reports its drops, so the engine cannot tell
-    // "none dropped" from silence: no coarse tile witnesses another, and
-    // every coarse tile streams (the PR #34 behavior). Fine tiles below the
-    // top scene are still cancelled.
-    #[test]
-    fn a_silent_host_never_has_lower_coarse_tiles_cancelled() {
-        let (fixtures, camera) = build_s1();
-        let acked = run_scenario("S1", &fixtures, camera, &[]);
-        let r = run_scenario_dropping("S1", &fixtures, camera, &[], true, HostDrops::Silent);
-        assert_eq!((r.missing_pixels, r.wrong_pixels), (0, 0));
-        assert!(r.pinhole_ok);
-        let coarse: Vec<_> = r
-            .tile_rows
-            .iter()
-            .filter(|&(&(_, key), _)| key.ifd != 0)
-            .map(|(_, &rows)| rows)
-            .collect();
-        assert!(!coarse.is_empty());
-        assert!(coarse.iter().all(|&(rows, h)| rows == h), "{coarse:?}");
-        assert_eq!(r.tiles_cancelled_or_skipped, 48);
-        assert!(r.tiles_cancelled_or_skipped < acked.tiles_cancelled_or_skipped);
     }
 }

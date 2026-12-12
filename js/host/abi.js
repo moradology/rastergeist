@@ -14,9 +14,11 @@
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
 // fragment stays pinned in the engine until the engine is freed.
 
+export const ABI_VERSION = 4;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  residentAnalytics: 8, failed: -1, gridMismatch: -2,
+  readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
+  residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
 const OUT_CAP = 1 << 16;
@@ -98,14 +100,28 @@ export const SUBMIT = {
     .bytes(a.ir),
   nativeCameraRgb: (w, a) => w.u32(7).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
-  nativeMosaic: (w, a) => {
-    w.u32(8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
-    if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
-    else w.bool(false);
-    return w.f64s(a.bounds).u32(a.width).u32(a.height).bytes(a.ir);
+  nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
+  nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
+  pointSeries: (w,a) => w.u32(11).pairs(a.bindings).optWords(a.counts).u32(a.nScenes)
+    .f64(a.x).f64(a.y).u32(a.level).bytes(a.ir),
+  composite: (w,a) => {
+    mosaicSubmit(w,a,false,12);
+    w.u32(a.op);
+    if (a.op === 7) w.f32(a.q);
+    w.bool(!!a.keyIr);
+    if (a.keyIr) w.bytes(a.keyIr);
+    w.bool(a.maximize ?? true).u32(a.grid ?? 0);
   },
   probe: (w, a) => w.u32(9).words(a.sources),
 };
+
+function mosaicSubmit(w,a,rgb,kind = rgb ? 10 : 8) {
+    w.u32(kind).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
+    if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
+    else w.bool(false);
+    w.f64s(a.bounds).u32(a.width).u32(a.height);
+    return rgb ? w.bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma) : w.bytes(a.ir);
+}
 
 /** Event records `{ tag, view }` from a reply buffer (`view` is a DataView over the body). */
 function parseEvents(u8) {
@@ -123,11 +139,8 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32, manifestAck: 33,
+  residentStats: 30, manifestAck: 33, pagePoolStats: 34, readCredit: 35, prefetchStats: 37,
 };
-
-/** `mosaicDrawFlags()` bits (rg-session `Reply::MosaicDrawFlags`). */
-export const MOSAIC_NEEDS_DRAW_FLOOR = 1, MOSAIC_COARSE_PREVIEW = 2;
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
 
@@ -135,6 +148,20 @@ const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
 export function decodeTerminal(view) {
   const u32 = (i) => view.getUint32(4 * i, true);
   return { query: u32(0), kind: u32(1) ? "probe" : "render", outcome: OUTCOMES[u32(2)], by: u32(3) || null, code: u32(4) };
+}
+
+/** rg_inspect_timeseries payload, also embedded in the terminal poll record. */
+export function decodeSeries(view, at = 0) {
+  const count = view.getUint32(at, true);
+  if (count > 1024 || view.getUint32(at + 4, true) !== 0 || at + 8 + 64 * count > view.byteLength) {
+    throw new RangeError("Malformed series reply");
+  }
+  const statuses = ["ok", "nodata", "outside", "sparse", "not-resident", "error"];
+  return Array.from({length: count}, (_, i) => {
+    const field = j => view.getFloat64(at + 8 + i * 64 + j * 8, true);
+    return { scene:field(0), valid:!!field(1), value:field(2), raw:field(3),
+      ifd:field(4), srcX:field(5), srcY:field(6), status:statuses[field(7)] };
+  });
 }
 
 /** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
@@ -145,8 +172,26 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.readCredit:
+      Object.assign(rec, {fetchId: u64(0), bytes: u32(8)});
+      break;
+    case POLL.seriesSample:
+      [rec.sample] = decodeSeries(dv,16);
+      break;
+    case POLL.provisionalStretch:
+      Object.assign(rec, { p02: dv.getFloat32(16, true), p98: dv.getFloat32(20, true), approx: "block-footprint" });
+      break;
+    case POLL.decodeFetch:
+      Object.assign(rec, { worker: u32(0), epoch: u32(4), fetchId: u64(8), len: Number(u64(16)) });
+      break;
+    case POLL.externalDecode:
+      Object.assign(rec, { epoch: u32(0), key: [u32(4), u32(8), u32(12)], gen: u32(16), len: Number(u64(24)) });
+      break;
+    case POLL.extendDecode:
+      Object.assign(rec, { worker: u32(0), epoch: u32(4), key: [u32(8), u32(12), u32(16)], gen: u32(20), stopRow: u32(24) });
+      break;
     case POLL.fetch:
-      Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24) });
+      Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24), class: u32(28) ? "speculative" : "foreground" });
       break;
     case POLL.cancel:
       rec.fetchId = u64(0);
@@ -159,25 +204,47 @@ export function decodePoll(u8) {
     case POLL.strip:
       Object.assign(rec, {
         // [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format]
-        desc: [rec.query, ...Array.from({ length: 9 }, (_, i) => u32(4 * i))],
+        desc: [rec.query, ...Array.from({ length: 10 }, (_, i) => u32(4 * i))],
         token: u64(40), len: Number(u64(48)),
       });
       break;
+    case POLL.nativeBandStrip:
+      Object.assign(rec, {tileId:u32(0), ifd:u32(4), tx:u32(8), ty:u32(12), rowStart:u32(16), rowCount:u32(20),
+        tileWidth:u32(24), tileHeight:u32(28), dtype:u32(32), poolId:u32(36), token:u64(40), len:Number(u64(48))});
+      break;
+    case POLL.gpuLayer:
     case POLL.view:
       rec.len = Number(u64(0));
       break;
     case POLL.residentAnalytics:
       // [tile, first row, rows, width] of a committed texture to reduce for analytics.
       rec.request = [u32(0), u32(4), u32(8), u32(12)];
+      if (dv.getUint32(8, true) === 32) rec.address = [u32(16), u32(20), u32(24), u32(28)];
       break;
     case POLL.done: {
+      const end = dv.getUint32(8, true);
+      if (16 + end > dv.byteLength || end < 72) throw new RangeError("Truncated Done record");
       const n = u32(68);
+      const tail = 84 + n * 4;
+      if (end < tail) throw new RangeError("Truncated Done record");
       rec.stats = {
         bytesMeta: Number(u64(0)), bytesBlocks: Number(u64(8)), totalPlannedBytes: Number(u64(16)),
         firstEmitBlockBytes: Number(u64(24)), unitsEmitted: Number(u64(32)),
         blocksFetched: Number(u64(40)), httpBlockFetches: Number(u64(48)),
         peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
       };
+      rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
+      rec.stats.keyFirstValueBlocksSkipped = 0;
+      rec.stats.keyFirstBytesSaved = 0;
+      if (end >= tail + 8) {
+        const samples = decodeSeries(new DataView(dv.buffer, dv.byteOffset + 16 + tail, end - tail), 0);
+        const ext = tail + 8 + samples.length * 64;
+        if (end >= ext + 16) {
+          rec.stats.keyFirstValueBlocksSkipped = Number(u64(ext));
+          rec.stats.keyFirstBytesSaved = Number(u64(ext + 8));
+        }
+        if (samples.length || end < ext + 16) rec.series = samples;
+      }
       rec.histogram = Array.from({ length: n }, (_, i) => u32(72 + 4 * i));
       break;
     }
@@ -243,6 +310,15 @@ export class Abi {
   resolveSource(url, revision) {
     return this.one(cmd(9).str(url).str(JSON.stringify(revision ?? null)), EV.source).view.getUint32(0, true);
   }
+  installHeaderPack(bytes, trust = "verified") {
+    // Each 80-byte entry contributes at most one byte to the result. Size
+    // the reply before applying the command, so a large page never replays.
+    this.growOut(8 + Math.floor(bytes.byteLength / 80));
+    const { view } = this.one(cmd(59).bool(trust === "unverified").bytes(bytes), 35);
+    return Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
+      status => ["Rejected", "Installed", "Partial"][status]);
+  }
+  attachBlockStats(source, bytes) { this.run(cmd(60).u32(source).bytes(bytes)); }
   resolveOrigin(origin) {
     return this.one(cmd(10).str(origin), EV.origin).view.getUint32(0, true);
   }
@@ -259,20 +335,104 @@ export class Abi {
   }
 
   // ---- configuration ----------------------------------------------------------------
+  setDecodePool(workers, budget, slabBytes, slabs, windowRows) {
+    this.run(cmd(51).u32(workers).u64(budget).u32(slabBytes).u32(slabs).u32(windowRows));
+  }
+  decoderLost(worker) { this.run(cmd(52).u32(worker)); }
+  remoteResponse(headers) { this.responseHeaders(headers, 53); }
+  responseHeaders({fetchId, status, crStart, crEnd, len, validator, completeLength}, opcode = 58) {
+    const w = cmd(opcode).u64(fetchId).u32(status);
+    for (const n of [crStart, crEnd, len]) { w.bool(n != null); if (n != null) w.u64(n); }
+    w.bool(validator != null);
+    if (validator != null) w.str(validator);
+    if (completeLength != null) w.u64(completeLength);
+    this.run(w);
+  }
+  remoteProgress(id, cursor) { this.run(cmd(54).u64(id).u64(cursor)); }
+  remoteBlock({worker, epoch, key, gen, end, rows}) {
+    const w = cmd(55).u32(worker).u32(epoch).u32s(key).u32(gen).u32(end);
+    if (end < 2) w.u32(rows);
+    this.run(w);
+  }
+  remoteCancelled({worker, epoch, fetchId, freed}) {
+    this.run(cmd(56).u32(worker).u32(epoch).u64(fetchId).u64(freed));
+  }
+  externalFailed({key, gen}) { this.run(cmd(57).u32s(key).u32(gen)); }
+  bitmapTile(query, {key, gen, epoch}, commit = false) {
+    if (typeof this.x.rg_bitmap_tile !== "function") return commit ? false : null;
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    const ok = this.x.rg_bitmap_tile(this.handle, query, this.inPtr, gen, epoch, this.outPtr, Number(commit));
+    if (ok < 0) throw new AbiError(`rg_bitmap_tile failed (${ok})`, ok);
+    if (commit) return ok === 1;
+    return ok === 1 ? Array.from(new Uint32Array(this.memory.buffer, this.outPtr, 11)) : null;
+  }
+  remoteTee({worker, epoch, fetchId, key, gen, at}, ptr, len) {
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    return this.x.rg_remote_tee(this.handle, worker, epoch, fetchId, this.inPtr, gen, at, ptr, len) === 1;
+  }
+  ingestRows({worker, epoch, key, gen, rowStart}, ptr, len) {
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    const rc = this.x.rg_ingest_rows(this.handle, worker, epoch, this.inPtr, gen, rowStart, ptr, len);
+    if (rc < 0) throw new AbiError("invalid decoded strip", rc);
+    return rc === 0;
+  }
+  actionBlob() {
+    const len = this.x.rg_action_blob_len(this.handle);
+    return new Uint8Array(this.memory.buffer, this.x.rg_action_blob_ptr(this.handle), len).slice();
+  }
   setBudget(arenaBytes, bandRows) { this.run(cmd(1).u64(arenaBytes).u32(bandRows)); }
   setNativeGpuBudget(bytes) { this.run(cmd(2).u64(bytes)); }
   /** GPU bytes the renderer holds outside tiles (LUT, drawable, ...): exact input to Rust's residency ledger. */
   setNativeFixedGpuBytes(bytes) { this.run(cmd(37).u64(bytes)); }
-  /** The renderer's real byte cap; Manifest v3 decisions are made against it. 0 = planning budget. */
+  /** The renderer's real byte cap; Manifest v4 decisions are made against it. 0 = planning budget. */
   setNativeResidencyCap(bytes) { this.run(cmd(38).u64(bytes)); }
   /** The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself. */
   setNativeMaxTextureSize(size) { this.run(cmd(44).u32(size)); }
   /**
-   * Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta.
+   * The host's device limits, `MAX_TEXTURE_SIZE` and `MAX_ARRAY_TEXTURE_LAYERS` (0: unknown):
+   * the page pool's atlas geometry follows them, and oversized underlays are skipped as above.
+   */
+  setGpuLimits(maxTextureSize, maxArrayLayers) { this.run(cmd(47).u32(maxTextureSize).u32(maxArrayLayers)); }
+  /**
+   * Route single views through the GPU page pool and Manifest v4 (`pageSize` texels per
+   * page side, 0: chosen by the ledger). A change empties the ledger like
+   * `clearNativeResidency()`: the renderer must hold nothing when it is sent.
+   */
+  setStackLimit(k) { this.run(cmd(63).u32(k)); }
+  setGpuExpr(on) { this.run(cmd(50).bool(on)); }
+  /** Raw native bit patterns in binding order; packed R32UI words per output channel. */
+  evalLane(query, samples) {
+    if (samples.length > 256) throw new RangeError("Too many lane inputs");
+    new Uint32Array(this.memory.buffer, this.inPtr, samples.length).set(samples);
+    const n = this.x.rg_eval_lane(this.handle, query, this.inPtr, samples.length, this.outPtr, this.outCap);
+    if (n < 0) throw new AbiError("Invalid GPU layer or lane inputs", n);
+    return new Uint32Array(this.memory.buffer, this.outPtr, n).slice();
+  }
+  /** Borrowed until releaseFrag or WASM memory growth. */
+  bandStrip(record) {
+    const Type = [Uint8Array, null, Uint16Array, Int16Array, Uint32Array, null, Float32Array][record.dtype];
+    if (!Type || record.code !== POLL.nativeBandStrip) throw new TypeError("Invalid native band strip");
+    return new Type(this.memory.buffer, this.fragmentPtr(record.token), record.len / Type.BYTES_PER_ELEMENT);
+  }
+  setPagedNative(on, pageSize = 0) { this.run(cmd(48).bool(on).u32(pageSize)); }
+  /**
+   * Manifest v4 `seq` could not be installed: the ledger rolls back exactly its delta.
    * Returns false when the rollback snapshot was already retired (fall back to `clearNativeResidency()`).
    */
   manifestFailed(seq) {
     return this.one(cmd(46).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
+  }
+  /**
+   * The residency ledger's side of the page pool. `gpuBytes` is every byte the ledger believes
+   * the host holds (fixed bytes, pool, page table, scene meshes):
+   * telemetry and tests compare it with the renderer's GL ledger. Read-only: nothing the host
+   * reports back enters a residency decision.
+   */
+  pagePoolStats() {
+    const { view: v } = this.one(cmd(49), EV.pagePoolStats);
+    const n = (i) => Number(v.getBigUint64(8 * i, true));
+    return { gpuBytes: n(0), poolBytes: n(1), pageTableBytes: n(2), resident: n(3), mapped: n(4), complete: n(5),
+      truncated: n(6), streaming: n(7), overflows: n(8) };
   }
   /** The renderer dropped every tile (context loss, hidden page, forced replay): empty the ledger. */
   clearNativeResidency() { this.run(cmd(39)); }
@@ -281,6 +441,41 @@ export class Abi {
     this.run(cmd(4).u64(fetchId).u32(rttMs).u64(startMs).u64(endMs));
   }
   setFetchTransport(fetchId, multiplexed) { this.run(cmd(7).u64(fetchId).bool(multiplexed)); }
+  setPrefetch({ enabled, throttledCeiling, sourceOptOut = [], minHitRate = 0.4 }) {
+    this.run(cmd(71).bool(enabled).bool(throttledCeiling).words(sourceOptOut).f64(minHitRate));
+  }
+  cameraSample({t, bounds, width, height, motion, intent}) {
+    const program = motion === "program" && intent?.bounds?.length === 4 && Number.isFinite(intent.etaMs);
+    const kind = program ? 4 : ({ drag: 1, notch: 2, continuous: 3 })[motion] ?? 0;
+    const w = cmd(70).f64(t).f64s(bounds).u32(width).u32(height).u32(kind);
+    if (program) w.f64s(intent.bounds).f64(intent.etaMs);
+    this.run(w);
+  }
+  setForecastScale(scale) { this.run(cmd(74).f64(scale)); }
+  setClockMs(now) { this.run(cmd(13).f64(now)); }
+  forecastTick(now) { this.run(cmd(72).f64(now)); }
+  prefetchStats() {
+    let result;
+    for (;;) {
+      try { result = this.one(cmd(73), EV.prefetchStats); break; }
+      catch (error) {
+        if (!(error instanceof AbiError) || error.code !== -3) throw error;
+        // Each origin contributes a pair. This read-only query can be retried.
+        this.growOut(this.outCap * 2);
+      }
+    }
+    const {view} = result;
+    const word = i => view.getFloat64(8 * i, true);
+    const names = ["issuedBytes", "issuedBlocks", "hitBytes", "hitBlocks", "missBytes", "pendingBytes",
+      "promotedBlocks", "promotedBytesSaved", "supersededBlocks", "preemptions", "compressedBytes",
+      "compressedBudget", "predictedHitRate", "hitRate", "brier"];
+    const stats = {state: ["Probation", "Active", "Throttled", "Disabled"][word(0)]};
+    names.forEach((name, i) => { stats[name] = word(i + 1); });
+    stats.forecast = {idle: !!word(16), vx: word(17), vy: word(18), vz: word(19), sigma: word(20)};
+    stats.horizonMsByOrigin = {};
+    for (let i = 21; 8 * (i + 1) < view.byteLength; i += 2) stats.horizonMsByOrigin[word(i)] = word(i + 1);
+    return stats;
+  }
   setDrainingEnabled(on) { this.run(cmd(8).bool(on)); }
 
   // ---- query lifecycle --------------------------------------------------------------
@@ -292,9 +487,14 @@ export class Abi {
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false } = {}) {
+  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true, sceneValues = [], sceneKeys = [] } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
-      .bytes(palette ?? new Uint8Array(0)).u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0));
+      .bytes(palette ?? new Uint8Array(0))
+      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0));
+    if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
+    if (sceneValues.length || sceneKeys.length) {
+      for (const irs of [sceneValues,sceneKeys]) {w.u32(irs.length);for (const ir of irs) w.bytes(ir);}
+    }
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
   }
@@ -302,6 +502,17 @@ export class Abi {
   supersedeActive() { this.run(cmd(19)); }
 
   // ---- read-only queries ------------------------------------------------------------
+  /** Read the requested stack from the warm cache. */
+  inspectSeries(x, y, level, stack = null) {
+    this.growOut(16 + 64 * (stack?.nScenes ?? 1024));
+    const w = stack ? cmd(62) : cmd(61).f64(x).f64(y).u32(level);
+    if (stack) {
+      SUBMIT.pointSeries(w, stack);
+      w.u32(stack.sceneValues?.length ?? 0);
+      for (const ir of stack.sceneValues ?? []) w.bytes(ir);
+    }
+    return decodeSeries(this.one(w, 4).view);
+  }
   /** Exact `value @ cursor`, or null (outside the footprint / not resident). */
   inspect(x, y) {
     const { view, len } = this.one(cmd(20).f64(x).f64(y), EV.inspected);
@@ -320,7 +531,7 @@ export class Abi {
   nativeStats(query) {
     const { view: v, len } = this.one(cmd(22).u32(query), EV.nativeStats);
     if (!len) return null;
-    return Array.from({ length: 12 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
+    return Array.from({ length: len / 8 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
   }
   arena() {
     const v = this.one(cmd(23), EV.arena).view;
@@ -342,28 +553,6 @@ export class Abi {
   supplyResidentAnalytics(query, tile, y, words) {
     this.run(cmd(40).u32(query).u32(tile).u32(y).wordArray(words));
   }
-  /**
-   * Report manifest tile IDs the renderer dropped from `query`'s published mosaic manifest
-   * (coarse tiles over MAX_TEXTURE_SIZE or skipped by the residency plan). The engine never
-   * counts them as overlap witnesses. Send it once per mosaic manifest, before polling again,
-   * even with no IDs: that acknowledgment is what lets coarse tiles witness other coarse tiles.
-   * Returns false (the engine recorded nothing) for a stale query, a query without a published
-   * mosaic manifest or an ID outside it.
-   */
-  dropMosaicTiles(query, tiles) {
-    return this.one(cmd(42).u32(query).words(tiles), EV.dropMosaicTiles).view.getUint32(0, true) !== 0;
-  }
-  /**
-   * Draw constraints of the last published mosaic manifest: `MOSAIC_NEEDS_DRAW_FLOOR` (draw at
-   * least 1/`MOSAIC_MIN_DRAW_FRACTION` of the planned camera on each axis; set while its
-   * overlap DAG is pending, may clear later, never sets again) and `MOSAIC_COARSE_PREVIEW`
-   * (its coarse tiles alone leave no hole below that floor). `null` unless `query` is the
-   * latest submitted query.
-   */
-  mosaicDrawFlags(query) {
-    const { view, len } = this.one(cmd(43).u32(query), EV.mosaicDrawFlags);
-    return len ? view.getUint32(0, true) : null;
-  }
   /** Tile ids of `query` safe to retain; empty unless it is the latest submitted query. */
   completedTiles(query, cap) {
     const { view, len } = this.one(cmd(24).u32(query).u32(cap), EV.completedTiles);
@@ -382,6 +571,9 @@ export class Abi {
   rampLut(kind) {
     const { view, len } = this.one(cmd(27).u32(kind), EV.rampLut);
     return len ? new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + len)) : null;
+  }
+  readCredit(fetchId, limit) {
+    return this.one(cmd(69).u64(fetchId).u32(limit), EV.readCredit).view.getUint32(0, true);
   }
   foregroundBytes(fetchId, len) {
     return Number(this.one(cmd(28).u64(fetchId).u64(len), EV.foregroundBytes).view.getBigUint64(0, true));
@@ -408,7 +600,23 @@ export class Abi {
       n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, this.outCap);
     }
     if (n < 0) throw new AbiError(`rg_poll failed (${n})`, n);
-    return decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n).slice());
+    const rec = decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n));
+    if (rec.code === POLL.decodeFetch || rec.code === POLL.externalDecode) {
+      rec.blob = this.actionBlob();
+      if (rec.code === POLL.decodeFetch) {
+        rec.source = new DataView(rec.blob.buffer).getUint32(20, true);
+        rec.tables = [];
+      }
+      for (let i = 0;; i++) {
+        const info = this.x.rg_action_info(this.handle, i, this.inPtr);
+        if (!info) break;
+        if (info < 0) throw new AbiError("invalid decode attachment", info);
+        const [a,b,c,d] = new Uint32Array(this.memory.buffer, this.inPtr, 4);
+        if (rec.code === POLL.externalDecode) rec.spec = {width:a, height:b, spp:c, photometric:d, nativeEligible:info===1};
+        else rec.tables.push({ source:a, ifd:b, bytes:new Uint8Array(this.memory.buffer,c,d).slice().buffer });
+      }
+    }
+    return rec;
   }
 
   /** Reallocate the output scratch to hold at least `need` bytes. */

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
+use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_exec::{
     Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, ResponseMeta, StripData,
     Transport,
@@ -26,6 +26,7 @@ pub struct SessionConfig {
     pub arena_bytes: usize,
     pub streaming_band_rows: u32,
     pub max_inflight_fetches: usize,
+    pub gpu_expr: bool,
 }
 
 impl Default for SessionConfig {
@@ -35,6 +36,7 @@ impl Default for SessionConfig {
             streaming_band_rows: 16,
             // Multiplexed origins can use more streams than an HTTP/1.1 pool.
             max_inflight_fetches: 8,
+            gpu_expr: false,
         }
     }
 }
@@ -113,15 +115,42 @@ impl Frag {
     }
 }
 
+/// Owned bulk data transferred alongside a decode poll record.
+#[derive(Debug)]
+pub enum DecodeAttachment {
+    Descriptor {
+        bytes: Vec<u8>,
+        tables: Vec<(SourceId, u16, Vec<u8>)>,
+    },
+    Jpeg {
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        bytes: Vec<u8>,
+        spec: rg_format::BlockSpec,
+    },
+}
+
+impl DecodeAttachment {
+    pub fn native_jpeg_supported(&self) -> bool {
+        matches!(self, Self::Jpeg {bytes, spec, ..} if rg_format::jpeg_fits_worker(bytes,*spec))
+    }
+}
+
 /// The pure-Rust driver of an [`Engine`].
 pub struct Session {
+    kinematics: crate::kinematics::CameraKinematics,
     engine: Engine,
+    decode_attachment: Option<DecodeAttachment>,
+    parked_reads: BTreeMap<FetchId, u32>,
     runs: BTreeMap<QueryId, RunRecord>,
     /// The one `Running` run, if any. It is always the engine's active query.
     active: Option<QueryId>,
     frags: BTreeMap<u64, Frag>,
     /// The latest `NativeView` manifest and the query it belongs to.
     view: Option<(QueryId, Vec<u8>)>,
+    /// Manifest bytes awaiting consumption, query-scoped like the poll record.
+    held_view: Option<(QueryId, Vec<u8>)>,
     /// The most recently submitted query (any kind). The engine's live `NativeStats` and
     /// manifest flags describe exactly this query and reset at its successor's submission.
     latest: Option<QueryId>,
@@ -144,6 +173,9 @@ pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
+            // Foreground retention is gated by active motion and the host prefetch policy.
+            demotion_tee: true,
+            gpu_expr: config.gpu_expr,
             arena_bytes: config.arena_bytes,
             max_inflight_fetches: config.max_inflight_fetches,
             streaming_band_rows: config.streaming_band_rows.max(1),
@@ -153,6 +185,7 @@ impl Session {
         let epoch = ENGINE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         let first_query = epoch.wrapping_shl(QUERIES_PER_ENGINE_BITS).max(1);
         Self {
+            kinematics: Default::default(),
             engine: {
                 let mut engine = Engine::new(cfg);
                 // A session is driven by a GPU host: the ledger owns residency.
@@ -160,14 +193,114 @@ impl Session {
                 engine.set_first_query_id(first_query);
                 engine
             },
+            decode_attachment: None,
+            parked_reads: BTreeMap::new(),
             runs: BTreeMap::new(),
             active: None,
             frags: BTreeMap::new(),
             view: None,
+            held_view: None,
             latest: None,
             held: None,
             registry: Registry::default(),
         }
+    }
+
+    fn install_header_pack(&mut self, bytes: &[u8], trust: rg_exec::PackTrust) -> Event {
+        use rg_exec::{IndexOrigin, InstallStatus, PackTrust};
+        let mut entries = Vec::new();
+        if let Ok(pack) = rg_format::pack::HeaderPackView::parse(bytes) {
+            let origin = IndexOrigin::Pack {
+                pack_rev: pack.pack_rev(),
+            };
+            for page in pack.pages() {
+                for entry in page.entries() {
+                    let mut install = || {
+                        let entry = entry.ok()?;
+                        // Packed timestamps are seconds. Live response validators and RGBS
+                        // both use the canonical HTTP Last-Modified header.
+                        let modified = (1..253_402_300_800)
+                            .contains(&entry.last_modified_s)
+                            .then(|| {
+                                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(
+                                    entry.last_modified_s as u64,
+                                ))
+                            })
+                            .flatten()
+                            .map(httpdate::fmt_http_date);
+                        let validator = if entry.validator_kind == 1
+                            && entry.validator.starts_with('"')
+                            && entry.validator.ends_with('"')
+                            && entry.validator.len() >= 2
+                        {
+                            Some(entry.validator.to_owned())
+                        } else {
+                            modified.clone()
+                        };
+                        if validator.is_none() && trust == PackTrust::Verified {
+                            return None;
+                        }
+                        let payload = entry.payload().ok()?;
+                        let sections = entry.sections(&payload).ok()?;
+                        match entry.format {
+                            2 => {
+                                let (key, json) = sections.zarr_json?;
+                                let url = entry.url.split(['?', '#']).next()?;
+                                let base = url.strip_suffix(key)?.strip_suffix('/')?;
+                                let id = self.registry.pack_source(base);
+                                self.engine.declare_zarr_url(id, base);
+                                return self
+                                    .engine
+                                    .offer_zarr_document(id, key, json.to_vec(), validator, trust)
+                                    .then_some(InstallStatus::Installed);
+                            }
+                            3 => {
+                                let snapshot = sections.snapshot?;
+                                let mut ranges = snapshot.chunks();
+                                let (off, bytes) = ranges.next()?;
+                                if ranges.next().is_some() {
+                                    return None;
+                                }
+                                return self
+                                    .engine
+                                    .offer_zarr_shard_snapshot(
+                                        entry.url,
+                                        entry.object_size,
+                                        off,
+                                        bytes.to_vec(),
+                                        validator,
+                                        trust,
+                                    )
+                                    .then_some(InstallStatus::Installed);
+                            }
+                            1 => {}
+                            _ => return None,
+                        }
+                        let snapshot = sections.snapshot?;
+                        let id = self.registry.pack_source(entry.url);
+                        let status = self.engine.install_pack_snapshot(
+                            id,
+                            snapshot.chunks().map(|(off, b)| (off, b.to_vec())),
+                            validator,
+                            entry.object_size,
+                            origin,
+                            modified,
+                            trust,
+                        );
+                        if status != InstallStatus::Rejected
+                            && let Some(stats) = sections.stats
+                            && let Ok(table) =
+                                rg_format::stats::BlockStatsTable::parse(stats.to_vec())
+                        {
+                            self.engine.attach_stats(id, table);
+                        }
+                        Some(status)
+                    };
+                    entries.push(install().unwrap_or(InstallStatus::Rejected));
+                }
+            }
+        }
+        Event::PackInstalled { entries }
     }
 
     // ---- run table -------------------------------------------------------------------
@@ -266,8 +399,28 @@ impl Session {
             Ok(p) => p,
             Err(error) => return vec![Event::Rejected { error }],
         };
+        let scenes = match &prepared {
+            Prepared::Composite { scenes, .. } | Prepared::PointSeries { scenes, .. } => {
+                scenes.as_slice()
+            }
+            _ => &[],
+        };
+        let programs = |irs: &[Vec<u8>]| crate::prepare::scene_programs(irs, scenes);
+        let (values, keys) = match (
+            programs(&options.scene_values),
+            programs(&options.scene_keys),
+        ) {
+            (Ok(values), Ok(keys)) => (values, keys),
+            (Err(error), _) | (_, Err(error)) => return vec![Event::Rejected { error }],
+        };
         let e = &mut self.engine;
-        e.set_resident_analytics(options.resident_analytics);
+        e.set_page_readback(options.resident_analytics);
+        e.set_lut_opaque(options.lut_opaque);
+        let display = |camera| rg_plan::PageCamera {
+            camera,
+            projection: options.projection,
+            nearest: options.nearest_filter,
+        };
         let query = match prepared {
             Prepared::Window(spec) => e.submit(*spec),
             Prepared::Rgb {
@@ -284,14 +437,20 @@ impl Session {
                 program,
                 have,
                 histogram,
-            } => e.submit_native_camera_with_histogram(inputs, camera, program, have, histogram),
+            } => e.submit_native_camera_with_histogram(
+                inputs,
+                display(camera),
+                program,
+                have,
+                histogram,
+            ),
             Prepared::CameraRgb {
                 inputs,
                 camera,
                 programs,
                 stretch,
                 have,
-            } => e.submit_native_camera_rgb(inputs, camera, programs, stretch, have),
+            } => e.submit_native_camera_rgb(inputs, display(camera), programs, stretch, have),
             Prepared::Mosaic {
                 scenes,
                 camera,
@@ -300,7 +459,7 @@ impl Session {
                 histogram,
             } => e.submit_native_mosaic_with_pixels(
                 scenes,
-                camera,
+                display(camera),
                 program,
                 resident,
                 rg_exec::ResidentPixels {
@@ -311,6 +470,31 @@ impl Session {
                 histogram.is_some(),
                 histogram,
             ),
+            Prepared::PointSeries {
+                scenes,
+                x,
+                y,
+                level,
+                program,
+            } => e.submit_point_series_calibrated(scenes, x, y, level, program, values),
+            Prepared::Composite {
+                scenes,
+                camera,
+                program,
+                op,
+                force_viewport,
+                histogram,
+            } => e.submit_composite_calibrated(
+                scenes,
+                camera,
+                program,
+                op,
+                force_viewport,
+                histogram.is_some(),
+                histogram,
+                values,
+                keys,
+            ),
             Prepared::Probe(sources) => e.submit_probe(&sources),
         };
         self.begin(query, kind)
@@ -318,21 +502,174 @@ impl Session {
 
     // ---- commands --------------------------------------------------------------------
 
+    pub fn ingest_bytes(&mut self, fetch: FetchId, bytes: &[u8]) -> Result<(), rg_exec::ExecError> {
+        self.engine.ingest_bytes(fetch, bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remote_tee(
+        &mut self,
+        worker: u8,
+        epoch: u32,
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        at: usize,
+        bytes: &[u8],
+    ) -> bool {
+        self.engine
+            .remote_tee(worker, epoch, fetch, key, generation, at, bytes)
+    }
+
+    pub fn ingest_rows(
+        &mut self,
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        row_start: u32,
+        bytes: &[u8],
+    ) -> Result<bool, rg_exec::ExecError> {
+        self.engine
+            .ingest_rows(worker, epoch, key, generation, row_start, bytes)
+    }
+
+    pub fn with_decoder_host_scratch(mut self, bytes: usize) -> Self {
+        self.engine.set_decoder_host_scratch(bytes);
+        self
+    }
+    pub fn planner_budget(&self) -> usize {
+        self.engine.planner_budget()
+    }
+    pub fn decode_epoch(&self) -> u32 {
+        self.engine.epoch()
+    }
+    pub fn decode_backlog(&self) -> bool {
+        self.engine.decode_backlog()
+    }
+    pub fn activate_decoder(
+        &mut self,
+        worker: u8,
+        budget: usize,
+        slab: u32,
+        slabs: u16,
+        rows: u16,
+    ) -> bool {
+        self.engine
+            .activate_decoder(worker, budget, slab, slabs, rows)
+    }
+
+    pub fn decode_attachment(&self) -> Option<&DecodeAttachment> {
+        self.decode_attachment
+            .as_ref()
+            .filter(|_| self.held.is_none())
+    }
+
+    pub fn set_bitmap_upload(&mut self, enabled: bool) {
+        self.engine.set_bitmap_upload(enabled);
+    }
+
+    pub fn bitmap_target(
+        &self,
+        query: QueryId,
+        key: BlockKey,
+        gen_id: u32,
+        epoch: u32,
+    ) -> Option<[u32; 11]> {
+        let tile = self.engine.bitmap_tile(query, key, gen_id, epoch)?;
+        Some([
+            query.0,
+            tile.tile_id,
+            u32::from(tile.primary_ifd),
+            tile.tx,
+            tile.ty,
+            0,
+            tile.valid_rect.height(),
+            tile.valid_rect.width(),
+            tile.valid_rect.height(),
+            rg_core::PixelFormat::Rgba8 as u32,
+            self.engine.strip_group(query, tile.tile_id),
+        ])
+    }
+
+    pub fn finish_bitmap(
+        &mut self,
+        query: QueryId,
+        key: BlockKey,
+        gen_id: u32,
+        epoch: u32,
+    ) -> bool {
+        self.engine.finish_bitmap(query, key, gen_id, epoch)
+    }
+
+    /// Enable external JPEG jobs for a Rust host that can consume decode attachments.
+    pub fn set_external_jpeg(&mut self, enabled: bool) {
+        self.engine.set_external_jpeg(enabled);
+    }
+
     /// Apply one command and return the events it caused.
     pub fn command(&mut self, cmd: Cmd) -> Vec<Event> {
+        let events = self.apply_command(cmd);
+        // A command can cancel an external job while peek_len still owns its blob.
+        if let Some(DecodeAttachment::Jpeg {
+            epoch,
+            key,
+            generation,
+            ..
+        }) = self.decode_attachment
+            && !self.engine.external_pending(key, generation, epoch)
+        {
+            self.discard_external_attachment();
+        }
+        events
+    }
+
+    fn discard_external_attachment(&mut self) {
+        self.decode_attachment = None;
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|r| r.tag == PollTag::ExternalDecode)
+        {
+            self.held = None;
+        }
+    }
+
+    fn apply_command(&mut self, cmd: Cmd) -> Vec<Event> {
         let rejected = |error: String| vec![Event::Rejected { error }];
         match cmd {
             Cmd::SetBudget {
                 arena_bytes,
                 streaming_band_rows,
-            } => self.engine.set_budget(arena_bytes, streaming_band_rows),
+            } => {
+                if let Err(e) = self.engine.try_set_budget(arena_bytes, streaming_band_rows) {
+                    return rejected(e.to_string());
+                }
+            }
             Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
             Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
             Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
             Cmd::SetNativeMaxTextureSize(size) => self.engine.set_native_max_texture_size(size),
+            Cmd::SetGpuLimits {
+                max_texture_size,
+                max_array_layers,
+            } => self
+                .engine
+                .set_gpu_limits(max_texture_size, max_array_layers),
+            Cmd::SetStackLimit(k) => self.engine.set_stack_limit(k),
+            Cmd::SetGpuExpr(on) => self.engine.set_gpu_expr(on),
+            Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
-                return vec![Event::Reply(Reply::ManifestAck(ok))];
+                let mut events = vec![Event::Reply(Reply::ManifestAck(ok))];
+                if ok
+                    && self.engine.active_query_id().is_none()
+                    && let Some(q) = self.active
+                    && let Some(t) = self.finish(q, RunOutcome::Cancelled)
+                {
+                    events.push(Event::Terminal(t));
+                }
+                return events;
             }
             Cmd::ClearNativeResidency => self.engine.clear_native_residency(),
             Cmd::SetTransport {
@@ -375,7 +712,57 @@ impl Session {
                 self.engine.set_fetch_drain_policy(fetch, policy);
             }
             Cmd::SetDrainingEnabled(on) => self.engine.set_draining_enabled(on),
+            Cmd::SetForecastScale(scale) => self.engine.set_forecast_scale(scale),
+            Cmd::CameraSample(sample) => self.kinematics.observe(sample),
+            Cmd::SetPrefetch(policy) => {
+                if !policy.enabled {
+                    self.kinematics = Default::default();
+                }
+                self.engine.set_prefetch(policy);
+            }
+            Cmd::ForecastTick(now) if now.is_finite() => {
+                self.engine.set_clock_ms(now);
+                self.engine.set_forecast(self.kinematics.forecast(now));
+                self.engine.forecast_tick();
+            }
+            Cmd::ForecastTick(_) => {}
+            Cmd::PrefetchStats => {
+                let s = self.engine.prefetch_stats();
+                let mut words = vec![
+                    s.state as u8 as f64,
+                    s.issued_bytes as f64,
+                    s.issued_blocks as f64,
+                    s.hit_bytes as f64,
+                    s.hit_blocks as f64,
+                    s.miss_bytes as f64,
+                    s.pending_bytes as f64,
+                    s.promoted_blocks as f64,
+                    s.promoted_bytes_saved as f64,
+                    s.superseded_blocks as f64,
+                    s.preemptions as f64,
+                    s.compressed_bytes as f64,
+                    s.compressed_budget as f64,
+                    s.predicted_hit_rate,
+                    s.hit_rate,
+                    s.brier,
+                ];
+                words.extend(s.forecast.as_ref().map_or([1., 0., 0., 0., 0.], |f| {
+                    [0., f.v[0], f.v[1], f.vz, f.sigma]
+                }));
+                for (origin, horizon) in &s.horizon_ms_by_origin {
+                    words.extend([*origin as f64, *horizon]);
+                }
+                return vec![Event::Reply(Reply::PrefetchStats(words))];
+            }
             Cmd::SetClockMs(ms) => self.engine.set_clock_ms(ms),
+            Cmd::InstallHeaderPack { bytes, trust } => {
+                return vec![self.install_header_pack(&bytes, trust)];
+            }
+            Cmd::AttachBlockStats { source, bytes } => {
+                if let Ok(table) = rg_format::stats::BlockStatsTable::parse(bytes) {
+                    self.engine.attach_stats(source, table);
+                }
+            }
             Cmd::RegisterSource { source, index } => {
                 // A replaced source fails the active query inside the engine; the
                 // `Failed` action is delivered by the next poll.
@@ -383,7 +770,20 @@ impl Session {
             }
 
             Cmd::ResolveSource { url, revision } => {
-                let id = self.registry.source(&url, &revision);
+                let path = url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&url)
+                    .trim_end_matches('/');
+                let is_zarr = path.ends_with(".zarr") || path.ends_with("/zarr.json");
+                let id = if is_zarr {
+                    let base = crate::registry::zarr_base(&url);
+                    let id = self.registry.source(&base, &revision);
+                    self.engine.declare_zarr_url(id, &base);
+                    id
+                } else {
+                    self.registry.source(&url, &revision)
+                };
                 return vec![Event::Reply(Reply::Source(id))];
             }
             Cmd::ResolveOrigin(origin) => {
@@ -423,17 +823,30 @@ impl Session {
                 });
                 return vec![Event::Reply(Reply::ResidentStats(stats))];
             }
-            Cmd::MosaicDrawFlags(q) => {
-                let flags = self.is_latest(q).then(|| {
-                    let s = self.engine.native_stats();
-                    (u32::from(s.mosaic_needs_draw_floor) * crate::cmd::MOSAIC_NEEDS_DRAW_FLOOR)
-                        | (u32::from(s.mosaic_coarse_preview) * crate::cmd::MOSAIC_COARSE_PREVIEW)
-                });
-                return vec![Event::Reply(Reply::MosaicDrawFlags(flags))];
-            }
-            Cmd::DropMosaicTiles { query, tiles } => {
-                let accepted = self.engine.drop_mosaic_tiles(query, &tiles);
-                return vec![Event::Reply(Reply::DropMosaicTiles(accepted))];
+            Cmd::PagePoolStats => {
+                let mut s = self.engine.page_pool_stats();
+                let mut pool_bytes = s.pool.map_or(0, |p| p.bytes());
+                let mut table_bytes = s.table.map_or(0, |p| p.bytes());
+                for b in self.engine.band_pool_stats() {
+                    pool_bytes += b.pool.map_or(0, |p| p.bytes());
+                    table_bytes += b.table.map_or(0, |p| p.bytes());
+                    s.resident += b.resident;
+                    s.complete += b.complete;
+                    s.mapped += b.mapped;
+                    s.streaming += b.streaming;
+                    s.truncated += b.truncated;
+                }
+                return vec![Event::Reply(Reply::PagePoolStats([
+                    self.engine.residency_gpu_bytes(),
+                    pool_bytes,
+                    table_bytes,
+                    u64::from(s.resident),
+                    u64::from(s.mapped),
+                    u64::from(s.complete),
+                    u64::from(s.truncated),
+                    u64::from(s.streaming),
+                    self.engine.residency_overflows(),
+                ]))];
             }
             Cmd::SupplyResidentAnalytics {
                 query,
@@ -473,6 +886,13 @@ impl Session {
                 let lut = ramp_lut(kind).map(Box::new);
                 return vec![Event::Reply(Reply::RampLut(lut))];
             }
+            Cmd::ReadCredit { fetch, limit } => {
+                let credit = self.engine.read_credit(fetch, limit as usize);
+                if credit == 0 && limit != 0 {
+                    self.parked_reads.insert(fetch, limit);
+                }
+                return vec![Event::Reply(Reply::ReadCredit(credit as u32))];
+            }
             Cmd::ForegroundBytes { fetch, len } => {
                 let n = self.foreground_bytes(fetch, len as usize) as u64;
                 return vec![Event::Reply(Reply::ForegroundBytes(n))];
@@ -496,6 +916,54 @@ impl Session {
                     .into_iter()
                     .collect();
             }
+            Cmd::InspectSeries { x, y, level } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return vec![Event::Rejected {
+                        error: "invalid point coordinates".into(),
+                    }];
+                }
+                return match crate::prepare::series_level(level) {
+                    Ok(level) => vec![Event::InspectedSeries(
+                        self.engine.inspect_series_3857(x, y, level),
+                    )],
+                    Err(error) => vec![Event::Rejected { error }],
+                };
+            }
+            Cmd::InspectStack {
+                stack: s @ Submit::PointSeries { .. },
+                scene_values,
+            } => {
+                let ctx = Ctx {
+                    custom_palette: None,
+                    native_histogram: None,
+                };
+                return match prepare(&ctx, s) {
+                    Ok(Prepared::PointSeries {
+                        scenes,
+                        x,
+                        y,
+                        level,
+                        program,
+                    }) => match crate::prepare::scene_programs(&scene_values, &scenes) {
+                        Ok(v) if v.is_empty() => vec![Event::InspectedSeries(
+                            self.engine
+                                .inspect_stack_3857(&scenes, x, y, level, &program),
+                        )],
+                        Ok(v) => vec![Event::InspectedSeries(
+                            self.engine
+                                .inspect_stack_programs_3857(&scenes, x, y, level, &v),
+                        )],
+                        Err(error) => vec![Event::Rejected { error }],
+                    },
+                    Err(error) => vec![Event::Rejected { error }],
+                    _ => unreachable!(),
+                };
+            }
+            Cmd::InspectStack { .. } => {
+                return vec![Event::Rejected {
+                    error: "expected point series request".into(),
+                }];
+            }
             Cmd::Inspect { x, y } => {
                 let hit = self.engine.inspect_point_3857(x, y).map(|hit| Inspection {
                     values: hit.to_array_ex(),
@@ -515,9 +983,93 @@ impl Session {
                     content_range_start: range_start,
                     content_range_end_inclusive: None,
                     content_length: None,
+                    complete_length: None,
                     validator: None,
                 };
                 if let Err(e) = self.engine.response_begin(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::SetDecodePool {
+                workers,
+                per_worker_bytes,
+                slab_bytes,
+                slabs,
+                window_rows,
+            } => {
+                if let Err(e) = self.engine.set_decode_pool(
+                    workers,
+                    per_worker_bytes,
+                    slab_bytes,
+                    slabs,
+                    window_rows,
+                ) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::DecoderLost { worker } => {
+                self.engine.decoder_lost(worker);
+                if self.held.as_ref().is_some_and(|r| matches!(r.payload, Payload::DecodeFetch { worker: w, .. } | Payload::ExtendDecode {worker: w, ..} if w == worker)) {
+                    self.held = None;
+                    self.decode_attachment = None;
+                }
+            }
+            Cmd::ResponseHeaders { fetch, meta } => {
+                if let Err(e) = self.engine.response_begin(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteResponse { fetch, meta } => {
+                if let Err(e) = self.engine.remote_response(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteProgress { fetch, cursor } => {
+                if let Err(e) = self.engine.remote_progress(fetch, cursor) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteBlock {
+                worker,
+                epoch,
+                key,
+                generation,
+                end,
+            } => {
+                if let Err(e) = self
+                    .engine
+                    .remote_block_event(worker, epoch, key, generation, end)
+                {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteCancelled {
+                worker,
+                epoch,
+                fetch,
+                freed,
+            } => self.engine.remote_cancelled(worker, epoch, fetch, freed),
+            Cmd::ExternalFailed { key, generation } => {
+                if matches!(self.decode_attachment, Some(DecodeAttachment::Jpeg { key: k, generation: g, .. }) if key == k && generation == g)
+                {
+                    self.discard_external_attachment();
+                }
+                if let Err(e) = self.engine.external_failed(key, generation) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::IngestRows {
+                worker,
+                epoch,
+                key,
+                generation,
+                row_start,
+                bytes,
+            } => {
+                if let Err(e) = self
+                    .engine
+                    .ingest_rows(worker, epoch, key, generation, row_start, &bytes)
+                {
                     return rejected(e.to_string());
                 }
             }
@@ -567,9 +1119,91 @@ impl Session {
     /// Return the next record, advancing the engine by up to `budget` work units unless a
     /// record is already held by [`Session::peek_len`].
     pub fn poll(&mut self, budget: WorkBudget) -> PollRecord {
-        match self.held.take() {
-            Some(record) => record,
-            None => self.advance(budget),
+        self.discard_stale_held();
+        let record = self.held.take().unwrap_or_else(|| self.advance(budget));
+        match (&record.tag, &record.payload) {
+            (PollTag::NativeView | PollTag::GpuLayer, _) => {
+                self.engine.ack_manifest();
+                self.view = self.held_view.take();
+            }
+            (
+                PollTag::NativeStrip,
+                Payload::NativeStrip {
+                    tile_id,
+                    row_start,
+                    row_count,
+                    tile_w,
+                    format,
+                    token,
+                    ..
+                },
+            ) => {
+                if let Some(Frag::Strip(bytes)) = self.frags.get(token) {
+                    let format = match format {
+                        0 => rg_core::PixelFormat::Rgba8,
+                        1 => rg_core::PixelFormat::F32,
+                        _ => rg_core::PixelFormat::R32ui,
+                    };
+                    self.engine.ack_native_strip(
+                        QueryId(record.query),
+                        *tile_id,
+                        *row_start,
+                        *row_count,
+                        *tile_w,
+                        format,
+                        bytes,
+                    );
+                }
+            }
+            (
+                PollTag::NativeBandStrip,
+                Payload::NativeStrip {
+                    group,
+                    tile_id,
+                    row_start,
+                    row_count,
+                    token,
+                    ..
+                },
+            ) => {
+                if let Some(Frag::Strip(bytes)) = self.frags.get(token) {
+                    self.engine.ack_band_strip(
+                        QueryId(record.query),
+                        *group,
+                        *tile_id,
+                        *row_start,
+                        *row_count,
+                        bytes,
+                    );
+                }
+            }
+            _ => {}
+        }
+        record
+    }
+
+    fn discard_stale_held(&mut self) {
+        let Some(r) = &self.held else {
+            return;
+        };
+        let q = QueryId(r.query);
+        let stale = match r.tag {
+            PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
+            PollTag::NativeStrip | PollTag::NativeBandStrip => {
+                self.engine.active_query_id() != Some(q)
+            }
+            _ => false,
+        };
+        if stale {
+            self.held_view = None;
+            if let Some(PollRecord {
+                payload: Payload::NativeStrip { token, .. },
+                ..
+            }) = self.held.take()
+            {
+                self.frags.remove(&token);
+                self.engine.release(FragToken(token));
+            }
         }
     }
 
@@ -578,6 +1212,7 @@ impl Session {
     /// until `poll` consumes it, so a host whose buffer is too small can grow it and retry
     /// without losing, replaying or skipping a record.
     pub fn peek_len(&mut self, budget: WorkBudget) -> usize {
+        self.discard_stale_held();
         if self.held.is_none() {
             self.held = Some(self.advance(budget));
         }
@@ -591,15 +1226,38 @@ impl Session {
     /// is dropped here so that no query ever reports two terminals. The drop spends this
     /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
     fn advance(&mut self, budget: WorkBudget) -> PollRecord {
-        let action = self.engine.poll(budget);
+        if let Some((id, bytes)) = self.parked_reads.iter().find_map(|(&id, &limit)| {
+            let bytes = self.engine.read_credit(id, limit as usize) as u32;
+            (bytes != 0).then_some((id, bytes))
+        }) {
+            self.parked_reads.remove(&id);
+            return PollRecord {
+                tag: PollTag::ReadCredit,
+                query: self.query_hint(),
+                payload: Payload::ReadCredit { id: id.0, bytes },
+            };
+        }
+        self.decode_attachment = None;
+        let action = self.engine.poll_held(budget);
+        let gpu_layer = matches!(action, Action::GpuLayer(_));
         match action {
+            Action::ProvisionalStretch {
+                query, p02, p98, ..
+            } => PollRecord {
+                tag: PollTag::ProvisionalStretch,
+                query: query.0,
+                payload: Payload::ProvisionalStretch { p02, p98 },
+            },
             Action::Idle => PollRecord::idle(),
             // A dispatch-only poll never asks the host for analytics work.
             Action::Yield if budget.0 > 0 => match self.engine.resident_analytics_request() {
                 Some(request) => PollRecord {
                     tag: PollTag::ResidentAnalytics,
                     query: self.query_hint(),
-                    payload: Payload::ResidentAnalytics(request),
+                    payload: match self.engine.analytics_address(request[0]) {
+                        Some(address) => Payload::PageAnalytics { request, address },
+                        None => Payload::ResidentAnalytics(request),
+                    },
                 },
                 None => PollRecord {
                     tag: PollTag::Yield,
@@ -612,32 +1270,143 @@ impl Session {
                 query: self.query_hint(),
                 payload: Payload::None,
             },
-            Action::Fetch {
+            Action::DecodeFetch {
                 id,
-                source,
-                offset,
-                len,
+                worker,
+                epoch,
+                desc,
+                tables,
+            } => {
+                let len = desc.len() as u64;
+                self.decode_attachment = Some(DecodeAttachment::Descriptor {
+                    bytes: desc,
+                    tables,
+                });
+                PollRecord {
+                    tag: PollTag::DecodeFetch,
+                    query: self.query_hint(),
+                    payload: Payload::DecodeFetch {
+                        worker,
+                        epoch,
+                        id: id.0,
+                        len,
+                    },
+                }
+            }
+            Action::ExternalDecode {
+                epoch,
+                key,
+                generation,
+                spec,
+                bytes,
+            } => {
+                let len = bytes.len() as u64;
+                self.decode_attachment = Some(DecodeAttachment::Jpeg {
+                    epoch,
+                    key,
+                    generation,
+                    bytes,
+                    spec,
+                });
+                PollRecord {
+                    tag: PollTag::ExternalDecode,
+                    query: self.query_hint(),
+                    payload: Payload::ExternalDecode {
+                        epoch,
+                        key,
+                        generation,
+                        len,
+                    },
+                }
+            }
+            Action::ExtendDecode {
+                worker,
+                epoch,
+                key,
+                generation,
+                stop_row,
             } => PollRecord {
-                tag: PollTag::Fetch,
+                tag: PollTag::ExtendDecode,
                 query: self.query_hint(),
-                payload: Payload::Fetch {
-                    id: id.0,
-                    source: source.0,
-                    offset,
-                    len,
+                payload: Payload::ExtendDecode {
+                    worker,
+                    epoch,
+                    key,
+                    generation,
+                    stop_row,
                 },
             },
+            Action::Fetch {
+                class,
+                id,
+                source,
+                object,
+                offset,
+                len,
+            } => {
+                let source = match self.engine.object_key(source, object) {
+                    Some(key) => self.registry.object(source, &key).unwrap_or(source),
+                    None => source,
+                };
+                PollRecord {
+                    tag: PollTag::Fetch,
+                    query: self.query_hint(),
+                    payload: Payload::Fetch {
+                        class,
+                        id: id.0,
+                        source: source.0,
+                        offset,
+                        len,
+                    },
+                }
+            }
             Action::Cancel { id } => PollRecord {
                 tag: PollTag::CancelFetch,
                 query: self.query_hint(),
                 payload: Payload::CancelFetch { id: id.0 },
             },
-            Action::NativeView(blob) => {
+            Action::PlannedGeometry(_) => unreachable!("sessions enable the GPU residency ledger"),
+            Action::NativeBandStrip {
+                query,
+                pool,
+                tile,
+                row_start,
+                row_count,
+                dtype,
+                data,
+                token,
+            } => {
+                let len = data.len() as u64;
+                self.frags.insert(token.0, Frag::Strip(data));
+                PollRecord {
+                    tag: PollTag::NativeBandStrip,
+                    query: query.0,
+                    payload: Payload::NativeStrip {
+                        group: pool,
+                        tile_id: tile.tile_id,
+                        ifd: u32::from(tile.primary_ifd),
+                        tx: tile.tx,
+                        ty: tile.ty,
+                        row_start,
+                        row_count,
+                        tile_w: tile.valid_rect.width(),
+                        tile_h: tile.valid_rect.height(),
+                        format: dtype as u32,
+                        token: token.0,
+                        len,
+                    },
+                }
+            }
+            Action::GpuLayer(blob) | Action::NativeView(blob) => {
                 let len = blob.len() as u64;
                 let query = self.query_hint();
-                self.view = Some((QueryId(query), blob));
+                self.held_view = Some((QueryId(query), blob));
                 PollRecord {
-                    tag: PollTag::NativeView,
+                    tag: if gpu_layer {
+                        PollTag::GpuLayer
+                    } else {
+                        PollTag::NativeView
+                    },
                     query,
                     payload: Payload::NativeView { len },
                 }
@@ -682,6 +1451,7 @@ impl Session {
                     tag: PollTag::NativeStrip,
                     query: query.0,
                     payload: Payload::NativeStrip {
+                        group: self.engine.strip_group(query, tile_id),
                         tile_id,
                         ifd: u32::from(ifd),
                         tx,
@@ -696,6 +1466,11 @@ impl Session {
                     },
                 }
             }
+            Action::SeriesSample { query, sample } => PollRecord {
+                query: query.0,
+                tag: PollTag::SeriesSample,
+                payload: Payload::SeriesSample(sample.to_array().map(f64::to_bits)),
+            },
             Action::Done { query, stats } => {
                 if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
                     return self.stale_terminal_yield();
@@ -749,14 +1524,37 @@ impl Session {
 
     // ---- buffers owned by the session -----------------------------------------------
 
+    /// Take the attachment of the last delivered decode record before polling or peeking
+    /// another record. A peek alone does not transfer ownership.
+    pub fn take_decode_attachment(&mut self) -> Option<DecodeAttachment> {
+        if self.held.is_some() {
+            return None;
+        }
+        self.decode_attachment.take()
+    }
+
     /// Bytes of an emitted fragment or strip until `Cmd::ReleaseFrag`.
     pub fn fragment(&self, token: FragToken) -> Option<&[u8]> {
         self.frags.get(&token.0).map(Frag::bytes)
     }
 
-    /// The latest native view manifest of `query` (valid until the next `NativeView`); empty
-    /// for any other query.
+    /// Evaluate the installed GPU layer on one raw texel per binding. Word
+    /// samples use native low bits. Results are packed R32UI per channel.
+    pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
+        self.engine.eval_lane(query, samples)
+    }
+
+    /// The delivered manifest, or the still-queued proposal for the requested query.
+    /// An unconsumed proposal never replaces the delivered mailbox.
     pub fn view(&self, query: QueryId) -> &[u8] {
+        // A peek may inspect the proposed manifest (e.g. to reject its sequence).
+        // Keep the last delivered blob valid and hide a proposal immediately on rollback.
+        if let Some((owner, blob)) = &self.held_view
+            && *owner == query
+            && self.engine.queued_manifest(query)
+        {
+            return blob;
+        }
         match &self.view {
             Some((owner, blob)) if *owner == query => blob,
             _ => &[],
@@ -771,6 +1569,20 @@ impl Session {
 
     pub fn arena_peak(&self) -> usize {
         self.engine.arena_peak()
+    }
+
+    pub fn observe_decode_us(&mut self, fetch: FetchId, bytes: u32, micros: f64) {
+        self.engine.observe_decode_us(fetch, bytes, micros);
+    }
+
+    pub fn fetch_class(&self, id: FetchId) -> Option<rg_exec::FetchClass> {
+        self.engine.has_fetch(id).then(|| {
+            if self.engine.fetch_is_speculative(id) {
+                rg_exec::FetchClass::Speculative
+            } else {
+                rg_exec::FetchClass::Foreground
+            }
+        })
     }
 
     pub fn foreground_bytes(&self, fetch: FetchId, len: usize) -> usize {
@@ -795,9 +1607,9 @@ impl Session {
         self.engine.completed_native_tiles().collect()
     }
 
-    /// The twelve live `NativeStats` counters in declaration order (`None` unless `query` is
+    /// The live `NativeStats` counters in declaration order (`None` unless `query` is
     /// the latest submitted query).
-    pub fn native_stats(&self, query: QueryId) -> Option<[u64; 12]> {
+    pub fn native_stats(&self, query: QueryId) -> Option<[u64; 13]> {
         if !self.is_latest(query) {
             return None;
         }
@@ -815,6 +1627,7 @@ impl Session {
             s.max_err_micro_px,
             s.first_strip_bytes_seen,
             s.first_strip_block_len,
+            s.missing_shards,
         ])
     }
 
@@ -914,6 +1727,11 @@ impl Session {
 
 fn summarize(s: &QueryStats) -> DoneSummary {
     DoneSummary {
+        key_first: [s.key_first_value_blocks_skipped, s.key_first_bytes_saved],
+        series: s
+            .series
+            .as_ref()
+            .map(|s| s.iter().map(|v| v.to_array().map(f64::to_bits)).collect()),
         counters: [
             s.bytes_ingested_metadata,
             s.bytes_ingested_blocks,
@@ -923,6 +1741,11 @@ fn summarize(s: &QueryStats) -> DoneSummary {
             u64::from(s.blocks_fetched),
             u64::from(s.http_block_fetches),
             s.peak_arena_bytes as u64,
+        ],
+        decode_paths: [
+            s.decode_paths.native_jpeg,
+            s.decode_paths.zune_jpeg,
+            s.decode_paths.native_fallbacks,
         ],
         resolved_ifd: u32::from(s.resolved_ifd),
         histogram: s

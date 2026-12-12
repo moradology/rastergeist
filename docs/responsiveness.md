@@ -288,46 +288,13 @@ superseded ones.
 
 ## 5. Incremental pans and resident coverage (Track 16)
 
-Rust's residency ledger (`crates/rg-exec/src/residency.rs`) owns every decision
-below; the renderer only executes Manifest v3 commands and never reports what it
-holds.
+Rust's residency ledger assigns slots and table windows and emits ordered Manifest v4 commands. A page becomes drawable as its contributing TIFF blocks provide a continuous prefix of rows. The sampler can use a funded coarser level while finer pages stream.
 
-**Retained rows.** The ledger sees every strip it emits, so it knows each
-incomplete texture's row prefix. When a superseded view's tile appears in the
-next manifest, a `RESUME id rows` command keeps that prefix and the plan streams
-only the suffix (the final retained row keeps its block dependency until the
-block validates). Every other incomplete texture restarts at row 0. A resumed
-tile's unobserved prefix may hold nodata, so it never certifies coverage of a
-lower scene in the mosaic frontier.
+**Resident coverage.** The planner checks registered upper-scene footprints at the levels the shader may sample. It includes the filter reach around a lower page. An upper page can certify coverage after all contributing rows arrive and every value is valid. A pending witness can defer a lower fetch. Missing coverage, nodata or uncertain registration leaves the lower data eligible for streaming.
 
-**Resident coverage.** The ledger also records whether any emitted strip held a
-nodata word. Complete textures without one are opaque: the mosaic planner skips
-a lower tile when opaque residents at sufficient resolution prove full coverage.
-Rectangular unions are inset by a phase-invariant margin (pan-cache snap and
-governor scaling), curved footprints include mesh error, and zoom upgrades and
-partial edges remain eligible for streaming. With viewport analytics only an
-exactly coincident resident tile may hide another, since analytics need exact
-native-center ownership. On such a delta, range coalescing never bridges a gap
-between blocks: the gap may be exactly the columns already painted.
+**Analytics.** Native-center masks identify the exact pixels needed for viewport reductions. Display occlusion never removes an outstanding analytics dependency. A standalone R32UI pool can supply resident words in bounded readback strips. Rust computes the sketch and histogram.
 
-**Filtering.** A mosaic submitted with `nearestFilter` may omit a hidden lower
-tile that only bilinear taps would read. After a restyle to bilinear the worker
-replans the same view once Rust reports the omission, keeps drawing the seamless
-nearest frame until that donor arrives, then switches sampling.
-
-**Analytics.** A renderer that mirrors its committed R32UI words submits with
-`residentAnalytics`. Rust then reduces resident tiles from those words, in
-bounded strips requested with `residentAnalytics` poll records (code 8),
-instead of decoding their blocks again.
-
-**Fallback.** During replacement the renderer keeps drawing up to 64 tiles the
-new view dropped, below the incoming rows, for as long as the ledger keeps their
-textures. A completed opaque fine-tile union can retire a fallback before the
-rest of the view finishes.
-
-**Counters.** `residentCoveredTilesSkipped` counts exact resident reuse plus
-tiles hidden beneath residents, `residentHiddenTiles` the hidden subset, and
-`retainedRows` the rows resumed instead of streamed (`Cmd::ResidentStats`).
+**Context restore.** The worker resets the ledger and reinstalls the pool before sending page mappings and strips. See [page pool architecture and measurements](page-pool.md).
 
 ## Adopting it in a new demo
 

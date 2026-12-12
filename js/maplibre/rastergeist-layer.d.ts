@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, ProgressMessage, StyledMessage, ViewMessage,
+  RastergeistClientOptions, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -89,6 +89,10 @@ export interface UploadBudget {
 }
 
 export interface SourceSpec {
+  composite?: CompositeSpec;
+  /** Scalar or RGB mosaic scenes in bottom-to-top painter order. */
+  scenes?: MosaicScene[];
+  mosaic?: MosaicScene[];
   /** One COG URL, a comma-separated list, or an array of band URLs (bound as b0, b1, …). */
   url?: string | readonly string[];
   /** @deprecated Alias of `url` (array form). */
@@ -120,7 +124,7 @@ export interface SourceSpec {
   resample?: FilterMode;
 }
 
-export interface RastergeistLayerOptions extends SourceSpec {
+export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistClientOptions, "decodeWorkers" | "decodeWorkerUrl" | "decodeWorkerFactory" | "decoders"> {
   /** MapLibre layer id (default `"rastergeist"`). */
   id?: string;
   /** Opacity in [0, 1] (default 1). Out-of-range or non-numeric values throw `RangeError`. */
@@ -154,6 +158,15 @@ export interface RastergeistLayerOptions extends SourceSpec {
   maxPitchExtent?: number;
   /** Re-add the layer after MapLibre v5 removes it on WebGL context loss (default true). */
   restoreOnContextLoss?: boolean;
+  /**
+   * Use the GPU virtual page pool (Manifest v4): the layer's view lives in one
+   * `TEXTURE_2D_ARRAY` of fixed-size pages plus a page table and is drawn with one instanced
+   * call, so layer opacity is applied once per pixel. Needs `selfTest` (the probe verifies
+   * array sampling on MapLibre's context). Default true.
+   */
+  pagedNative?: boolean | PagedNativeOptions;
+  /** Evaluate eligible expressions over native band textures. Default true. */
+  gpuExpr?: boolean;
   /** Worker module URL (default `../host/worker.js` next to this module). */
   workerUrl?: string | URL;
   /** Worker constructor override (tests, bundlers). */
@@ -167,6 +180,27 @@ export interface WorkerLike {
   terminate(): void;
   onmessage: ((ev: { data: any }) => void) | null;
   onerror: ((ev: any) => void) | null;
+}
+
+/** Counters of the Manifest v4 executor (`RastergeistTelemetry.paged`). */
+export interface PagedTelemetry {
+  manifests: number;
+  commands: number;
+  /** Commands naming a slot, page or window the renderer does not hold that way (0 when in lockstep). */
+  divergences: number;
+  pools: number;
+  maps: number;
+  /** Parked pages mapped back without an upload. */
+  warmMaps: number;
+  unmaps: number;
+  evicts: number;
+  windowMoves: number;
+  ptFlushes: number;
+  ptFlushBytes: number;
+  stripSegments: number;
+  segmentsSkipped: number;
+  pool: { pageSize: number; atlas: number; layers: number; slots: number; used: number; parked: number; rgba: boolean } | null;
+  pageTable: { windows: number; bytes: number } | null;
 }
 
 export interface StateHygieneStatus {
@@ -192,14 +226,24 @@ export interface RastergeistTelemetry {
   bytesFetched: number;
   httpRequests: number;
   /** Tiles drawn this frame (fine level plus any coarser underlay). */
-  activeTiles: number;
-  residentTiles: number;
+  mappedPages: number;
+  residentPages: number;
+  /** Manifest v4 executor, page pool and page table counters; null unless `pagedNative` is active. */
+  paged: PagedTelemetry | null;
+  /** Paged scenes the last frame's data pass drew (0 or 1 for a single view). */
+  scenesDrawn: number;
+  claimTarget: "direct" | "private" | "budget-exceeded";
+  /** Instanced draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
   drawCalls: number;
+  /** World copies those draws covered (instances). */
+  instances: number;
   culledCopies: number;
   worldCopies: number[];
   queuedUploads: number;
   queuedBytes: number;
   uploadedBytes: number;
+  /** Page-table bytes flushed to the GPU (once per frame, after the frame's uploads). */
+  pageTableBytes: number;
   uploadedOps: number;
   strips: number;
   maxUploadBytesPerFrame: number;
@@ -287,6 +331,9 @@ export interface RastergeistLayerEvents {
 }
 
 export declare class RastergeistLayer {
+  installHeaderPack(bytes: Uint8Array, trust?: "verified" | "unverified"): boolean;
+  attachBlockStats(source: string | number, bytes: Uint8Array, revision?: unknown): boolean;
+
   constructor(options?: RastergeistLayerOptions);
   readonly id: string;
   readonly type: "custom";
@@ -304,7 +351,9 @@ export declare class RastergeistLayer {
   // Source
   setUrl(url: string | readonly string[], options?: Omit<SourceSpec, "url" | "urls">): this;
   setSource(source: SourceSpec | string | readonly string[]): this;
-  getSource(): { urls: string[]; formula: string | null; rgb: string[] | null; gamma: number } | null;
+  setComposite(spec: CompositeSpec): this;
+  getComposite(): CompositeSpec;
+  getSource(): { scenes?: MosaicScene[]; urls: string[]; formula: string | null; rgb: string[] | null; gamma: number } | null;
   /**
    * Probe the TIFF headers and resolve the footprint as `[[west, south], [east, north]]`. Rejects
    * at once with `error.superseded === true` when a newer plan or probe replaces it.
@@ -328,6 +377,7 @@ export declare class RastergeistLayer {
   getStyle(): LayerStyle;
 
   // Queries
+  inspectSeries(lngLat: LngLatLike, scenes?: MosaicScene[], opts?: Omit<InspectSeriesOptions, "scenes">): Promise<SeriesResult>;
   inspect(lngLat: LngLatLike, options?: { timeoutMs?: number }): Promise<InspectResult | null>;
   inspectRendered(lngLat: LngLatLike): InspectResult | null;
   getTelemetry(): RastergeistTelemetry;

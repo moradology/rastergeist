@@ -21,8 +21,8 @@
 //! counts against the arena, so the host must release **exactly once per record, including
 //! on upload errors and for records of already-superseded queries**. A token's bytes stay
 //! readable across polls; they are not invalidated by later `command`s or `poll`s. The
-//! `NativeView` manifest is the exception: it is a single buffer replaced by the next
-//! `NativeView` (`Session::view`) and needs no release.
+//! manifest mailbox ([`Session::view`]) needs no release. A peek can inspect the queued
+//! proposal by query ID. Consuming its record replaces the delivered manifest.
 //!
 //! # Registry and limits
 //!
@@ -33,6 +33,7 @@
 //! No WASM/DOM/JS dependencies: everything here is plain Rust.
 
 mod cmd;
+pub mod kinematics;
 pub mod limits;
 mod prepare;
 mod record;
@@ -40,17 +41,17 @@ mod registry;
 mod session;
 mod wire;
 
-pub use cmd::{
-    Cmd, Event, Inspection, MOSAIC_COARSE_PREVIEW, MOSAIC_NEEDS_DRAW_FLOOR, Outcome, Reply,
-    RunKind, Submit, SubmitOptions, Terminal,
-};
+pub use cmd::{Cmd, Event, Inspection, Outcome, Reply, RunKind, Submit, SubmitOptions, Terminal};
 pub use limits::{
     Limits, MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
-    MOSAIC_MIN_DRAW_FRACTION,
+    MAX_SERIES_SCENES, MOSAIC_MIN_DRAW_FRACTION,
 };
 pub use record::{DoneSummary, Payload, PollRecord, PollTag, WireError};
 pub use registry::Registry;
-pub use session::{RunOutcome, RunRecord, RunState, Session, SessionConfig, ramp_lut};
+pub use rg_exec::{CursorExpression, FetchClass};
+pub use session::{
+    DecodeAttachment, RunOutcome, RunRecord, RunState, Session, SessionConfig, ramp_lut,
+};
 pub use wire::{WireCmdError, decode_cmd, encode_cmd, encode_events};
 
 #[cfg(test)]

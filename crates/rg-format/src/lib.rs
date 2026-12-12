@@ -1,15 +1,29 @@
 //! Sans-IO COG/TIFF metadata parsing (via `cogzilla-tiff`) and push-incremental
 //! `BlockDecoder` implementations with monotone row watermarks.
 
+mod block;
 mod codec;
+#[cfg(feature = "metadata")]
 mod cog;
 mod predictor;
 mod sink;
+#[cfg(feature = "metadata")]
+pub mod source;
+pub mod zarr;
+#[cfg(feature = "metadata")]
+pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
+#[cfg(feature = "zarr")]
+pub use zarr::ZarrIndex;
 
-pub use codec::StreamBlockDecoder;
-pub use cog::{BlockSpec, SparseCogParser, block_byte_range, tile_block_index};
+pub use block::{BlockSpec, SampleLayout};
+pub use codec::{
+    JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables,
+    zstd_frame_window, zstd_scratch_bytes,
+};
+#[cfg(feature = "metadata")]
+pub use cog::{SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
-pub use sink::DecodedBlock;
+pub use sink::{DecodedBlock, SinkMode};
 
 use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
@@ -18,12 +32,16 @@ use thiserror::Error;
 pub use cogzilla_codec::{
     ByteOrder as TiffByteOrder, Compression as TiffCompression, Predictor as TiffPredictor,
 };
+#[cfg(feature = "metadata")]
 pub use cogzilla_tiff::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
 };
 
 #[derive(Debug, Error)]
 pub enum FormatError {
+    #[error("Zarr format error: {0}")]
+    Zarr(&'static str),
+    #[cfg(feature = "metadata")]
     #[error("TIFF metadata error: {0}")]
     Tiff(#[from] cogzilla_tiff::TiffError),
     #[error("codec error: {0}")]
@@ -32,6 +50,10 @@ pub enum FormatError {
     Deflate(#[from] flate2::DecompressError),
     #[error("TIFF block dimensions exceed available memory")]
     BlockTooLarge,
+    #[error("invalid row window for this codec or operation")]
+    InvalidWindow,
+    #[error("JPEG exceeds the decode worker scratch reservation")]
+    JpegNeedsLocal,
     #[error("decoder cannot continue after an invalid block")]
     FailedBlock,
     #[error("invalid TIFF LZW stream: {0}")]
@@ -55,5 +77,25 @@ pub enum FormatError {
     },
 }
 
+impl FormatError {
+    /// The frame's history requirement and the configured ceiling, when admission
+    /// must be retried on a decoder with a larger memory budget.
+    pub fn exceeded_zstd_window(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::ZstdDecode(ruzstd::decoding::errors::FrameDecoderError::WindowSizeTooBig {
+                requested,
+                max,
+            }) => Some((*requested, *max)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod stream_tests;
+
+pub mod pack;
+pub mod stats;
+mod wire;
+pub use stats::BlockStatsTable;
+pub use wire::{WireError, crc32c};

@@ -142,6 +142,9 @@ impl BlockDecoder {
 
         let mut section = LiteralsSection::new();
         let bytes_in_literals_header = section.parse_from_header(raw)?;
+        // Every literal appears in the regenerated block. Check the declared
+        // size before using it as an allocation hint.
+        Self::check_decompressed_size(section.regenerated_size as usize, max_block_decoded_len)?;
         let raw = &raw[bytes_in_literals_header as usize..];
         vprintln!(
             "Found {} literalssection with regenerated size: {}, and compressed size: {:?}",
@@ -189,6 +192,12 @@ impl BlockDecoder {
 
         let mut seq_section = SequencesHeader::new();
         let bytes_in_sequence_header = seq_section.parse_from_header(raw)?;
+        // Each sequence copies at least three match bytes in addition to the
+        // block's literals (RFC 8878, section 3.1.1.3.2.1).
+        Self::check_decompressed_size(
+            section.regenerated_size as usize + 3 * seq_section.num_sequences as usize,
+            max_block_decoded_len,
+        )?;
         let raw = &raw[bytes_in_sequence_header as usize..];
         vprintln!(
             "Found sequencessection with sequences: {} and size: {}",

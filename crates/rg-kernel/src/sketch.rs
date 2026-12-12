@@ -519,7 +519,7 @@ mod tests {
         values.extend([0., 2.]);
         let s = sketch(&values);
         let mut bins = [99; 4];
-        s.rebin(1., 1.00390625, &mut bins);
+        s.rebin(1., 1. + 1. / 256., &mut bins);
         assert_eq!(bins, [17, 16, 16, 17]);
         for (lo, hi) in [(8., 9.), (-1., 9.), (1., 1.), (f32::MIN, f32::MAX)] {
             s.rebin(lo, hi, &mut bins);
@@ -548,5 +548,267 @@ mod tests {
             (h.valid_count, h.invalid_count),
             (s.valid_count, s.invalid_count)
         );
+    }
+}
+
+/// Variable-precision histogram for per-block summaries. Keys are signed
+/// order-preserving IEEE bits shifted down to exponent plus p fraction bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoarseSketch {
+    p: u8,
+    zero: u64,
+    buckets: Vec<(i32, u64)>,
+    total: u64,
+}
+
+impl CoarseSketch {
+    pub fn new(p: u8) -> Option<Self> {
+        (p <= 7).then(|| Self {
+            p,
+            zero: 0,
+            buckets: Vec::new(),
+            total: 0,
+        })
+    }
+
+    pub fn count(&self) -> u64 {
+        self.total
+    }
+    pub fn precision(&self) -> u8 {
+        self.p
+    }
+
+    fn insert(&mut self, key: i32, count: u64) {
+        match self.buckets.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(i) => self.buckets[i].1 += count,
+            Err(i) => self.buckets.insert(i, (key, count)),
+        }
+    }
+
+    pub fn add(&mut self, value: f32) {
+        if !value.is_finite() || self.total == u64::MAX {
+            return;
+        }
+        self.total += 1;
+        if value.abs() < 1e-30 {
+            self.zero += 1;
+        } else {
+            let bits = value.to_bits() as i32;
+            self.insert((bits ^ ((bits >> 31) & i32::MAX)) >> (23 - self.p), 1);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) -> Option<()> {
+        if self.p != other.p {
+            return None;
+        }
+        self.total = self.total.checked_add(other.total)?;
+        self.zero += other.zero;
+        for &(key, count) in &other.buckets {
+            self.insert(key, count);
+        }
+        Some(())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        put_varint(self.zero, &mut bytes);
+        put_varint(self.buckets.len() as u64, &mut bytes);
+        let mut prior = 0;
+        for (i, &(key, _)) in self.buckets.iter().enumerate() {
+            let x = if i == 0 {
+                ((key << 1) ^ (key >> 31)) as u32
+            } else {
+                (key - prior) as u32
+            };
+            put_varint(u64::from(x), &mut bytes);
+            prior = key;
+        }
+        for &(_, count) in &self.buckets {
+            put_varint(count, &mut bytes);
+        }
+        bytes
+    }
+
+    pub fn decode(p: u8, bytes: &[u8]) -> Option<Self> {
+        let wire = rg_core::coarse::CoarseWire::parse(p, bytes)?;
+        Some(Self {
+            p,
+            zero: wire.zero,
+            total: wire.total,
+            buckets: wire.buckets().collect(),
+        })
+    }
+
+    fn edges(&self, key: i32) -> (f64, f64) {
+        let mag = if key < 0 { !key } else { key } as u32;
+        let lo = f64::from(f32::from_bits(mag << (23 - self.p)));
+        let hi = f64::from(f32::from_bits(
+            ((mag + 1) << (23 - self.p)).min(f32::MAX.to_bits()),
+        ));
+        let (lo, hi) = if key < 0 { (-hi, -lo) } else { (lo, hi) };
+        // Trim the interpolation support so even a point mass at either edge
+        // satisfies the half-bucket relative bound (1/(2^(p+1)+1)).
+        let alpha = 1. / f64::from((2u16 << self.p) + 1);
+        let a = lo.max(hi - hi.abs() * alpha);
+        let b = hi.min(lo + lo.abs() * alpha);
+        (a.min(b), a.max(b))
+    }
+
+    pub(crate) fn intervals(&self) -> impl Iterator<Item = (f64, f64, u64)> + '_ {
+        let zero = self.buckets.partition_point(|&(k, _)| k < 0);
+        let bucket = |&(key, n): &(i32, u64)| {
+            let (lo, hi) = self.edges(key);
+            (lo, hi, n)
+        };
+        self.buckets[..zero]
+            .iter()
+            .map(bucket)
+            .chain((self.zero != 0).then_some((0., 0., self.zero)))
+            .chain(self.buckets[zero..].iter().map(bucket))
+    }
+
+    /// Fraction of the interpolated population at or below v.
+    pub fn cdf(&self, v: f64) -> f64 {
+        if self.total == 0 || v.is_nan() {
+            return f64::NAN;
+        }
+        let mut mass = 0.;
+        for (lo, hi, n) in self.intervals() {
+            if v < lo {
+                break;
+            }
+            if v < hi {
+                mass += n as f64 * ((v - lo) / (hi - lo));
+                break;
+            }
+            mass += n as f64;
+        }
+        mass / self.total as f64
+    }
+
+    pub fn quantile(&self, q: f64) -> Option<f32> {
+        if self.total == 0 || !(0. ..=1.).contains(&q) {
+            return None;
+        }
+        let mut target = q * self.total as f64;
+        let mut end = None;
+        for (lo, hi, n) in self.intervals() {
+            end = Some(hi as f32);
+            if target <= n as f64 {
+                return Some((lo + (hi - lo) * (target / n as f64)) as f32);
+            }
+            target -= n as f64;
+        }
+        end
+    }
+}
+
+fn put_varint(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+impl DdSketch {
+    pub fn to_coarse(&self, p: u8) -> Option<CoarseSketch> {
+        let mut coarse = CoarseSketch::new(p)?;
+        coarse.total = self.valid_count;
+        for b in &self.buckets {
+            let count = b.counts[0] + b.counts[1];
+            if b.key == 0 {
+                coarse.zero = count;
+            } else {
+                let mag = ((b.key.unsigned_abs() - 1) >> (7 - p)) as i32;
+                coarse.insert(if b.key < 0 { !mag } else { mag }, count);
+            }
+        }
+        Some(coarse)
+    }
+}
+
+#[cfg(test)]
+mod coarse_tests {
+    use super::*;
+
+    #[test]
+    fn direct_and_downsampled_sketches_have_identical_wire_bytes() {
+        let data = [
+            -f32::MAX,
+            -1096.,
+            -2.,
+            -1.,
+            -0.,
+            0.,
+            0.,
+            f32::from_bits(1),
+            1.,
+            1.03125,
+            2.,
+            932.75,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut fine = DdSketch::new();
+        for &x in &data {
+            fine.add(x);
+        }
+        for p in 0..=7 {
+            let mut parts = [CoarseSketch::new(p).unwrap(), CoarseSketch::new(p).unwrap()];
+            for (i, &x) in data.iter().enumerate() {
+                parts[i % 2].add(x);
+            }
+            let [mut direct, other] = parts;
+            direct.merge(&other).unwrap();
+            let c = fine.to_coarse(p).unwrap();
+            assert_eq!(c, direct);
+            assert_eq!(CoarseSketch::decode(p, &c.encode()), Some(c.clone()));
+            assert_eq!(c.count(), 13);
+            assert_eq!(c.cdf(f64::NEG_INFINITY), 0.);
+            assert_eq!(c.cdf(f64::INFINITY), 1.);
+            let mut prev = f32::NEG_INFINITY;
+            for rank in 0..=100 {
+                let x = c.quantile(f64::from(rank) / 100.).unwrap();
+                assert!(prev <= x);
+                prev = x;
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_varints_counts_keys_and_truncations_are_rejected() {
+        let mut full = CoarseSketch::new(5).unwrap();
+        full.add(-123.);
+        full.add(0.);
+        full.add(7.);
+        let bytes = full.encode();
+        for len in 0..bytes.len() {
+            assert!(CoarseSketch::decode(5, &bytes[..len]).is_none());
+        }
+        for b in [
+            vec![0xff; 14],
+            vec![0, 2, 0, 0, 1, 2],
+            vec![0, 1, 0, 0],
+            vec![0, 0, 0],
+            vec![0, 1, 0x80, 0, 2],
+            vec![
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0,
+            ],
+        ] {
+            assert!(CoarseSketch::decode(5, &b).is_none(), "{b:?}");
+        }
+        let mut maximal = vec![];
+        put_varint(u64::MAX, &mut maximal);
+        maximal.push(0);
+        let mut c = CoarseSketch::decode(5, &maximal).unwrap();
+        let old = c.clone();
+        assert!(c.merge(&full).is_none());
+        assert_eq!(old, c);
+        assert!(CoarseSketch::decode(23, &bytes).is_none());
+        assert!(CoarseSketch::new(5).unwrap().quantile(0.5).is_none());
     }
 }

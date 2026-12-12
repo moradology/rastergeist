@@ -26,6 +26,10 @@ impl Default for ValidityCache {
 }
 
 impl ValidityCache {
+    pub(super) fn set_priority(&mut self, priority: Option<crate::cache::TilePriority>) {
+        self.0.priority = priority;
+    }
+
     pub fn get(
         &mut self,
         inputs: &[InputBinding],
@@ -92,7 +96,7 @@ mod tests {
         pinned: impl Fn(usize) -> bool,
         known: impl Fn(usize) -> Option<Option<Rect>>,
         is_resumed: impl Fn(usize) -> bool,
-        host: Host<'_>,
+        host: Host,
         coarse_units: usize,
     ) -> Option<MosaicFrontier> {
         UnprimedFrontier::new_with_resumed(dag, plan, pinned, known, is_resumed, host, coarse_units)
@@ -135,6 +139,8 @@ mod tests {
         }
         let mut tiles = vec![];
         let mut plan = Plan {
+            order: Default::default(),
+            accumulators: vec![],
             window: Rect::new(0, 0, 100, 100),
             units: vec![],
             blocks: BTreeMap::new(),
@@ -175,6 +181,7 @@ mod tests {
             for row in (0..tile.valid_rect.height()).step_by(rows as usize) {
                 let i = plan.units.len();
                 plan.units.push(PlannedUnit {
+                    scene: Default::default(),
                     id: UnitId(i as u32),
                     order_idx: i,
                     output_rect: Rect::new(0, row, w as u32, row + rows),
@@ -325,10 +332,7 @@ mod tests {
             let (Some(dag), plan) = make_dag(coarse, coarse, congruent) else {
                 panic!("overlapping coarse tiles build a DAG");
             };
-            let host = Host {
-                coarse_preview,
-                ..Host::default()
-            };
+            let host = Host { coarse_preview };
             primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0)
         };
         // Without a certified coarse preview, coarse tiles 1-3 may be
@@ -381,6 +385,8 @@ mod tests {
     fn stack_rects(level: MeshLevel, rects: &[[f32; 4]]) -> (OverlapDag, Plan) {
         let mut tiles = vec![];
         let mut plan = Plan {
+            order: Default::default(),
+            accumulators: vec![],
             window: Rect::new(0, 0, 100, 100),
             units: vec![],
             blocks: BTreeMap::new(),
@@ -413,6 +419,7 @@ mod tests {
                 vec![0, 1, 2, 0, 2, 3],
             ));
             plan.units.push(PlannedUnit {
+                scene: Default::default(),
                 id: UnitId(id as u32),
                 order_idx: id,
                 output_rect: Rect::new(0, 0, 32, 32),
@@ -430,17 +437,6 @@ mod tests {
             height: 100,
         };
         (OverlapDag::build(&tiles, &scenes, camera).unwrap(), plan)
-    }
-
-    fn stack_frontier(scenes: usize, dropped: &[u32]) -> (Option<MosaicFrontier>, Plan) {
-        let (dag, plan) = congruent_stack(MeshLevel::Underlay, scenes);
-        let host = Host {
-            dropped,
-            coarse_preview: true,
-            drops_unreported: false,
-        };
-        let f = primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
-        (f, plan)
     }
 
     /// Execute stack unit `t` (one whole tile) and observe it.
@@ -463,143 +459,23 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_host_gets_no_coarse_witnesses() {
-        // A host that never acknowledged its drops may have skipped the top
-        // tile: no coarse tile waits on, or is cancelled by, another.
+    fn fully_streamed_coarse_evidence_releases_its_exact_successors() {
         let (dag, plan) = congruent_stack(MeshLevel::Underlay, 3);
-        let host = Host {
-            coarse_preview: true,
-            drops_unreported: true,
-            ..Host::default()
-        };
-        let f = primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
-        assert!(f.is_none(), "nothing waits: the standard scheduler runs");
-        // Acknowledged (even with no drops), the same stack defers.
-        let mut f = stack_frontier(3, &[]).0.unwrap();
-        assert_ne!(f.ready_set(), BTreeSet::from([0, 1, 2]));
-    }
-
-    #[test]
-    fn a_coarse_tile_dropped_before_the_dag_never_witnesses() {
-        // No drop: the top coarse tile cancels both lower coarse tiles.
-        let (f, plan) = stack_frontier(3, &[]);
-        let mut f = f.unwrap();
-        let mut table = UnitTable::for_plan(&plan, false, 0);
-        assert_eq!(f.ready_set(), BTreeSet::from([2]));
-        assert_eq!(stream(&mut f, &mut table, 2, &plan), vec![0..1, 1..2]);
-        // Two scenes, top dropped: the lower tile waits on nothing.
-        assert!(stack_frontier(2, &[1]).0.is_none());
-        // Three scenes, top dropped: the middle tile's only witness is gone,
-        // so it streams at once; the bottom one waits on the middle, which is
-        // drawn, and never on the dropped top tile.
-        let (f, plan) = stack_frontier(3, &[2, 2, 99]);
-        let mut f = f.unwrap();
-        let mut table = UnitTable::for_plan(&plan, false, 0);
-        assert_eq!(f.ready_set(), BTreeSet::from([1, 2]));
-        assert!(stream(&mut f, &mut table, 2, &plan).is_empty());
-        assert!(
-            !f.ready_set().contains(&0),
-            "the dropped tile neither cancels nor releases"
-        );
-        assert_eq!(stream(&mut f, &mut table, 1, &plan), vec![0..1]);
-        // Its validity is still the data's own.
-        assert_eq!(f.completed(2, &table).map(|c| c.2), Some(None));
-    }
-
-    #[test]
-    fn a_coarse_tile_dropped_after_the_dag_releases_its_waiting_tiles() {
-        let (f, plan) = stack_frontier(2, &[]);
-        let mut f = f.unwrap();
-        let mut table = UnitTable::for_plan(&plan, false, 0);
-        assert!(!f.ready_set().contains(&0));
-        assert!(f.drop_tiles(&[1], &plan, &table).is_empty());
-        assert!(f.ready_set().contains(&0), "released for fetching");
-        // Repeated and unknown reports change nothing; the dropped tile's
-        // own data cancels nothing.
-        assert!(f.drop_tiles(&[1, 7], &plan, &table).is_empty());
-        assert!(stream(&mut f, &mut table, 1, &plan).is_empty());
-        assert!(f.cancelled_tiles().is_empty());
-
-        // Screen-grid edges (coarse preview not certified): a host that
-        // reports late, after the top tile's first strip already cancelled
-        // tile 0. That cancellation is final; the valid cells are revoked, so
-        // tile 1 (under the second strip) is released exactly once instead.
-        let (frontier, plan) = make_fixture(MeshLevel::Underlay, MeshLevel::Underlay, false);
-        let mut f = frontier.unwrap();
-        let mut table = UnitTable::for_plan(&plan, false, 0);
-        let strip = |i: usize| (plan.units[4 + i].output_rect, VALID.repeat(64 * 32));
-        let (r, data) = strip(0);
-        table.force(4, crate::query::UnitState::Done);
-        assert_eq!(f.observe(4, r, &data, &plan, &table), vec![0..1]);
-        assert!(!f.ready_set().contains(&1));
-        assert!(f.drop_tiles(&[4], &plan, &table).is_empty());
-        assert!(f.ready_set().contains(&1));
-        assert!(f.remaining().iter().all(|&n| n == 0));
-        let (r, data) = strip(1);
-        table.force(5, crate::query::UnitState::Done);
-        assert!(
-            f.observe(4, r, &data, &plan, &table).is_empty(),
-            "no cancellation by a dropped tile"
-        );
-        assert_eq!(f.cancelled_tiles(), BTreeSet::from([0]));
-        assert!(!f.needs_draw_floor());
-    }
-
-    #[test]
-    fn a_dropped_tile_cancelled_later_resolves_its_lower_tiles_once() {
-        // Screen-grid edges only (preview not certified): every edge counts.
-        let (dag, plan) = stack(MeshLevel::Underlay, 4, true);
-        assert!((0..3).all(|t| dag.screen_edge(t)));
         let mut f = primed_resumed(
             dag,
             &plan,
             |_| false,
             |_| None,
             |_| false,
-            Host::default(),
+            Host {
+                coarse_preview: true,
+            },
             0,
         )
         .unwrap();
         let mut table = UnitTable::for_plan(&plan, false, 0);
-        assert_eq!(f.remaining(), [3, 2, 1, 0]);
-        // Tile 2 is dropped before it streams: its lower tiles' counts drop
-        // once now, and it still waits on tile 3 as a target. Tile 3 then
-        // cancels tiles 0, 1 and 2; tile 2's cancellation must not resolve
-        // tiles 0 and 1 a second time.
-        assert!(f.drop_tiles(&[2], &plan, &table).is_empty());
-        assert_eq!(f.remaining(), [2, 1, 1, 0]);
-        assert!(!f.ready_set().contains(&2));
-        assert_eq!(stream(&mut f, &mut table, 3, &plan), vec![0..1, 1..2, 2..3]);
-        assert!(f.remaining().iter().all(|&n| n == 0));
-
-        // L (scene 0) is covered by M (1) and X (2) together; T (3) covers
-        // all of M but only part of L. M is dropped, then T cancels it: L
-        // must keep waiting for X rather than be released by a second count.
-        let rects = [
-            [30., 30., 50., 50.],
-            [20., 20., 42., 60.],
-            [38., 20., 70., 60.],
-            [14., 14., 46., 66.],
-        ];
-        for at_creation in [false, true] {
-            let (dag, plan) = stack_rects(MeshLevel::Underlay, &rects);
-            assert_eq!(dag.in_degree(0), 3);
-            let host = Host {
-                dropped: if at_creation { &[1] } else { &[] },
-                ..Host::default()
-            };
-            let mut f =
-                primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0).unwrap();
-            let mut table = UnitTable::for_plan(&plan, false, 0);
-            if !at_creation {
-                assert!(f.drop_tiles(&[1], &plan, &table).is_empty());
-            }
-            assert_eq!(f.remaining()[0], 2);
-            assert_eq!(stream(&mut f, &mut table, 3, &plan), vec![1..2]);
-            assert_eq!(f.remaining()[0], 1, "M's cancellation resolved L twice");
-            assert!(!f.ready_set().contains(&0));
-            assert_eq!(stream(&mut f, &mut table, 2, &plan), vec![0..1]);
-        }
+        assert_eq!(f.ready_set(), BTreeSet::from([2]));
+        assert_eq!(stream(&mut f, &mut table, 2, &plan), vec![0..1, 1..2]);
     }
 
     #[test]
@@ -620,6 +496,8 @@ mod tests {
         let run = |hole: bool| {
             let mut meshes = vec![];
             let mut plan = Plan {
+                order: Default::default(),
+                accumulators: vec![],
                 window: Rect::new(0, 0, 100, 100),
                 units: vec![],
                 blocks: BTreeMap::new(),
@@ -655,6 +533,7 @@ mod tests {
             for (idx, &t) in order.iter().enumerate() {
                 let tile = meshes[t].tile;
                 plan.units.push(PlannedUnit {
+                    scene: Default::default(),
                     id: UnitId(idx as u32),
                     order_idx: idx,
                     output_rect: Rect::new(0, 0, tile.valid_rect.width(), tile.valid_rect.height()),
@@ -884,6 +763,10 @@ mod tests {
         use cogzilla_codec::{Compression, PlanarConfig, Predictor};
         use rg_core::ByteOrder;
         rg_plan::PlannedBlock {
+            storage: rg_plan::BlockStorage::Whole,
+            zstd_window: None,
+            object: rg_core::ObjectId::ROOT,
+            fill: None,
             key,
             offset: u64::from(key.block_idx) * 10,
             compressed_len: 10,
@@ -891,6 +774,8 @@ mod tests {
                 width: 1,
                 height: 1,
                 sample_type: cogzilla_raster::SampleType::Uint8,
+                layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                zarr_codec: None,
                 samples_per_pixel: 1,
                 planar_config: PlanarConfig::Chunky,
                 compression: Compression::None,
@@ -919,6 +804,7 @@ mod tests {
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,
@@ -953,6 +839,7 @@ mod tests {
                 key.source,
                 0..10,
                 vec![CoalescedBlock {
+                    object: rg_core::ObjectId::ROOT,
                     key,
                     offset: 0,
                     len: 10,
@@ -982,6 +869,7 @@ mod tests {
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,
@@ -1073,6 +961,7 @@ mod tests {
         for (pos, key) in [(0, keys[1]), (1, keys[2]), (1, keys[3])] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,
@@ -1092,6 +981,7 @@ mod tests {
                 blocks
                     .iter()
                     .map(|&key| CoalescedBlock {
+                        object: rg_core::ObjectId::ROOT,
                         key,
                         offset: u64::from(key.block_idx) * 10,
                         len: 10,
@@ -1115,6 +1005,8 @@ mod tests {
             .fetches
             .insert(queued, coalesced(30, 30, 40, &keys[3..]));
         engine.pending_actions.push_back(Action::Fetch {
+            class: crate::FetchClass::Foreground,
+            object: rg_core::ObjectId::ROOT,
             id: queued,
             source: keys[3].source,
             offset: 30,

@@ -20,10 +20,13 @@
 // Exports are called by the host with raw pointers into linear memory; they cannot be `unsafe fn`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod decoder;
+pub use decoder::*;
+
 use std::alloc::{Layout, alloc, dealloc};
 
 use rg_core::{FetchId, FragToken, QueryId, WorkBudget};
-use rg_session::{Cmd, Event, Session, SessionConfig, decode_cmd, encode_events};
+use rg_session::{Cmd, Session, SessionConfig, decode_cmd, encode_events};
 
 /// The command was understood but refused; the output holds the UTF-8 message.
 pub const ERR_REJECTED: i32 = -1;
@@ -40,6 +43,7 @@ pub const ERR_BAD_ARGS: i32 = -4;
 /// Opaque handle to a Rastergeist `Session` inside WASM linear memory.
 pub struct EngineHandle {
     session: Session,
+    cursor: Option<(u32, rg_session::CursorExpression)>,
     /// Why the latest `rg_ingest_bytes` was rejected (cleared by the next accepted chunk).
     ingest_error: String,
 }
@@ -49,7 +53,7 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
 }
 
 /// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
 #[unsafe(no_mangle)]
@@ -91,8 +95,10 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
             arena_bytes,
             streaming_band_rows,
             ..SessionConfig::default()
-        }),
+        })
+        .with_decoder_host_scratch(decoder::HOST_SCRATCH),
         ingest_error: String::new(),
+        cursor: None,
     }))
 }
 
@@ -225,16 +231,10 @@ pub extern "C" fn rg_ingest_bytes(
     let Ok(bytes) = (unsafe { ffi_bytes(ptr, len) }) else {
         return -1;
     };
-    let cmd = Cmd::IngestBytes {
-        fetch: FetchId(fetch_id),
-        bytes: bytes.to_vec(),
-    };
     h.ingest_error.clear();
-    for event in h.session.command(cmd) {
-        if let Event::Rejected { error } = event {
-            h.ingest_error = error;
-            return -1;
-        }
+    if let Err(error) = h.session.ingest_bytes(FetchId(fetch_id), bytes) {
+        h.ingest_error = error.to_string();
+        return -1;
     }
     0
 }
@@ -249,6 +249,67 @@ pub extern "C" fn rg_ingest_error(handle: *const EngineHandle, out: *mut u8, cap
     let n = h.ingest_error.len().min(out.len());
     out[..n].copy_from_slice(&h.ingest_error.as_bytes()[..n]);
     n as i32
+}
+
+/// Install one relayed Manifest v4 expression in a cursor-only handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_cursor_layer(
+    handle: *mut EngineHandle,
+    query: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Ok(bytes)) = (hnd(handle), unsafe { ffi_bytes(ptr, len) }) else {
+        return ERR_BAD_ARGS;
+    };
+    let Some(layer) = rg_session::CursorExpression::decode(bytes) else {
+        return ERR_REJECTED;
+    };
+    h.cursor = Some((query, layer));
+    0
+}
+
+/// Evaluate raw sample words for the installed layer. Writes one packed R32UI
+/// word per output and returns the channel count. Buffers may be unaligned.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_eval_lane(
+    handle: *const EngineHandle,
+    query: u32,
+    samples: *const u8,
+    count: usize,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return ERR_BAD_ARGS;
+    };
+    if count > 256 {
+        return ERR_BAD_ARGS;
+    }
+    let Ok(bytes) = (unsafe { ffi_bytes(samples, count * 4) }) else {
+        return ERR_BAD_ARGS;
+    };
+    let words: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        .collect();
+    let evaluated = match &h.cursor {
+        Some((id, layer)) => (*id == query).then(|| layer.lane(&words)).flatten(),
+        None => h.session.eval_lane(QueryId(query), &words),
+    };
+    let Some(values) = evaluated else {
+        return ERR_REJECTED;
+    };
+    if cap < values.len() * 4 {
+        return ERR_OUT_TOO_SMALL;
+    }
+    let Some(dst) = out_slice(out, values.len() * 4) else {
+        return ERR_BAD_ARGS;
+    };
+    for (word, chunk) in values.iter().zip(dst.chunks_exact_mut(4)) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    values.len() as i32
 }
 
 /// Release an emitted fragment buffer after the host has consumed it (exactly once per
@@ -277,8 +338,8 @@ pub extern "C" fn rg_fragment_len(handle: *const EngineHandle, token: u64) -> us
         .map_or(0, <[u8]>::len)
 }
 
-/// The latest `NativeView` manifest of `query`; valid until the next `NativeView` record.
-/// Empty (length 0) for any other query.
+/// Manifest bytes for a delivered record or a still-queued proposal of `query`.
+/// A peek preserves the delivered bytes until the replacement record is consumed.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_view_ptr(handle: *const EngineHandle, query: u32) -> *const u8 {
     unsafe { handle.as_ref() }.map_or(core::ptr::null(), |h| {
@@ -289,6 +350,220 @@ pub extern "C" fn rg_view_ptr(handle: *const EngineHandle, query: u32) -> *const
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_view_len(handle: *const EngineHandle, query: u32) -> usize {
     unsafe { handle.as_ref() }.map_or(0, |h| h.session.view(QueryId(query)).len())
+}
+
+fn key_at(ptr: *const u8) -> Option<rg_core::BlockKey> {
+    let bytes = unsafe { ffi_bytes(ptr, 12) }.ok()?;
+    let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    Some(rg_core::BlockKey {
+        source: rg_core::SourceId(word(0)),
+        ifd: word(4).try_into().ok()?,
+        block_idx: word(8),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_remote_tee(
+    handle: *mut EngineHandle,
+    worker: u8,
+    epoch: u32,
+    fetch: u64,
+    key: *const u8,
+    generation: u32,
+    at: usize,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Some(key), Ok(bytes)) =
+        (hnd(handle), key_at(key), unsafe { ffi_bytes(ptr, len) })
+    else {
+        return ERR_BAD_ARGS;
+    };
+    i32::from(h.session.remote_tee(
+        worker,
+        epoch,
+        rg_core::FetchId(fetch),
+        key,
+        generation,
+        at,
+        bytes,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_ingest_rows(
+    handle: *mut EngineHandle,
+    worker: u8,
+    epoch: u32,
+    key: *const u8,
+    generation: u32,
+    row_start: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Some(k), Ok(bytes)) = (hnd(handle), key_at(key), unsafe { ffi_bytes(ptr, len) })
+    else {
+        return ERR_BAD_ARGS;
+    };
+    match h
+        .session
+        .ingest_rows(worker, epoch, k, generation, row_start, bytes)
+    {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => ERR_REJECTED,
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_bitmap_upload(h: *mut EngineHandle, on: i32) {
+    if let Some(h) = hnd(h) {
+        h.session.set_bitmap_upload(on != 0);
+    }
+}
+
+/// Describe the eligible physical tile, or acknowledge a synchronous upload with
+/// commit=1. Epoch, query and decoder generation are validated in both calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_bitmap_tile(
+    h: *mut EngineHandle,
+    query: u32,
+    key: *const u8,
+    generation: u32,
+    epoch: u32,
+    out: *mut u8,
+    commit: u32,
+) -> i32 {
+    let (Some(h), Some(key)) = (hnd(h), key_at(key)) else {
+        return ERR_BAD_ARGS;
+    };
+    if commit == 1 {
+        return i32::from(
+            h.session
+                .finish_bitmap(QueryId(query), key, generation, epoch),
+        );
+    }
+    let Some(out) = out_slice(out, 44) else {
+        return ERR_BAD_ARGS;
+    };
+    let Some(target) = h
+        .session
+        .bitmap_target(QueryId(query), key, generation, epoch)
+    else {
+        return 0;
+    };
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(target) {
+        *dst = word.to_le_bytes();
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_external_jpeg(h: *mut EngineHandle, on: i32) {
+    if let Some(h) = hnd(h) {
+        h.session.set_external_jpeg(on != 0);
+    }
+}
+/// Synchronous planner-worker decoder time for the decoded tier's refetch-cost model.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_observe_decode_us(h: *mut EngineHandle, id: u64, bytes: u32, micros: f64) {
+    if let Some(h) = hnd(h) {
+        h.session.observe_decode_us(FetchId(id), bytes, micros);
+    }
+}
+
+/// Current transport priority, including promotion and release of shared prefixes.
+/// -1 means the engine already discarded the GET, 0 normal, 1 speculative.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_class(h: *mut EngineHandle, id: u64) -> i32 {
+    match hnd(h).and_then(|h| h.session.fetch_class(FetchId(id))) {
+        None => -1,
+        Some(rg_session::FetchClass::Foreground) => 0,
+        Some(rg_session::FetchClass::Speculative) => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_planner_budget(h: *mut EngineHandle) -> usize {
+    hnd(h).map_or(0, |h| h.session.planner_budget())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_decode_epoch(h: *mut EngineHandle) -> u32 {
+    hnd(h).map_or(0, |h| h.session.decode_epoch())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_decode_backlog(h: *mut EngineHandle) -> i32 {
+    i32::from(hnd(h).is_some_and(|h| h.session.decode_backlog()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_activate_decoder(
+    h: *mut EngineHandle,
+    worker: u8,
+    budget: usize,
+    slab: u32,
+    slabs: u16,
+    rows: u16,
+) -> i32 {
+    i32::from(hnd(h).is_some_and(|h| {
+        h.session
+            .activate_decoder(worker, budget, slab, slabs, rows)
+    }))
+}
+use rg_session::DecodeAttachment;
+fn attachment<'a>(h: *const EngineHandle) -> Option<&'a DecodeAttachment> {
+    unsafe { h.as_ref() }?.session.decode_attachment()
+}
+fn blob<'a>(h: *const EngineHandle) -> &'a [u8] {
+    match attachment(h) {
+        Some(DecodeAttachment::Descriptor { bytes, .. } | DecodeAttachment::Jpeg { bytes, .. }) => {
+            bytes
+        }
+        None => &[],
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_blob_ptr(h: *const EngineHandle) -> *const u8 {
+    blob(h).as_ptr()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_blob_len(h: *const EngineHandle) -> usize {
+    blob(h).len()
+}
+
+/// Write [width,height,spp,photometric] or [source,ifd,table_ptr,table_len]
+/// for the indexed attachment. Returns zero once all entries have been read.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_info(h: *const EngineHandle, index: usize, out: *mut u8) -> i32 {
+    let Some(out) = out_slice(out, 16) else {
+        return ERR_BAD_ARGS;
+    };
+    let job = attachment(h);
+    let words = match job {
+        Some(DecodeAttachment::Descriptor { tables, .. }) => match tables.get(index) {
+            Some((s, ifd, b)) => [
+                s.0,
+                u32::from(*ifd),
+                b.as_ptr() as usize as u32,
+                b.len() as u32,
+            ],
+            None => return 0,
+        },
+        Some(DecodeAttachment::Jpeg { spec, .. }) if index == 0 => [
+            spec.width,
+            spec.height,
+            spec.samples_per_pixel.into(),
+            spec.photometric.into(),
+        ],
+        _ => return 0,
+    };
+    for (dst, word) in out.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    // 2 requests local zune for an unsupported SOF, precision or sampling layout.
+    if matches!(job,Some(a @ DecodeAttachment::Jpeg{..}) if !a.native_jpeg_supported()) {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +617,45 @@ mod tests {
             vmax: 1.0,
             ramp: 0,
         }
+    }
+
+    #[test]
+    fn cache_only_point_stack_accepts_1024_and_returns_eight_words_per_scene() {
+        let handle = rg_engine_new(1 << 20, 8);
+        let n = rg_session::MAX_SERIES_SCENES;
+        let stack = |n| Submit::PointSeries {
+            bindings: (0..n).map(|i| (i, 0)).collect(),
+            counts: None,
+            n_scenes: n,
+            x: 0.,
+            y: 0.,
+            level: u32::MAX,
+            ir: vec![1, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0],
+        };
+        let bytes = encode_cmd(&Cmd::InspectStack {
+            stack: stack(n),
+            scene_values: vec![],
+        });
+        let mut reply = vec![0u8; 16 + 64 * n as usize];
+        let len = rg_command(
+            handle,
+            bytes.as_ptr(),
+            bytes.len(),
+            reply.as_mut_ptr(),
+            reply.len(),
+        );
+        assert_eq!(len as usize, reply.len());
+        assert_eq!(reply[0..4], 4u32.to_le_bytes());
+        assert_eq!(reply[8..12], n.to_le_bytes());
+        assert_eq!(reply[12..16], 0u32.to_le_bytes());
+        for (i, record) in reply[16..].chunks_exact(64).enumerate() {
+            assert_eq!(record[0..8], (i as f64).to_le_bytes());
+            assert_eq!(record[56..64], 4f64.to_le_bytes());
+        }
+        assert_eq!(poll(handle, 128).unwrap().tag, PollTag::Idle);
+        let err = command(handle, &Cmd::Submit(stack(n + 1))).unwrap_err();
+        assert_eq!(err.0, ERR_REJECTED);
+        rg_engine_free(handle);
     }
 
     #[test]

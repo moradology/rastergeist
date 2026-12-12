@@ -3,6 +3,25 @@
 use super::*;
 
 impl Engine {
+    fn complete_unit(&mut self, unit_pos: usize, deps_keys: BTreeSet<BlockKey>) {
+        // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
+        // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
+        // `Done` consumes this unit's uses in the liveness ledger, so residency
+        // below already sees them gone.
+        if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
+            run.units.transition(unit_pos, UnitState::Done);
+        }
+        self.stamp_coarse_coverage();
+        for key in deps_keys {
+            if let Some(cb) = self.blocks.get_mut(&key) {
+                self.tick += 1;
+                cb.last_touch = self.tick;
+            }
+            if !self.cfg.retain_warm {
+                self.drop_if(&key, |r| r == Residency::Warm);
+            }
+        }
+    }
     pub(crate) fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
         let unit_pos = self.query.as_ref()?.phase.run()?.units.front_ready()?;
         let unit_id = UnitId(unit_pos as u32);
@@ -17,12 +36,73 @@ impl Engine {
         if !self.evict_for(out_size, unit_id.0 as usize, &BTreeSet::new()) {
             return None;
         }
+        if self.query.as_ref()?.plan()?.units[unit_pos]
+            .kind
+            .acc_id()
+            .is_some()
+        {
+            return self.execute_composite(unit_pos, remaining, out_size);
+        }
         let q = self.query.as_mut()?;
         let run = q.phase.run_mut()?;
         run.units.pop_ready();
         let unit = &run.plan.units[unit_id.0 as usize];
+        if let Some(slot) = run.series_slots.get_mut(unit_pos) {
+            // Use the physical keys installed by the planner (sharded sources remap
+            // logical geometry addresses to the block and plane actually decoded).
+            if let rg_plan::SeriesSlot::Covered(locs) = slot {
+                for dep in &unit.deps {
+                    let read = locs[dep.input_idx as usize]
+                        .as_mut()
+                        .and_then(|l| l.block.as_mut())
+                        .expect("planned point dependency");
+                    read.key = dep.block;
+                    read.band_offset = dep.band_offset;
+                }
+            }
+            let calibrated = q
+                .series_programs
+                .get(usize::from(unit.scene.0))
+                .map(|p| QueryProgram::Scalar(p.clone()));
+            let sample = series::sample_slot(
+                &self.blocks,
+                &mut self.frame,
+                slot,
+                unit.scene,
+                calibrated.as_ref().unwrap_or(&q.program),
+            );
+            q.stats.series.as_mut().expect("point-series records")[unit.scene.0 as usize] = sample;
+            q.stats.units_emitted += 1;
+            if q.stats.first_emit_at_block_bytes.is_none() {
+                q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
+                q.stats.timeline.first_emit_ms = Self::since(self.clock_ms, q.submitted_ms);
+            }
+            let action = Action::SeriesSample {
+                query: q.id,
+                sample,
+            };
+            let keys = unit.block_keys();
+            self.complete_unit(unit_pos, keys);
+            if let Some(q) = self.query.as_mut()
+                && q.phase.run().is_some_and(|run| run.units.none_live())
+            {
+                q.largest_admitted_output = 0
+            }
+            *remaining = remaining.saturating_sub(1);
+            return Some(action);
+        }
         let tile = unit.native_tile();
         let histogram_only = unit.histogram_only();
+        let raw_band = match unit.kind {
+            UnitKind::Native {
+                output:
+                    rg_plan::NativeOutput::Band {
+                        pool, sample_type, ..
+                    },
+                ..
+            } => Some((pool, sample_type)),
+            _ => None,
+        };
         let mut strip = tile
             .filter(|_| !histogram_only)
             .map(|_| StripData::new(out_size));
@@ -45,36 +125,66 @@ impl Engine {
             let h = unit.output_rect.height() as usize;
             let bpp = q.output.format.bytes_per_pixel();
 
-            debug_assert_eq!(out.len(), if histogram_only { 0 } else { h * w * bpp });
+            debug_assert_eq!(out.len(), unit.output_bytes(q.output.format));
             let ramp = (q.output.format == PixelFormat::Rgba8).then(|| {
                 q.output
                     .ramp
                     .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0))
             });
-            let clip = tile.and_then(|t| analytics.native().map(|h| &h.masks[t.tile_id as usize]));
+            let clip = tile
+                .filter(|_| raw_band.is_none())
+                .and_then(|t| analytics.native().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_sketch = clip
                 .filter(|m| !matches!(m, ClipMask::Empty))
                 .map(|_| DdSketch::new());
             let mut unit_hist = q
                 .output
                 .histogram
+                .filter(|_| raw_band.is_none())
                 .filter(|_| !matches!(clip, Some(ClipMask::Empty)))
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
-            // Histogram units always run the VM so every counted lane is the value the
+            // Populate one frame register for the entire fill. All output packers,
+            // clip-masked reductions and validity observers below consume it normally.
+            let fill_reg = match unit.kind {
+                UnitKind::Fill {
+                    fill: rg_expr::Prune::Const(value),
+                    ..
+                } => {
+                    self.frame.f[0].0.fill(value);
+                    self.frame.s[0] = rg_core::Summary::AllValid;
+                    Some(0)
+                }
+                UnitKind::Fill {
+                    fill: rg_expr::Prune::Nodata,
+                    ..
+                } => {
+                    self.frame.s[0] = rg_core::Summary::NoneValid;
+                    Some(0)
+                }
+                _ => None,
+            };
+
+            // Histogram units always use the VM register so every counted lane is the value the
             // VM would display. The fused path serves display-only scalar R32UI strips.
             let r32ui_only = q.output.format == PixelFormat::R32ui
                 && unit_hist.is_none()
                 && unit_sketch.is_none()
                 && !histogram_only;
             let fused = match &q.program {
-                QueryProgram::Scalar(prog) if r32ui_only => rg_kernel::R32uiPlan::compile(prog),
+                QueryProgram::Scalar(prog) if r32ui_only && fill_reg.is_none() => {
+                    rg_kernel::R32uiPlan::compile(prog)
+                }
                 _ => None,
             };
             // A sketch exists exactly for camera units with a non-empty clip mask.
             let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
+            let mut evaluated_lanes = 0u64;
             let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
+                if fill_reg.is_none() {
+                    evaluated_lanes += (row.len() / bpp) as u64;
+                }
                 if fused.as_ref().is_some_and(|p| {
                     p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
                 }) {
@@ -84,8 +194,10 @@ impl Engine {
                     let len = dst.len() / bpp;
                     let cx0 = x0 + chunk * LANES;
                     match &q.program {
-                        QueryProgram::Scalar(prog) => {
-                            let reg = self.frame.eval_chunk(prog, views, cx0, len);
+                        QueryProgram::Scalar(prog)
+                        | QueryProgram::Composite { value: prog, .. } => {
+                            let reg = fill_reg
+                                .unwrap_or_else(|| self.frame.eval_chunk(prog, views, cx0, len));
                             if let Some(hist) = &mut unit_hist {
                                 self.frame.accumulate_histogram(reg, len, hist);
                             }
@@ -125,137 +237,78 @@ impl Engine {
                 }
             };
 
-            if let (PlanKind::Reprojected(meta), UnitKind::Warped(warps)) = (&plan.kind, &unit.kind)
-            {
-                // Reprojected path: assemble halo-padded SourceWindow per input, compute
-                // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
-                // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-                let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
-                for warp in warps {
-                    let sw = warp.src_rect.width() as usize;
-                    let sh = warp.src_rect.height() as usize;
-                    let mut win = SourceWindow::new(
-                        0, // fill_patch returns window-local pixel edges
-                        0, sw, sh,
-                    );
-                    if sw > 0 && sh > 0 {
-                        for dep in unit.deps.iter().filter(|d| d.input_idx == warp.input_idx) {
-                            let spec = BlockRows::spec(&self.blocks, &dep.block);
-                            let bx0 = dep.block_origin_x;
-                            let by0 = dep.block_origin_y;
-                            let bx1 = bx0 + spec.width;
-                            let by1 = by0 + spec.height;
-                            let ix0 = warp.src_rect.x0.max(bx0);
-                            let iy0 = warp.src_rect.y0.max(by0);
-                            let ix1 = warp.src_rect.x1.min(bx1);
-                            let iy1 = warp.src_rect.y1.min(by1);
-                            if ix0 >= ix1 || iy0 >= iy1 {
-                                continue;
-                            }
-                            let spp = spec.samples_per_pixel as usize;
-                            let boff = dep.band_offset as usize;
-                            let bps = spec.sample_type.bytes_per_sample();
-                            for sy in iy0..iy1 {
-                                let row_bytes = self.blocks.row_bytes(&dep.block, sy - by0);
-                                let dst_y = (sy - warp.src_rect.y0) as usize;
-                                for sx in ix0..ix1 {
-                                    let sample_idx = ((sx - bx0) as usize) * spp + boff;
-                                    let byte_off = sample_idx * bps;
-                                    let raw = decode_sample_f64(
-                                        &row_bytes[byte_off..byte_off + bps],
-                                        spec.sample_type,
-                                        spec.byte_order,
-                                    );
-                                    let is_nd = match spec.nodata {
-                                        Some(nd) if nd.is_nan() => raw.is_nan(),
-                                        Some(nd) => raw == nd,
-                                        None => false,
-                                    };
-                                    let dst_idx = dst_y * sw + ((sx - warp.src_rect.x0) as usize);
-                                    if !is_nd {
-                                        win.values[dst_idx] = raw as f32;
-                                        win.valid[dst_idx] = 0xFF;
-                                    }
-                                }
+            if let Some((_, sample)) = raw_band {
+                let dep = &unit.deps[0];
+                let spec = BlockRows::spec(&self.blocks, &dep.block);
+                let bytes = sample.bytes_per_sample();
+                for (y, dst) in out.chunks_exact_mut(w * bytes).enumerate() {
+                    let y = dep.row_start + y as u32;
+                    let band = self
+                        .blocks
+                        .plane_rows(&dep.block, y..y + 1, dep.band_offset, spec);
+                    let stride = usize::from(band.stride) * bytes;
+                    let offset = band.byte_offset(dep.tile_x_off as usize, bytes);
+                    let row = band.bytes;
+                    if stride == bytes
+                        && (bytes == 1 || spec.byte_order == rg_core::ByteOrder::Little)
+                    {
+                        dst.copy_from_slice(&row[offset..offset + w * bytes]);
+                    } else {
+                        for (x, pixel) in dst.chunks_exact_mut(bytes).enumerate() {
+                            let start = offset + x * stride;
+                            pixel.copy_from_slice(&row[start..start + bytes]);
+                            if spec.byte_order == rg_core::ByteOrder::Big {
+                                pixel.reverse();
                             }
                         }
                     }
-                    windows.push(win);
                 }
-
-                // Compute on-the-fly (u, v) grids per input for this patch (`w * h` pixels).
-                let patch_px = w * h;
-                let total_uv = patch_px * warps.len();
-                self.warp_u_scratch.resize(total_uv, f32::NAN);
-                self.warp_v_scratch.resize(total_uv, f32::NAN);
-
-                for (i, warp) in warps.iter().enumerate() {
-                    let u_slice = &mut self.warp_u_scratch[i * patch_px..(i + 1) * patch_px];
-                    let v_slice = &mut self.warp_v_scratch[i * patch_px..(i + 1) * patch_px];
-                    u_slice.fill(f32::NAN);
-                    v_slice.fill(f32::NAN);
-                    if warp.src_rect.is_empty() {
-                        continue;
-                    }
-                    self.native_stats.warp_calls += 1;
-                    self.native_stats.warp_px += patch_px as u64;
-                    let (_, points) = meta.fill_patch(
-                        usize::from(warp.input_idx),
-                        unit.output_rect,
-                        [warp.src_rect.x0, warp.src_rect.y0],
-                        u_slice,
-                        v_slice,
-                    );
-                    self.native_stats.proj_points += points;
-                }
-
-                let mut resampled_f: Vec<Vec<f32>> = vec![vec![0.0; w]; warps.len()];
-                let mut resampled_m: Vec<Vec<u8>> = vec![vec![0; w]; warps.len()];
-
-                for local_y in 0..h {
-                    let row_off = local_y * w;
-                    for i in 0..warps.len() {
-                        let base = i * patch_px + row_off;
-                        windows[i].resample_row(
-                            q.resample,
-                            &self.warp_u_scratch[base..base + w],
-                            &self.warp_v_scratch[base..base + w],
-                            &mut resampled_f[i],
-                            &mut resampled_m[i],
-                        );
-                    }
-                    let row_views: Vec<RowView<'_>> = (0..warps.len())
-                        .map(|i| RowView::ResampledF32 {
-                            values: &resampled_f[i],
-                            valid: &resampled_m[i],
-                        })
-                        .collect();
-
-                    evaluate(
-                        &row_views,
-                        0,
-                        &mut out[local_y * w * bpp..(local_y + 1) * w * bpp],
-                    );
-                }
+            } else if let (PlanKind::Reprojected(meta), UnitKind::Warped(warps)) =
+                (&plan.kind, &unit.kind)
+            {
+                warped_rows(
+                    &self.blocks,
+                    &unit.deps,
+                    meta,
+                    warps,
+                    unit.output_rect,
+                    q.resample,
+                    &mut self.warp_u_scratch,
+                    &mut self.warp_v_scratch,
+                    &mut self.native_stats,
+                    |y, views, _| evaluate(views, 0, &mut out[y * w * bpp..(y + 1) * w * bpp]),
+                );
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
-                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
-                // Native camera analytics: count only the clip mask's visible pixel
-                // centres, one row at a time in left-to-right order, so each strip's
-                // fixed-bin f64 sum is independent of how its bytes arrived. The
-                // sketch and its moments are integer accumulators and need no order.
-                let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
-                let mut strip_hist =
-                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
                 // A mosaic scene's slots can alias one physical binding, which the
-                // query's deduplicated input list holds only once: size by slot index.
+                // query's deduplicated input list holds only once: size by slot index,
+                // program arity and the scene's declared logical bindings so mirrored
+                // band slots never index out of bounds.
+                let scene = tile.map(|t| analytics.native().map_or(0, |h| h.group(t.tile_id) as u32));
+                let declared_slots =
+                    scene.map_or(0, |s| self.residency.bands().declared_inputs(q.id, s));
                 let slots = unit
                     .deps
                     .iter()
                     .map(|d| d.input_idx as usize + 1)
                     .max()
                     .unwrap_or(0)
-                    .max(q.inputs.len());
-                let mut row_views = vec![RowView::Invalid; slots];
+                    .max(q.inputs.len())
+                    .max(q.program.max_inputs())
+                    .max(declared_slots);
+                let needs_mirrors = fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
+                let stale_mirrors = needs_mirrors && q.residency_gen != self.residency.generation();
+                if stale_mirrors {
+                    unit_sketch = None;
+                    unit_hist = None;
+                } else {
+                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
+                // Native camera analytics: count only the clip mask's visible pixel
+                // centres, one row at a time in left-to-right order, so each strip's
+                // fixed-bin f64 sum is independent of how its bytes arrived. The
+                // sketch and its moments are integer accumulators and need no order.
+                let mut strip_hist =
+                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
+                let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
                     let mut spans = match clip {
@@ -269,15 +322,49 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let row = dep.row_start + local_y as u32;
-                        row_views[dep.input_idx as usize] = RowView::Raw {
-                            bytes: self.blocks.row_bytes(&dep.block, row),
-                            sample_type: spec.sample_type,
-                            byte_order: spec.byte_order,
-                            samples_per_pixel: spec.samples_per_pixel,
-                            band_offset: dep.band_offset,
-                            nodata: spec.nodata,
-                        };
+                        let mut band = self.blocks.plane_rows(
+                            &dep.block,
+                            row..row + 1,
+                            dep.band_offset,
+                            spec,
+                        );
+                        band.bytes = &band.bytes[dep.tile_x_off as usize
+                            * usize::from(band.stride)
+                            * spec.bytes_per_sample()..];
+                        physical[dep.input_idx as usize] =
+                            band.view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
+                    let mirrored = if needs_mirrors {
+                        let tile = tile.unwrap();
+                        self.residency.bands().analytics_rows(
+                            q.id,
+                            scene.unwrap_or(0),
+                            tile,
+                            unit.output_rect.y0 + local_y as u32,
+                            &unit.deps,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut combined;
+                    let row_views = if mirrored.is_empty() {
+                        &physical
+                    } else {
+                        combined = physical.clone();
+                        for (slot, sample_type, nodata, bytes) in &mirrored {
+                            if *slot < combined.len() {
+                                combined[*slot] = RowView::Raw {
+                                    bytes,
+                                    sample_type: *sample_type,
+                                    nodata: *nodata,
+                                    byte_order: rg_core::ByteOrder::Little,
+                                    samples_per_pixel: 1,
+                                    band_offset: 0,
+                                };
+                            }
+                        }
+                        &combined
+                    };
                     let row_out_base = local_y * w * bpp;
                     let mut x = 0usize;
                     while x < w {
@@ -290,11 +377,16 @@ impl Engine {
                             continue;
                         }
                         let len = end - x;
+                        if fill_reg.is_none() {
+                            evaluated_lanes += len as u64;
+                        }
                         let program = q
                             .program
                             .scalar()
                             .expect("camera histograms are scalar-only");
-                        let reg = self.frame.eval_chunk(program, &row_views, tile_x + x, len);
+                        let reg = fill_reg.unwrap_or_else(|| {
+                            self.frame.eval_chunk(program, row_views, x, len)
+                        });
                         let ranges =
                             spans
                                 .iter()
@@ -332,6 +424,7 @@ impl Engine {
                     }
                 }
                 strip_hist.finish();
+                }
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
@@ -358,23 +451,22 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let first = dep.row_start + y as u32;
-                        let bytes = self
+                        row_views[dep.input_idx as usize] = self
                             .blocks
-                            .rows_bytes(&dep.block, first..first + rows as u32);
-                        row_views[dep.input_idx as usize] = RowView::Raw {
-                            bytes,
-                            sample_type: spec.sample_type,
-                            byte_order: spec.byte_order,
-                            samples_per_pixel: spec.samples_per_pixel,
-                            band_offset: dep.band_offset,
-                            nodata: spec.nodata,
-                        };
+                            .plane_rows(
+                                &dep.block,
+                                first..first + rows as u32,
+                                dep.band_offset,
+                                spec,
+                            )
+                            .view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
 
                     evaluate(&row_views, tile_x, dst);
                 }
             }
 
+            self.native_stats.evaluated_lanes += evaluated_lanes;
             if !histogram_only && tile.is_some() && self.native_stats.first_strip_block_len == 0 {
                 if let Some(dep) = unit
                     .deps
@@ -398,23 +490,7 @@ impl Engine {
             )
         };
 
-        // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
-        // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
-        // `Done` consumes this unit's uses in the liveness ledger, so residency
-        // below already sees them gone.
-        if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
-            run.units.transition(unit_pos, UnitState::Done);
-        }
-        self.stamp_coarse_coverage();
-        for key in deps_keys {
-            if let Some(cb) = self.blocks.get_mut(&key) {
-                self.tick += 1;
-                cb.last_touch = self.tick;
-            }
-            if !self.cfg.retain_warm {
-                self.drop_if(&key, |r| r == Residency::Warm);
-            }
-        }
+        self.complete_unit(unit_pos, deps_keys);
 
         if let Some(q) = self.query.as_mut() {
             let none_live = q.phase.run().is_some_and(|run| run.units.none_live());
@@ -425,18 +501,22 @@ impl Engine {
             let strips_left =
                 tile.and_then(|t| q.phase.run().map(|r| r.units.strips_left(t.tile_id)));
             let analytics = q.phase.run_mut().map(|run| &mut run.analytics);
-            if let (Some(Analytics::Native(native)), Some(t), Some(sketch), Some(strips_left)) =
-                (analytics, tile, unit_sketch, strips_left)
+            if let (Some(Analytics::Native(native)), Some(t), Some(strips_left)) =
+                (analytics, tile, strips_left)
             {
-                native.add_strip(
-                    t,
-                    out_rect.y0,
-                    TileAnalytics {
-                        histogram: unit_hist,
-                        sketch,
-                    },
-                    strips_left,
-                );
+                if let Some(sketch) = unit_sketch {
+                    native.add_strip(
+                        t,
+                        out_rect.y0,
+                        TileAnalytics {
+                            histogram: unit_hist,
+                            sketch,
+                        },
+                        strips_left,
+                    );
+                } else if q.residency_gen != self.residency.generation() {
+                    native.invalidate();
+                }
             } else if let (Some(h), Some(run)) = (unit_hist, q.phase.run_mut()) {
                 run.analytics.record_partial(unit_id, h);
             }
@@ -453,6 +533,20 @@ impl Engine {
         let token = self.alloc_frag_token();
         self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
+            if let Some((pool, sample)) = raw_band {
+                self.native_stats.strips += 1;
+                self.native_stats.rows += u64::from(out_rect.height());
+                return Some(Action::NativeBandStrip {
+                    query: qid,
+                    pool,
+                    tile,
+                    row_start: out_rect.y0,
+                    row_count: out_rect.height(),
+                    dtype: crate::gpu_layer::native_type(sample).unwrap().0,
+                    data,
+                    token,
+                });
+            }
             let q = self.query.as_mut()?;
             if let Some(run) = q.phase.run_mut()
                 && let (Some(f), plan) = (&mut run.frontier, &run.plan)
@@ -473,13 +567,6 @@ impl Engine {
             }
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());
-            // The host uploads every strip it receives: the ledger tracks each
-            // texture's row prefix and whether it holds any nodata word.
-            let invalid = (format == PixelFormat::R32ui)
-                .then(|| invalid_bounds(out_rect, &data))
-                .flatten();
-            self.residency
-                .observe_strip(qid, tile.tile_id, out_rect.y0, out_rect.y1, invalid);
             return Some(Action::NativeStrip {
                 query: qid,
                 tile_id: tile.tile_id,
@@ -508,14 +595,18 @@ impl Engine {
 /// Bounding box, in tile coordinates, of the nodata words of an R32UI strip
 /// covering `r`: the evidence of opacity a strip leaves (the frontier derives
 /// the same box from the same words).
-fn invalid_bounds(r: Rect, data: &[u8]) -> Option<Rect> {
+pub(super) fn invalid_bounds(r: Rect, data: &[u8], format: PixelFormat) -> Option<Rect> {
     let width = r.width() as usize;
     let mut invalid: Option<Rect> = None;
     for (dy, row) in data.chunks_exact(width * 4).enumerate() {
         let mut bad = row
             .chunks_exact(4)
             .enumerate()
-            .filter(|(_, p)| **p == rg_core::r32ui::NODATA.to_le_bytes());
+            .filter(|(_, p)| match format {
+                PixelFormat::R32ui => **p == rg_core::r32ui::NODATA.to_le_bytes(),
+                PixelFormat::Rgba8 => p[3] == 0,
+                PixelFormat::F32 => false,
+            });
         let Some((first, _)) = bad.next() else {
             continue;
         };
@@ -526,4 +617,125 @@ fn invalid_bounds(r: Rect, data: &[u8]) -> Option<Rect> {
         *b = Rect::new(b.x0.min(x0), b.y0.min(y), b.x1.max(x1), b.y1.max(y + 1));
     }
     invalid
+}
+
+/// Sample inputs onto one output patch before running either expression.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn warped_rows(
+    blocks: &BlockStore,
+    deps: &[rg_plan::BlockDep],
+    meta: &rg_plan::ReprojPlanMeta,
+    warps: &[rg_plan::UnitInputWarp],
+    rect: Rect,
+    resample: ResampleMode,
+    u_scratch: &mut Vec<f32>,
+    v_scratch: &mut Vec<f32>,
+    stats: &mut NativeStats,
+    mut visit: impl FnMut(usize, &[RowView<'_>], &[f32]),
+) {
+    let (w, h) = (rect.width() as usize, rect.height() as usize);
+    // Reprojected path: assemble halo-padded SourceWindow per input, compute
+    // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
+    // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
+    let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
+    for warp in warps {
+        let sw = warp.src_rect.width() as usize;
+        let sh = warp.src_rect.height() as usize;
+        let mut win = SourceWindow::new(
+            0, // fill_patch returns window-local pixel edges
+            0, sw, sh,
+        );
+        if sw > 0 && sh > 0 {
+            for dep in deps.iter().filter(|d| d.input_idx == warp.input_idx) {
+                let spec = BlockRows::spec(blocks, &dep.block);
+                let bx0 = dep.block_origin_x;
+                let by0 = dep.block_origin_y;
+                let bx1 = bx0 + spec.width;
+                let by1 = by0 + spec.height;
+                let ix0 = warp.src_rect.x0.max(bx0);
+                let iy0 = warp.src_rect.y0.max(by0);
+                let ix1 = warp.src_rect.x1.min(bx1);
+                let iy1 = warp.src_rect.y1.min(by1);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+                let bps = spec.sample_type.bytes_per_sample();
+                for sy in iy0..iy1 {
+                    let row = sy - by0;
+                    let band = blocks.plane_rows(&dep.block, row..row + 1, dep.band_offset, spec);
+                    let dst_y = (sy - warp.src_rect.y0) as usize;
+                    for sx in ix0..ix1 {
+                        let byte_off = band.byte_offset((sx - bx0) as usize, bps);
+                        let raw = decode_sample_f64(
+                            &band.bytes[byte_off..byte_off + bps],
+                            spec.sample_type,
+                            spec.byte_order,
+                        );
+                        let is_nd = match spec.nodata {
+                            Some(nd) if nd.is_nan() => raw.is_nan(),
+                            Some(nd) => raw == nd,
+                            None => false,
+                        };
+                        let dst_idx = dst_y * sw + ((sx - warp.src_rect.x0) as usize);
+                        if !is_nd {
+                            win.values[dst_idx] = raw as f32;
+                            win.valid[dst_idx] = 0xFF;
+                        }
+                    }
+                }
+            }
+        }
+        windows.push(win);
+    }
+
+    // Compute on-the-fly (u, v) grids per input for this patch (`w * h` pixels).
+    let patch_px = w * h;
+    let total_uv = patch_px * warps.len();
+    u_scratch.resize(total_uv, f32::NAN);
+    v_scratch.resize(total_uv, f32::NAN);
+
+    for (i, warp) in warps.iter().enumerate() {
+        let u_slice = &mut u_scratch[i * patch_px..(i + 1) * patch_px];
+        let v_slice = &mut v_scratch[i * patch_px..(i + 1) * patch_px];
+        u_slice.fill(f32::NAN);
+        v_slice.fill(f32::NAN);
+        if warp.src_rect.is_empty() {
+            continue;
+        }
+        stats.warp_calls += 1;
+        stats.warp_px += patch_px as u64;
+        let (_, points) = meta.fill_patch(
+            usize::from(warp.input_idx),
+            rect,
+            [warp.src_rect.x0, warp.src_rect.y0],
+            u_slice,
+            v_slice,
+        );
+        stats.proj_points += points;
+    }
+
+    let mut resampled_f: Vec<Vec<f32>> = vec![vec![0.0; w]; warps.len()];
+    let mut resampled_m: Vec<Vec<u8>> = vec![vec![0; w]; warps.len()];
+
+    for local_y in 0..h {
+        let row_off = local_y * w;
+        for i in 0..warps.len() {
+            let base = i * patch_px + row_off;
+            windows[i].resample_row(
+                resample,
+                &u_scratch[base..base + w],
+                &v_scratch[base..base + w],
+                &mut resampled_f[i],
+                &mut resampled_m[i],
+            );
+        }
+        let row_views: Vec<RowView<'_>> = (0..warps.len())
+            .map(|i| RowView::ResampledF32 {
+                values: &resampled_f[i],
+                valid: &resampled_m[i],
+            })
+            .collect();
+
+        visit(local_y, &row_views, &u_scratch[row_off..row_off + w]);
+    }
 }

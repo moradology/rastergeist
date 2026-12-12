@@ -24,33 +24,65 @@ use rg_plan::{
 };
 use thiserror::Error;
 
+pub mod composite;
+pub use composite::{AnalyticsScope, CompositeOp};
 mod blocks;
-use blocks::{
-    Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency,
-    share_is_live,
-};
+mod compressed;
+mod evict_score;
+mod prefetch;
+#[cfg(test)]
+mod prefetch_tests;
+pub use compressed::{CompressedOrigin, GovernorState, PrefetchPolicy, PrefetchStats};
+pub use rg_transport::FetchClass;
+mod codec_headers;
+pub mod decode_pool;
+mod remote;
+#[cfg(test)]
+mod remote_tests;
+use blocks::{Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency};
+use decode_pool::DecodePool;
+pub use rg_decode::BlockEnd;
 mod cache;
 mod eval;
+mod occlusion;
 mod planning;
 mod query;
 use planning::StepOutcome;
+pub use query::QueryProgram;
 use query::{
-    ActiveQuery, Admission, Analytics, DropProtocol, PlanStage, QueryPhase, QueryProgram, RunState,
+    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, ReplayCause, RunState,
     StagedView, Target, UnitState, Warmup, deps_ready,
 };
+mod block_stats;
 mod coverage;
 mod sources;
+mod zarr;
 use coverage::ValidityCache;
-pub mod manifest_v3;
+pub use sources::{IndexOrigin, InstallStatus, PackTrust};
+mod band_pool;
+mod gpu_layer;
+pub use gpu_layer::CursorExpression;
+pub mod manifest_v4;
+mod page_pool;
+mod page_residency;
+mod page_table;
+mod pending;
 mod residency;
+pub use page_pool::{PageKey, PoolFormat, PoolGeometry, Slot};
+pub use page_residency::PagePoolStats;
+use page_residency::{LevelGeometry, PagedTile};
+pub use page_table::{ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry};
 use residency::{ResidencyGeneration, ResidencyLedger};
 use rg_mosaic::MosaicFrontier;
 mod first_paint;
 
 mod inspect;
+mod series;
 pub use inspect::{
     MERCATOR_CAP, MERCATOR_MAX_LAT, PointInspection, SourceBounds3857, footprint_3857,
 };
+pub use rg_plan::SeriesLevel;
+pub use series::{SeriesSample, SeriesStatus};
 
 mod native;
 use native::{HistogramCache, MosaicSlots, NativeHistogram, TileAnalytics};
@@ -71,6 +103,8 @@ use rg_transport::{
 
 #[derive(Debug, Error)]
 pub enum ExecError {
+    #[error("decode protocol: {0}")]
+    DecodeProtocol(&'static str),
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
     #[error("source {0:?} was replaced during the query")]
@@ -98,6 +132,12 @@ impl ExecError {
 /// Engine-wide static configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// Evaluate smaller, disjoint quality inputs before admitting value blocks.
+    pub key_first: bool,
+    /// Separate ceiling for retained and in-flight compressed block data.
+    pub compressed_bytes: usize,
+    /// Retain foreground block bytes during active forecasts for local re-decode.
+    pub demotion_tee: bool,
     /// Hard memory ceiling for decoded block storage + active fragments (bytes).
     pub arena_bytes: usize,
     /// Maximum concurrent fetches in flight.
@@ -110,6 +150,8 @@ pub struct Config {
     pub coalesce_max_gap_bytes: u64,
     /// Maximum span of a merged block GET. An indivisible larger block may also serve contained ranges.
     pub coalesce_max_span_bytes: u64,
+    /// Single worker decoded bytes/s prior. Only multi-worker adaptive H2/H3 uses it.
+    pub worker_decode_bytes_per_sec: u64,
     /// Retain completed blocks in the engine-wide warm LRU cache across queries (default: true).
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
@@ -120,21 +162,38 @@ pub struct Config {
     pub early_stop: bool,
     /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
     pub dynamic_coverage: bool,
+    /// Accept live block-statistics proofs of fully valid mosaic output.
+    pub predecode_occlusion: bool,
+    /// Render native camera and mosaic views from the Manifest v4 virtual page pool.
+    pub paged_native: bool,
+    /// Host accepts native band pools and GPU expression layer records.
+    pub gpu_expr: bool,
+    /// Page size of the pool in texels: a power of two in `8..=256`, or 0 to
+    /// let the ledger choose (256, or 128 for small tiles or a low cap).
+    pub page_size: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            key_first: true,
+            compressed_bytes: 16 << 20,
+            demotion_tee: false,
             arena_bytes: 16 * 1024 * 1024, // 16 MiB default cap
             max_inflight_fetches: 6,
             streaming_band_rows: 16,
             header_probe_bytes: 64 * 1024,
             coalesce_max_gap_bytes: 64 * 1024,
             coalesce_max_span_bytes: 2 * 1024 * 1024,
+            worker_decode_bytes_per_sec: 100_000_000,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
             early_stop: true,
             dynamic_coverage: true,
+            predecode_occlusion: true,
+            paged_native: true,
+            gpu_expr: false,
+            page_size: 0,
         }
     }
 }
@@ -160,12 +219,30 @@ pub struct QuerySpec {
     pub output: OutputSpec,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodePaths {
+    pub native_jpeg: u32,
+    pub zune_jpeg: u32,
+    pub native_fallbacks: u32,
+}
+
 /// Telemetry counters proving overlap, coalescing efficiency, and bounded memory.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct QueryStats {
+    pub analytics_scope: Option<AnalyticsScope>,
+    /// Canonically ordered terminal records of a point-series query.
+    pub series: Option<Vec<SeriesSample>>,
     pub native: NativeStats,
+    pub decode_paths: DecodePaths,
+    pub initial_hidden_units: u64,
+    pub key_first_value_blocks_skipped: u64,
+    pub key_first_bytes_saved: u64,
+    pub issued_block_bytes: u64,
+    pub missing_shards: u64,
     pub bytes_ingested_metadata: u64,
     pub bytes_ingested_blocks: u64,
+    /// Late or duplicate row transfers ignored during this query.
+    pub stale_strips: u64,
     pub total_planned_block_bytes: u64,
     /// Block bytes ingested when the *first* output fragment was emitted.
     pub first_emit_at_block_bytes: Option<u64>,
@@ -184,6 +261,50 @@ pub struct QueryStats {
     /// Milliseconds from submission, on the host clock set by [`Engine::set_clock_ms`].
     /// Every milestone is `None` when the host never set a clock or it does not apply.
     pub timeline: Timeline,
+}
+
+// The foreground action trace includes Debug output. Preserve its stable field
+// order and append counters only when their optimization contributed work.
+impl std::fmt::Debug for QueryStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut record = f.debug_struct("QueryStats");
+        record
+            .field("analytics_scope", &self.analytics_scope)
+            .field("series", &self.series)
+            .field("native", &self.native)
+            .field("decode_paths", &self.decode_paths)
+            .field("issued_block_bytes", &self.issued_block_bytes)
+            .field("missing_shards", &self.missing_shards)
+            .field("bytes_ingested_metadata", &self.bytes_ingested_metadata)
+            .field("bytes_ingested_blocks", &self.bytes_ingested_blocks)
+            .field("stale_strips", &self.stale_strips)
+            .field("total_planned_block_bytes", &self.total_planned_block_bytes)
+            .field("first_emit_at_block_bytes", &self.first_emit_at_block_bytes)
+            .field("units_emitted", &self.units_emitted)
+            .field("blocks_fetched", &self.blocks_fetched)
+            .field("http_block_fetches", &self.http_block_fetches)
+            .field("blocks_evicted", &self.blocks_evicted)
+            .field("peak_arena_bytes", &self.peak_arena_bytes)
+            .field("resolved_ifd", &self.resolved_ifd)
+            .field("min_sim", &self.min_sim)
+            .field("histogram", &self.histogram)
+            .field("sketch", &self.sketch)
+            .field("early_stop", &self.early_stop)
+            .field("timeline", &self.timeline);
+        if self.initial_hidden_units != 0 {
+            record.field("initial_hidden_units", &self.initial_hidden_units);
+        }
+        if self.key_first_value_blocks_skipped != 0 {
+            record.field(
+                "key_first_value_blocks_skipped",
+                &self.key_first_value_blocks_skipped,
+            );
+        }
+        if self.key_first_bytes_saved != 0 {
+            record.field("key_first_bytes_saved", &self.key_first_bytes_saved);
+        }
+        record.finish()
+    }
 }
 
 /// Decode work and network bytes saved by stopping blocks at their row horizon.
@@ -218,7 +339,40 @@ pub struct Timeline {
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
+    SeriesSample {
+        query: QueryId,
+        sample: SeriesSample,
+    },
+    ProvisionalStretch {
+        query: QueryId,
+        p02: f32,
+        p98: f32,
+        approx: &'static str,
+    },
+    DecodeFetch {
+        id: FetchId,
+        worker: u8,
+        epoch: u32,
+        desc: Vec<u8>,
+        tables: Vec<(SourceId, u16, Vec<u8>)>,
+    },
+    ExtendDecode {
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        stop_row: u32,
+    },
+    ExternalDecode {
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        spec: rg_format::BlockSpec,
+        bytes: Vec<u8>,
+    },
     Fetch {
+        class: FetchClass,
+        object: rg_core::ObjectId,
         id: FetchId,
         source: SourceId,
         offset: u64,
@@ -234,7 +388,22 @@ pub enum Action {
         data: Vec<u8>,
         token: FragToken,
     },
+    /// A Manifest v4 transaction for a GPU host.
     NativeView(Vec<u8>),
+    /// A typed v4 transaction including the new layer's expression segments.
+    GpuLayer(Vec<u8>),
+    NativeBandStrip {
+        query: QueryId,
+        pool: u32,
+        tile: NativeTileSpec,
+        row_start: u32,
+        row_count: u32,
+        dtype: rg_expr::gpu::GpuDtype,
+        data: StripData,
+        token: FragToken,
+    },
+    /// Geometry for a planning-only host without a residency ledger.
+    PlannedGeometry(Vec<(usize, rg_plan::TileMesh)>),
     NativeStrip {
         query: QueryId,
         tile_id: u32,
@@ -265,6 +434,13 @@ pub use rg_transport::ResponseMeta;
 
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
+    prefetch: prefetch::Prefetch,
+    decode_pool: DecodePool,
+    decoder_host_scratch: usize,
+    epoch: u32,
+    external_jpeg: bool,
+    bitmap_upload: bool,
+    jpeg_fallback: BTreeSet<(SourceId, u16)>,
     cfg: Config,
     network: rg_transport::Network,
     link: LinkPolicy,
@@ -276,6 +452,7 @@ pub struct Engine {
 
     /// Engine-wide metadata cache & sparse parsers.
     sources: sources::SourceTable,
+    zarr: zarr::ZarrSources,
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BlockStore,
@@ -303,13 +480,11 @@ pub struct Engine {
     validity: ValidityCache,
     /// The host's native tile residency and GPU budget: every eviction decision.
     residency: ResidencyLedger,
-    /// Hosted by a GPU renderer: native views are emitted as Manifest v3 and
+    /// Hosted by a GPU renderer: native views are emitted as Manifest v4 and
     /// planned against the ledger's resident set instead of a submitted `have`.
     ledger_residency: bool,
-    /// The host can supply the R32UI words of its complete native textures,
-    /// so viewport analytics of resident tiles need no decode.
-    resident_words: bool,
-
+    stack_limit: usize,
+    page_readback: bool,
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
     warp_u_scratch: Vec<f32>,
@@ -319,6 +494,14 @@ pub struct Engine {
     /// single layer, bottom to top) plus the program, from the last non-probe
     /// submission. Kept after completion so `inspect_point_3857` can read back
     /// the rendered texel from resident blocks.
+    composite_viewport: Option<Camera3857>,
+    composite_mask_only: bool,
+    composite_key_first: bool,
+    composite_key_first_skipped: BTreeSet<BlockKey>,
+    readout_cache: composite::ReadoutCache,
+    scene_programs: Vec<Program>,
+    scene_keys: Vec<Program>,
+    last_rendered_levels: Vec<Vec<InputBinding>>,
     last_rendered_layers: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
     identity_program: Program,
 }
@@ -326,7 +509,16 @@ pub struct Engine {
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let arena = Arena::new(cfg.arena_bytes);
+        let mut residency = ResidencyLedger::default();
+        residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
+            prefetch: Default::default(),
+            decode_pool: DecodePool::default(),
+            decoder_host_scratch: 0,
+            epoch: remote::next_epoch(),
+            external_jpeg: false,
+            bitmap_upload: false,
+            jpeg_fallback: BTreeSet::new(),
             cfg,
             network: rg_transport::Network::default(),
             link: LinkPolicy::Adaptive,
@@ -336,6 +528,7 @@ impl Engine {
             next_frag_token: 1,
             tick: 0,
             sources: sources::SourceTable::default(),
+            zarr: Default::default(),
             blocks: BTreeMap::new(),
             decoder_generation: 0,
             clock_ms: None,
@@ -352,12 +545,21 @@ impl Engine {
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
-            residency: ResidencyLedger::default(),
-            ledger_residency: false,
-            resident_words: false,
+            residency,
+            ledger_residency: cfg.gpu_expr,
+            stack_limit: 0,
+            page_readback: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
+            composite_viewport: None,
+            composite_mask_only: false,
+            composite_key_first: false,
+            composite_key_first_skipped: BTreeSet::new(),
+            readout_cache: Default::default(),
+            scene_keys: Vec::new(),
+            scene_programs: Vec::new(),
+            last_rendered_levels: Vec::new(),
             last_rendered_layers: None,
             identity_program: Program::compile(&Expr::band(0)).expect("b0 compiles"),
         }
@@ -372,8 +574,44 @@ impl Engine {
     }
 
     pub fn set_budget(&mut self, arena_bytes: usize, streaming_band_rows: u32) {
+        let _ = self.try_set_budget(arena_bytes, streaming_band_rows);
+    }
+
+    /// A pool resize is atomic: reject a total below the current worker
+    /// partition and pinned planner bytes without changing either ledger.
+    pub fn try_set_budget(
+        &mut self,
+        arena_bytes: usize,
+        streaming_band_rows: u32,
+    ) -> Result<(), ExecError> {
+        let capacity = self.decode_pool.capacity();
+        let planner = arena_bytes
+            .checked_sub(capacity)
+            .ok_or(ExecError::DecodeProtocol(
+                "budget smaller than worker partition",
+            ))?;
+        // A reduction can have no live reservations between regions while
+        // still requiring a larger non-evictable accumulator on its next admission.
+        if planner < self.arena.budget()
+            && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
+            && !plan.accumulators.is_empty()
+        {
+            plan.simulate_min(planner)?;
+        }
+        if capacity != 0
+            && planner < self.arena.used()
+            && !self.evict_for(
+                self.arena.budget().saturating_sub(planner),
+                usize::MAX,
+                &BTreeSet::new(),
+            )
+        {
+            return Err(ExecError::DecodeProtocol(
+                "budget smaller than live reservations",
+            ));
+        }
         self.cfg.arena_bytes = arena_bytes;
-        self.arena.set_budget(arena_bytes);
+        self.arena.set_budget(planner);
         self.cfg.streaming_band_rows = streaming_band_rows.max(1);
         let empty = BTreeSet::new();
         if !self.evict_for(0, usize::MAX, &empty) {
@@ -387,6 +625,7 @@ impl Engine {
                 );
             }
         }
+        Ok(())
     }
 
     /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
@@ -395,6 +634,7 @@ impl Engine {
     pub fn set_clock_ms(&mut self, now_ms: f64) {
         if now_ms.is_finite() {
             self.clock_ms = Some(now_ms);
+            self.expire_speculative(now_ms);
         }
     }
 
@@ -428,7 +668,27 @@ impl Engine {
         self.residency_event(dropped);
     }
 
-    /// The host could not install Manifest v3 `seq`: roll back exactly its delta.
+    /// The host's device limits (`MAX_TEXTURE_SIZE`, `MAX_ARRAY_TEXTURE_LAYERS`;
+    /// 0: unknown). They constrain the page pool and page table.
+    pub fn set_gpu_limits(&mut self, max_texture_size: u32, max_array_layers: u32) {
+        let dropped = self
+            .residency
+            .set_gpu_limits(max_texture_size, max_array_layers);
+        self.residency_event(dropped);
+    }
+
+    /// Configure GPU virtual page rendering for native views
+    /// (`Config::paged_native`), with pages of `page_size` texels (0: chosen
+    /// by the ledger). A change drops what the ledger believes the host
+    /// holds: the host starts the new path empty.
+    pub fn set_paged_native(&mut self, on: bool, page_size: u32) {
+        self.cfg.paged_native = on;
+        self.cfg.page_size = page_size;
+        let dropped = self.residency.set_paged(on, page_size);
+        self.residency_event(dropped);
+    }
+
+    /// The host could not install Manifest v4 `seq`: roll back exactly its delta.
     /// The query planned around it is cancelled. False if `seq` is no longer the
     /// latest manifest's rollback snapshot (nothing to undo).
     pub fn manifest_failed(&mut self, seq: u32) -> bool {
@@ -437,27 +697,46 @@ impl Engine {
         undone
     }
 
-    /// Make the ledger the single source of truth for native residency. Native
-    /// views are emitted as Manifest v3 (`evict`/`alloc`/`commit` commands
-    /// ahead of the geometry), camera/mosaic submits plan against the ledger's
-    /// resident set (a submitted `have` is ignored), and a view that cannot fit
-    /// the cap fails the query. Off, the engine plans against the submitted
-    /// `have` and emits plain geometry (planning-only tests and benches).
+    /// GPU hosts receive v4 page commands and geometry. Planning-only consumers
+    /// receive typed meshes and can supply their own residency snapshot.
     pub fn set_ledger_residency(&mut self, on: bool) {
         self.ledger_residency = on;
     }
 
-    /// Whether the host keeps a CPU mirror of its complete R32UI textures and
-    /// supplies their words on request ([`Self::resident_analytics_request`]).
-    /// Applies to native submissions from now on.
-    pub fn set_resident_analytics(&mut self, on: bool) {
-        self.resident_words = on;
+    /// Enable bounded analytics readback for a host with direct access to the page pool.
+    pub fn set_page_readback(&mut self, enabled: bool) {
+        self.page_readback = enabled;
+    }
+
+    /// Whether every LUT entry has `alpha == 255` (gates opacity-witness fetch skipping).
+    pub fn set_lut_opaque(&mut self, opaque: bool) {
+        self.residency.set_lut_opaque(opaque);
+    }
+
+    /// Group, IFD and upper-left source coordinates of the requested analytics tile.
+    pub fn analytics_address(&self, id: u32) -> Option<[u32; 4]> {
+        if !self.ledger_residency || !self.page_readback {
+            return None;
+        }
+        self.residency.pages().analytics_address(id)
     }
 
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     pub fn clear_native_residency(&mut self) {
         let dropped = self.residency.clear();
         self.residency_event(dropped);
+    }
+
+    pub(crate) fn clear_pending_manifests(&mut self) {
+        self.pending_actions.retain(|action| {
+            !matches!(
+                action,
+                Action::NativeView(_)
+                    | Action::GpuLayer(_)
+                    | Action::PlannedGeometry(_)
+                    | Action::ProvisionalStretch { .. }
+            )
+        });
     }
 
     /// A host event changed the ledger. If it dropped a manifest the host had
@@ -468,11 +747,63 @@ impl Engine {
         if !manifest_dropped {
             return;
         }
-        self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_)));
+        self.clear_pending_manifests();
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.finish_query(QueryExit::Cancelled);
         }
+    }
+
+    /// What the page pool of the paged native path holds.
+    pub fn strip_group(&self, query: QueryId, id: u32) -> u32 {
+        (self.residency.view_query() == Some(query))
+            .then(|| self.residency.pages().strip_group(id))
+            .flatten()
+            .unwrap_or_default()
+            .raw()
+    }
+
+    pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
+        self.residency.eval_lane(query, samples)
+    }
+    pub fn set_stack_limit(&mut self, k: u32) {
+        self.stack_limit = k.min(16) as usize;
+    }
+
+    pub fn set_gpu_expr(&mut self, on: bool) {
+        self.cfg.gpu_expr = on;
+        if on {
+            self.ledger_residency = true;
+        }
+    }
+    pub fn band_pool_stats(&self) -> impl Iterator<Item = PagePoolStats> + '_ {
+        self.residency.band_stats()
+    }
+
+    pub fn page_pool_stats(&self) -> PagePoolStats {
+        self.residency.host_pools().0.stats()
+    }
+
+    /// The page-table entry of every mapped page, by `(window, page x, page y)`:
+    /// what a host's page-table mirror must hold, entry for entry.
+    pub fn page_table_projection(&self) -> BTreeMap<(u16, u32, u32), u32> {
+        self.residency.host_pools().0.projection()
+    }
+
+    /// Check the page pool's structural invariants (unique slots, `free + owned`
+    /// is the pool, mapped pages inside their windows, bounded frontiers).
+    pub fn check_page_pool(&self) -> Result<(), String> {
+        self.residency.pages().check()?;
+        self.residency.bands().check()
+    }
+
+    /// The page pool's whole state, for exact rollback comparisons in tests.
+    #[doc(hidden)]
+    pub fn page_pool_fingerprint(&self) -> String {
+        format!(
+            "{:?} {}",
+            self.residency.pages(),
+            self.residency.bands().fingerprint()
+        )
     }
 
     /// Manifests the ledger could not fit under the GPU budget.
@@ -480,7 +811,7 @@ impl Engine {
         self.residency.overflows
     }
 
-    /// Bytes the ledger says the host holds (tiles, shared grids, fixed).
+    /// Bytes the ledger says the host holds (textures, scene geometry, fixed).
     pub fn residency_gpu_bytes(&self) -> u64 {
         self.residency.gpu_bytes()
     }
@@ -582,69 +913,55 @@ impl Engine {
         &self.native_stats
     }
 
-    /// The host dropped these tiles of the active query's mosaic manifest (a
-    /// coarse tile over its texture size or GPU budget): they are never drawn,
-    /// so never coverage witnesses. Hosts report drops when they receive the
-    /// manifest, before polling again; the manifest is published before its
-    /// overlap DAG, so no witness has counted yet. A report before the
-    /// frontier is built is recorded for it; a later one revokes the tiles'
-    /// evidence at once and releases the tiles waiting on them, so their units
-    /// are admitted (and fetched) on the next poll. Repeated IDs are ignored.
-    /// Any accepted call, even with no IDs, acknowledges the drop protocol:
-    /// only then, if it came before the frontier was built, may coarse tiles
-    /// witness other coarse tiles. Returns `false` (recording nothing) for
-    /// another query, a query without a published mosaic manifest, or an ID
-    /// outside it.
-    pub fn drop_mosaic_tiles(&mut self, query: QueryId, tiles: &[u32]) -> bool {
-        let visible = self.native_stats.tiles_visible;
-        let Some(q) = self.query.as_mut() else {
-            return false;
-        };
-        if q.id != query
-            || q.drops == DropProtocol::Unpublished
-            || tiles.iter().any(|&t| u64::from(t) >= visible)
-        {
-            return false;
-        }
-        let skipped = match q.phase.run_mut() {
-            // The frontier ignores repeated IDs itself.
-            Some(run) => match &mut run.frontier {
-                Some(f) => {
-                    let skipped = f.drop_tiles(tiles, &run.plan, &run.units);
-                    let released = f.take_released();
-                    self.release_units(released);
-                    skipped
-                }
-                // Planned without a frontier: nothing waits on a witness.
-                None => Vec::new(),
-            },
-            None => {
-                if let DropProtocol::Published { acked, pending } = &mut q.drops {
-                    *acked = true;
-                    pending.extend_from_slice(tiles);
-                    pending.sort_unstable();
-                    pending.dedup();
-                }
-                Vec::new()
-            }
-        };
-        if !skipped.is_empty() {
-            self.skip_units(skipped);
-        }
-        true
-    }
-
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
-        let sources = &mut self.sources;
-        let source = self
-            .fetches
-            .response_begin(id, meta, |source, v| sources.pin_validator(source, v))
+        let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
+            return Ok(());
+        };
+        if self.zarr.contains(source) {
+            return self.zarr_response_begin(id, source, meta);
+        }
+        match self.sources.pin_validator(source, meta) {
+            sources::PinOutcome::Changed(_) | sources::PinOutcome::PackStale
+                if self.fetches[&id].started_speculative() =>
+            {
+                self.restart_after_speculation(source, true);
+                return Ok(());
+            }
+            sources::PinOutcome::PackStale => {
+                self.retry_stale_pack(source);
+                return Ok(());
+            }
+            sources::PinOutcome::Changed(old) => {
+                if self.invalidate_stale_tees(source) {
+                    self.restart_after_speculation(source, true);
+                    return Ok(());
+                }
+                return Err(ExecError::RangeContract(
+                    id,
+                    format!(
+                        "source validator changed: pinned={old}, got={}",
+                        meta.validator.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            sources::PinOutcome::Accepted => {}
+        }
+        self.fetches
+            .response_begin(id, meta, |_, _| Ok(()))
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
-        if let Some(source) = source {
+        self.sources.observe_response(source, meta);
+        // Low-priority requests (including ones promoted after dispatch) have
+        // a different scheduling history. Keep them out of foreground epochs,
+        // whose estimates also price coalescing and first-paint head starts.
+        if !self.fetches[&id].started_speculative() {
             self.network.begin(id, source);
         }
         Ok(())
+    }
+
+    fn retry_stale_pack(&mut self, source: SourceId) {
+        let _ = self.replay_active_query(ReplayCause::StalePack { source });
     }
 
     /// Push an arbitrary network chunk for an in-flight fetch.
@@ -653,6 +970,56 @@ impl Engine {
     /// block's `StreamBlockDecoder::push_bytes` and gap bytes are discarded in O(1).
     /// Blocks complete and advance row watermarks *mid-response* while later blocks are still in flight.
     pub fn ingest_bytes(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
+        if self.decode_pool.is_active(id) {
+            return Err(ExecError::DecodeProtocol(
+                "compressed bytes sent to remote destination",
+            ));
+        }
+        if self.fetches.get(&id).is_some_and(|f| {
+            self.sources.packed(f.source) && f.phase != rg_transport::FetchPhase::Streaming
+        }) {
+            return Err(ExecError::RangeContract(
+                id,
+                "packed source requires response headers before bytes".into(),
+            ));
+        }
+        if let Some(f) = self
+            .fetches
+            .get(&id)
+            .filter(|f| self.zarr.contains(f.source))
+        {
+            if f.phase != rg_transport::FetchPhase::Streaming {
+                return Err(ExecError::RangeContract(
+                    id,
+                    "Zarr source requires response headers before bytes".into(),
+                ));
+            }
+            if f.is_metadata() && f.cursor.saturating_add(chunk.len() as u64) > f.range.end {
+                return Err(ExecError::RangeContract(
+                    id,
+                    "Zarr metadata exceeds its requested extent".into(),
+                ));
+            }
+        }
+        if chunk.len() > self.read_credit(id, chunk.len()) {
+            return Err(ExecError::DecodeProtocol(
+                "compressed input exceeds read credit",
+            ));
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.codec_headers.inflight.contains_key(&id))
+            && self
+                .fetches
+                .get(&id)
+                .is_some_and(|f| chunk.len() as u64 > f.remaining_bytes())
+        {
+            return Err(ExecError::RangeContract(
+                id,
+                "oversized codec header".into(),
+            ));
+        }
         self.network.ingest(id, chunk.len());
         if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
             let ingest = self
@@ -660,7 +1027,11 @@ impl Engine {
                 .ingest(id, chunk, self.query.is_some(), |_| None)
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
             if let Some(q) = self.query.as_mut() {
-                q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
+                if q.codec_headers.inflight.contains_key(&id) {
+                    q.stats.bytes_ingested_blocks += ingest.metadata_bytes;
+                } else {
+                    q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
+                }
             }
             return Ok(());
         }
@@ -684,32 +1055,92 @@ impl Engine {
             return;
         };
         let error = match result {
+            Ok(()) if self.decode_pool.unfinished(id) => Some(ExecError::DecodeProtocol(
+                "remote end before block completion",
+            )),
             Err(msg) => Some(ExecError::FetchFailed(id, msg)),
             Ok(()) => fetch
                 .end_error()
                 .map(|msg| ExecError::RangeContract(id, msg)),
         };
         if let Some(err) = error {
+            if fetch.started_speculative() && !fetch.is_background() {
+                let source = fetch.source;
+                self.discard_fetch(id, true);
+                self.restart_after_speculation(source, false);
+                return;
+            }
             if !fetch.is_background()
                 && let Some(q) = self.query.as_mut()
             {
                 q.fail(err);
             }
-            // Also retires the network sample as unsuccessful.
-            self.discard_fetch(id, false);
+            // An error EOF need not mean the worker disposed its decoders.
+            // Keep their credit until a cancellation acknowledgement arrives.
+            self.discard_fetch(id, self.decode_pool.is_active(id));
             return;
         }
+        // The next slice shares the same decoder. Queue it only after the preceding
+        // response has passed its EOF and range checks.
+        if let [share] = fetch.shares() {
+            let b = share.block;
+            let end = b.offset + u64::from(b.len);
+            if fetch.range.end < end
+                && self
+                    .blocks
+                    .get(&b.key)
+                    .is_some_and(|cb| cb.state.row_window().is_some())
+            {
+                self.planned_ranges.push_back(CoalescedRange {
+                    object: b.object,
+                    source: b.key.source,
+                    start: fetch.range.end,
+                    end,
+                    blocks: vec![b],
+                });
+            }
+        }
+        self.decode_pool.finish(id);
         // Only complete bodies feed the per-origin bandwidth estimate.
         self.network.end(id, true);
         // ingest_bytes finalized each decoder exactly at its block boundary.
+        let ended = self.fetches.remove(&id);
+        if let Some(f) = &ended {
+            self.producer_ended(id, f, true);
+        }
         if let Some(Fetch {
             source,
             range,
             body: FetchBody::Metadata { buf },
+            object,
             ..
-        }) = self.fetches.remove(&id)
+        }) = ended
         {
-            self.sources.push_chunk(source, range.start, buf);
+            if let Some(q) = self.query.as_mut()
+                && let Some(probe) = q.codec_headers.inflight.remove(&id)
+            {
+                if buf.len() as u64 != range.end - range.start {
+                    q.fail(ExecError::RangeContract(
+                        id,
+                        "truncated codec header".into(),
+                    ));
+                } else {
+                    if let Some(window) =
+                        rg_format::zstd_frame_window(&buf, probe.decoded_len, probe.compressed_len)
+                    {
+                        q.codec_headers.windows.insert(probe.key, window);
+                    }
+                    q.codec_headers.prefixes.insert(probe.key, buf);
+                }
+            } else if self.zarr.contains(source) {
+                if let Err(e) = self.finish_zarr_metadata(source, object, range, buf)
+                    && let Some(q) = &mut self.query
+                {
+                    q.fail(e);
+                }
+            } else {
+                self.sources.push_chunk(source, range.start, buf);
+            }
         }
     }
 
@@ -718,11 +1149,15 @@ impl Engine {
     /// planning steps, admission, decoding) is deferred to a budgeted poll.
     fn dispatch_only(&mut self) -> Action {
         // A manifest already built is delivered first.
-        if let Some(i) = self
-            .pending_actions
-            .iter()
-            .position(|a| matches!(a, Action::NativeView(_)))
-        {
+        if let Some(i) = self.pending_actions.iter().position(|a| {
+            matches!(
+                a,
+                Action::NativeView(_)
+                    | Action::GpuLayer(_)
+                    | Action::PlannedGeometry(_)
+                    | Action::ProvisionalStretch { .. }
+            )
+        }) {
             return self.pending_actions.remove(i).unwrap();
         }
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
@@ -741,16 +1176,88 @@ impl Engine {
     /// Planning is incremental: while a query's plan is staged, each poll
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
-        let action = self.poll_inner(budget);
+        let action = self.poll_held(budget);
         match &action {
-            // The host receives the manifest: commit optimistically while
-            // keeping a rollback snapshot for `manifest_failed(seq)`.
-            Action::NativeView(_) => self.residency.delivered(),
-            // The request now belongs to the host: it is no longer `Unissued`.
-            Action::Fetch { id, .. } => self.fetches.mark_issued(*id),
+            Action::NativeView(_) | Action::GpuLayer(_) => self.ack_manifest(),
+            Action::NativeStrip {
+                query,
+                tile_id,
+                row_start,
+                row_count,
+                tile_w,
+                format,
+                data,
+                ..
+            } => self.ack_native_strip(
+                *query, *tile_id, *row_start, *row_count, *tile_w, *format, data,
+            ),
+            Action::NativeBandStrip {
+                query,
+                pool,
+                tile,
+                row_start,
+                row_count,
+                data,
+                ..
+            } => self.ack_band_strip(*query, *pool, tile.tile_id, *row_start, *row_count, data),
             _ => {}
         }
         action
+    }
+
+    /// Stage a record for a host which may resize its poll buffer. A manifest or
+    /// band strip must be acknowledged when the host consumes the record.
+    pub fn poll_held(&mut self, budget: WorkBudget) -> Action {
+        let action = self.poll_inner(budget);
+        if let Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } = &action {
+            self.fetches.mark_issued(*id);
+            self.decode_pool.issued(*id);
+        }
+        action
+    }
+
+    /// Whether a staged manifest for this query is still deliverable.
+    pub fn queued_manifest(&self, q: QueryId) -> bool {
+        self.residency.queued_view(q)
+    }
+    /// Commit delivery while keeping the undo snapshot for an install failure.
+    pub fn ack_manifest(&mut self) {
+        self.residency.delivered();
+    }
+    pub fn queued_gpu_layer(&self, q: QueryId) -> bool {
+        self.queued_manifest(q)
+    }
+    pub fn ack_gpu_layer(&mut self) {
+        self.ack_manifest();
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ack_native_strip(
+        &mut self,
+        q: QueryId,
+        tile_id: u32,
+        start: u32,
+        count: u32,
+        tile_w: u32,
+        format: PixelFormat,
+        data: &[u8],
+    ) {
+        let rect = Rect::new(0, start, tile_w, start + count);
+        let invalid = crate::eval::invalid_bounds(rect, data, format);
+        self.residency
+            .observe_strip(q, tile_id, start, start + count, invalid);
+    }
+
+    pub fn ack_band_strip(
+        &mut self,
+        q: QueryId,
+        pool: u32,
+        id: u32,
+        start: u32,
+        count: u32,
+        data: &[u8],
+    ) {
+        self.residency
+            .observe_band(q, pool, id, start, start + count, data);
     }
 
     fn poll_inner(&mut self, budget: WorkBudget) -> Action {
@@ -761,15 +1268,14 @@ impl Engine {
         }
         if self.query.is_none() {
             // A manifest for a cancelled query is never delivered.
-            self.pending_actions
-                .retain(|action| !matches!(action, Action::NativeView(_)));
+            self.clear_pending_manifests();
             self.residency.rollback();
         }
         if let Some(act) = self.pending_actions.pop_front() {
             return act;
         }
         if self.query.is_none() {
-            return Action::Idle;
+            return self.dispatch_speculative().unwrap_or(Action::Idle);
         }
         // A zero budget is a dispatch-only poll for a host whose frame slice is
         // spent: hand out a manifest that is already built or the next range
@@ -778,6 +1284,14 @@ impl Engine {
             return self.dispatch_only();
         }
 
+        if let Some(action) = self.poll_codec_headers() {
+            return action;
+        }
+        let waiting_for_zarr = match self.poll_zarr_metadata() {
+            Some(Action::Idle) => true,
+            Some(action) => return action,
+            None => false,
+        };
         // Phase 1: Sans-IO sparse metadata discovery.
         if self.sources.any_poll_needed() {
             for source in self.sources.poll_needed_ids() {
@@ -797,10 +1311,18 @@ impl Engine {
                 };
                 match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
+                        if !self.sources.packed_index_fits(source, &index) {
+                            self.retry_stale_pack(source);
+                            return Action::Yield;
+                        }
                         self.sources.install(source, *index);
                     }
                     Ok(SparseParseResult::NeedsRanges(ranges)) => {
                         self.sources.queue_ranges(source, ranges);
+                    }
+                    Err(_) if self.sources.packed(source) => {
+                        self.retry_stale_pack(source);
+                        return Action::Yield;
                     }
                     Err(e) => return self.fail_query(ExecError::Format(e)),
                 }
@@ -811,11 +1333,13 @@ impl Engine {
         if !queued.is_empty() {
             if let Some(idx) = self.fair_position(queued) {
                 let (source, offset, len) = self.sources.take_queued(idx).unwrap();
-                self.preempt_drain_for(source);
+                self.preempt_background_for(source);
                 let id = self.alloc_fetch_id();
                 self.fetches
                     .insert(id, Fetch::metadata(source, offset..offset + len));
                 self.pending_actions.push_back(Action::Fetch {
+                    class: crate::FetchClass::Foreground,
+                    object: rg_core::ObjectId::ROOT,
                     id,
                     source,
                     offset,
@@ -826,8 +1350,26 @@ impl Engine {
             return Action::Idle;
         }
 
-        if self.fetches.values().any(Fetch::is_metadata) {
+        if waiting_for_zarr || self.fetches.values().any(Fetch::is_metadata) {
+            if let Some(action) = self.poll_zarr_pages() {
+                return action;
+            }
             return Action::Idle;
+        }
+
+        if let Some(error) = self
+            .query
+            .as_mut()
+            .and_then(|q| q.phase.planning_mut()?.pack_plan_error.take())
+        {
+            return self.fail_query(ExecError::Plan(error));
+        }
+        if let Some(action) = self
+            .query
+            .as_mut()
+            .and_then(|q| q.phase.run_mut()?.pack_actions.pop_front())
+        {
+            return action;
         }
 
         // Phase 2: Build static bipartite Plan (aligned or reprojected). Staged
@@ -838,7 +1380,19 @@ impl Engine {
         let mut published = None;
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
+                StepOutcome::CodecHeaders => return Action::Yield,
                 StepOutcome::Failed(err) => {
+                    let q = self.query.as_mut().unwrap();
+                    let mut queued = false;
+                    for input in &q.inputs {
+                        queued |= self.sources.queue_identity(input.source);
+                    }
+                    if queued {
+                        if let Some(stage) = q.phase.planning_mut() {
+                            stage.pack_plan_error = Some(err);
+                            return Action::Yield;
+                        }
+                    }
                     self.apply_step_failure(err);
                     return self
                         .finish_query(QueryExit::Failed)
@@ -846,13 +1400,62 @@ impl Engine {
                 }
                 StepOutcome::Planned { manifest } => {
                     self.reconcile_ranges();
-                    published = manifest;
+                    let q = self.query.as_mut().unwrap();
+                    let run = q.phase.run_mut().expect("installed plan");
+                    let mut unconfirmed: BTreeSet<_> = q
+                        .inputs
+                        .iter()
+                        .map(|i| i.source)
+                        .filter(|&source| self.sources.needs_identity(source))
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        // A normal cold dense plan already checks each source on
+                        // its first data response. Sparse and off-screen sources
+                        // can disappear entirely from the dependency graph.
+                        for key in run.plan.blocks.keys() {
+                            if !run.units.liveness().cancelled(key) {
+                                unconfirmed.remove(&key.source);
+                            }
+                            if unconfirmed.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(manifest) = manifest {
+                        run.pack_actions.push_front(manifest);
+                    }
+                    let mut queued = false;
+                    for source in unconfirmed {
+                        queued |= self.sources.queue_identity(source);
+                    }
+                    if queued {
+                        return Action::Yield;
+                    }
+                    published = run.pack_actions.pop_front();
                     break;
                 }
                 StepOutcome::Pending {
                     manifest: Some(blob),
-                    ..
-                } => return Action::NativeView(blob),
+                    cost,
+                } => {
+                    let q = self.query.as_mut().unwrap();
+                    if !q
+                        .inputs
+                        .iter()
+                        .any(|i| self.sources.needs_identity(i.source))
+                    {
+                        return blob;
+                    }
+                    // Finish deriving block dependencies before exposing a view
+                    // whose only evidence may still be packed geometry.
+                    if let Some(stage) = q.phase.planning_mut() {
+                        stage.pack_actions.push_back(blob);
+                    }
+                    remaining = remaining.saturating_sub(cost.max(1));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
                 StepOutcome::Pending {
                     cost,
                     manifest: None,
@@ -865,13 +1468,19 @@ impl Engine {
             }
         }
         if let Some(blob) = published {
-            return Action::NativeView(blob);
+            return blob;
+        }
+        if let Some(action) = self.pending_actions.pop_front() {
+            return action;
         }
         // The budget ran out mid-plan; the host polls again for the next step.
         if self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             return Action::Yield;
         }
 
+        if let Some(action) = self.poll_zarr_pages() {
+            return action;
+        }
         loop {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {
@@ -889,6 +1498,11 @@ impl Engine {
             // The network is occupied or waiting for headers. Use the CPU budget now.
             if remaining == 0 {
                 break;
+            }
+            match self.replay_slab(remaining) {
+                Ok(true) => return Action::Yield,
+                Err(err) => return self.fail_query(err),
+                Ok(false) => {}
             }
             match self.execute_next_ready_unit(&mut remaining) {
                 // A histogram-only unit consumed budget without emitting an
@@ -924,15 +1538,25 @@ impl Engine {
             .and_then(|q| q.phase.run())
             .is_some_and(RunState::is_done);
         if is_done
+            && !self.decode_pool.outstanding()
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
         {
+            // Dynamic occlusion may have retired the last intended read after
+            // planning. Do not publish completion on unchecked packed evidence.
+            let mut queued = false;
+            for input in &self.query.as_ref().unwrap().inputs {
+                queued |= self.sources.queue_identity(input.source);
+            }
+            if queued {
+                return Action::Yield;
+            }
             return self
                 .finish_query(QueryExit::Completed)
                 .expect("a running query completes");
         }
 
-        Action::Idle
+        self.dispatch_speculative().unwrap_or(Action::Idle)
     }
 
     fn alloc_fetch_id(&mut self) -> FetchId {
@@ -955,13 +1579,13 @@ impl Engine {
             let budget = self.budget();
             return sources
                 .iter()
-                .position(|&s| budget.can_dispatch(self.network.origin(s)));
+                .position(|&s| budget.foreground_fits(self.network.origin(s)));
         };
         let budget = self.budget();
         let candidates: Vec<_> = sources
             .iter()
             .enumerate()
-            .filter(|(_, s)| budget.can_dispatch(self.network.origin(**s)))
+            .filter(|(_, s)| budget.foreground_fits(self.network.origin(**s)))
             .map(|(pos, s)| (pos, slots.owner(*s)))
             .collect();
         let live: Vec<_> = self
@@ -987,13 +1611,75 @@ impl Engine {
     }
 
     /// Cancel the speculative drain if a foreground GET to `source` needs its slot.
-    fn preempt_drain_for(&mut self, source: SourceId) {
-        if let Some(id) = self.fetches.draining()
-            && !self
-                .budget()
-                .can_dispatch_beside_drain(self.network.origin(source))
-        {
-            self.discard_fetch(id, true);
+    fn preempt_background_for(&mut self, source: SourceId) {
+        let origin = self.network.origin(source);
+        // A parked receive window can delay completion of the coarse prefix,
+        // and thereby the dispatch of its dependent fine wave. Reset an unclaimed
+        // multiplexed stream before this gate begins to spend link bandwidth.
+        let coarse_gate = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(|r| matches!(r.admission, Admission::Underlay { .. }));
+        if origin.is_some_and(|o| self.network.estimate(o).transport == Transport::Multiplexed) {
+            let mut victims: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| {
+                    f.owner() == Some(FetchOwner::Speculative)
+                        && self.network.origin(f.source) == origin
+                })
+                .map(|(&id, f)| (f.remaining_bytes(), id))
+                .collect();
+            // At most one parked receiver can spend its wire window beside an
+            // independent foreground wave. Keep the nearest completion.
+            victims.sort_unstable();
+            for (_, id) in victims.into_iter().skip(usize::from(!coarse_gate)) {
+                self.prefetch.governor.stats.preemptions += 1;
+                self.discard_fetch(id, true);
+            }
+        }
+        let is_h1 = origin
+            .is_some_and(|o| matches!(self.network.estimate(o).transport, Transport::Http1 { .. }));
+        while !self.budget().can_dispatch_beside_drain(origin) {
+            let budget = self.budget();
+            if let Some(id) = budget.preemptible(origin) {
+                let is_tiny_tail = |fid: FetchId| {
+                    self.fetches.get(&fid).is_some_and(|f| {
+                        matches!(
+                            &f.body,
+                            FetchBody::Blocks(b) if f.remaining_bytes() <= b.policy().tiny_tail_bytes
+                        )
+                    })
+                };
+                if is_h1 && is_tiny_tail(id) {
+                    // On HTTP/1.1, cancelling a tiny tail closes the connection and forces a
+                    // reconnect handshake. Prefer another non-tiny speculative fetch on this
+                    // pool if present; otherwise let the tiny tail finish on its warm socket.
+                    let alt = self
+                        .fetches
+                        .iter()
+                        .filter(|(fid, f)| {
+                            f.owner() == Some(FetchOwner::Speculative)
+                                && self.network.origin(f.source) == origin
+                                && !is_tiny_tail(**fid)
+                        })
+                        .min_by_key(|(fid, f)| (f.cursor.saturating_sub(f.range.start), **fid))
+                        .map(|(&fid, _)| fid);
+                    if let Some(alt_id) = alt {
+                        self.prefetch.governor.stats.preemptions += 1;
+                        self.discard_fetch(alt_id, true);
+                        continue;
+                    }
+                    break;
+                }
+                self.prefetch.governor.stats.preemptions += 1;
+                self.discard_fetch(id, true);
+            } else if let Some(id) = self.fetches.draining() {
+                self.discard_fetch(id, true);
+            } else {
+                break;
+            }
         }
     }
 
@@ -1012,9 +1698,42 @@ impl Engine {
         if self.fetches.dispatch_gated() {
             return None;
         }
-        let index = self.fair_position(self.planned_ranges.iter().map(|s| s.source).collect())?;
+        // A segment for a parked ring must not monopolize a connection needed
+        // by the other contributors. Resume it after its unread suffix drains.
+        let eligible: Vec<_> = self
+            .planned_ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| {
+                span.blocks
+                    .first()
+                    .and_then(|b| self.blocks.get(&b.key))
+                    .and_then(|cb| cb.state.row_window())
+                    .is_none_or(|(ring, decoder)| ring.pending.is_empty() && !decoder.window_full())
+            })
+            .map(|(index, span)| (index, span.source))
+            .collect();
+        let index = eligible[self.fair_position(eligible.iter().map(|s| s.1).collect())?].0;
         let q = self.query.as_ref()?;
-        let span = self.planned_ranges.remove(index)?;
+        let mut span = self.planned_ranges.remove(index)?;
+        if let [b] = span.blocks.as_slice()
+            && let Some((ring, _)) = self.blocks.get(&b.key).and_then(|cb| cb.state.row_window())
+        {
+            // One stream per physical tile on a sufficiently wide multiplexed
+            // transport. On narrow/unknown links use disjoint, lookahead-sized
+            // byte ranges so every open request can finish even when all of
+            // its decoded rows are pinned. A decoder survives segment boundaries.
+            let multiplexed = self
+                .network_estimate(span.source)
+                .is_some_and(|net| net.transport == Transport::Multiplexed);
+            if !multiplexed
+                || q.phase.run().is_some_and(|run| {
+                    run.peak_band_streams > self.link.capacity(self.cfg.max_inflight_fetches)
+                })
+            {
+                span.end = span.end.min(span.start + ring.pending.capacity() as u64);
+            }
+        }
         let len = span.end - span.start;
         let count = self.planned_ranges.len() + 1;
         let mut head_start = None;
@@ -1041,12 +1760,9 @@ impl Engine {
                 }
             }
         }
-        self.preempt_drain_for(span.source);
+        self.preempt_background_for(span.source);
         let drain_policy = self.initial_drain_policy(span.source);
-        let id = self.alloc_fetch_id();
-        let q = self.query.as_mut().unwrap();
-        q.stats.http_block_fetches += 1;
-        q.warmup = Warmup::Warm;
+        let id = FetchId(self.next_fetch_id);
         let blocks = &self.blocks;
         let mut fetch = Fetch::blocks(
             span.source,
@@ -1056,26 +1772,112 @@ impl Engine {
             drain_policy,
         )
         .with_generations(|key| blocks.get(key).map_or(0, |cb| cb.generation));
+        let remote = match self.remote_action(id, &fetch) {
+            Some(Err(_)) => {
+                self.planned_ranges.insert(
+                    index,
+                    CoalescedRange {
+                        object: fetch.object,
+                        source: fetch.source,
+                        start: fetch.range.start,
+                        end: fetch.range.end,
+                        blocks: fetch.shares().iter().map(|s| s.block).collect(),
+                    },
+                );
+                return None;
+            }
+            action => action.and_then(Result::ok),
+        };
+        self.next_fetch_id += 1;
+        let q = self.query.as_mut().unwrap();
+        q.stats.http_block_fetches += 1;
+        q.stats.issued_block_bytes += fetch
+            .shares()
+            .iter()
+            .map(|s| {
+                s.end()
+                    .min(fetch.range.end)
+                    .saturating_sub(s.block.offset.max(fetch.range.start))
+            })
+            .sum::<u64>();
+        q.warmup = Warmup::Warm;
         if head_start.is_some() {
             self.fetches.clear_head_start();
             fetch.phase = FetchPhase::AwaitingHeaders { head_start };
         } else {
             self.fetches.spend_head_start();
         }
+        if remote.is_none() {
+            self.prepare_external(&fetch);
+            self.reserve_foreground_tees(id, &fetch);
+        }
         self.fetches.insert(id, fetch);
-        Some(Action::Fetch {
+        remote.or(Some(Action::Fetch {
+            class: crate::FetchClass::Foreground,
+            object: span.object,
             id,
             source: span.source,
             offset: span.start,
             len,
-        })
+        }))
+    }
+
+    fn foreground_pending(&self, origin: u32) -> (usize, u64) {
+        self.fetches
+            .values()
+            .filter(|f| f.owner() != Some(FetchOwner::Speculative))
+            .map(|f| (f.source(), f.foreground_remaining_bytes()))
+            .chain(
+                self.planned_ranges
+                    .iter()
+                    .map(|s| (s.source, s.end - s.start)),
+            )
+            .filter(|(source, _)| self.network.origin(*source) == Some(origin))
+            .fold((0, 0u64), |(n, b), (_, len)| (n + 1, b.saturating_add(len)))
     }
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
+        if blocks.iter().any(|b| {
+            self.blocks
+                .get(&b.key)
+                .is_some_and(|cb| cb.state.row_window().is_some())
+        }) {
+            // Coalescing two ring tiles could leave the second tile's first
+            // band behind the first tile's back-pressured tail.
+            return blocks
+                .into_iter()
+                .map(|b| CoalescedRange {
+                    source: b.key.source,
+                    object: b.object,
+                    start: b.offset,
+                    end: b.offset + u64::from(b.len),
+                    blocks: vec![b],
+                })
+                .collect();
+        }
         let cap = self.link.max_span_bytes(self.cfg.coalesce_max_span_bytes);
         // On a resident delta a gap between blocks of newly exposed tiles can be
         // exactly the columns already painted. Merge only contiguous ranges.
-        if self.native_stats.resident_tiles_skipped != 0 {
+        // Internal TIFF masks may be interleaved with much larger data tiles.
+        // Only join adjacent ranges while reading masks for a validity-only Count.
+        let mask_ranges = self.composite_mask_only
+            && self
+                .query
+                .as_ref()
+                .and_then(|q| q.plan())
+                .is_some_and(|plan| {
+                    blocks.iter().any(|b| {
+                        plan.blocks
+                            .get(&b.key)
+                            .is_some_and(|p| p.spec.photometric == 4)
+                    })
+                });
+        let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;
+        if contiguous_only
+            && (!self.link.is_adaptive()
+                || self.decode_pool.live_lanes() <= 1
+                || self.cfg.worker_decode_bytes_per_sec == 0)
+        {
             return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
@@ -1085,8 +1887,17 @@ impl Engine {
             .as_ref()
             .and_then(|q| q.phase.run())
             .and_then(|run| run.frontier.as_ref());
-        let fenced =
-            |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        // A planar TIFF may interleave losing value blocks between quality blocks.
+        let key_first = self.composite_key_first
+            && self
+                .query
+                .as_ref()
+                .and_then(|q| q.plan())
+                .is_some_and(|plan| !plan.accumulators.is_empty());
+        let fenced = |source, start, end| {
+            ((key_first || contiguous_only) && start < end)
+                || frontier.is_some_and(|f| !f.allows_gap(source, start, end))
+        };
         let fixed = |blocks, gap| {
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
             coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
@@ -1106,42 +1917,56 @@ impl Engine {
         let mut spans = Vec::new();
         for (origin, blocks) in pools {
             spans.extend(if let Some(origin) = origin {
-                let pending = self
-                    .fetches
-                    .values()
-                    .map(|f| (f.source(), f.remaining_bytes()))
-                    .chain(
-                        self.planned_ranges
-                            .iter()
-                            .map(|s| (s.source, s.end - s.start)),
-                    )
-                    .filter(|(source, _)| self.network.origin(*source) == Some(origin));
-                let (count, bytes) =
-                    pending.fold((0, 0u64), |(n, b), (_, len)| (n + 1, b.saturating_add(len)));
-                optimize_block_ranges(
-                    blocks,
-                    self.network.estimate(origin),
-                    count,
-                    bytes,
-                    cap,
-                    |source, start, end| {
-                        let planned = &self.query.as_ref().unwrap().physical_offsets;
-                        fenced(source, start, end)
-                            || planned
-                                .range((source, start)..(source, end))
-                                .next()
-                                .is_some()
-                            || self.sources.level_boundaries(source).is_some_and(|bounds| {
-                                bounds
-                                    .get(bounds.partition_point(|&off| off < start))
-                                    .is_some_and(|&off| off < end)
+                let (count, bytes) = self.foreground_pending(origin);
+                let mut cost = self.network.estimate(origin);
+                cost.decode_lanes = self.decode_pool.live_lanes().max(1);
+                if cost.decode_lanes > 1
+                    && self.cfg.worker_decode_bytes_per_sec != 0
+                    && cost.transport == Transport::Multiplexed
+                    && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
+                {
+                    cost.decode_bps = self.batch_decode_bps(plan, &blocks);
+                }
+                optimize_block_ranges(blocks, cost, count, bytes, cap, |source, start, end| {
+                    let planned = &self.query.as_ref().unwrap().physical_offsets;
+                    self.fetches.values().any(|f| {
+                        f.source == source
+                            && f.shares().iter().any(|s| {
+                                s.sink == rg_transport::ShareSink::Compressed
+                                    && s.block.offset < end
+                                    && s.end() > start
                             })
-                    },
-                )
+                    }) || fenced(source, start, end)
+                        || planned
+                            .range((source, start)..(source, end))
+                            .next()
+                            .is_some()
+                        || self.sources.level_boundaries(source).is_some_and(|bounds| {
+                            bounds
+                                .get(bounds.partition_point(|&off| off < start))
+                                .is_some_and(|&off| off < end)
+                        })
+                })
             } else {
                 fixed(blocks, self.cfg.coalesce_max_gap_bytes)
             });
         }
         spans
+    }
+
+    fn batch_decode_bps(&self, plan: &rg_plan::Plan, blocks: &[CoalescedBlock]) -> u64 {
+        // Weight the expansion ratio by the exact compressed lengths in this batch.
+        let mut encoded = 0u128;
+        let mut decoded = 0u128;
+        for block in blocks {
+            let planned = &plan.blocks[&block.key];
+            encoded += u128::from(block.len);
+            decoded += planned.spec.total_decoded_bytes().unwrap_or(usize::MAX) as u128;
+        }
+        if encoded == 0 {
+            return 0;
+        }
+        (u128::from(self.cfg.worker_decode_bytes_per_sec) * encoded / decoded.max(1))
+            .clamp(1, u128::from(u64::MAX)) as u64
     }
 }

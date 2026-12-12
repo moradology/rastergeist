@@ -31,11 +31,13 @@
 //   It never rejects: a superseding `render()` resolves it with that render's result;
 //   `cancelPendingRender()`/`cancel()`/`probe()`/`dispose()` resolve it as "cancelled".
 
+import { DecodeWorkerBridge } from "./host/decode_pool.js";
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
-import { wheelSubmitDelay } from "./host/wheel.js";
+import { prefetchPolicy } from "./host/prefetch.js";
+import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
 
-export { compileFormula, ExprBuilder, ExprRef, wheelSubmitDelay };
+export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay };
 // Shared Web Mercator math (./geo/mercator.js), re-exported as part of this module's public API.
 export { ORIGIN_SHIFT, lonLatTo3857, mercator3857ToLonLat };
 
@@ -271,7 +273,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
@@ -287,8 +289,12 @@ const WORKER_EVENT = {
   nativeStyled: "styled",
   nativeView: "view",
   cancelled: "cancelled",
+  packInstalled: "packInstalled",
+  packError: "packError",
+  statsError: "statsError",
+  provisionalStretch: "provisionalStretch",
 };
-const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback"]);
+const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
 export const MAX_MOSAIC_SCENES = 256;
@@ -297,9 +303,9 @@ export const MAX_MOSAIC_SCENES = 256;
  * Validate `mosaic` scenes (bottom first). Each scene is a URL string, `{ url, band?, bounds3857? }`
  * or `{ inputs: [{ url, band?, revision? }], bounds3857? }`. Returns worker scene records.
  */
-export function normalizeMosaic(mosaic) {
-  if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > MAX_MOSAIC_SCENES) {
-    throw new TypeError(`\`mosaic\` must list 1..${MAX_MOSAIC_SCENES} scenes (bottom first)`);
+export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
+  if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > limit) {
+    throw new TypeError(`\`mosaic\` must list 1..${limit} scenes (bottom first)`);
   }
   return mosaic.map((scene, i) => {
     if (typeof scene === "string") scene = { url: scene };
@@ -308,9 +314,13 @@ export function normalizeMosaic(mosaic) {
         inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
       throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
     }
-    const out = { inputs: inputs.map(({ url, band, revision }) => ({
+    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch }) => ({
+      ...(prefetch === false || scene.prefetch === false ? { prefetch: false } : {}),
+      ...(scale === undefined ? {} : {scale}), ...(addOffset === undefined ? {} : {addOffset}),
       url, ...(band !== undefined ? { band } : {}), ...(revision !== undefined ? { revision } : {}),
     })) };
+    if (scene.id != null) out.id = scene.id;
+    if (scene.datetime != null) out.datetime = scene.datetime;
     const b = scene.bounds3857;
     if (b !== undefined && b !== null) {
       if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite) || !(b[0] < b[2] && b[1] < b[3])) {
@@ -321,10 +331,38 @@ export function normalizeMosaic(mosaic) {
     return out;
   });
 }
+/** Planner operation and optional compiled per-pixel comparison key. */
+export function compositeOptions(spec, env = {}) {
+  const kinds = ["first-valid", "min", "max", "mean", "count"];
+  const op = kinds.indexOf(spec ?? "first-valid");
+  if (op >= 0) return {op};
+  if (spec === "median") return {op:6};
+  if (spec?.op === "percentile") {
+    if (!Number.isFinite(spec.q) || spec.q < 0 || spec.q > 1) {
+      throw new RangeError("Percentile q must be a finite number in [0, 1]");
+    }
+    return {op:7, q:Math.fround(spec.q)};
+  }
+  if (spec?.op === "best" && typeof spec.key === "string") {
+    return { op:5, keyIr:compileFormula(spec.key, spec.env ?? env), maximize:spec.maximize ?? true };
+  }
+  throw new RangeError("Unknown composite operator");
+}
+
+export function seriesRequest(x,y,opts,irBytes) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError("Expected finite EPSG:3857 coordinates");
+  const level = opts.level ?? "render";
+  if (level !== "finest" && level !== "render" && !(Number.isInteger(level) && level >= 0 && level <= 65535)) {
+    throw new RangeError("Expected render, finest, or an IFD index");
+  }
+  return {type:"inspectSeries",x,y,level: level === "render" ? 0xffffffff : level === "finest" ? 0xfffffffe : level,
+    fetch:opts.fetch !== false, ...(opts.scenes ? {scenes:normalizeMosaic(opts.scenes,1024)} : {}),
+    irBytes:irBytes ?? compileFormula("b0",{b0:0})};
+}
 // Worker scheduler knobs (`sliceMs`, `paceWatchdogMs`, `fetchTimeouts`) pass through too; see
 // docs/responsiveness.md.
 const PASSTHROUGH = ["inputs", "paletteBytes", "dpr", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
-  "tmsFlip", "throttleMbps", "sliceMs", "paceWatchdogMs", "fetchTimeouts"];
+  "tmsFlip", "noStore", "throttleMbps", "sliceMs", "paceWatchdogMs", "fetchTimeouts"];
 const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
 // Style fields of a worker render message (keyed separately from the rest for dedup).
 const STYLE_MSG_KEYS = ["rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
@@ -460,18 +498,18 @@ function normalizeInspection(m) {
     x: m.x,
     y: m.y,
     source: gpu ? "gpu" : "engine",
-    kind: gpu ? "scalar" : exact.kind,
+    kind: gpu ? (gpu.rgb ? "rgb" : "scalar") : exact.kind,
     valid: primary.valid,
     value: primary.valid ? primary.value : NaN,
-    rgb: gpu ? null : exact.rgb,
-    rgba: gpu ? null : exact.rgba,
+    rgb: primary.rgb ?? null,
+    rgba: primary.rgba ?? null,
     ifd: primary.ifd,
     srcX: exact?.srcX ?? null,
     srcY: exact?.srcY ?? null,
     raw: exact?.raw ?? null,
     tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
-    // Mosaic renders: painter index (bottom = 0) of the scene whose texel is drawn there.
-    scene: (gpu ? gpu.scene : exact?.scene) ?? null,
+    // A derived layer gets its winning scene from the engine. Provisional tiles belong to the previous view.
+    scene: gpu?.scene ?? (gpu?.fallback ? null : exact?.scene ?? null),
     gpu,
     exact,
   };
@@ -500,11 +538,19 @@ const CLIENT_TRANSITIONS = {
 export class RastergeistClient {
   constructor(options = {}) {
     this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
+    this._decodeBridge = new DecodeWorkerBridge(options);
     this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._testHooks = Boolean(options.testHooks);
+    // Single views and mosaics default to the GPU page pool (Manifest v4) on verified
+    // devices. Pass false to fall back to screen patches, or { pageSize,
+    // maxArrayTextureLayers, maxTextureSize } to override pool sizing.
+    this._pagedNative = options.pagedNative ?? true;
+    this._gpuExpr = options.gpuExpr ?? true;
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
+    this._prefetch = options.prefetch ?? "off";
+    prefetchPolicy(this._prefetch);
     // Lifecycle (`CLIENT_TRANSITIONS`); written only by `_transition()`.
     this._state = "uninit";
     this._mode = "native";
@@ -603,14 +649,25 @@ export class RastergeistClient {
     this._worker.onmessage = (ev) => this._onMessage(ev.data);
     this._worker.onerror = (e) => this._onWorkerError(e);
     this._transition("initializing", waiter);
+    if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
+    Object.assign(init,this._decodeBridge.options);
+    init.pagedNative = this._pagedNative;
+    if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
+    if (!this._gpuExpr) init.gpuExpr = false;
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
-        mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
+        hardwareConcurrency: navigator.hardwareConcurrency, mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
       this._visibility = () => this._post({ type: "visibility", hidden: document.hidden });
       document.addEventListener("visibilitychange", this._visibility);
     }
     this._worker.postMessage(init, [offscreen]);
+    this._connection = globalThis.navigator?.connection;
+    this._sendPrefetchPolicy = () => this._post({
+      type: "prefetchPolicy", ...prefetchPolicy(this._prefetch, this._connection),
+    });
+    this._connection?.addEventListener?.("change", this._sendPrefetchPolicy);
+    if (this._prefetch === "auto") this._sendPrefetchPolicy();
     if (globalThis.document?.hidden) this._visibility();
     return promise;
   }
@@ -640,6 +697,15 @@ export class RastergeistClient {
     }
   }
 
+  /** Install an explicitly configured page before submitting its scenes. */
+  installHeaderPack(bytes, trust = "verified") {
+    return this._post({ type: "installHeaderPack", bytes, trust });
+  }
+
+  attachBlockStats(source, bytes, revision) {
+    return this._post({ type: "attachBlockStats", source, bytes, revision });
+  }
+
   _post(msg, transfer) {
     if (this.disposed || !this._worker) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
@@ -649,6 +715,7 @@ export class RastergeistClient {
 
   _onMessage(m) {
     if (this.disposed || !m || typeof m !== "object") return;
+    if (this._decodeBridge.handle(m,this._worker)) return;
     if (m.type === "ready") {
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
@@ -675,6 +742,26 @@ export class RastergeistClient {
     if (m.type === "nativeView") this._mode = "native";
     if (m.type === "pixels") {
       this._pixelWaiters.shift()?.resolve(m);
+      return;
+    }
+    if (m.type === "seriesStarted") {this._lastKey = null;this._restyles = [];return;}
+    if (["seriesSample", "inspectedSeries", "seriesError"].includes(m.type)) {
+      const w = this._inspectWaiters.get(m.seq);
+      if (!w) return;
+      if (m.type === "seriesSample") {
+        try { w.onSample?.(m.sample); }
+        catch (error) {
+          this._inspectWaiters.delete(m.seq);
+          clearTimeout(w.timer);
+          this._post({type:"cancelSeries", seq:m.seq});
+          w.reject(error);
+        }
+      } else {
+        this._inspectWaiters.delete(m.seq);
+        clearTimeout(w.timer);
+        if (m.type === "seriesError") w.reject(new Error(m.message));
+        else w.resolve(m.result);
+      }
       return;
     }
     if (m.type === "inspected") {
@@ -785,10 +872,12 @@ export class RastergeistClient {
   }
 
   _terminate() {
+    this._connection?.removeEventListener?.("change", this._sendPrefetchPolicy);
     if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     if (!this._worker) return;
     this._worker.onmessage = null;
     this._worker.onerror = null;
+    this._decodeBridge.close();
     this._worker.terminate();
     this._worker = null;
   }
@@ -814,9 +903,20 @@ export class RastergeistClient {
     return false;
   }
 
+  setPrefetch(mode) {
+    prefetchPolicy(mode);
+    this._prefetch = mode;
+    return this._sendPrefetchPolicy?.() ?? false;
+  }
+
   setCamera(bounds, width, height, opts) {
     if (!this.ready) return false;
     const msg = { type: "camera", bounds, width, height };
+    if (this._prefetch === "auto" || opts?.motion || opts?.intent) {
+      msg.t = performance.timeOrigin + performance.now();
+      if (opts?.motion) msg.motion = opts.motion;
+      if (opts?.intent) msg.intent = opts.intent;
+    }
     if (opts?.dpr) msg.dpr = opts.dpr;
     if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
     // A reversing wheel may abort the in-flight query; an identical re-render must then post.
@@ -841,7 +941,6 @@ export class RastergeistClient {
     const scenes = hasMosaic ? normalizeMosaic(opts.mosaic) : null;
 
     const rgb = isRgbOpts(opts);
-    if (rgb && scenes) throw new RangeError("RGB is not supported for mosaics; use a scalar formula");
     let irBytes = opts.irBytes ?? null;
     let rgbIrBytes = null;
     if (rgb) {
@@ -871,6 +970,9 @@ export class RastergeistClient {
       forceReplay: Boolean(opts.forceReplay),
       coldReload: Boolean(opts.coldReload),
     };
+    // The patches renderer has no playback pacing, but an explicit paced run
+    // still opts out of speculative traffic.
+    if (opts.slowMo && opts.slowMo !== "off" && msg.slowMo === "off") msg.suspendPrefetch = true;
     if (rgb) {
       // True-Color ignores ramps and palettes; the stretch is [vmin, vmax] + gamma per channel.
       msg.rgbIrBytes = rgbIrBytes;
@@ -879,6 +981,12 @@ export class RastergeistClient {
       delete msg.paletteBytes;
     } else {
       delete msg.gamma;
+    }
+    if (opts.composite != null) {
+      if (!hasMosaic) throw new TypeError("composite requires mosaic scenes");
+      const composite = compositeOptions(opts.composite,opts.env);
+      if (composite.op && rgb) throw new TypeError("A composite requires a scalar value expression");
+      if (composite.op) msg.composite = composite;
     }
     if (scenes) msg.scenes = scenes;
     for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k) && !(scenes && k === "inputs")) msg[k] = opts[k];
@@ -1096,7 +1204,7 @@ export class RastergeistClient {
   clearCache(opts = {}) {
     const force = { forceReplay: true, coldReload: true };
     if (this.lastRenderOpts) return this.render({ ...this.lastRenderOpts, ...opts, ...force });
-    if (opts.sources || opts.inputs) return this.render({ ...opts, ...force });
+    if (opts.sources || opts.inputs || opts.mosaic) return this.render({ ...opts, ...force });
     return false;
   }
 
@@ -1118,12 +1226,30 @@ export class RastergeistClient {
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
+  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  async inspectSeries(x,y,opts = {}) {
+    if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
+    const rendered = this.lastRenderOpts;
+    const ir = rendered?.formula != null ? compileFormula(String(rendered.formula), rendered.env ?? {}) : rendered?.irBytes;
+    const msg = seriesRequest(x,y,opts,ir);
+    const seq = ++this._requestSeq, ms = opts.timeoutMs ?? 20000;
+    return new Promise((resolve,reject) => {
+      const timer = ms > 0 && Number.isFinite(ms) ? setTimeout(() => {
+        if (this._inspectWaiters.delete(seq)) {
+          this._post({type:"cancelSeries",seq});
+          reject(new Error("inspectSeries() timed out"));
+        }
+      },ms) : null;
+      this._inspectWaiters.set(seq,{resolve,reject,timer,onSample:opts.onSample});
+      this._post({...msg,seq});
+    });
+  }
+
   /**
    * Value at an EPSG:3857 point from data that is already resident; never fetches, renders or
-   * touches the active query. Resolves `null` where nothing is loaded. In native mode scalar
-   * layers read the exact R32UI texel being drawn (`source: "gpu"`); otherwise, and always for
-   * True-Color layers, the engine evaluates the active expression from its warm block cache
-   * (`source: "engine"`). Rejects on a worker error, a failed `init()`, `dispose()` or after
+   * touches the active query. Native expression layers evaluate the displayed texel from
+   * resident band samples. Evaluated scalar layers read their R32UI texel. The engine supplies
+   * a warm-cache readout when available. Rejects on error, disposal or after
    * `timeoutMs` (default 5000; `0` disables).
    */
   inspect(x, y, opts = {}) {
