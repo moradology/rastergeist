@@ -91,3 +91,12 @@ test("lookup reads the first valid page across holes and repeated worlds", () =>
     renderer.dispose();
   }
 });
+
+test("large-mosaic budget only expands opted-in desktop contexts", () => {
+  const budget = (profile) => NativeRenderer.capabilities(null, profile).gpuBudgetBytes >>> 20;
+  assert.equal(budget({ deviceMemory: 8 }), 192);
+  assert.equal(budget({ deviceMemory: 8, largeDesktopMosaic: true }), 512);
+  assert.equal(budget({ deviceMemory: 4, largeDesktopMosaic: true }), 64);
+  assert.equal(budget({ mobile: true, largeDesktopMosaic: true }), 48);
+  assert.equal(budget({ deviceMemory: 2, largeDesktopMosaic: true }), 32);
+});

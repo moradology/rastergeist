@@ -135,8 +135,13 @@ SwiftShader pixel oracle, which is skipped when Chrome is absent.
 
 Use `scripts/bench-mosaic.sh --runs 3 --max-ratio 1` to check the Tahoe demo
 against the [pre-PR #74 browser performance oracle](docs/responsiveness.md#browser-performance-oracle).
-It runs the zoomed-out 64-scene stress test first, followed by the standard
-demo. Use `--scenario wide64` to isolate cold load, pan and return at 64 scenes.
+It runs the zoomed-out 64-scene stress test first, followed by the original
+eight-scene demo. Use `--scenario wide64` to isolate cold load, pan and return at 64 scenes.
+
+The STAC demo now defaults to **Auto · fill viewport**. Open
+`/stac-mosaic?preset=wide` to try wide Tahoe, or `?preset=wide64` to keep the
+64-scene cap. Run `node js/tests/bench_mosaic_coverage.mjs` after building
+to [measure elapsed time and visible gaps](docs/responsiveness.md#viewport-coverage-trace).
 
 Send the worker a `nativeMosaic3857` query with the same camera, expression and style fields as `nativeTiles3857`. Supply `scenes` in bottom-to-top painter order. For a single input, give the scene a `url` and optional zero-based `band` (default 0) and `revision`. For an expression with multiple inputs, give each scene an ordered `inputs` array. For example, `{ inputs: [{ url: redUrl }, { url: nirUrl }] }` binds red to `b0` and NIR to `b1`. Inputs within a scene must share a compatible affine grid at the chosen overview. Each scene can also supply a `bounds3857` envelope in `[west, south, east, north]` order. A conservative catalog envelope lets the scheduler reject an offscreen scene before any HTTP request. Without an envelope, the planner uses the TIFF metadata.
 

@@ -352,6 +352,42 @@ node js/tests/bench_mosaic_first_paint.mjs            # add --reference old.wasm
 RG_TYPESCRIPT=<path to a typescript package> node --test js/tests/stac_catalog.test.mjs   # exact tsc parity
 ```
 
+## Viewport coverage trace
+
+After building WASM and installing Playwright, run these from the checkout root.
+
+```sh
+node js/tests/bench_mosaic_coverage.mjs
+OUT=target/reverse node js/tests/bench_mosaic_coverage.mjs ../other-checkout .
+WIDTH=1920 HEIGHT=1080 OUT=target/large node js/tests/bench_mosaic_coverage.mjs
+```
+
+The trace starts a fresh browser context per checkout. Each uses its own JS
+and the same local WASM. Leave Auto discovery on throughout the 12 actions.
+Start wide at Tahoe, pan 200 pixels and return, zoom in, out and in again,
+then jump to the Alps and Grand Canyon and zoom out and back at each.
+Compare total elapsed milliseconds alongside mean and worst blank area.
+Repeat in reverse order to expose network variance. Compare matching camera
+paths only. Live Earth Search results, clouds and bandwidth can all change.
+
+Timing includes discovery and rendering through completion of the current
+view. Screenshot capture and analysis are untimed. Each settled screenshot
+hides controls and mesh overlays. The trace counts the renderer's exact
+background color, including any offshore or genuine nodata gaps. This metric
+is specific to the default demo palette. It cannot detect incorrect imagery
+or gaps that appear only during motion. The HUD estimates coverage from
+sampled footprints, which can include pixels where the raster has no data.
+The trace saves screenshots and JSON in `target/coverage/<index>/` by default.
+Repeated range requests match the same URL and Range header exactly within
+one trace. Overlapping ranges with different boundaries count separately.
+
+Auto reuses matching cached scenes first. A truncated discovery can issue up
+to six targeted searches, recomputing holes after each page. The demo opts
+into desktop GPU and decoded cache ceilings of 512 MiB each. Lower device
+tiers retain their GPU limits and use a matching decoded cache ceiling.
+Scene counts are bounded by the device budget. The fixed limits retain the
+original request and rendering budgets.
+
 ## Browser performance oracle
 
 Use `scripts/bench-mosaic.sh` to compare the working tree with `2eb09e3`,
@@ -368,7 +404,7 @@ The benchmark reads public Earth Search and Sentinel-2 data over the network.
 npm install --no-save --package-lock=false playwright
 npx playwright install chromium
 scripts/bench-mosaic.sh --scenario wide64 --runs 1  # 64-scene stress test
-scripts/bench-mosaic.sh --scenario tahoe --runs 1   # standard demo
+scripts/bench-mosaic.sh --scenario tahoe --runs 1   # original eight-scene demo
 scripts/bench-mosaic.sh --runs 3 --max-ratio 1   # enforce parity per step
 ```
 
@@ -383,7 +419,7 @@ default. Each disables additional STAC searches after initial discovery.
   The return must reproduce the original stack and analytics. Budget roughly
   75 MiB of block reads per cold load plus metadata, with up to four minutes
   per step. The report separates all three timings.
-- `tahoe` uses the default eight-scene limit, zooms in 1.6×, returns,
+- `tahoe` uses the original eight-scene limit, zooms in 1.6×, returns,
   revisits the zoom and drags 240 pixels left.
 
 The comparison rejects mismatched source
