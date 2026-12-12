@@ -480,7 +480,7 @@ export declare class LazyStacCatalog {
     private readonly inFlight;
     private readonly metaOf;
     private painterStack;
-    private readonly histories;
+    private histories;
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     private catalogGeneration;
     private revisionSeq;
