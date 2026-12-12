@@ -3,7 +3,7 @@
 //! No prediction, no GPU residency hints, and no network beyond TimedNet.
 use super::*;
 
-fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>) {
+fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>) -> usize {
     let fx = fixture();
     let level = &fx.index.ifds[0];
     let capacity = level.tile_byte_counts[0] as usize * slots;
@@ -64,6 +64,7 @@ fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>) {
     assert_eq!(engine.prefetch_stats().issued_bytes, 0);
     let bytes = net.requests.iter().map(|r| r.len).sum::<u64>();
     println!("{name} requests={} bytes={bytes}", net.requests.len());
+    net.requests.len()
 }
 
 #[test]
@@ -211,6 +212,144 @@ fn demand_pressure() {
                         2 * ((i * 7) % 8)
                     }
                 })
+                .collect(),
+        ),
+    ] {
+        trace(name, slots, width, path);
+    }
+}
+
+#[test]
+fn demand_pressure_hike() {
+    let mut walk = Rng::new(298136);
+    for (name, slots, width, path) in [
+        (
+            "hike",
+            17,
+            3,
+            (0..108)
+                .scan(24i32, |x, _| {
+                    *x = (*x + (walk.next_u64() % 11) as i32 - 5).clamp(0, 55);
+                    Some(*x as u32)
+                })
+                .collect::<Vec<u32>>(),
+        ),
+        (
+            "districts",
+            23,
+            2,
+            (0..98)
+                .map(|i| 14 * ((i / 17) % 4) + (walk.next_u64() % 13) as u32)
+                .collect(),
+        ),
+        (
+            "commute",
+            19,
+            2,
+            (0..36)
+                .chain((5..36).rev())
+                .chain(5..43)
+                .chain((0..43).rev())
+                .collect(),
+        ),
+        (
+            "inspect",
+            12,
+            1,
+            (0..45).flat_map(|x| [x, x + 1, x + 3, x + 1, x]).collect(),
+        ),
+        (
+            "shortcuts",
+            13,
+            1,
+            (0..120)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        14 + (walk.next_u64() % 40) as u32
+                    } else {
+                        (walk.next_u64() % 12) as u32
+                    }
+                })
+                .collect(),
+        ),
+        (
+            "outskirts",
+            16,
+            1,
+            (0..4)
+                .flat_map(|i| (0..10).chain(10 + 12 * i..22 + 12 * i).chain((0..10).rev()))
+                .collect(),
+        ),
+    ] {
+        let requests = trace(name, slots, width, path);
+        // LRU at a4001c3 includes coalescing. Allow one additional request.
+        match name {
+            "hike" => assert!(requests <= 41),
+            "commute" => assert!(requests <= 96),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn demand_pressure_valley() {
+    let mut walk = Rng::new(862813);
+    for (name, slots, width, path) in [
+        (
+            "valley",
+            26,
+            4,
+            (0..72)
+                .scan(30i32, |x, _| {
+                    *x = (*x + (walk.next_u64() % 17) as i32 - 8).clamp(0, 52);
+                    Some(*x as u32)
+                })
+                .collect::<Vec<u32>>(),
+        ),
+        (
+            "pages",
+            14,
+            2,
+            (0..76)
+                .map(|i| (if i % 12 < 9 { 0 } else { 30 }) + (walk.next_u64() % 14) as u32)
+                .collect(),
+        ),
+        (
+            "retrace",
+            21,
+            3,
+            (0..39)
+                .step_by(2)
+                .chain((0..40).rev())
+                .chain((0..36).step_by(3))
+                .collect(),
+        ),
+        (
+            "detail",
+            8,
+            1,
+            (0..49).flat_map(|x| [x + 2, x, x + 1, x + 2]).collect(),
+        ),
+        (
+            "places",
+            10,
+            1,
+            (0..100)
+                .map(|i| {
+                    if i % 5 < 2 {
+                        18 + (walk.next_u64() % 33) as u32
+                    } else {
+                        (walk.next_u64() % 9) as u32
+                    }
+                })
+                .collect(),
+        ),
+        (
+            "corridor",
+            12,
+            1,
+            (0..3)
+                .flat_map(|i| (0..9).chain(12 + 13 * i..25 + 13 * i).chain(0..9))
                 .collect(),
         ),
     ] {

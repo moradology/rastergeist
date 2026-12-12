@@ -405,18 +405,18 @@ and reports physical GETs including any coalescing. These network cost
 measurements exclude browser rendering time.
 
 Compared with the demand cache at a4001c3, the admission policy reduced
-requests from 1,295 to 1,144 across 21 traces. The first six traces went
-from 2,821,832 to 2,165,592 bytes. The other 15 went from 8,014,331 to
-7,407,309 bytes. The combined reduction was 11.7% by bytes. These traces
-guided development, so results on other navigation paths may differ.
-Three traces cost one extra 8,203-byte block each. Burst and bookmarks
-each added one GET. Stops transferred more bytes in the same 61 GETs.
+requests from 2,056 to 1,867 across 33 traces. Transfer fell from 17,636,450
+to 16,077,880 bytes (8.8%). The first 27 traces guided development. On six
+further traces, requests fell from 350 to 335 and bytes from 3,281,200 to
+3,166,358. Three routes across the full suite transferred more data.
+Stops added one GET, pages added three, and valley transferred one extra
+block in the same 35 GETs.
 
-The policy keeps at most 4,096 recent keys and checks that enough victims
-can be removed before discarding any. It protects frequently reused
-blocks across scans, then temporarily favors recent use when quick
-refetches or a reversal suggest that bias has become expensive.
-The extra bookkeeping and lookups add work under cache pressure.
+The policy keeps at most 4,096 demand observations. Under pressure, an
+overlapping viewport can refresh a recent block without counting it as
+another independent use. Quick refetches and reversals temporarily favor
+recent use. The history costs memory and lookup time, and admission still
+checks that enough victims can be removed before discarding any.
 
 For a live test, start `node js/demo/server.mjs` and run
 `node js/tests/stac_revisit_bench.mjs` with Playwright Chromium installed.
