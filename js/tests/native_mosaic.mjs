@@ -9,14 +9,17 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
     return new Promise((resolve, reject) => {
       if (expect === "done") renders++;
       let strips = 0;
+      // Synchronous readPixels drains queued full-resolution draws on the
+      // software GPU. Keep the streaming deadline independent of that drain.
+      const timeoutMs = expect === "pixels" ? 120_000 : 30_000;
       const timer = setTimeout(() => reject(Error(
         `Timed out waiting for ${expect} on render ${renders} (${message.type}, ${strips} strips)`
-      )), 30000);
+      )), timeoutMs);
       worker.onmessage = ({ data }) => {
         if (data.type === "progress") strips = data.fragsEmitted;
-        if (data.type !== expect && data.type !== "error") return;
+        if (data.type !== expect && data.type !== "error" && data.type !== "pixelsUnavailable") return;
         clearTimeout(timer);
-        if (data.type === "error") reject(Error(data.message));
+        if (data.type !== expect) reject(Error(data.message ?? data.reason));
         else resolve(data);
       };
       worker.postMessage(message, transfer);
@@ -37,6 +40,7 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const frame = async () => {
     for (let i = 0; ; i++) {
       const f = await request("pixels", { type: "readPixels" });
+      if (f.glError) throw Error("Mosaic readback GL error " + f.glError);
       const taps = f.counters?.maxTaps;
       if ((taps === undefined || taps === 24) && f.width === query.width) return f.pixels;
       if (i >= 100) throw Error(`Renderer did not recover full quality (maxTaps ${taps}, width ${f.width})`);
