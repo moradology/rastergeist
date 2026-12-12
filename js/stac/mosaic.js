@@ -242,6 +242,32 @@ function sampleGrid(bounds, cells) {
     const side = Math.max(8, Math.min(512, Math.round(Math.sqrt(cells * aspect)) || 8));
     return { bounds, nx: side, ny: Math.max(8, Math.min(512, Math.round(cells / side))) };
 }
+/** Spread repeated gap searches across disconnected holes. A linear stride through row-major
+ * cells can hit exactly the same few columns in every row. Keep the nearest squared distance
+ * to any chosen point, then add the most isolated cell. Bounded by GAP_MAX_POINTS × grid size. */
+function spreadGapCells(holes, nx) {
+    if (holes.length <= GAP_MAX_POINTS)
+        return holes;
+    const nearest = new Float64Array(holes.length).fill(Infinity);
+    const samples = [];
+    let cell = holes[0];
+    while (samples.length < GAP_MAX_POINTS) {
+        samples.push(cell);
+        const x = cell % nx;
+        const y = Math.floor(cell / nx);
+        let farthest = 0;
+        for (let i = 0; i < holes.length; i++) {
+            const candidate = holes[i];
+            const d = (candidate % nx - x) ** 2 + (Math.floor(candidate / nx) - y) ** 2;
+            nearest[i] = Math.min(nearest[i], d);
+            if (nearest[i] > farthest) {
+                farthest = nearest[i];
+                cell = candidate;
+            }
+        }
+    }
+    return samples;
+}
 /** Last rasterization of each footprint, so filter changes over a still viewport reuse it. */
 const rasterCache = new WeakMap();
 function rasterizeCached(footprint, grid) {
@@ -1187,11 +1213,11 @@ const MAX_ASSESSED = 16;
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
  *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
  *   The padding around the viewport is not gap-filled.
- *   A failed or timed-out follow-up keeps the first page and marks the result `partial`; the
+ *   A failed or timed-out follow-up keeps earlier pages and marks the result `partial`; the
  *   region then covers only its exact parameters, for 30 s, before being searched again.
  * - Concurrent `ensureCoverage` calls with identical parameters join searches for overlapping
  *   cells. The uncovered cells become disjoint rectangular discoveries (each a POST, plus its
- *   gap-fill follow-up).
+ *   gap-fill follow-ups).
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted discoveries never enter the cache.
@@ -1927,7 +1953,7 @@ export class LazyStacCatalog {
         }
         // One synchronous commit: nothing below the guard awaits. A catalog that was reset (or a
         // search that was aborted) while this resumed must not receive anything; a gap-fill timeout
-        // deliberately still commits the first page.
+        // deliberately still commits all successful pages.
         this.assertLive(generation, signal);
         // Cached scenes that made the follow-up smaller or unnecessary are part of the claim:
         // evicting or replacing one invalidates the region, and one already changed voids it.
@@ -2084,13 +2110,18 @@ export class LazyStacCatalog {
         if (holes.length <= covered.length * GAP_MIN_FRACTION)
             return undefined;
         const pageLimit = params.request.limit ?? this.limit;
-        const scaled = Math.ceil(pageLimit * Math.pow(holes.length / covered.length, GAP_LIMIT_EXPONENT));
+        // In multi-pass mode, fragmented holes still intersect many distinct scenes. Shrink
+        // more gradually to avoid serial round trips for small pages of overlapping imagery.
+        const fraction = holes.length / covered.length;
+        const scaled = Math.ceil(pageLimit * (params.maxGapRequests > 1 ? Math.sqrt(fraction) : fraction ** GAP_LIMIT_EXPONENT));
         const limit = Math.min(pageLimit, Math.max(GAP_MIN_LIMIT, scaled), this.maxItems - first.length - reused.size);
         if (limit <= 0)
             return undefined;
         const count = Math.min(holes.length, GAP_MAX_POINTS);
-        const coordinates = Array.from({ length: count }, (_, i) => {
-            const cell = holes[Math.floor(((i + 0.5) * holes.length) / count)];
+        const samples = params.maxGapRequests > 1
+            ? spreadGapCells(holes, grid.nx)
+            : Array.from({ length: count }, (_, i) => holes[Math.floor(((i + 0.5) * holes.length) / count)]);
+        const coordinates = samples.map((cell) => {
             const column = cell % grid.nx;
             const row = (cell - column) / grid.nx;
             return epsg3857ToLonLat(view[0] + ((column + 0.5) * (view[2] - view[0])) / grid.nx, view[1] + ((row + 0.5) * (view[3] - view[1])) / grid.ny);
