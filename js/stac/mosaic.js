@@ -1247,8 +1247,10 @@ export class LazyStacCatalog {
         const entry = this.itemsById.get(itemKey(item));
         return entry && entry.item === item ? entry.meta : computeItemMeta(item);
     };
-    pins = new Map();
-    pinKey = "";
+    painterStack = null;
+    // Associate history with the returned stack so independent controllers and speculative
+    // previews cannot advance each other's priorities. Only scene keys and orders are retained.
+    histories = new WeakMap();
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     catalogGeneration = 0;
     revisionSeq = 0;
@@ -1325,6 +1327,7 @@ export class LazyStacCatalog {
         this.catalogGeneration++;
         this.abort();
         this.rerank();
+        this.histories = new WeakMap();
         this.rerankRequested = false;
         this.recentDelta = emptyDelta();
         this.totalDelta = emptyDelta();
@@ -1718,11 +1721,13 @@ export class LazyStacCatalog {
         const sticky = opts.sticky === true;
         // An explicit painter stack belongs to one viewport; the catalog-wide one is the legacy default.
         const isolated = opts.painterStack !== undefined;
-        const prev = isolated
-            ? (opts.painterStack ?? { key: "", pins: new Map() })
-            : { key: this.pinKey, pins: this.pins };
+        const prev = (isolated ? opts.painterStack : this.painterStack) ?? { key: "", pins: new Map() };
         const sameRank = prev.key === key;
-        const pins = sticky && sameRank ? prev.pins : undefined;
+        // Ignore sub-micrometre roundoff from an inverse camera movement. Only priority is
+        // restored: eligibility, coverage and gap filling still use the live items and bounds.
+        const viewKey = viewportBounds3857.map(x => Math.round(x * 1e6)).join(",");
+        const history = sticky && sameRank ? this.histories.get(prev) : undefined;
+        const pins = sticky && sameRank ? history?.get(viewKey) ?? prev.pins : undefined;
         // Scenes are chosen to cover the viewport; the caller's filter can still name another area.
         const coverFilter = filter && { coverageBounds3857: viewportBounds3857, ...filter };
         const built = buildMosaicWithMeta(visible, coverFilter ? { ...opts, filter: coverFilter } : opts, this.metaOf, pins);
@@ -1768,11 +1773,19 @@ export class LazyStacCatalog {
                 stack.dropped++;
         const touched = next.size > 0 || prev.pins.size > 0;
         const painterStack = { key: touched ? key : prev.key, pins: next };
+        if (next.size || history) {
+            const recent = new Map(history);
+            recent.delete(viewKey);
+            if (next.size)
+                recent.set(viewKey, next);
+            if (recent.size > 32)
+                recent.delete(recent.keys().next().value);
+            this.histories.set(painterStack, recent);
+        }
         if (!isolated) {
             if (touched)
                 this.rerankRequested = false;
-            this.pinKey = painterStack.key;
-            this.pins = next;
+            this.painterStack = painterStack;
         }
         if (!filter?.fillViewport)
             return { ...built, stack, painterStack };
@@ -1793,8 +1806,7 @@ export class LazyStacCatalog {
     }
     /** Discard the previous stack. The next build uses the current ranking from scratch. */
     rerank() {
-        this.pins.clear();
-        this.pinKey = "";
+        this.painterStack = null;
         this.rerankRequested = true;
     }
     /** Resolve `query` against the catalog's collections, limit, datetime and base query. */

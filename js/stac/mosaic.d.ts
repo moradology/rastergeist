@@ -479,8 +479,8 @@ export declare class LazyStacCatalog {
     private fetchedRegions;
     private readonly inFlight;
     private readonly metaOf;
-    private pins;
-    private pinKey;
+    private painterStack;
+    private histories;
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     private catalogGeneration;
     private revisionSeq;

@@ -1441,6 +1441,70 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     return item;
   };
 
+  test("a capped pan revisit restores the original cover after discovering an overlapping scene", () => {
+    const catalog = new LazyStacCatalog();
+    const home = bboxTo3857([0, 0, 2, 1]);
+    const east = bboxTo3857([1, 0, 3, 1]);
+    const ids = (view) => catalog.buildVisibleMosaic(view, {
+      sticky: true, filter: { maxScenes: 2 },
+    }).scenes.map(s => s.id);
+    catalog.addItems([
+      shaped("left", [0, 0, 1, 1], { cloud: 2 }),
+      shaped("right", [1, 0, 2, 1], { cloud: 4 }),
+    ]);
+    assert.deepEqual(ids(home), ["right", "left"]);
+    catalog.addItems([
+      shaped("bridge", [0.5, 0, 3, 1], { cloud: 1 }),
+      shaped("cloudy", [2, 0, 3, 1], { cloud: 40 }),
+    ]);
+    assert.deepEqual(ids(east), ["bridge", "right"]);
+    assert.deepEqual(ids(home), ["right", "left"]);
+    catalog.rerank();
+    assert.deepEqual(ids(home), ["left", "bridge"]);
+  });
+
+  test("Auto zoom-back restores painter order and still fills newly discovered gaps", () => {
+    const catalog = new LazyStacCatalog();
+    let painterStack = null;
+    const build = (bbox) => {
+      const built = catalog.buildVisibleMosaic(bboxTo3857(bbox), {
+        sticky: true, painterStack, filter: { fillViewport: true, sortBy: "newest" },
+      });
+      painterStack = built.painterStack;
+      return built;
+    };
+    const wide = [0, 0, 3, 1];
+    catalog.addItems([
+      shaped("recent", [0, 0, 1, 1]),
+      shaped("older", [1, 0, 2, 1], { datetime: "2025-01-01T00:00:00Z" }),
+    ]);
+    const first = build(wide);
+    assert.deepEqual(first.scenes.map(s => s.id), ["older", "recent"]);
+    assert.deepEqual(build([1.1, 0, 1.9, 1]).scenes.map(s => s.id), ["older"]);
+    assert.deepEqual(build(wide).scenes, first.scenes);
+    catalog.addItems([
+      shaped("stale", [2, 0, 3, 1], { datetime: "2024-01-01T00:00:00Z" }),
+      shaped("fresh", [2, 0, 3, 1]),
+    ]);
+    const filled = build(wide);
+    assert.deepEqual(filled.scenes.map(s => s.id), ["fresh", "older", "recent"]);
+    assert.equal(filled.footprintCoverage, 1);
+  });
+
+  test("clear() drops historical sticky rankings even for callers holding an explicit painterStack", () => {
+    const catalog = new LazyStacCatalog();
+    const viewA = bboxTo3857([0, 0, 1, 1]);
+    const viewB = bboxTo3857([5, 0, 6, 1]);
+    const opts = { sticky: true, filter: { maxScenes: 1 } };
+    catalog.addItems([shaped("cloudy", [0, 0, 1, 1], { cloud: 30 }), shaped("b", [5, 0, 6, 1], { cloud: 10 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(viewA, { ...opts, painterStack: null });
+    ({ painterStack } = catalog.buildVisibleMosaic(viewB, { ...opts, painterStack }));
+    catalog.clear();
+    catalog.addItems([shaped("cloudy", [0, 0, 1, 1], { cloud: 30 }), shaped("clear", [0, 0, 1, 1], { cloud: 1 })]);
+    const after = catalog.buildVisibleMosaic(viewA, { ...opts, painterStack });
+    assert.deepEqual(after.scenes.map((s) => s.id), ["clear"]);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);
