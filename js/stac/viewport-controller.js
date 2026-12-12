@@ -116,7 +116,9 @@ export class StacViewportController {
    * @param {string[]} [deps.assets]  default `["red", "nir"]`.
    * @param {number} [deps.stacCloudFloor]  minimum cloud cap pushed to STAC (default 50) so the
    *   local cloud slider filters the cache without re-querying.
-   * @param {number} [deps.fillCloudFloor]  override the floor for fill mode only.
+   * @param {number} [deps.fillCloudFloor]  override the floor for fill mode only (default stacCloudFloor).
+   * @param {number} [deps.fillGapRequests]  maximum targeted follow-ups per fill-mode discovery
+   *   (default set by the catalog).
    */
   constructor(deps) {
     this.catalog = deps.catalog;

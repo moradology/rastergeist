@@ -1213,11 +1213,11 @@ const MAX_ASSESSED = 16;
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
  *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
  *   The padding around the viewport is not gap-filled.
- *   A failed or timed-out follow-up keeps the first page and marks the result `partial`; the
+ *   A failed or timed-out follow-up keeps earlier pages and marks the result `partial`; the
  *   region then covers only its exact parameters, for 30 s, before being searched again.
  * - Concurrent `ensureCoverage` calls with identical parameters join searches for overlapping
  *   cells. The uncovered cells become disjoint rectangular discoveries (each a POST, plus its
- *   gap-fill follow-up).
+ *   gap-fill follow-ups).
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted discoveries never enter the cache.
@@ -1953,7 +1953,7 @@ export class LazyStacCatalog {
         }
         // One synchronous commit: nothing below the guard awaits. A catalog that was reset (or a
         // search that was aborted) while this resumed must not receive anything; a gap-fill timeout
-        // deliberately still commits the first page.
+        // deliberately still commits all successful pages.
         this.assertLive(generation, signal);
         // Cached scenes that made the follow-up smaller or unnecessary are part of the claim:
         // evicting or replacing one invalidates the region, and one already changed voids it.

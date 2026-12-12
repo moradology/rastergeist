@@ -43,7 +43,7 @@ function deferredFetch() {
 }
 
 /** Controller over a real LazyStacCatalog with a manual fetch, a mutable view and filter. */
-function harness({ catalog, fetchImpl } = {}) {
+function harness({ catalog, fetchImpl, stacCloudFloor, fillCloudFloor, fillGapRequests } = {}) {
   const net = fetchImpl ? null : deferredFetch();
   const cat = catalog ?? new LazyStacCatalog({ fetchImpl: fetchImpl ?? net.fetchImpl, padFraction: 0.3 });
   const state = { view: VIEW_A, filter: { maxCloudCover: 25, maxScenes: 8, requiredAssets: ["red", "nir"] }, autoFetch: true };
@@ -53,7 +53,7 @@ function harness({ catalog, fetchImpl } = {}) {
   const statuses = [];
   const discovery = [];
   const controller = new StacViewportController({
-    catalog: cat,
+    catalog: cat, stacCloudFloor, fillCloudFloor, fillGapRequests,
     getBounds: () => state.view,
     getFilter: () => ({ ...state.filter }),
     autoFetch: () => state.autoFetch,
@@ -80,6 +80,27 @@ test("fill mode checks the drawable cache before searching and honors a forced r
   h.calls[0].respond([ITEM_A]);
   await forced;
   assert.equal(h.calls.length, 1);
+});
+
+test("fill mode can restrict the initial POST to eligible scenes without changing fixed counts", async () => {
+  const h = harness({ stacCloudFloor: 60, fillCloudFloor: 0, fillGapRequests: 3 });
+  h.state.filter.fillViewport = true;
+  assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 25, gapCloudCover: 25, maxGapRequests: 3 });
+  const pending = h.controller.refresh();
+  await flush();
+  assert.equal(h.calls[0].body.query["eo:cloud_cover"].lte, 25);
+  h.calls[0].respond([ITEM_A]);
+  await pending;
+  h.state.filter.fillViewport = false;
+  assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 60 });
+});
+
+test("fill mode inherits a configured STAC floor when the override is omitted", () => {
+  const h = harness({ stacCloudFloor: 40 });
+  h.state.filter.fillViewport = true;
+  assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 40, gapCloudCover: 25 });
+  h.state.filter.maxCloudCover = 45;
+  assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 45, gapCloudCover: 45 });
 });
 
 test("a cached item excluded by the filter cannot suppress a gap search", async () => {
