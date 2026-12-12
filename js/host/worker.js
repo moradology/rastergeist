@@ -1273,17 +1273,16 @@ function prepareRenderPrograms(msg) {
   const scenes = mosaic ? msg.scenes : msg.inputs ? [{ inputs: msg.inputs }] : null;
   if (!scenes || msg.sceneValues) return msg;
   if (msg.rgbIrBytes) {
-    // RGB currently binds one program per channel across the entire stack.
-    const rgbIrBytes = msg.rgbIrBytes.map(ir => {
-      const programs = scenePrograms(ir, scenes);
-      if (!programs.length) return ir;
-      const first = programs[0];
-      if (programs.some(p => p.some((byte, i) => byte !== first[i]))) {
-        throw new RangeError("RGB mosaics require the same calibration for each referenced band across scenes");
-      }
-      return first;
-    });
-    return { ...msg, rgbIrBytes };
+    // Keep the shared program when all referenced bands have the same
+    // coefficients. Otherwise send R/G/B triplets in canonical painter order.
+    const channels = msg.rgbIrBytes.map(ir => scenePrograms(ir, scenes));
+    if (channels.every(programs => !programs.length)) return msg;
+    const rgbIrBytes = channels.map((programs, c) => programs[0] ?? msg.rgbIrBytes[c]);
+    const varies = channels.some((programs, c) =>
+      programs.some(p => p.some((byte, i) => byte !== rgbIrBytes[c][i])));
+    if (!varies) return { ...msg, rgbIrBytes };
+    const sceneValues = scenes.flatMap((_, i) => channels.map((programs, c) => programs[i] ?? rgbIrBytes[c]));
+    return { ...msg, rgbIrBytes, sceneValues };
   }
   const sceneValues = scenePrograms(msg.irBytes, scenes);
   if (!mosaic) return sceneValues.length ? { ...msg, irBytes: sceneValues[0] } : msg;
@@ -2200,7 +2199,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     width = planW;
     height = planH;
     const exprKey = isRgb
-      ? `rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
+      ? `rgb/${vmin}/${vmax}/${gamma}/${(msg.sceneValues ?? rgbIrBytes).map((b) => b.join(",")).join("|")}`
       : irBytes.join(",");
     if (msg.composite) {
       display.touch();
@@ -2303,7 +2302,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
       bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
       bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
-    }, {projection,nearestFilter:!native.bilinear}) : nativeMode
+    }, {projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       }, { projection, nearestFilter: !native.bilinear })

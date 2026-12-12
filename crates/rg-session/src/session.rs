@@ -395,10 +395,38 @@ impl Session {
                 .filter(|&(_, _, bins)| bins > 0)
                 .map(|(min, max, bins)| (min, max, bins as usize)),
         };
-        let prepared = match prepare(&ctx, submit) {
+        let mut prepared = match prepare(&ctx, submit) {
             Ok(p) => p,
             Err(error) => return vec![Event::Rejected { error }],
         };
+        // RGB uses the existing length-prefixed scene value list in RGB order.
+        // Validate every triplet before changing the active engine query.
+        let mut scene_values = options.scene_values;
+        if let Prepared::Mosaic {
+            scenes, program, ..
+        } = &mut prepared
+            && let rg_exec::QueryProgram::Rgb { stretch, .. } = program
+            && !scene_values.is_empty()
+        {
+            let (triplets, tail) = scene_values.as_chunks::<3>();
+            if !tail.is_empty() || triplets.len() != scenes.len() {
+                return vec![Event::Rejected {
+                    error: "expected one RGB triplet per scene".into(),
+                }];
+            }
+            let mut programs = Vec::with_capacity(scenes.len());
+            for (scene, irs) in scenes.iter().zip(triplets) {
+                match crate::prepare::compile_rgb(scene.inputs.len(), irs) {
+                    Ok(rgb) => programs.push(rgb),
+                    Err(error) => return vec![Event::Rejected { error }],
+                }
+            }
+            *program = rg_exec::QueryProgram::SceneRgb {
+                programs,
+                stretch: *stretch,
+            };
+            scene_values.clear();
+        }
         let scenes = match &prepared {
             Prepared::Composite { scenes, .. } | Prepared::PointSeries { scenes, .. } => {
                 scenes.as_slice()
@@ -406,10 +434,7 @@ impl Session {
             _ => &[],
         };
         let programs = |irs: &[Vec<u8>]| crate::prepare::scene_programs(irs, scenes);
-        let (values, keys) = match (
-            programs(&options.scene_values),
-            programs(&options.scene_keys),
-        ) {
+        let (values, keys) = match (programs(&scene_values), programs(&options.scene_keys)) {
             (Ok(values), Ok(keys)) => (values, keys),
             (Err(error), _) | (_, Err(error)) => return vec![Event::Rejected { error }],
         };

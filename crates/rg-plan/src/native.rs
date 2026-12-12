@@ -51,6 +51,22 @@ impl<'a> NativeRowPlanner<'a> {
         self.push_output(inputs, tile, mode, NativeOutput::Display, &[])
     }
 
+    /// Preserve the painter's scene on every row, including extra page donors.
+    pub fn push_scene(
+        &mut self,
+        scene: rg_core::SceneIndex,
+        inputs: &'a [InputBinding],
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+    ) -> Result<(), PlanError> {
+        let start = self.unit_count();
+        self.push(inputs, tile, mode)?;
+        for unit in &mut self.plan.units[start..] {
+            unit.scene = scene;
+        }
+        Ok(())
+    }
+
     pub fn push_output(
         &mut self,
         inputs: &'a [InputBinding],

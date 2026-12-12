@@ -206,7 +206,7 @@ export interface NormalizedStyle {
 export interface SourceInput {
   prefetch?: false;
   /** Override the matching formula operand. Value = (raw + addOffset) * scale.
-   * RGB mosaics require identical effective calibration across scenes. */
+   * Each RGB mosaic scene may supply its own coefficients. */
   scale?: number;
   addOffset?: number;
   url: string;

@@ -81,7 +81,14 @@ pub(super) fn sample_slot(
     {
         return sample;
     }
-    let hit = inspect::evaluate_point(blocks, frame, locations, primary, program);
+    let hit = inspect::evaluate_point(
+        blocks,
+        frame,
+        locations,
+        primary,
+        program,
+        usize::from(scene.0),
+    );
     sample.raw = hit.raw;
     sample.value = hit.value;
     sample.valid = hit.valid;
@@ -180,10 +187,13 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(i, inputs)| {
-                let calibrated = overrides.get(i).map(|p| QueryProgram::Scalar(p.clone()));
+                let calibrated = overrides
+                    .get(i)
+                    .or_else(|| program.rgb_at(i).map(|rgb| &rgb[0]))
+                    .map(|p| QueryProgram::Scalar(p.clone()));
                 let program = calibrated.as_ref().unwrap_or(program);
                 let scene = SceneIndex(i as u16);
-                if inputs.len() < program.max_inputs() {
+                if inputs.len() < program.max_inputs(i) {
                     return SeriesSample::empty(scene, SeriesStatus::Error);
                 }
                 let mut slot = SeriesSlot::locate(self.sources.indices(), inputs, x, y, level);

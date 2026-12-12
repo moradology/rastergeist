@@ -160,7 +160,7 @@ fn compile_prefixed(ir: &[u8]) -> Result<Program, String> {
     Program::compile_ir(ir).map_err(|e| format!("IR compile error: {e}"))
 }
 
-fn compile_rgb(n: usize, irs: &[Vec<u8>; 3]) -> Result<[Program; 3], String> {
+pub(crate) fn compile_rgb(n: usize, irs: &[Vec<u8>; 3]) -> Result<[Program; 3], String> {
     if irs.iter().any(Vec::is_empty) {
         return Err("invalid RGB expression IR buffers".into());
     }

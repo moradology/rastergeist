@@ -108,6 +108,7 @@ impl Expression {
         source_table: &crate::sources::SourceTable,
         bindings: &[InputBinding],
         program: &QueryProgram,
+        scene: usize,
         mesh: Option<&SceneMesh>,
         nearest: bool,
     ) -> Option<Self> {
@@ -189,14 +190,10 @@ impl Expression {
         let mut segments = Vec::new();
         let mut facts = Vec::new();
         let mut calibration = vec![[1f32.to_bits(), 0]; bindings.len()];
-        let shared = match program {
-            QueryProgram::Rgb { programs, .. } => gpu::join_rgb(programs),
-            QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
-        };
-        for p in shared
-            .as_ref()
-            .map_or_else(|| program.programs(), std::slice::from_ref)
-        {
+        let rgb = program.rgb_at(scene);
+        let shared = rgb.and_then(gpu::join_rgb);
+        let channels = rgb.map_or_else(|| program.programs(), |p| p.as_slice());
+        for p in shared.as_ref().map_or(channels, std::slice::from_ref) {
             if usize::from(p.num_inputs()) > bindings.len() {
                 return None;
             }
@@ -215,7 +212,9 @@ impl Expression {
             facts.push(gpu::analyze(p, &domains).outputs);
         }
         let stretch = match program {
-            QueryProgram::Rgb { stretch, .. } => Some(*stretch),
+            QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
+                Some(*stretch)
+            }
             QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
         };
         Some(Self {

@@ -209,7 +209,12 @@ impl Engine {
                                 PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
                             }
                         }
-                        QueryProgram::Rgb { programs, stretch } => {
+                        QueryProgram::Rgb { stretch, .. }
+                        | QueryProgram::SceneRgb { stretch, .. } => {
+                            let programs = q
+                                .program
+                                .rgb_at(usize::from(unit.scene.0))
+                                .expect("validated RGB scene");
                             let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len);
                             let (r_f, r_m, r_s) = (
                                 self.frame.f[reg_r],
@@ -293,7 +298,7 @@ impl Engine {
                     .max()
                     .unwrap_or(0)
                     .max(q.inputs.len())
-                    .max(q.program.max_inputs())
+                    .max(q.program.max_inputs(usize::from(unit.scene.0)))
                     .max(declared_slots);
                 let needs_mirrors = fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
                 let stale_mirrors = needs_mirrors && q.residency_gen != self.residency.generation();
