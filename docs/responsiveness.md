@@ -405,9 +405,9 @@ and reports physical GETs including any coalescing. These network cost
 measurements exclude browser rendering time.
 
 Compared with the demand cache at a4001c3, the admission policy reduced
-requests from 1,295 to 1,165 across 21 traces. The first six traces went
+requests from 1,295 to 1,144 across 21 traces. The first six traces went
 from 2,821,832 to 2,165,592 bytes. The other 15 went from 8,014,331 to
-7,604,181 bytes. The combined reduction was 9.8% by bytes. These traces
+7,407,309 bytes. The combined reduction was 11.7% by bytes. These traces
 guided development, so results on other navigation paths may differ.
 Three traces cost one extra 8,203-byte block each. Burst and bookmarks
 each added one GET. Stops transferred more bytes in the same 61 GETs.
