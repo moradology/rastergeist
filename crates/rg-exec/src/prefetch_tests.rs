@@ -883,33 +883,59 @@ fn tee_admission_checks_total_evictable_bytes_before_selecting_a_victim() {
     assert_eq!(store.tee_victim(incoming.key, 16), None);
 }
 
+fn tee_trace(slots: u32, path: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut e = Engine::new(Config {
+        demotion_tee: true,
+        retain_warm: false,
+        compressed_bytes: slots as usize * 16,
+        ..Config::default()
+    });
+    index(&mut e, 4, slots * 3, 16, Compression::None);
+    let mut gets = vec![];
+    for tile in path {
+        let x = tile * 4;
+        let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
+        let pixels = drain(&mut e, q, |e, id, offset, len| {
+            gets.push(tile);
+            assert_eq!(offset, block(tile, 16).offset);
+            assert_eq!(len, 16);
+            e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+            e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
+            e.fetch_end(id, Ok(()));
+        });
+        assert_eq!(pixels, vec![tile as f32; 16]);
+        assert!(e.prefetch.store.reserved <= u64::from(slots) * 16);
+    }
+    assert_eq!(e.prefetch_stats().issued_bytes, 0);
+    gets
+}
+
 #[test]
 fn tee_replaces_a_warm_loop_in_one_pass() {
     for slots in [2, 4, 8] {
-        let mut e = Engine::new(Config {
-            demotion_tee: true,
-            retain_warm: false,
-            compressed_bytes: slots as usize * 16,
-            ..Config::default()
+        let path = (0..3).flat_map(|group| {
+            (group * slots..(group + 1) * slots)
+                .cycle()
+                .take(slots as usize * 4)
         });
-        index(&mut e, 4, slots * 3, 16, Compression::None);
-        for group in 0..3 {
-            for pass in 0..4 {
-                for tile in group * slots..(group + 1) * slots {
-                    let x = tile * 4;
-                    let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
-                    let pixels = drain(&mut e, q, |e, id, offset, len| {
-                        assert_eq!(pass, 0, "refetched tile {tile} at capacity {slots}");
-                        assert_eq!(len, 16);
-                        e.response_begin(id, &response(offset, 16, "v1")).unwrap();
-                        e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
-                        e.fetch_end(id, Ok(()));
-                    });
-                    assert_eq!(pixels, vec![tile as f32; 16]);
-                }
-            }
-        }
+        assert_eq!(tee_trace(slots, path), (0..3 * slots).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn tee_fits_a_returning_loop_after_a_scan_within_lru_cost() {
+    for slots in [2, 4, 8] {
+        let warm = (0..slots).cycle().take(slots as usize * 4);
+        let path = warm.clone().chain(slots..3 * slots).chain(warm);
+        // LRU fills once, reads two capacities of scan, then fills once more.
+        assert!(tee_trace(slots, path).len() <= 4 * slots as usize);
+    }
+}
+
+#[test]
+fn tee_cycle_one_over_capacity_only_refetches_one_tile_after_training() {
+    let path = (0..5).cycle().take(25);
+    assert_eq!(tee_trace(4, path), [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 4, 4, 4]);
 }
 
 #[test]

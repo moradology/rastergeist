@@ -101,11 +101,12 @@ impl DemandHistory {
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
         self.consecutive_replays = 0;
         // A miss within one cacheful of the previous demand suggests
-        // stale protection. Keep the current working set's evidence only.
+        // stale protection. Retain two passes so recurring demand is
+        // distinguishable from a single scan.
         if self.counts.contains_key(&key)
             && self.recent.iter().rev().take(residents).any(|&k| k == key)
         {
-            self.trim(residents);
+            self.trim(residents.saturating_mul(2));
         }
         self.record(key, residents);
     }
@@ -115,10 +116,19 @@ impl DemandHistory {
         // Drop the frequency bias until pressure resumes, so a new working
         // set can replace a formerly hot loop in a single pass.
         self.consecutive_replays = self.consecutive_replays.saturating_add(1);
-        if self.consecutive_replays >= residents.saturating_mul(2) {
-            self.recent.clear();
-            self.counts.clear();
-        } else {
+        let threshold = residents.saturating_mul(2);
+        if self.consecutive_replays == threshold {
+            // Retain only the latest observation of each key. A returning
+            // block gets credit without pinning an entire former viewport.
+            self.recent.retain(|key| {
+                let count = self.counts.get_mut(key).unwrap();
+                if *count == 1 {
+                    return true;
+                }
+                *count -= 1;
+                false
+            });
+        } else if self.consecutive_replays < threshold {
             self.record(key, residents);
         }
     }
@@ -225,6 +235,13 @@ impl CompressedStore {
     /// only for stronger demand. Check total space before evicting anything
     /// so a large rejected admission cannot flush smaller copies.
     pub fn tee_victim(&self, incoming: BlockKey, needed: u64) -> Option<BlockKey> {
+        debug_assert_eq!(
+            self.tees,
+            self.entries
+                .values()
+                .filter(|e| e.origin == CompressedOrigin::Tee)
+                .count()
+        );
         let threshold = self.demand.frequency(&incoming).max(2);
         let mut available = 0;
         let mut victim = None;
