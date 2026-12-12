@@ -1031,3 +1031,22 @@ fn tee_reversing_scan_keeps_the_recent_end_of_each_pass() {
         assert!(gets.len() <= (4 * len - 3 * slots) as usize);
     }
 }
+
+#[test]
+fn overlapping_replay_is_one_visit_until_other_blocks_intervene() {
+    let mut history = compressed::DemandHistory::default();
+    let key = |n| block(n, 16).key;
+    for n in 0..4 {
+        history.miss(key(n), 4);
+    }
+    // Pan across overlapping strips [2, 3] and [3, 4].
+    history.replay(key(2), 4);
+    history.replay(key(3), 4);
+    history.replay(key(3), 4);
+    assert_eq!(history.frequency(&key(3)), 1);
+    for n in 4..7 {
+        history.miss(key(n), 4);
+    }
+    history.replay(key(3), 4);
+    assert_eq!(history.frequency(&key(3)), 2);
+}
