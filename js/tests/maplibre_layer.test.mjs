@@ -1852,7 +1852,11 @@ describe("7. Paged native (Manifest v4)", () => {
   });
 
   test("render(): a paged view uploads into the pool, flushes the page table once and draws once, restoring all state", (t) => {
-    const h = setup(t, { layer: { pagedNative: true, verifyState: "always" }, dirty: true });
+    // pageTableBytes accumulates across frames. Keep this single-flush fixture
+    // in one frame even if the test process is descheduled between uploads.
+    const h = setup(t, { dirty: true, layer: {
+      pagedNative: true, verifyState: "always", uploadBudget: { bytes: Infinity, ms: Infinity },
+    } });
     const f = pagedFixture(h);
     feedPaged(h, f);
     h.mirror.flush(h.worker);
@@ -1870,7 +1874,8 @@ describe("7. Paged native (Manifest v4)", () => {
     assert.ok(tel.pageTableBytes > 0 && tel.pageTableBytes <= f.tableBytes);
     // Every frame since the manifest drew the scene exactly once, through the pool and the page table.
     const frames = h.gl.draws.slice(draws);
-    assert.ok(frames.length >= 1 && frames.every((d) => d.pool && d.pageTable && d.uniforms.u_levels === 2));
+    assert.equal(frames.length, 1);
+    assert.ok(frames[0].pool && frames[0].pageTable && frames[0].uniforms.u_levels === 2);
     // A second frame uploads nothing and re-sends no scene uniform.
     const uploads = h.gl.uploads.length;
     h.layer.render(h.gl, h.cam.matrix);

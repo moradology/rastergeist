@@ -267,15 +267,52 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
         }
       }, base),
     );
+    // Only the native streaming suite owns the demo controls. The framebuffer
+    // oracles above keep their original dimensions and independent timeouts.
+    if (verify !== verifyNative) return;
+    await page.setViewportSize({ width: 640, height: 720 });
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
     page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
-    await page.goto(base + "/map#scene=tilted&mode=native");
+    // Observe the real worker without changing the demo's scheduling or test flags.
+    await page.addInitScript(() => {
+      const trace = window.stretchTrace = { frames: 0, maxGapMs: 0, progress: [], done: null };
+      let previous = performance.now();
+      function frame() {
+        const now = performance.now();
+        trace.frames++;
+        trace.maxGapMs = Math.max(trace.maxGapMs, Math.round(now - previous));
+        trace.lastFrameMs = Math.round(now);
+        previous = now;
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("message", ({data: m}) => {
+            if (m?.type !== "progress" && m?.type !== "done") return;
+            const {qid, viewportId, elapsedMs, fragsEmitted, httpGets, sketch} = m;
+            const entry = {atMs: Math.round(performance.now()), qid, viewportId, elapsedMs, fragsEmitted, httpGets};
+            if (m.type === "progress") {
+              trace.progress.push(entry);
+              if (trace.progress.length > 4) trace.progress.shift();
+            } else {
+              trace.done = {...entry, sketch: sketch && {valid: sketch.valid, p2: sketch.p2, p98: sketch.p98}};
+            }
+          });
+        }
+      };
+    });
+    // Keep the tilted DEM and its real viewport sketch. A fixed inset avoids
+    // repainting the entire DEM on each strip in the software renderer.
+    await page.goto(base + "/map#scene=tilted&mode=native&mesh=0&camera=1484080,14710670,12");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
     try {
       await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
     } catch (err) {
       const diag = await page.evaluate(() => ({
+        ...window.stretchTrace, nowMs: Math.round(performance.now()),
         status: document.getElementById("status")?.textContent,
         hist: document.getElementById("histogramStats")?.textContent,
         fallback: !document.getElementById("fallback")?.hidden,
@@ -283,6 +320,7 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
       })).catch(() => null);
       throw Error(`${err.message} | diag=${JSON.stringify(diag)} | errors=${JSON.stringify(pageErrors)}`);
     }
+    console.log("Auto Stretch ready", await page.evaluate(() => window.stretchTrace));
     const spark = page.locator("#histogramSpark");
     const before = await spark.evaluate(canvas => canvas.toDataURL());
     await auto.click();
