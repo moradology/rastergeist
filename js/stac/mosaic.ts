@@ -2330,10 +2330,12 @@ export class LazyStacCatalog {
     // Only priority is restored: eligibility, coverage and gap filling still use live items.
     const viewKey = viewportBounds3857.map(x => Math.round(x * 1e6)).join(",");
     const history = sticky && sameRank ? this.histories.get(prev) : undefined;
-    let matchedPins = history?.get(viewKey)?.pins;
+    const exactPins = history?.get(viewKey)?.pins;
+    let matchedPins = exactPins;
     if (!matchedPins && history) {
       const [vx0, vy0, vx1, vy1] = viewportBounds3857;
       const vw = vx1 - vx0, vh = vy1 - vy0, vArea = vw * vh;
+      const worldWidth = 2 * 20037508.342789244;
       if (vw > 0 && vh > 0) {
         let bestIou = 0.65;
         for (const entry of history.values()) {
@@ -2342,7 +2344,8 @@ export class LazyStacCatalog {
           if (ew <= 0 || eh <= 0) continue;
           const wr = ew / vw, hr = eh / vh;
           if (wr < 0.8 || wr > 1.25 || hr < 0.8 || hr > 1.25) continue;
-          const ix = Math.min(vx1, ex1) - Math.max(vx0, ex0);
+          const shift = Math.round(((vx0 + vx1) - (ex0 + ex1)) / (2 * worldWidth)) * worldWidth;
+          const ix = Math.min(vx1, ex1 + shift) - Math.max(vx0, ex0 + shift);
           const iy = Math.min(vy1, ey1) - Math.max(vy0, ey0);
           if (ix <= 0 || iy <= 0) continue;
           const inter = ix * iy;
@@ -2354,10 +2357,40 @@ export class LazyStacCatalog {
         }
       }
     }
-    const pins = sticky && sameRank ? matchedPins ?? prev.pins : undefined;
+    const approxMatch = !exactPins && matchedPins !== undefined;
+    let pins = sticky && sameRank ? matchedPins ?? prev.pins : undefined;
     // Scenes are chosen to cover the viewport; the caller's filter can still name another area.
     const coverFilter = filter && { coverageBounds3857: viewportBounds3857, ...filter };
-    const built = buildMosaicWithMeta(visible, coverFilter ? { ...opts, filter: coverFilter } : opts, this.metaOf, pins);
+    const buildOpts = coverFilter ? { ...opts, filter: coverFilter } : opts;
+    let built = buildMosaicWithMeta(visible, buildOpts, this.metaOf, pins);
+    const measureCoverage = (scenes: BuiltMosaic["scenes"]): number => {
+      let total = 0, hits = 0;
+      for (const view of clippedViews(viewportBounds3857)) {
+        const grid = sampleGrid(view, VIEW_SAMPLES);
+        const mask = new Uint8Array(grid.nx * grid.ny);
+        for (const scene of scenes) {
+          const footprint = this.itemsById.get(itemKey(scene))!.meta.footprint;
+          if (footprint) markCovered(rasterizeCached(footprint, grid), mask);
+        }
+        total += mask.length;
+        for (const cell of mask) hits += cell;
+      }
+      return total ? hits / total : 0;
+    };
+    let footprintCoverage: number | undefined;
+    if (filter?.fillViewport) {
+      footprintCoverage = measureCoverage(built.scenes);
+      // Never let an approximate historical match sacrifice viewport coverage vs. prev.pins.
+      if (approxMatch && footprintCoverage < 1) {
+        const fallback = buildMosaicWithMeta(visible, buildOpts, this.metaOf, prev.pins);
+        const fallbackCov = measureCoverage(fallback.scenes);
+        if (fallbackCov > footprintCoverage) {
+          built = fallback;
+          pins = prev.pins;
+          footprintCoverage = fallbackCov;
+        }
+      }
+    }
     const reason = this.rerankRequested ? "rerank" : !prev.key ? "initial" :
       !sameRank ? "rank-change" : sticky ? "pan" : "ranked";
     const stack: SceneStackInfo = { mode: sticky ? "sticky" : "ranked", reason,
@@ -2406,18 +2439,7 @@ export class LazyStacCatalog {
       this.painterStack = painterStack;
     }
     if (!filter?.fillViewport) return { ...built, stack, painterStack };
-    let total = 0, hits = 0;
-    for (const view of clippedViews(viewportBounds3857)) {
-      const grid = sampleGrid(view, VIEW_SAMPLES);
-      const mask = new Uint8Array(grid.nx * grid.ny);
-      for (const id of next.keys()) {
-        const footprint = this.itemsById.get(id)!.meta.footprint;
-        if (footprint) markCovered(rasterizeCached(footprint, grid), mask);
-      }
-      total += mask.length;
-      for (const cell of mask) hits += cell;
-    }
-    return { ...built, stack, painterStack, footprintCoverage: total ? hits / total : 0 };
+    return { ...built, stack, painterStack, footprintCoverage };
   }
 
   /** Discard the previous stack. The next build uses the current ranking from scratch. */

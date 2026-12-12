@@ -1546,6 +1546,38 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.equal(back.footprintCoverage, 1);
   });
 
+  test("approximate IoU match never sacrifices fillViewport coverage vs. prev.pins", () => {
+    const catalog = new LazyStacCatalog();
+    const opts = { sticky: true, filter: { maxScenes: 2, fillViewport: true } };
+    catalog.addItems([shaped("west", [0, 0, 1, 1], { cloud: 2 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 3, 1]), { ...opts, painterStack: null });
+    catalog.addItems([shaped("east", [1, 0, 2, 1], { cloud: 35 })]);
+    ({ painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 2.5, 1]), { ...opts, painterStack }));
+    ({ painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 1, 1]), { ...opts, painterStack }));
+    catalog.addItems([shaped("clear", [1, 0, 3.1, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 2.6, 1]), { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["clear", "west"]);
+    assert.equal(back.footprintCoverage, 1);
+  });
+
+  test("approximate IoU match recognizes equivalent wrapped world copies across the antimeridian", () => {
+    const catalog = new LazyStacCatalog();
+    const world = 2 * 20037508.342789244;
+    const [x178, y0] = lonLatTo3857(178, 0);
+    const [x180, y1] = lonLatTo3857(180, 1);
+    const span = 2 * (x180 - x178);
+    const initialView = [x178, y0, x178 + span, y1];
+    const distantView = bboxTo3857([0, 0, 2, 1]);
+    const wrappedApprox = [x178 - world + (x180 - x178) * 0.05, y0, x178 + span - world + (x180 - x178) * 0.05, y1];
+    const opts = { sticky: true, filter: { maxScenes: 1 } };
+    catalog.addItems([shaped("orig", [178, 0, 180, 1], { cloud: 20 }), shaped("far", [0, 0, 2, 1], { cloud: 10 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(initialView, { ...opts, painterStack: null });
+    ({ painterStack } = catalog.buildVisibleMosaic(distantView, { ...opts, painterStack }));
+    catalog.addItems([shaped("clearer", [178, 0, 180, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(wrappedApprox, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["orig"]);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);
