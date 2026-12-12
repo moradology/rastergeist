@@ -274,12 +274,43 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
     page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
+    // Observe the real worker without changing the demo's scheduling or test flags.
+    await page.addInitScript(() => {
+      const trace = window.stretchTrace = { frames: 0, maxGapMs: 0, progress: [], done: null };
+      let previous = performance.now();
+      function frame() {
+        const now = performance.now();
+        trace.frames++;
+        trace.maxGapMs = Math.max(trace.maxGapMs, Math.round(now - previous));
+        trace.lastFrameMs = Math.round(now);
+        previous = now;
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("message", ({data: m}) => {
+            if (m?.type !== "progress" && m?.type !== "done") return;
+            const {qid, viewportId, elapsedMs, fragsEmitted, httpGets, sketch} = m;
+            const entry = {atMs: Math.round(performance.now()), qid, viewportId, elapsedMs, fragsEmitted, httpGets};
+            if (m.type === "progress") {
+              trace.progress.push(entry);
+              if (trace.progress.length > 4) trace.progress.shift();
+            } else {
+              trace.done = {...entry, sketch: sketch && {valid: sketch.valid, p2: sketch.p2, p98: sketch.p98}};
+            }
+          });
+        }
+      };
+    });
     await page.goto(base + "/map#scene=tilted&mode=native");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
     try {
       await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
     } catch (err) {
       const diag = await page.evaluate(() => ({
+        ...window.stretchTrace, nowMs: Math.round(performance.now()),
         status: document.getElementById("status")?.textContent,
         hist: document.getElementById("histogramStats")?.textContent,
         fallback: !document.getElementById("fallback")?.hidden,
@@ -287,6 +318,7 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
       })).catch(() => null);
       throw Error(`${err.message} | diag=${JSON.stringify(diag)} | errors=${JSON.stringify(pageErrors)}`);
     }
+    console.log("Auto Stretch ready", await page.evaluate(() => window.stretchTrace));
     const spark = page.locator("#histogramSpark");
     const before = await spark.evaluate(canvas => canvas.toDataURL());
     await auto.click();
