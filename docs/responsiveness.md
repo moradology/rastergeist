@@ -404,13 +404,19 @@ Deflate blocks, checks every repeated tile against the first decoded bytes,
 and reports physical GETs including any coalescing. These network cost
 measurements exclude browser rendering time.
 
-Against the demand cache at a4001c3, the selected admission policy reduced
-the first six traces from 2,821,832 to 2,165,592 bytes and the nine withheld
-traces from 4,314,778 to 3,560,102 bytes. All 15 together went from 858
-requests to 691. The policy keeps recent keys, discounts old reuse after
-a run of hits and checks that enough victims can be removed before
-discarding any of them. It adds bounded bookkeeping and extra lookups
-when the compressed store fills.
+Compared with the demand cache at a4001c3, the admission policy reduced
+requests from 1,295 to 1,165 across 21 traces. The first six traces went
+from 2,821,832 to 2,165,592 bytes. The other 15 went from 8,014,331 to
+7,604,181 bytes. The combined reduction was 9.8% by bytes. These traces
+guided development, so results on other navigation paths may differ.
+Three traces cost one extra 8,203-byte block each. Burst and bookmarks
+each added one GET. Stops transferred more bytes in the same 61 GETs.
+
+The policy keeps at most 4,096 recent keys and checks that enough victims
+can be removed before discarding any. It protects frequently reused
+blocks across scans, then temporarily favors recent use when quick
+refetches or a reversal suggest that bias has become expensive.
+The extra bookkeeping and lookups add work under cache pressure.
 
 For a live test, start `node js/demo/server.mjs` and run
 `node js/tests/stac_revisit_bench.mjs` with Playwright Chromium installed.

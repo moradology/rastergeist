@@ -149,6 +149,70 @@ fn demand_pressure() {
             1,
             (0..6).chain(0..6).chain(12..52).chain(0..6).collect(),
         ),
+        (
+            "hill",
+            24,
+            4,
+            (0..12)
+                .chain((2..10).rev())
+                .chain(4..20)
+                .chain((5..15).rev())
+                .cycle()
+                .take(115)
+                .collect::<Vec<u32>>(),
+        ),
+        (
+            "stops",
+            32,
+            3,
+            (0..110)
+                .map(|i| [2, 12, 4, 19, 12, 35, 42, 2, 4, 38, 28][i % 11] + (i / 11) as u32)
+                .collect(),
+        ),
+        (
+            "sweep",
+            16,
+            1,
+            (0..44).chain((0..44).rev()).cycle().take(176).collect(),
+        ),
+        (
+            "grid",
+            22,
+            4,
+            (0..14)
+                .chain((3..23).rev())
+                .chain(5..24)
+                .chain((0..13).rev())
+                .collect::<Vec<u32>>(),
+        ),
+        (
+            "burst",
+            9,
+            1,
+            (0..116)
+                .map(|i| {
+                    if i % 6 < 4 {
+                        ((i / 12) * 4 + i % 4) % 14
+                    } else {
+                        20 + ((i * 13) % 36)
+                    }
+                })
+                .collect(),
+        ),
+        (
+            "bookmarks",
+            18,
+            2,
+            (0..100)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        i / 3 + 20
+                    } else {
+                        2 * ((i * 7) % 8)
+                    }
+                })
+                .collect(),
+        ),
     ] {
         trace(name, slots, width, path);
     }
