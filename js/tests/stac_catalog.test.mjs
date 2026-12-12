@@ -1505,6 +1505,30 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.deepEqual(after.scenes.map((s) => s.id), ["clear"]);
   });
 
+  test("approximate pan-back preserves original scene identity and painter order despite clearer newcomers", () => {
+    const catalog = new LazyStacCatalog();
+    const westView = bboxTo3857([0, 0, 2, 1]);
+    const eastView = bboxTo3857([1.2, 0, 3.2, 1]);
+    // Approximate return: shifted by 0.08 deg so exact viewport-bounds matching would miss.
+    const approxWest = bboxTo3857([0.08, 0.02, 2.08, 1.02]);
+    const opts = { sticky: true, filter: { maxScenes: 2 } };
+    catalog.addItems([
+      shaped("west-top", [0, 0, 1.1, 1.1], { cloud: 15 }),
+      shaped("mid", [1.0, 0, 2.2, 1.1], { cloud: 20 }),
+      shaped("east", [2.1, 0, 3.3, 1.1], { cloud: 10 }),
+    ]);
+    let { scenes: initial, painterStack } = catalog.buildVisibleMosaic(westView, { ...opts, painterStack: null });
+    assert.deepEqual(initial.map((s) => s.id), ["mid", "west-top"]);
+
+    // Pan east: west-top leaves the viewport; a clearer newcomer covering west is discovered.
+    ({ painterStack } = catalog.buildVisibleMosaic(eastView, { ...opts, painterStack }));
+    catalog.addItems([shaped("newcomer-clear", [0, 0, 1.2, 1.1], { cloud: 1 })]);
+
+    // Approximate pan-back must keep west-top above mid and refuse displacement by newcomer-clear.
+    const back = catalog.buildVisibleMosaic(approxWest, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["mid", "west-top"]);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);

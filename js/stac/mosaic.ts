@@ -1836,9 +1836,10 @@ export class LazyStacCatalog {
     return entry && entry.item === item ? entry.meta : computeItemMeta(item);
   };
   private painterStack: PainterStack | null = null;
-  // Associate history with the returned stack so independent controllers and speculative
-  // previews cannot advance each other's priorities. Only scene keys and orders are retained.
-  private histories = new WeakMap<PainterStack, Map<string, PainterStack["pins"]>>();
+  // Associate persistent sticky priorities with the returned stack so independent controllers
+  // and speculative previews cannot advance each other's priorities. Map insertion order tracks
+  // recency for bounded LRU eviction while each scene keeps its original monotonic rank.
+  private histories = new WeakMap<PainterStack, { pins: Map<string, number>; nextRank: number }>();
   /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
   private catalogGeneration = 0;
   private revisionSeq = 0;
@@ -2320,11 +2321,8 @@ export class LazyStacCatalog {
     const isolated = opts.painterStack !== undefined;
     const prev = (isolated ? opts.painterStack : this.painterStack) ?? { key: "", pins: new Map<string, number>() };
     const sameRank = prev.key === key;
-    // Ignore sub-micrometre roundoff from an inverse camera movement. Only priority is
-    // restored: eligibility, coverage and gap filling still use the live items and bounds.
-    const viewKey = viewportBounds3857.map(x => Math.round(x * 1e6)).join(",");
     const history = sticky && sameRank ? this.histories.get(prev) : undefined;
-    const pins = sticky && sameRank ? history?.get(viewKey) ?? prev.pins : undefined;
+    const pins = sticky && sameRank ? history?.pins ?? prev.pins : undefined;
     // Scenes are chosen to cover the viewport; the caller's filter can still name another area.
     const coverFilter = filter && { coverageBounds3857: viewportBounds3857, ...filter };
     const built = buildMosaicWithMeta(visible, coverFilter ? { ...opts, filter: coverFilter } : opts, this.metaOf, pins);
@@ -2365,11 +2363,17 @@ export class LazyStacCatalog {
     const touched = next.size > 0 || prev.pins.size > 0;
     const painterStack: PainterStack = { key: touched ? key : prev.key, pins: next };
     if (next.size || history) {
-      const recent = new Map(history);
-      recent.delete(viewKey);
-      if (next.size) recent.set(viewKey, next);
-      if (recent.size > 32) recent.delete(recent.keys().next().value!);
-      this.histories.set(painterStack, recent);
+      const remembered = new Map(history?.pins);
+      let nextRank = history?.nextRank ?? 1_000_000_000;
+      // Preserve each scene's original rank so panning away and returning (even to
+      // approximate bounds) restores the same scenes and painter order without seam flips.
+      for (const id of next.keys()) {
+        const rank = remembered.get(id) ?? nextRank--;
+        remembered.delete(id);
+        remembered.set(id, rank);
+      }
+      while (remembered.size > 512) remembered.delete(remembered.keys().next().value!);
+      this.histories.set(painterStack, { pins: remembered, nextRank });
     }
     if (!isolated) {
       if (touched) this.rerankRequested = false;
