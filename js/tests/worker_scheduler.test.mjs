@@ -512,3 +512,44 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
     });
   }
 });
+
+test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode workers", async (t) => {
+  let baseline;
+  for (const decodeWorkers of [0, undefined]) {
+    await t.test(decodeWorkers === 0 ? "ungated-0-workers" : "ungated-auto-workers", async (t) => {
+      const ranges = [];
+      const h = await worker(t, {
+        deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+        gpuOptions: { size: 16384 },
+        decodeWorkers,
+        serve(start, end, _signal, url, range) {
+          ranges.push([String(url), range, end - start]);
+          return null;
+        },
+      });
+      const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      let ports = 0;
+      for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
+        for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
+          const { port1, port2 } = new MessageChannel();
+          t.after(() => { port1.close(); port2.close(); });
+          serveDecoder(port2);
+          await h.send({ type: "decodePorts", token, ports: [port1] });
+          ports++;
+        }
+        await flush();
+        h.frame();
+      }
+      assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+      const done = h.events.find((e) => e.type === "done");
+      assert.ok(done);
+      assert.ok(ranges.length > scenes.length);
+      if (decodeWorkers !== 0) {
+        assert.deepEqual(ranges.sort(), baseline, "ungated HTTP ranges must match 0-worker baseline");
+      } else {
+        baseline = ranges.sort();
+      }
+    });
+  }
+});

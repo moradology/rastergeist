@@ -84,12 +84,13 @@ export class DecodePool {
     if (this.priming) return this.priming;
     this.clearLoad();
     const gen = this.generation;
+    const TIMED_OUT = Symbol("timeout");
     const run = (async () => {
       let timer;
       const timeout =
         timeoutMs > 0
           ? new Promise((resolve) => {
-              timer = setTimeout(() => resolve(false), timeoutMs);
+              timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
               timer.unref?.();
             })
           : null;
@@ -102,6 +103,12 @@ export class DecodePool {
                 void this.start(resolve);
               });
           const ok = timeout ? await Promise.race([ready, timeout]) : await ready;
+          if (ok === TIMED_OUT) {
+            for (const l of [...this.lanes.values()]) {
+              if (!l.ready) this.drop(l);
+            }
+            break;
+          }
           if (!ok || this.generation !== gen) break;
         }
       } finally {
@@ -126,6 +133,7 @@ export class DecodePool {
     });
     const lane = {
       worker,
+      generation: this.generation,
       onReady,
       readyPromise,
       resolveReady,
@@ -137,8 +145,9 @@ export class DecodePool {
     this.lanes.set(worker, lane);
     try {
       const port = await this.spawn(this.url, worker);
-      if (this.lanes.get(worker) !== lane) {
+      if (this.lanes.get(worker) !== lane || lane.generation !== this.generation) {
         this.closePort(port);
+        this.drop(lane);
         return;
       }
       lane.port = port;
@@ -180,6 +189,10 @@ export class DecodePool {
     try {
       if (!current()) return;
       if (m.type === "ready") {
+        if (!current() || lane.generation !== this.generation) {
+          this.drop(lane);
+          return;
+        }
         lane.memBytes = m.memBytes;
         lane.startupMs = this.now() - lane.started;
         lane.caps = m.caps;
@@ -269,7 +282,10 @@ export class DecodePool {
     this.generation++;
     this.clearLoad();
     for (const id of this.routes.keys()) this.cancel(id);
-    for (const l of this.lanes.values()) l.port?.postMessage({ type: "reset", epoch });
+    for (const l of [...this.lanes.values()]) {
+      if (!l.ready) this.drop(l);
+      else l.port?.postMessage({ type: "reset", epoch });
+    }
   }
   armIdle() {
     clearTimeout(this.timer);

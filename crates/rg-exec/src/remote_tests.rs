@@ -608,53 +608,82 @@ fn mosaic_http_ranges_are_identical_with_decode_workers_enabled_vs_disabled() {
 
 #[test]
 fn activate_decoder_never_evicts_live_blocks_or_mutates_on_infeasible_activation() {
-    // 1x2 grid of 1024x1024 tiles (1 MiB each). Warm tile 0 is Settled; tile 1 is pending.
-    // When a query needs BOTH tiles (so tile 0 is Residency::Live, not Warm),
-    // activate_decoder must NOT evict tile 0 and must leave arena_used untouched on failure.
-    let ifd = IfdMetaBuilder::new(2048, 1024)
+    // 1x2 grid of 1024x1024 tiles (1 MiB each) on SourceId(0), plus a disposable
+    // 1 MiB Warm tile on SourceId(1).
+    // With arena_bytes = 4 MiB and band_rows = 16:
+    //   - min_sim.peak_decoded_bytes = 1 MiB, max unit output = 1024 * 16 * 4 = 64 KiB
+    //   - So min_sim passes for limit = 1.5 MiB (2.5 MiB worker), forcing
+    //     reclaim_warm_for() to execute directly!
+    //   - Live arena has: 1 MiB Warm (SourceId(1)) + 1 MiB Live (SourceId(0) tile 0)
+    //     + 1 MiB Pinned/Decoding (SourceId(0) tile 1) = 3 MiB.
+    //   - To reach limit = 1.5 MiB (target = 1.5 MiB - 64 KiB), deficit is ~1.56 MiB,
+    //     which exceeds the 1 MiB disposable Warm tile. reclaim_warm_for() MUST
+    //     return false with ZERO mutation (Warm tile still present, blocks_evicted == 0).
+    //   - Then for a 1.5 MiB worker (limit = 2.5 MiB, deficit ~576 KiB <= 1 MiB Warm),
+    //     reclaim_warm_for() evicts ONLY the Warm tile and keeps the Live tile intact.
+    let ifd0 = IfdMetaBuilder::new(2048, 1024)
         .tile_size(1024, 1024)
         .bbox([0., 0., 2048., 1024.])
         .offsets_and_counts(vec![0, 1024 * 1024], vec![1024 * 1024, 1024 * 1024])
         .compression(Compression::None)
         .build();
-    let index = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+    let ifd1 = IfdMetaBuilder::new(1024, 1024)
+        .tile_size(1024, 1024)
+        .bbox([0., 0., 1024., 1024.])
+        .offsets_and_counts(vec![0], vec![1024 * 1024])
+        .compression(Compression::None)
+        .build();
     let mut e = Engine::new(Config {
         arena_bytes: 4 << 20,
+        streaming_band_rows: 16,
         ..Default::default()
     });
-    e.register_source_index(SourceId(0), index);
-    // Warm up tile 0 via a 1-tile query.
-    e.submit(QuerySpec {
-        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
-        window: Rect::new(0, 0, 1024, 1024),
-        reproj: None,
-        resample: ResampleMode::Nearest,
-        program: Program::compile(&Expr::band(0)).unwrap(),
-        output: OutputSpec {
-            format: PixelFormat::F32,
-            ramp: None,
-            histogram: None,
-        },
-    });
+    e.register_source_index(SourceId(0), CogIndexBuilder::from_ifd(ifd0).epsg(3857).build());
+    e.register_source_index(SourceId(1), CogIndexBuilder::from_ifd(ifd1).epsg(3857).build());
     let payload = vec![3u8; 1024 * 1024];
-    loop {
-        match next(&mut e) {
-            Action::Fetch { id, .. } => {
-                e.response_begin(id, &meta(0, payload.len() as u64)).unwrap();
-                e.ingest_bytes(id, &payload).unwrap();
-                e.fetch_end(id, Ok(()));
+
+    // Warm up disposable SourceId(1) tile 0 (1 MiB) and SourceId(0) tile 0 (1 MiB).
+    for src in [SourceId(1), SourceId(0)] {
+        e.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(src, 0, 0)],
+            window: Rect::new(0, 0, 1024, 1024),
+            reproj: None,
+            resample: ResampleMode::Nearest,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+        loop {
+            match next(&mut e) {
+                Action::Fetch { id, .. } => {
+                    e.response_begin(id, &meta(0, payload.len() as u64)).unwrap();
+                    e.ingest_bytes(id, &payload).unwrap();
+                    e.fetch_end(id, Ok(()));
+                }
+                Action::Emit { token, .. } => e.release(token),
+                Action::Done { .. } => break,
+                a => panic!("unexpected action {a:?}"),
             }
-            Action::Emit { token, .. } => e.release(token),
-            Action::Done { .. } => break,
-            a => panic!("unexpected action {a:?}"),
         }
     }
-    let warm_used = e.arena.used();
-    assert!(warm_used >= 1024 * 1024);
+    let warm_key = BlockKey {
+        source: SourceId(1),
+        ifd: 0,
+        block_idx: 0,
+    };
+    let live_key = BlockKey {
+        source: SourceId(0),
+        ifd: 0,
+        block_idx: 0,
+    };
+    assert!(e.blocks.contains_key(&warm_key));
+    assert!(e.blocks.contains_key(&live_key));
 
-    // Submit a 2-tile query so tile 0 is now Residency::Live (still has future uses).
-    // Even if we ask for a 3.5 MiB worker (leaving 512 KiB < 1 MiB), tile 0 is Live
-    // and must NOT be evicted; arena.used() must be unchanged after failed activation.
+    // Submit a 2-tile query on SourceId(0) so live_key has remaining uses (Residency::Live)
+    // and tile 1 is admitted/decoding (1 MiB pinned). warm_key is Residency::Warm (1 MiB).
     e.submit(QuerySpec {
         inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
         window: Rect::new(0, 0, 2048, 1024),
@@ -670,14 +699,43 @@ fn activate_decoder_never_evicts_live_blocks_or_mutates_on_infeasible_activation
     let Action::Fetch { .. } = next(&mut e) else {
         panic!("expected Fetch for tile 1");
     };
-    let used_before = e.arena.used();
-    assert!(!e.activate_decoder(0, (3 << 20) + (512 << 10), 64, 1, 2));
-    assert_eq!(e.decode_pool().live_lanes(), 0);
-    assert_eq!(
-        e.arena.used(),
-        used_before,
-        "failed activation must not evict any blocks"
+    // Verify min_sim passes for limit = 1.5 MiB so reclaim_warm_for() is exercised directly.
+    let min_sim = e.query.as_ref().unwrap().stats.min_sim.unwrap();
+    let max_out = e
+        .query
+        .as_ref()
+        .unwrap()
+        .plan()
+        .unwrap()
+        .units
+        .iter()
+        .map(|u| u.output_bytes(PixelFormat::F32))
+        .max()
+        .unwrap();
+    let infeasible_worker = (2 << 20) + (512 << 10); // limit = 1.5 MiB
+    assert!(
+        min_sim.peak_decoded_bytes + max_out <= (4 << 20) - infeasible_worker,
+        "min_sim must pass so reclaim_warm_for() runs directly"
     );
+
+    // Snapshot before failed activation.
+    let used_before = e.arena.used();
+    let blocks_before = e.blocks.len();
+    let evicted_before = e.query.as_ref().unwrap().stats.blocks_evicted;
+    assert!(!e.activate_decoder(0, infeasible_worker, 64, 1, 2));
+    assert_eq!(e.decode_pool().live_lanes(), 0);
+    assert_eq!(e.arena.used(), used_before, "infeasible reclaim_warm_for must not mutate arena");
+    assert_eq!(e.blocks.len(), blocks_before, "infeasible reclaim_warm_for must not drop warm blocks");
+    assert_eq!(e.query.as_ref().unwrap().stats.blocks_evicted, evicted_before);
+    assert!(e.blocks.contains_key(&warm_key));
+    assert!(e.blocks.contains_key(&live_key));
+
+    // Now request a 1.5 MiB worker (limit = 2.5 MiB): evicting ONLY warm_key suffices.
+    assert!(e.activate_decoder(0, (1 << 20) + (512 << 10), 64, 1, 2));
+    assert_eq!(e.decode_pool().live_lanes(), 1);
+    assert!(!e.blocks.contains_key(&warm_key), "disposable warm block should be evicted");
+    assert!(e.blocks.contains_key(&live_key), "Residency::Live block must be preserved");
+    assert!(e.arena.used() <= e.planner_budget());
     e.assert_arena_accounting();
 }
 
