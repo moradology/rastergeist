@@ -262,10 +262,10 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("stac-mosaic.html glue (real page script)", () => {
-  test("markup: Max Scenes offers 2..64 with 8 selected; no CSS visibility hack", () => {
+  test("markup: Max Scenes defaults to viewport fill with explicit caps 2..64; no CSS visibility hack", () => {
     const dom = buildDom();
-    assert.deepEqual(dom.get("maxScenes").options, ["2", "3", "4", "5", "6", "8", "12", "16", "24", "32", "48", "64"]);
-    assert.equal(dom.get("maxScenes").value, "8");
+    assert.deepEqual(dom.get("maxScenes").options, ["auto", "2", "3", "4", "5", "6", "8", "12", "16", "24", "32", "48", "64"]);
+    assert.equal(dom.get("maxScenes").value, "auto");
     assert.ok(!SCRIPT.includes("style.visibility"));
   });
 

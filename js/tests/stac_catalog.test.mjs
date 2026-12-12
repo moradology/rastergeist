@@ -1142,6 +1142,35 @@ describe("gap-fill discovery", () => {
     assert.equal(calls.length, 2);
   });
 
+  test("multiple passes retarget only the remaining holes and reuse the settled view", async () => {
+    const { calls, catalog, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([makeItem("middle", [-120.1, 38.7, -120, 39.4])]);
+    await flush();
+    assert.equal(calls.length, 3);
+    assert.ok(calls[2].body.intersects.coordinates.every(([lon]) => lon > -120));
+    calls[2].respond([makeItem("east", [-120, 38.7, -119.6, 39.4])]);
+    assert.equal((await pending).added, 3);
+    assert.equal((await catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 })).fetched, false);
+    assert.equal(calls.length, 3);
+  });
+
+  test("a repeated page cannot spin or displace the first page", async () => {
+    const { calls, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([half("W", true)]);
+    assert.equal((await pending).added, 1);
+    assert.equal(calls.length, 2);
+  });
+
+  test("late failure preserves successful gap pages and suppresses immediate retries", async () => {
+    const { calls, catalog, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([makeItem("middle", [-120.1, 38.7, -120, 39.4])]);
+    await flush();
+    calls[2].fail(new Error("unavailable"));
+    assert.equal((await pending).partial, true);
+    assert.equal(catalog.size, 2);
+    assert.equal((await catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 })).fetched, false);
+  });
+
   test("disjoint holes share the single follow-up, however small the limit", async () => {
     const { calls, fetchImpl } = deferredFetch();
     const catalog = new LazyStacCatalog({ fetchImpl, limit: 1 });

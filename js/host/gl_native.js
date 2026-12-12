@@ -51,7 +51,7 @@ export class NativeRenderer {
     const mobile = profile.mobile || profile.coarse || nav?.maxTouchPoints > 1 ||
       nav?.userAgentData?.mobile || /Mobile|Android|iPad|iPhone/i.test(nav?.userAgent);
     const size = Number(caps.maxTextureSize) || Infinity;
-    const mib = memory <= 2 || size <= 4096 ? 32 : mobile ? 48 : memory <= 4 || size <= 8192 ? 64 : 192;
+    const mib = memory <= 2 || size <= 4096 ? 32 : mobile ? 48 : memory <= 4 || size <= 8192 ? 64 : profile.largeDesktopMosaic ? 512 : 192;
     caps.tier = mib === 32 ? "mobile-low" : mib <= 64 ? "mobile-mid" : "desktop";
     caps.gpuBudgetBytes = mib * 1024 * 1024;
     return caps;

@@ -38,8 +38,12 @@ const server = createServer(async (req, res) => {
     res.setHeader("Content-Type", html ? "text/html" : path.endsWith(".wasm") ? "application/wasm" : "text/javascript");
     // Configure the first view before the demo starts discovery. Leave the
     // footprint filter, renderer, memory budgets and live STAC query intact.
+    if (html && url.searchParams.get("scenario") === "tahoe") {
+      return res.end(bytes.toString().replace('value="auto" selected', 'value="auto"').replace('value="8">', 'value="8" selected>'));
+    }
     if (html && url.searchParams.get("scenario") === "wide64") {
       return res.end(bytes.toString()
+        .replace('value="auto" selected', 'value="auto"')
         .replace('value="8" selected', 'value="8"')
         .replace('value="64"', 'value="64" selected')
         .replace("res: initPreset.res", "res: initPreset.res * 1.6 ** 3"));

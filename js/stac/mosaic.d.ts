@@ -98,6 +98,8 @@ export interface StacMosaicFilter {
      * `false` keeps every matching item.
      */
     dedupeByGridCode?: boolean;
+    /** Keep even a single extra sampled cell and measure the selected footprint union. */
+    fillViewport?: boolean;
     /**
      * EPSG:3857 area to cover when dropping redundant scenes (`buildVisibleMosaic` sets it to
      * the viewport). Scenes are chosen to cover it with as few as possible.
@@ -308,7 +310,7 @@ export interface LazyStacCatalogOptions {
      */
     timeoutMs?: number;
     /**
-     * `0` disables gap-fill. Otherwise (default: 1) at most one follow-up search is sent per
+     * `0` disables gap-fill. Maximum number of targeted follow-up searches (default: 1) per
      * discovery, when the first page was truncated and part of the viewport has no clear scene.
      */
     maxGapRequests?: number;
@@ -328,6 +330,10 @@ export interface CoverageQuery {
     maxCloudCover?: number;
     /** Optional STAC datetime filter string (default: the catalog's `datetime`). */
     datetime?: string;
+    /** Override the discovery pass limit, including zero to disable follow-ups. */
+    maxGapRequests?: number;
+    /** Target visible gaps at this cloud threshold instead of the adaptive threshold. */
+    gapCloudCover?: number;
     /** Override per-request feature limit. */
     limit?: number;
 }
@@ -387,6 +393,8 @@ export interface SceneStackInfo {
     appendedOrders: number[];
 }
 export interface BuiltVisibleMosaic extends BuiltMosaic {
+    /** Fraction of sampled viewport cells inside selected footprints when fillViewport is on. */
+    footprintCoverage?: number;
     stack: SceneStackInfo;
     /** Pass to the next build of the same viewport as `painterStack` to keep its ranking sticky. */
     painterStack: PainterStack;
@@ -436,7 +444,7 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   covers a cell only while the matching items returned there remain cached.
  * - Gap-fill discovery: when the first page is truncated and more than 0.2% of the viewport has
- *   no scene with cloud cover <= `gapCloudCover`, one follow-up search queries a `MultiPoint`
+ *   no scene with cloud cover <= `gapCloudCover`, each follow-up search queries a fresh `MultiPoint`
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
  *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
  *   The padding around the viewport is not gap-filled.
@@ -559,7 +567,7 @@ export declare class LazyStacCatalog {
     /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
     private request;
     /**
-     * One discovery of a cell rectangle: the search itself, then one gap-fill search if its page
+     * One discovery of a cell rectangle: the search itself, then bounded gap-fill searches if its page
      * was truncated and holes remain in `view`. Everything is cached at once; an abort caches
      * nothing.
      */
@@ -570,6 +578,8 @@ export declare class LazyStacCatalog {
     private reusedHolds;
     private linkReused;
     private markAssessed;
+    /** Recompute holes after each page. Return true on a partial failure, preserving prior pages. */
+    private fillGaps;
     /** Gap-fill the holes of `view` beside the cached first page of `region`. */
     private assessRegion;
     /**

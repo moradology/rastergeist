@@ -68,6 +68,32 @@ function harness({ catalog, fetchImpl } = {}) {
   return { controller, catalog: cat, calls: net?.calls, state, queryButton, renders, infos, statuses, discovery };
 }
 
+test("fill mode checks the drawable cache before searching and honors a forced refresh", async () => {
+  const h = harness();
+  h.state.filter.fillViewport = true;
+  h.catalog.addItems([ITEM_A]);
+  assert.equal(h.controller.build().footprintCoverage, 1);
+  assert.equal((await h.controller.refresh()).fetched, false);
+  assert.equal(h.calls.length, 0);
+  const forced = h.controller.refresh({ forceStac: true });
+  await flush();
+  h.calls[0].respond([ITEM_A]);
+  await forced;
+  assert.equal(h.calls.length, 1);
+});
+
+test("a cached item excluded by the filter cannot suppress a gap search", async () => {
+  const h = harness();
+  h.state.filter.fillViewport = true;
+  h.catalog.addItems([makeItem("cloudy", ITEM_A.bbox, 40)]);
+  assert.equal(h.controller.build().footprintCoverage, 0);
+  const pending = h.controller.refresh();
+  await flush();
+  h.calls[0].respond([ITEM_A]);
+  await pending;
+  assert.equal(h.controller.build().footprintCoverage, 1);
+});
+
 describe("query button never sticks disabled", () => {
   test("delayed A -> covered B renders -> A settles: button re-enabled, A never renders", async () => {
     const h = harness();

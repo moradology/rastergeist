@@ -217,12 +217,13 @@
         <div>
           <label for="maxScenes">Max Scenes</label>
           <select id="maxScenes">
+            <option value="auto" selected>Auto · fill viewport</option>
             <option value="2">2 scenes</option>
             <option value="3">3 scenes</option>
             <option value="4">4 scenes</option>
             <option value="5">5 scenes</option>
             <option value="6">6 scenes</option>
-            <option value="8" selected>8 scenes</option>
+            <option value="8">8 scenes</option>
             <option value="12">12 scenes</option>
             <option value="16">16 scenes</option>
             <option value="24">24 scenes</option>
@@ -365,9 +366,10 @@
     const gctx = gridOverlay.getContext("2d");
 
     // Match the wide64 benchmark before the first STAC request, including on reset.
-    if (new URLSearchParams(globalThis.location?.search).get("preset") === "wide64") {
+    const preset = new URLSearchParams(globalThis.location?.search).get("preset");
+    if (preset === "wide64" || preset === "wide") {
       PRESETS.tahoe.res *= 1.6 ** 3;
-      $("maxScenes").value = "64";
+      if (preset === "wide64") $("maxScenes").value = "64";
       $("jumpPreset").selectedOptions[0].textContent = "Lake Tahoe · wide view";
     }
     const initPreset = PRESETS.tahoe;
@@ -385,6 +387,8 @@
     });
 
     const client = new RastergeistClient();
+    // Set by the worker capability probe. Lower tiers retain their existing GPU limits.
+    let gpuMiB = 32;
     let labels = [];
     let currentMosaic = null;
     // True after `client.cancel({ clear: true })` until the next render is posted: the worker
@@ -469,12 +473,15 @@
       return style;
     }
 
+    const filling = () => $("maxScenes").value === "auto";
     function currentFilter() {
       return {
         maxCloudCover: Number($("maxCloud").value),
         sortBy: $("sortBy").value,
         dedupeByGridCode: $("dedupeGrid").checked,
-        maxScenes: Number($("maxScenes").value),
+        fillViewport: filling(),
+        // Leave room for the claim surface and overlapping two-band scenes.
+        maxScenes: filling() ? Math.floor(gpuMiB / 3) : Number($("maxScenes").value),
         requiredAssets: ["red", "nir"],
         requireCogHttps: true,
       };
@@ -557,6 +564,7 @@
       if ($("stackStatus").textContent !== line) $("stackStatus").textContent = line;
       const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
       $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
+        (mosaic.footprintCoverage === undefined ? "" : ` · ${(100 * mosaic.footprintCoverage).toFixed(1)}% footprint`) +
         (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "") +
         (stale ? " · updating…" : "");
       showStacCounters();
@@ -666,7 +674,10 @@
         width: w,
         height: h,
         mesh: $("showMesh").checked,
-        arenaBytes: 32 << 20,
+        // Ceilings, not reservations. Keep the decoded working set across view changes
+        // even when the GPU must evict tiles while the next stack is being installed.
+        arenaBytes: (filling() ? gpuMiB : 32) << 20,
+        gpuBytes: (filling() ? gpuMiB : 192) << 20,
         ...style,
       };
     }
@@ -759,6 +770,7 @@
       catalog,
       getBounds,
       getFilter: currentFilter,
+      fillGapRequests: 6,
       getRankKey: currentFormula,
       sticky: () => $("stickyStack").checked,
       render: (mosaic, info) => submitMosaic(mosaic, info),
@@ -929,7 +941,9 @@
       $("maxCloudVal").textContent = `${$("maxCloud").value}%`;
       scheduleLocalRender();
     };
-    for (const id of ["sortBy", "maxScenes", "dedupeGrid"]) $(id).onchange = scheduleLocalRender;
+    $("maxCloud").onchange = () => { if (currentFilter().fillViewport) void controller.refresh(); };
+    $("maxScenes").onchange = () => void controller.refresh();
+    for (const id of ["sortBy", "dedupeGrid"]) $(id).onchange = scheduleLocalRender;
 
     $("showMesh").onchange = () => {
       overlayFrame.request();
@@ -1017,7 +1031,8 @@
       if (!isStale(m)) showTiles(m.proof);
     });
     client.on("sketch", (e) => { if (!isStale(e)) showStats(e.sketch); });
-    client.on("ready", () => {
+    client.on("ready", (event) => {
+      gpuMiB = (event?.gpuBudgetBytes ?? (192 << 20)) >>> 20;
       clearAlert("init");
       pushCamera();
       void controller.refresh();
@@ -1073,7 +1088,7 @@
     // STAC discovery starts now, in parallel with worker/WASM start-up; a render submitted
     // before `ready` is queued by the client and posted on `ready`.
     void controller.refresh();
-    client.init(mapCanvas).catch((err) => {
+    client.init(mapCanvas, { largeDesktopMosaic: true }).catch((err) => {
       showAlert("init", "Initialization failed: " + (err?.message ?? String(err)) +
         " — this demo needs WebGL2 and OffscreenCanvas support.");
       setStatus("Renderer unavailable.");

@@ -174,6 +174,8 @@ export interface StacViewportControllerOptions<M extends BuiltMosaic = BuiltVisi
    * without re-querying.
    */
   stacCloudFloor?: number;
+  /** Maximum targeted follow-ups per discovery when the filter enables fillViewport. */
+  fillGapRequests?: number;
 }
 
 export interface ViewportBuildOptions {

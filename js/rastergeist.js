@@ -659,6 +659,7 @@ export class RastergeistClient {
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
         hardwareConcurrency: navigator.hardwareConcurrency, mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
+      if (opts.largeDesktopMosaic) init.deviceProfile.largeDesktopMosaic = true;
       this._visibility = () => this._post({ type: "visibility", hidden: document.hidden });
       document.addEventListener("visibilitychange", this._visibility);
     }
