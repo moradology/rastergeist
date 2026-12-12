@@ -221,6 +221,11 @@ impl CachedReduction {
 
 type Variants = Arc<[Arc<CachedReduction>]>;
 
+// Both tree entries, the variant array and all referenced allocations.
+fn variants_weight(variants: &[Arc<CachedReduction>]) -> usize {
+    224 + size_of_val(variants) + variants.iter().map(|r| r.bytes()).sum::<usize>()
+}
+
 pub(super) struct HistogramCache(TileCache<Variants, HistogramParams>);
 
 impl Default for HistogramCache {
@@ -228,10 +233,7 @@ impl Default for HistogramCache {
         Self(TileCache::new(Limits {
             budget: Budget::Total(HISTOGRAM_CACHE_BYTES),
             max_layers: usize::MAX,
-            // Both tree entries, the variant array and all referenced allocations.
-            tile_weight: |h: &Variants| {
-                224 + size_of_val(h.as_ref()) + h.iter().map(|r| r.bytes()).sum::<usize>()
-            },
+            tile_weight: |h: &Variants| variants_weight(h),
             layer_weight: |l| {
                 size_of::<Layer<HistogramParams>>()
                     + 96
@@ -269,19 +271,25 @@ impl HistogramCache {
         // a return trip. All variants share the physical tile's eviction.
         let mut variants = Vec::with_capacity(3);
         variants.push(Arc::new(CachedReduction::new(clip, tile)));
+        if !self.fits_with_leases(variants_weight(&variants), HISTOGRAM_CACHE_BYTES) {
+            return;
+        }
         if let Some((old, _)) = self.tiles.get(&key) {
-            let mut clips = usize::from(!variants[0].clip.0.is_empty());
-            for v in old.iter() {
-                if v.clip == variants[0].clip {
+            // Give the old full tile first choice, then clips newest first.
+            let full = old.iter().filter(|v| v.clip.0.is_empty());
+            let clips = old.iter().filter(|v| !v.clip.0.is_empty());
+            let mut clip_count = usize::from(!variants[0].clip.0.is_empty());
+            for v in full.chain(clips) {
+                let is_clip = !v.clip.0.is_empty();
+                if v.clip == variants[0].clip || (is_clip && clip_count == 2) {
                     continue;
                 }
-                if !v.clip.0.is_empty() {
-                    if clips == 2 {
-                        continue;
-                    }
-                    clips += 1;
-                }
                 variants.push(v.clone());
+                if self.fits_with_leases(variants_weight(&variants), HISTOGRAM_CACHE_BYTES) {
+                    clip_count += usize::from(is_clip);
+                } else {
+                    variants.pop();
+                }
             }
         }
         self.insert(key, variants.into());
@@ -401,14 +409,11 @@ impl NativeHistogram {
             let group = groups[tile.tile_id as usize];
             let key = tile.coord();
             let mask = &mut masks[tile.tile_id as usize];
-            // Preserve the established full-tile cache contract on resume.
-            if matches!(mask, ClipMask::Rows(_)) && !canonical(group, &tile) {
-                // Preinstall the accumulator without a publication ID.
-                // add_strip only assigns one to a newly created entry.
-                sums.insert((group, RowMajor(key)), TileReduction::default());
-                continue;
-            }
-            if let Some(&id) = layers.get(&group)
+            // Off-grid resumes may reuse a canonical full tile, but must
+            // neither read clipped variants nor publish any misses.
+            let canonical = matches!(mask, ClipMask::Empty) || canonical(group, &tile);
+            if (canonical || matches!(mask, ClipMask::Full))
+                && let Some(&id) = layers.get(&group)
                 && cache.tiles.contains_key(&(id, key))
                 && let Some(clip) = ClipKey::from_mask(mask)
                 && let Some(hit) = cache.hit((id, key), &clip)
@@ -421,6 +426,9 @@ impl NativeHistogram {
                     },
                 );
                 *mask = ClipMask::Empty;
+            } else if !canonical {
+                // add_strip assigns a publication ID only to new entries.
+                sums.insert((group, RowMajor(key)), TileReduction::default());
             }
         }
         Self {
@@ -863,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn off_grid_resume_bypasses_only_clipped_reductions() {
+    fn off_grid_resume_only_reuses_canonical_full_tiles() {
         let tile = NativeTileSpec {
             tile_id: 0,
             primary_ifd: 0,
@@ -930,6 +938,8 @@ mod tests {
         assert_eq!(run(&mut cache, 4, false, false, false), 1f64.to_bits());
         assert_eq!(run(&mut cache, 2, false, true, false), 0f64.to_bits());
         assert_eq!(run(&mut cache, 4, true, true, false), 0f64.to_bits());
+        // A cold off-grid full tile must leave the canonical query a miss.
+        assert_eq!(run(&mut cache, 1, false, false, true), 1f64.to_bits());
         assert_eq!(run(&mut cache, 0, false, false, true), 0f64.to_bits());
         assert_eq!(run(&mut cache, 1, false, true, true), 0f64.to_bits());
         assert!(NativeHistogram::canonical_bands(
@@ -939,6 +949,32 @@ mod tests {
             false,
             || false
         ));
+    }
+
+    #[test]
+    fn incoming_full_tile_displaces_a_clip_when_only_one_fits() {
+        let mut cache = HistogramCache::default();
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let n = HISTOGRAM_CACHE_BYTES / 2 / size_of::<u64>();
+        let layer = cache.select(
+            &[InputBinding::auto(SourceId(1), 0)],
+            &program,
+            Some((0., 1., n)),
+            16,
+        );
+        let key = (layer, tile(0));
+        let reduction = || TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., n)),
+            ..Default::default()
+        };
+        let clip = || ClipKey(Box::new([1, 1, 0, 1]));
+        cache.remember(key, clip(), reduction());
+        assert!(cache.hit(key, &clip()).is_some());
+        cache.remember(key, ClipKey::default(), reduction());
+        cache.release_leases();
+        assert!(cache.hit(key, &ClipKey::default()).is_some());
+        assert!(cache.hit(key, &clip()).is_none());
+        assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
     }
 
     #[test]
