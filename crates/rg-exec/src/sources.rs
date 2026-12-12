@@ -255,11 +255,7 @@ impl SourceTable {
     }
 
     /// The parser asked for ranges: stop polling until their bytes arrive.
-    pub(crate) fn queue_ranges(
-        &mut self,
-        id: SourceId,
-        ranges: impl IntoIterator<Item = (u64, u64)>,
-    ) {
+    pub(crate) fn queue_ranges(&mut self, id: SourceId, mut ranges: Vec<(u64, u64)>) {
         if let Some(SourceEntry::Parsing {
             queued,
             poll_needed,
@@ -267,10 +263,9 @@ impl SourceTable {
         }) = self.entries.get_mut(&id)
         {
             *poll_needed = false;
+            merge_metadata_ranges(&mut ranges);
             for (start, end) in ranges {
-                if end > start {
-                    queued.push_back(start..end);
-                }
+                queued.push_back(start..end);
             }
         }
     }
@@ -750,4 +745,46 @@ impl Engine {
         });
         self.assert_arena_accounting();
     }
+}
+
+// TIFF offsets and byte counts often sit back-to-back across all overviews.
+// Each parser read needs one contiguous chunk. Combine touching reads without
+// fetching gaps or turning a large index into one unbounded transfer.
+fn merge_metadata_ranges(ranges: &mut Vec<(u64, u64)>) {
+    const MAX_MERGED: u64 = 2 << 20;
+    ranges.retain(|&(start, end)| start < end);
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        if next.1 <= prev.1 {
+            return true;
+        }
+        if next.1 - prev.0 > MAX_MERGED {
+            return false;
+        }
+        prev.1 = next.1;
+        true
+    });
+}
+
+#[test]
+fn metadata_batches_touching_tables_without_crossing_gaps_or_splitting_reads() {
+    let mut ranges = vec![
+        (32, 48),
+        (0, 16),
+        (16, 38),
+        (8, 10),
+        (48, 48),
+        (49, 60),
+        (60, 3 << 20),
+        (62, 100),
+        (3 << 20, (3 << 20) + 4),
+    ];
+    merge_metadata_ranges(&mut ranges);
+    assert_eq!(
+        ranges,
+        [(0, 48), (49, 60), (60, 3 << 20), (3 << 20, (3 << 20) + 4)]
+    );
 }

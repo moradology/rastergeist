@@ -705,6 +705,30 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
     assert.equal(h.map.repaints, repaints);
   });
 
+  test("settling flushes the final camera once and respects a custom debounce", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const delay of [undefined, 50]) {
+      const h = setup(t, { layer: { planDelayMs: delay } });
+      let moving = false;
+      h.map.isMoving = () => moving;
+      const render = matrix => h.layer.render(h.gl, matrix);
+      const count = () => h.worker.of("nativeTiles3857").length;
+      render(h.cam.matrix);
+      t.mock.timers.tick(1);
+      assert.equal(count(), 1);
+      moving = true;
+      const moved = maplibreMatrix({ ...VIEW, lng: VIEW.lng + 0.01,
+        width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight }).matrix;
+      render(moved);
+      assert.equal(count(), 1);
+      moving = false;
+      render(moved);
+      assert.equal(count(), delay == null ? 2 : 1);
+      t.mock.timers.tick(400);
+      assert.equal(count(), 2);
+    }
+  });
+
   test("paged replans ignore subpixel jitter, accumulate drags, and retain pitch and bearing changes", (t) => {
     let now = 1000;
     t.mock.method(performance, "now", () => now);

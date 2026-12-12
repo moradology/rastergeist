@@ -115,6 +115,7 @@ export class RastergeistLayer {
     this._selfTest = o.selfTest ?? true;
     this._verifyState = o.verifyState ?? "sampled";
     this._planDelay = o.planDelayMs ?? 90;
+    this._planOnSettle = o.planDelayMs == null;
     this._planMaxWait = o.planMaxWaitMs ?? 350;
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
@@ -933,14 +934,21 @@ export class RastergeistLayer {
   // ------------------------------------------------------------------ camera → planner
 
   _observeCamera(m, width, height) {
+    // MapLibre can render the same final matrix once moving and once settled.
+    // Flush from render so we never plan a stale matrix in a moveend handler.
+    const settled = this._planOnSettle && this.map?.isMoving?.() === false;
     if (width === this._viewport[0] && height === this._viewport[1] &&
-        this._matrix && m.every((v, i) => v === this._matrix[i])) return;
+        this._matrix && m.every((v, i) => v === this._matrix[i])) {
+      if (settled && this._planTimer) this._plan();
+      return;
+    }
     // extractMatrix gives us an owned copy, even if MapLibre reuses its input.
     this._matrix = m;
     this._viewport = [width, height];
     clearTimeout(this._planTimer);
     this._planTimer = 0;
     if (coversCamera(this._lastPlan, m, width, height)) return;
+    if (settled) { this._plan(); return; }
     const remaining = this._planMaxWait - (performance.now() - this._lastPlanAt);
     const wait = Math.max(0, Math.min(this._planDelay, remaining));
     this._planTimer = setTimeout(() => this._plan(), wait);
