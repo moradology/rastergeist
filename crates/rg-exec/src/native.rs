@@ -309,6 +309,7 @@ struct TileReduction {
     /// Strips by first row, held until the tile's `strips_left` reaches zero
     /// and then merged in row order so the reduction is order-independent.
     pending: BTreeMap<u32, TileAnalytics>,
+    /// Only canonical misses publish into the shared layer.
     tile_id: Option<u32>,
 }
 
@@ -364,7 +365,26 @@ impl NativeHistogram {
     ) -> Self {
         let groups = vec![0; masks.len()];
         let layers = layer.map(|id| (0, id)).into_iter().collect();
-        Self::grouped(masks, tiles, groups, layers, cache)
+        Self::grouped(masks, tiles, groups, layers, cache, |_, _| true)
+    }
+
+    /// Resume starts the suffix on a new strip boundary. An off-grid split
+    /// changes the addition tree of the fixed-bin sum, even for identical
+    /// masks. Sketch-only merges use integer partials and need no such guard.
+    pub(super) fn canonical_bands(
+        tile: &NativeTileSpec,
+        retained: &BTreeMap<u32, u32>,
+        band: u32,
+        bins: bool,
+        complete: impl FnOnce() -> bool,
+    ) -> bool {
+        !bins
+            || retained.get(&tile.tile_id).is_none_or(|&rows| {
+                // An incomplete texture must still validate its last row.
+                rows.min(tile.valid_rect.height().saturating_sub(1))
+                    .is_multiple_of(band.max(1))
+                    || complete()
+            })
     }
 
     /// `groups[tile_id]` selects the cache layer for each tile's reduction.
@@ -374,12 +394,19 @@ impl NativeHistogram {
         groups: Vec<usize>,
         layers: BTreeMap<usize, LayerId>,
         cache: &mut HistogramCache,
+        canonical: impl Fn(usize, &NativeTileSpec) -> bool,
     ) -> Self {
         let mut sums = BTreeMap::new();
         for &tile in tiles {
             let group = groups[tile.tile_id as usize];
             let key = tile.coord();
             let mask = &mut masks[tile.tile_id as usize];
+            if !matches!(mask, ClipMask::Empty) && !canonical(group, &tile) {
+                // Preinstall the accumulator without a publication ID.
+                // add_strip only assigns one to a newly created entry.
+                sums.insert((group, RowMajor(key)), TileReduction::default());
+                continue;
+            }
             if let Some(&id) = layers.get(&group)
                 && cache.tiles.contains_key(&(id, key))
                 && let Some(clip) = ClipKey::from_mask(mask)
@@ -832,6 +859,94 @@ mod tests {
         cache.invalidate(SourceId(1));
         assert_eq!(cache.bytes, 0);
         assert_eq!(run(&mut cache, 0, false).sketch, first.sketch);
+    }
+
+    #[test]
+    fn off_grid_resume_neither_consumes_nor_publishes_canonical_sums() {
+        let tile = NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 2, 4),
+        };
+        let mesh =
+            rg_plan::TileMesh::from_parts(tile, rg_plan::MeshLevel::Fine, [0.; 2], vec![], vec![]);
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let mut cache = HistogramCache::default();
+        let run = |cache: &mut HistogramCache, rows: u32, complete: bool, hit: bool| {
+            let mut mask = rg_plan::ClipRowsBuilder::new(4);
+            for _ in 0..4 {
+                mask.push_span(0..1);
+                mask.end_row();
+            }
+            let retained = BTreeMap::from([(0, rows)]);
+            let layer = cache.select(
+                &[InputBinding::auto(SourceId(1), 0)],
+                &program,
+                Some((0., 1., 1)),
+                2,
+            );
+            let mut native = NativeHistogram::grouped(
+                vec![mask.finish(&mesh)],
+                &[tile],
+                vec![0],
+                BTreeMap::from([(0, layer)]),
+                cache,
+                |_, t| NativeHistogram::canonical_bands(t, &retained, 2, true, || complete),
+            );
+            assert_eq!(matches!(native.masks[0], ClipMask::Empty), hit);
+            let blank = || TileAnalytics {
+                histogram: Some(Histogram::new(0., 1., 1)),
+                ..Default::default()
+            };
+            if !hit {
+                // Two bands yield (large+1) + (-large+1) == 0. Breaking
+                // after row 1 or 3 instead leaves the final 1 intact.
+                let values = [1e25, 1., -1e25, 1.];
+                let split = rows.min(3) as usize;
+                let mut y = 0;
+                while y < 4 {
+                    let end = (y + 2).min(if y < split { split } else { 4 });
+                    let mut strip = blank();
+                    strip.histogram.as_mut().unwrap().sum = values[y..end].iter().sum();
+                    native.add_strip(tile, y as u32, strip, u32::from(end != 4));
+                    y = end;
+                }
+            }
+            let mut total = blank();
+            native.finish(Some(cache), &mut total);
+            cache.release_leases();
+            total.histogram.unwrap().sum.to_bits()
+        };
+        assert_eq!(run(&mut cache, 1, false, false), 1f64.to_bits());
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(run(&mut cache, 0, false, false), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 4, false, false), 1f64.to_bits());
+        assert_eq!(run(&mut cache, 2, false, true), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 4, true, true), 0f64.to_bits());
+        assert!(NativeHistogram::canonical_bands(
+            &tile,
+            &BTreeMap::from([(0, 1)]),
+            2,
+            false,
+            || false
+        ));
+    }
+
+    #[test]
+    fn leased_signatures_alone_cannot_exceed_the_histogram_budget() {
+        let mut cache = HistogramCache::default();
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let n = HISTOGRAM_CACHE_BYTES / 2 / size_of::<InputBinding>();
+        let inputs = vec![InputBinding::auto(SourceId(1), 0); n];
+        let a = cache.select(&inputs, &program, None, 16);
+        let b = cache.select(&inputs, &program, None, 32);
+        assert!(cache.layers.contains_key(&a));
+        assert!(!cache.layers.contains_key(&b));
+        assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
+        cache.release_leases();
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]

@@ -80,32 +80,114 @@ impl PackedSketch {
 /// The only route for streaming samples into a [`DdSketch`] from outside this
 /// module. It holds the sketch exclusively and materializes the moments when it
 /// goes away, so no reader can see a `mean`/`m2` that lags the samples.
-pub(crate) struct SketchWriter<'a>(&'a mut DdSketch);
+pub(crate) struct SketchWriter<'a> {
+    sketch: &'a mut DdSketch,
+    buckets: [LocalBucket; 1024],
+    groups: [LocalGroup; 256],
+}
+
+// Nearby magnitudes tend to occupy adjacent keys. Keep eight exponents'
+// worth of buckets direct-mapped on the stack, spilling any collisions
+// immediately to the canonical sparse representation.
+#[derive(Clone, Copy, Default)]
+struct LocalBucket {
+    key: i16,
+    counts: [u16; 2],
+}
+
+// At most 65535 24-bit significands, so even their squared sum fits u64.
+#[derive(Clone, Copy, Default)]
+struct LocalGroup {
+    n: u16,
+    sum: i64,
+    squares: u64,
+}
+
+#[inline]
+fn sample_parts(v: f32) -> (i16, usize, u8, i64) {
+    let bits = v.to_bits();
+    let mag = bits & 0x7fff_ffff;
+    let negative = bits >> 31 != 0;
+    // Largest finite key is 0x7f80.
+    let mut key = ((mag >> 16) + 1) as i16;
+    let mut half = ((mag >> 15) & 1) as usize;
+    if mag < 1e-30f32.to_bits() {
+        key = 0;
+        half = 0;
+    } else if negative {
+        key = -key;
+        half ^= 1;
+    }
+    let exponent = (mag >> 23) as u8;
+    let significand = i64::from((mag & 0x7fffff) | (u32::from(exponent != 0) << 23));
+    let exponent = exponent.max(1); // subnormals share the smallest normal's unit
+    (
+        key,
+        half,
+        exponent,
+        if negative { -significand } else { significand },
+    )
+}
 
 impl<'a> SketchWriter<'a> {
     pub(crate) fn new(sketch: &'a mut DdSketch) -> Self {
-        Self(sketch)
+        Self {
+            sketch,
+            buckets: [LocalBucket::default(); 1024],
+            groups: [LocalGroup::default(); 256],
+        }
     }
 
     /// Fixed-bin non-camera clients can count infinities. Sketches always exclude them.
     #[inline]
     pub(crate) fn record<const KNOWN_FINITE: bool>(&mut self, v: f32) {
-        if KNOWN_FINITE || v.is_finite() {
-            self.0.add_finite(v);
-        } else {
-            self.0.invalid_count += 1;
+        if !KNOWN_FINITE && !v.is_finite() {
+            self.add_invalid(1);
+            return;
         }
+        let (key, half, exponent, significand) = sample_parts(v);
+        let bucket = &mut self.buckets[key as usize & 1023];
+        if bucket.key != key || bucket.counts[half] == u16::MAX {
+            if bucket.counts != [0; 2] {
+                self.sketch.add_bucket(*bucket);
+            }
+            *bucket = LocalBucket {
+                key,
+                counts: [0; 2],
+            };
+        }
+        bucket.counts[half] += 1;
+
+        let group = &mut self.groups[usize::from(exponent)];
+        if group.n == u16::MAX {
+            self.sketch.add_group(exponent, std::mem::take(group));
+        }
+        group.n += 1;
+        group.sum += significand;
+        group.squares += (significand * significand) as u64;
+        self.sketch.valid_count += 1;
+        self.sketch.include_extrema(f64::from(v), f64::from(v));
     }
 
     #[inline]
     pub(crate) fn add_invalid(&mut self, n: u64) {
-        self.0.invalid_count += n;
+        self.sketch.invalid_count += n;
     }
 }
 
 impl Drop for SketchWriter<'_> {
     fn drop(&mut self) {
-        self.0.finish_moments();
+        for &bucket in &self.buckets {
+            if bucket.counts != [0; 2] {
+                self.sketch.add_bucket(bucket);
+            }
+        }
+        for (exponent, &group) in self.groups.iter().enumerate() {
+            if group.n != 0 {
+                self.sketch.add_group(exponent as u8, group);
+            }
+        }
+        self.sketch.finish_moments();
     }
 }
 
@@ -156,22 +238,29 @@ impl DdSketch {
     }
 
     pub fn add(&mut self, v: f32) {
-        SketchWriter::new(self).record::<false>(v);
+        if !v.is_finite() {
+            self.invalid_count += 1;
+            return;
+        }
+        let (key, half, exponent, significand) = sample_parts(v);
+        let mut counts = [0; 2];
+        counts[half] = 1;
+        self.add_bucket(LocalBucket { key, counts });
+        self.add_group(
+            exponent,
+            LocalGroup {
+                n: 1,
+                sum: significand,
+                squares: (significand * significand) as u64,
+            },
+        );
+        self.valid_count += 1;
+        self.include_extrema(f64::from(v), f64::from(v));
+        self.finish_moments();
     }
 
-    fn add_finite(&mut self, v: f32) {
-        let bits = v.to_bits();
-        let mag = bits & 0x7fff_ffff;
-        let negative = bits >> 31 != 0;
-        let mut key = ((mag >> 16) + 1) as i32;
-        let mut half = ((mag >> 15) & 1) as usize;
-        if mag < 1e-30f32.to_bits() {
-            key = 0;
-            half = 0;
-        } else if negative {
-            key = -key;
-            half ^= 1;
-        }
+    fn add_bucket(&mut self, bucket: LocalBucket) {
+        let key = i32::from(bucket.key);
         let idx = self
             .buckets
             .binary_search_by_key(&key, |b| b.key)
@@ -185,11 +274,11 @@ impl DdSketch {
                 );
                 i
             });
-        self.buckets[idx].counts[half] += 1;
+        self.buckets[idx].counts[0] += u64::from(bucket.counts[0]);
+        self.buckets[idx].counts[1] += u64::from(bucket.counts[1]);
+    }
 
-        let exponent = (mag >> 23) as u8;
-        let significand = i64::from((mag & 0x7fffff) | (u32::from(exponent != 0) << 23));
-        let exponent = exponent.max(1); // subnormals share the smallest normal's unit
+    fn add_group(&mut self, exponent: u8, local: LocalGroup) {
         let idx = self
             .groups
             .binary_search_by_key(&exponent, |g| g.exponent)
@@ -204,11 +293,9 @@ impl DdSketch {
                 i
             });
         let group = &mut self.groups[idx];
-        group.n += 1;
-        group.sum += i128::from(if negative { -significand } else { significand });
-        group.squares += i128::from(significand * significand);
-        self.valid_count += 1;
-        self.include_extrema(f64::from(v), f64::from(v));
+        group.n += u64::from(local.n);
+        group.sum += i128::from(local.sum);
+        group.squares += i128::from(local.squares);
     }
 
     fn include_extrema(&mut self, lo: f64, hi: f64) {
@@ -462,6 +549,37 @@ mod tests {
             packed.merge_into(&mut dest);
             assert_eq!(dest, expected);
         }
+    }
+
+    #[test]
+    fn local_spills_match_single_sample_updates() {
+        let mut direct = DdSketch::new();
+        let mut streamed = DdSketch::new();
+        {
+            let mut writer = SketchWriter::new(&mut streamed);
+            // Overflow both a half-bucket and a group at maximum significand,
+            // then force repeated collisions eight exponents apart.
+            for v in std::iter::repeat_n(f32::MAX, 65537).chain(
+                [
+                    1.,
+                    256.,
+                    -1.,
+                    -256.,
+                    f32::MIN,
+                    -0.,
+                    0.,
+                    f32::from_bits(1),
+                    f32::NAN,
+                ]
+                .into_iter()
+                .cycle()
+                .take(4096),
+            ) {
+                direct.add(v);
+                writer.record::<false>(v);
+            }
+        }
+        assert_eq!(streamed, direct);
     }
 
     #[test]

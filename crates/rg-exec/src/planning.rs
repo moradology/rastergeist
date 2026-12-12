@@ -496,6 +496,19 @@ impl Engine {
                         self.native_stats.exclude_occluded_calls += masks.len() as u64;
                         q.stats.analytics_scope = Some(AnalyticsScope::TopFootprint);
                     }
+                    let settled: BTreeSet<_> = if paged {
+                        self.residency.pages().settled_ids().collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let resident = |id: usize, t: &NativeTileSpec| {
+                        if paged {
+                            return settled.contains(&t.tile_id);
+                        }
+                        have.get(&scenes[id].inputs)
+                            .is_some_and(|keys| keys.contains(&t.coord()))
+                    };
+                    let retained = &stage.retained_rows;
                     if let (Some(mut masks), Some(program)) = (masks, q.program.scalar()) {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
@@ -522,6 +535,16 @@ impl Engine {
                             groups,
                             layers,
                             &mut self.histogram_cache,
+                            |id, t| {
+                                stage.mosaic_raw_work.is_some()
+                                    || NativeHistogram::canonical_bands(
+                                        t,
+                                        retained,
+                                        self.cfg.streaming_band_rows,
+                                        q.output.histogram.is_some(),
+                                        || resident(id, t),
+                                    )
+                            },
                         );
                         if stage.mosaic_raw_work.is_none()
                             && self.ledger_residency
@@ -541,19 +564,6 @@ impl Engine {
                         }
                         native_hist = Some(hist);
                     }
-                    let settled: BTreeSet<_> = if paged {
-                        self.residency.pages().settled_ids().collect()
-                    } else {
-                        BTreeSet::new()
-                    };
-                    let resident = |id: usize, t: &NativeTileSpec| {
-                        if paged {
-                            return settled.contains(&t.tile_id);
-                        }
-                        have.get(&scenes[id].inputs)
-                            .is_some_and(|keys| keys.contains(&t.coord()))
-                    };
-                    let retained = &stage.retained_rows;
                     self.native_stats.retained_rows = layout
                         .view
                         .tiles
@@ -970,8 +980,23 @@ impl Engine {
                                         self.cfg.streaming_band_rows,
                                     )
                                 });
-                        let mut hist =
-                            NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
+                        let mut hist = NativeHistogram::grouped(
+                            masks,
+                            &tiles,
+                            vec![0; tiles.len()],
+                            layer.map(|id| (0, id)).into_iter().collect(),
+                            &mut self.histogram_cache,
+                            |_, t| {
+                                raw_work.is_some()
+                                    || NativeHistogram::canonical_bands(
+                                        t,
+                                        &stage.retained_rows,
+                                        self.cfg.streaming_band_rows,
+                                        q.output.histogram.is_some(),
+                                        || resident.contains(&t.coord()),
+                                    )
+                            },
+                        );
                         if raw_work.is_none() && self.ledger_residency && self.page_readback {
                             hist.queue_shadows(&tiles, |t| {
                                 stage.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
