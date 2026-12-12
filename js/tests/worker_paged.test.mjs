@@ -147,6 +147,26 @@ for (const state of ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "PIXEL_UNPACK_BUFF
   });
 }
 
+test("loss during the debug unpack check defers to context restoration", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const fault = {}, h = await worker(t, { fault });
+  const gl = h.g.gl, get = gl.getParameter;
+  gl.getParameter = key => {
+    if (key !== gl.UNPACK_ALIGNMENT) return get(key);
+    fault.lost = true;
+    return null;
+  };
+  await h.send(query(compileFormula));
+  await h.until(() => fault.lost);
+  assert.equal(h.count("done"), 0);
+  h.lose();
+  gl.getParameter = get;
+  fault.lost = false;
+  h.restore();
+  await h.until(() => h.count("done"));
+  assertParity(h, await h.counters(), "restored after unpack check");
+});
+
 test("a paged worker streams a single view into the pool, draws it once per frame and stays in byte lockstep",
   { skip }, async (t) => {
     const { compileFormula } = await import(new URL("expr.js", workerUrl));

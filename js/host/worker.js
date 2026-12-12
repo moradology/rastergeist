@@ -2634,8 +2634,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           // initWebGL2 owns these defaults. The raw-input probe and bitmap
-          // uploads must restore them before the next typed strip.
-          if (testHooks && gl && native.privateUnpack &&
+          // uploads must restore them. Check once per frame in debug workers.
+          if (testHooks && !frameUploads && gl && native.privateUnpack &&
               (gl.getParameter(gl.UNPACK_ALIGNMENT) !== 1 ||
                gl.getParameter(gl.UNPACK_ROW_LENGTH) !== 0 ||
                gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) !== null)) {
