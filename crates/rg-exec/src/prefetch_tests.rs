@@ -965,3 +965,27 @@ fn decoded_hits_touch_a_tee_once_per_query_and_opt_out_forgets_it() {
     assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
     assert_eq!(e.prefetch_stats().issued_bytes, 0);
 }
+
+#[test]
+fn tee_history_caps_once_when_residents_shrink_during_a_hit_streak() {
+    let mut history = compressed::DemandHistory::default();
+    let key = block(0, 16).key;
+    history.miss(key, 4);
+    for _ in 0..5 {
+        history.replay(key, 4);
+    }
+    assert_eq!(history.frequency(&key), 6);
+    // The threshold drops from eight to four while crossing neither exactly.
+    history.replay(key, 2);
+    assert_eq!(history.frequency(&key), 1);
+    history.replay(key, 8);
+    assert_eq!(history.frequency(&key), 1);
+    history.miss(block(1, 16).key, 8);
+    history.replay(key, 8);
+    assert_eq!(history.frequency(&key), 2);
+    history.replay(key, 1);
+    assert_eq!(history.frequency(&key), 1);
+    history.forget(SOURCE);
+    history.replay(key, 2);
+    assert_eq!(history.frequency(&key), 1);
+}

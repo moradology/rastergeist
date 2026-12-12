@@ -628,7 +628,10 @@ impl Engine {
         self.resolve_compressed(key, false);
         self.prefetch.store.replays.remove(&key);
         if let Some(e) = self.prefetch.store.entries.remove(&key) {
-            self.prefetch.store.tees -= usize::from(e.origin == CompressedOrigin::Tee);
+            if e.origin == CompressedOrigin::Tee {
+                debug_assert!(self.prefetch.store.tees > 0);
+                self.prefetch.store.tees = self.prefetch.store.tees.saturating_sub(1);
+            }
             self.prefetch.store.reserved -= u64::from(e.block.len);
         }
     }
@@ -854,7 +857,8 @@ impl Engine {
                 return true;
             }
             replaying |= self.prefetch.store.replays.remove(k).is_some();
-            self.prefetch.store.tees -= 1;
+            debug_assert!(self.prefetch.store.tees > 0);
+            self.prefetch.store.tees = self.prefetch.store.tees.saturating_sub(1);
             self.prefetch.store.reserved -= u64::from(e.block.len);
             false
         });

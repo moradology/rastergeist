@@ -93,6 +93,7 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct DemandHistory {
     consecutive_replays: usize,
+    capped: bool,
     recent: VecDeque<BlockKey>,
     counts: BTreeMap<BlockKey, usize>,
 }
@@ -100,6 +101,7 @@ pub(super) struct DemandHistory {
 impl DemandHistory {
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
         self.consecutive_replays = 0;
+        self.capped = false;
         // A miss within one cacheful of the previous demand suggests
         // stale protection. Retain two passes so recurring demand is
         // distinguishable from a single scan.
@@ -115,9 +117,15 @@ impl DemandHistory {
         // Two cachefuls of uninterrupted hits indicate that demand fits.
         // Drop the frequency bias until pressure resumes, so a new working
         // set can replace a formerly hot loop in a single pass.
+        // The number of residents can shrink or grow mid-streak. Cap
+        // once when we cross the current threshold, even if it moved.
+        if self.capped {
+            return;
+        }
         self.consecutive_replays = self.consecutive_replays.saturating_add(1);
         let threshold = residents.saturating_mul(2);
-        if self.consecutive_replays == threshold {
+        if self.consecutive_replays >= threshold {
+            self.capped = true;
             // Retain only the latest observation of each key. A returning
             // block gets credit without pinning an entire former viewport.
             self.recent.retain(|key| {
@@ -128,7 +136,7 @@ impl DemandHistory {
                 *count -= 1;
                 false
             });
-        } else if self.consecutive_replays < threshold {
+        } else {
             self.record(key, residents);
         }
     }
@@ -158,6 +166,7 @@ impl DemandHistory {
 
     pub fn forget(&mut self, source: SourceId) {
         self.consecutive_replays = 0;
+        self.capped = false;
         self.recent.retain(|k| k.source != source);
         self.counts.retain(|k, _| k.source != source);
     }
