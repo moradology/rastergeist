@@ -3,7 +3,7 @@
 //! No prediction, no GPU residency hints, and no network beyond TimedNet.
 use super::*;
 
-fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>) -> usize {
+fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>, max_requests: usize) {
     let fx = fixture();
     let level = &fx.index.ifds[0];
     let capacity = level.tile_byte_counts[0] as usize * slots;
@@ -64,33 +64,46 @@ fn trace(name: &str, slots: usize, width: u32, path: Vec<u32>) -> usize {
     assert_eq!(engine.prefetch_stats().issued_bytes, 0);
     let bytes = net.requests.iter().map(|r| r.len).sum::<u64>();
     println!("{name} requests={} bytes={bytes}", net.requests.len());
-    net.requests.len()
+    assert!(
+        net.requests.len() <= max_requests,
+        "{name} exceeded {max_requests} GETs"
+    );
 }
 
 #[test]
 fn demand_pressure() {
+    // The second field caps physical GETs at the measured cost.
     // Single-tile traces, then overlapping strips and changes of working set.
     let mut rng = Rng::new(15672);
-    for (name, slots, width, path) in [
-        ("loop", 8, 1, (0..8).cycle().take(40).collect::<Vec<u32>>()),
-        ("reverse", 8, 1, (0..22).chain((0..22).rev()).collect()),
+    for (name, max_requests, slots, width, path) in [
+        (
+            "loop",
+            8,
+            8,
+            1,
+            (0..8).cycle().take(40).collect::<Vec<u32>>(),
+        ),
+        ("reverse", 36, 8, 1, (0..22).chain((0..22).rev()).collect()),
         (
             "hub",
+            47,
             8,
             1,
             (1..45).flat_map(|n| [0, 1, 2, n + 3]).collect(),
         ),
         (
             "scan",
+            60,
             8,
             1,
             (0..4)
                 .flat_map(|i| (0..6).chain(8 + i * 12..20 + i * 12).chain(0..6))
                 .collect(),
         ),
-        ("stream", 8, 1, (0..55).collect()),
+        ("stream", 55, 8, 1, (0..55).collect()),
         (
             "mix",
+            58,
             8,
             1,
             (0..120)
@@ -99,26 +112,30 @@ fn demand_pressure() {
         ),
         (
             "pan",
+            40,
             15,
             3,
             (0..26).chain((0..26).rev()).collect::<Vec<u32>>(),
         ),
-        ("loopfit", 15, 3, (0..13).cycle().take(55).collect()),
-        ("slight", 15, 3, (0..15).cycle().take(60).collect()),
+        ("loopfit", 14, 15, 3, (0..13).cycle().take(55).collect()),
+        ("slight", 48, 15, 3, (0..15).cycle().take(60).collect()),
         (
             "oscillate",
+            48,
             13,
             3,
             (0..20).chain((0..20).rev()).cycle().take(85).collect(),
         ),
         (
             "rescan",
+            82,
             16,
             3,
             (0..7).chain(30..53).cycle().take(90).collect(),
         ),
         (
             "phase",
+            18,
             11,
             1,
             (0..7)
@@ -129,6 +146,7 @@ fn demand_pressure() {
         ),
         (
             "zipf",
+            106,
             12,
             1,
             (0..160)
@@ -140,18 +158,21 @@ fn demand_pressure() {
         ),
         (
             "noise",
+            75,
             11,
             1,
             (0..100).map(|_| (rng.next_u64() % 48) as u32).collect(),
         ),
         (
             "return",
+            46,
             10,
             1,
             (0..6).chain(0..6).chain(12..52).chain(0..6).collect(),
         ),
         (
             "hill",
+            21,
             24,
             4,
             (0..12)
@@ -164,6 +185,7 @@ fn demand_pressure() {
         ),
         (
             "stops",
+            62,
             32,
             3,
             (0..110)
@@ -172,12 +194,14 @@ fn demand_pressure() {
         ),
         (
             "sweep",
+            128,
             16,
             1,
             (0..44).chain((0..44).rev()).cycle().take(176).collect(),
         ),
         (
             "grid",
+            30,
             22,
             4,
             (0..14)
@@ -188,6 +212,7 @@ fn demand_pressure() {
         ),
         (
             "burst",
+            77,
             9,
             1,
             (0..116)
@@ -202,6 +227,7 @@ fn demand_pressure() {
         ),
         (
             "bookmarks",
+            67,
             18,
             2,
             (0..100)
@@ -215,16 +241,17 @@ fn demand_pressure() {
                 .collect(),
         ),
     ] {
-        trace(name, slots, width, path);
+        trace(name, slots, width, path, max_requests);
     }
 }
 
 #[test]
 fn demand_pressure_hike() {
     let mut walk = Rng::new(298136);
-    for (name, slots, width, path) in [
+    for (name, max_requests, slots, width, path) in [
         (
             "hike",
+            39,
             17,
             3,
             (0..108)
@@ -236,6 +263,7 @@ fn demand_pressure_hike() {
         ),
         (
             "districts",
+            71,
             23,
             2,
             (0..98)
@@ -244,6 +272,7 @@ fn demand_pressure_hike() {
         ),
         (
             "commute",
+            95,
             19,
             2,
             (0..36)
@@ -254,12 +283,14 @@ fn demand_pressure_hike() {
         ),
         (
             "inspect",
+            48,
             12,
             1,
             (0..45).flat_map(|x| [x, x + 1, x + 3, x + 1, x]).collect(),
         ),
         (
             "shortcuts",
+            71,
             13,
             1,
             (0..120)
@@ -274,6 +305,7 @@ fn demand_pressure_hike() {
         ),
         (
             "outskirts",
+            82,
             16,
             1,
             (0..4)
@@ -281,22 +313,17 @@ fn demand_pressure_hike() {
                 .collect(),
         ),
     ] {
-        let requests = trace(name, slots, width, path);
-        // LRU at a4001c3 includes coalescing. Allow one additional request.
-        match name {
-            "hike" => assert!(requests <= 41),
-            "commute" => assert!(requests <= 96),
-            _ => {}
-        }
+        trace(name, slots, width, path, max_requests);
     }
 }
 
 #[test]
 fn demand_pressure_valley() {
     let mut walk = Rng::new(862813);
-    for (name, slots, width, path) in [
+    for (name, max_requests, slots, width, path) in [
         (
             "valley",
+            35,
             26,
             4,
             (0..72)
@@ -308,6 +335,7 @@ fn demand_pressure_valley() {
         ),
         (
             "pages",
+            75,
             14,
             2,
             (0..76)
@@ -316,6 +344,7 @@ fn demand_pressure_valley() {
         ),
         (
             "retrace",
+            53,
             21,
             3,
             (0..39)
@@ -326,12 +355,14 @@ fn demand_pressure_valley() {
         ),
         (
             "detail",
+            51,
             8,
             1,
             (0..49).flat_map(|x| [x + 2, x, x + 1, x + 2]).collect(),
         ),
         (
             "places",
+            64,
             10,
             1,
             (0..100)
@@ -346,6 +377,7 @@ fn demand_pressure_valley() {
         ),
         (
             "corridor",
+            57,
             12,
             1,
             (0..3)
@@ -353,6 +385,6 @@ fn demand_pressure_valley() {
                 .collect(),
         ),
     ] {
-        trace(name, slots, width, path);
+        trace(name, slots, width, path, max_requests);
     }
 }
