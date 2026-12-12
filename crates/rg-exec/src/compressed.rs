@@ -114,20 +114,7 @@ impl DemandHistory {
         self.advance();
         let seen = self.frequency(&key);
         let recent = seen > 0 && self.recent.iter().rev().take(residents).any(|&k| k == key);
-        // A reversal hits a cacheful of distinct blocks before returning
-        // to an evicted block. Overlapping strips can hit the same block
-        // repeatedly without actually traversing the cache.
-        let retracing = residents > 1
-            && self.consecutive_replays >= residents
-            && seen == 1
-            && self
-                .recent
-                .iter()
-                .rev()
-                .take(residents)
-                .collect::<BTreeSet<_>>()
-                .len()
-                == residents;
+        let retracing = residents > 1 && self.consecutive_replays >= residents && seen == 1;
         self.consecutive_replays = 0;
         self.capped = false;
         if recent || retracing {
@@ -155,6 +142,18 @@ impl DemandHistory {
         if self.consecutive_replays >= threshold {
             self.capped = true;
             self.cap_frequencies();
+        } else if self.counts.len() >= residents
+            && let Some(i) = self
+                .recent
+                .iter()
+                .rev()
+                .take(residents.saturating_sub(1))
+                .position(|&k| k == key)
+        {
+            // Overlapping views can demand the same block on every frame.
+            // Move the recent observation instead of amplifying its vote.
+            self.recent.remove(self.recent.len() - 1 - i);
+            self.recent.push_back(key);
         } else {
             self.record(key, residents);
         }
@@ -469,10 +468,10 @@ mod tests {
             demand.miss(key(i), 2);
             assert!(demand.prefer_recent(source));
         }
-        demand.replay(key(20), 2);
+        demand.replay(key(19), 2);
         assert!(!demand.prefer_recent(source));
-        assert_eq!(demand.frequency(&key(20)), 2);
-        demand.miss(key(20), 2);
+        assert_eq!(demand.frequency(&key(19)), 2);
+        demand.miss(key(19), 2);
         assert!(demand.prefer_recent(source));
         demand.forget(source);
         assert!(!demand.prefer_recent(source));
