@@ -825,7 +825,7 @@ fn tee_keeps_replayed_bytes_across_a_scan_and_adapts_to_new_demand() {
         assert_eq!(pixels, vec![tile as f32; 16]);
         assert_eq!(e.prefetch.store.reserved, 16);
     }
-    assert_eq!(gets, [0, 1, 1, 1, 1]);
+    assert_eq!(gets, [0, 1, 1, 1]);
     assert!(e.prefetch.store.entries.contains_key(&block(1, 16).key));
 }
 
@@ -838,16 +838,28 @@ fn tee_history_expires_and_forgets_source_revisions() {
         ..key
     };
     let history = &mut e.prefetch.store.demand;
-    history.record(key, 1);
-    for _ in 0..10 {
-        history.record(other, 1);
+    history.miss(key, 1);
+    for i in 0..10 {
+        history.miss(
+            BlockKey {
+                block_idx: i,
+                ..other
+            },
+            1,
+        );
     }
     assert_eq!(history.frequency(&key), 0);
-    history.record(key, 1);
+    history.miss(key, 1);
     assert_eq!(history.frequency(&key), 1);
     e.invalidate_stale_tees(SOURCE);
     assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
-    assert_eq!(e.prefetch.store.demand.frequency(&other), 9);
+    assert_eq!(
+        e.prefetch.store.demand.frequency(&BlockKey {
+            block_idx: 2,
+            ..other
+        }),
+        1
+    );
 }
 
 #[test]
@@ -861,12 +873,69 @@ fn tee_admission_checks_total_evictable_bytes_before_selecting_a_victim() {
     for entry in [a, b] {
         store.reserve(entry, id, CompressedOrigin::Tee, 0., 0., 0);
         store.entries.get_mut(&entry.key).unwrap().producer = None;
-        store.demand.record(entry.key, 2);
+        store.demand.miss(entry.key, 2);
     }
-    store.demand.record(a.key, 2);
-    store.demand.record(incoming.key, 2);
+    store.demand.replay(a.key, 2);
+    store.demand.miss(incoming.key, 2);
     assert_eq!(store.tee_victim(incoming.key, 24), None);
     assert_eq!(store.tee_victim(incoming.key, 16), Some(b.key));
     store.replays.insert(b.key, (1, 0));
     assert_eq!(store.tee_victim(incoming.key, 16), None);
+}
+
+#[test]
+fn tee_replaces_a_warm_loop_in_one_pass() {
+    for slots in [2, 4, 8] {
+        let mut e = Engine::new(Config {
+            demotion_tee: true,
+            retain_warm: false,
+            compressed_bytes: slots as usize * 16,
+            ..Config::default()
+        });
+        index(&mut e, 4, slots * 3, 16, Compression::None);
+        for group in 0..3 {
+            for pass in 0..4 {
+                for tile in group * slots..(group + 1) * slots {
+                    let x = tile * 4;
+                    let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
+                    let pixels = drain(&mut e, q, |e, id, offset, len| {
+                        assert_eq!(pass, 0, "refetched tile {tile} at capacity {slots}");
+                        assert_eq!(len, 16);
+                        e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+                        e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
+                        e.fetch_end(id, Ok(()));
+                    });
+                    assert_eq!(pixels, vec![tile as f32; 16]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decoded_hits_touch_a_tee_once_per_query_and_opt_out_forgets_it() {
+    let mut e = tee_engine();
+    e.cfg.retain_warm = true;
+    e.set_prefetch(PrefetchPolicy::default());
+    let key = block(0, 16).key;
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    drain(&mut e, q, |e, id, offset, _| {
+        e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+        e.ingest_bytes(id, &[15; 16]).unwrap();
+        e.fetch_end(id, Ok(()));
+    });
+    assert!(e.blocks.contains_key(&key));
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 1);
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    let pixels = drain(&mut e, q, |_, _, _, _| panic!("unexpected fetch"));
+    assert_eq!(pixels, vec![15.; 16]);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 2);
+    e.prefetch.store.touch_tee(key, q, e.tick);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 2);
+    e.set_prefetch(PrefetchPolicy {
+        source_opt_out: [SOURCE].into(),
+        ..Default::default()
+    });
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
+    assert_eq!(e.prefetch_stats().issued_bytes, 0);
 }

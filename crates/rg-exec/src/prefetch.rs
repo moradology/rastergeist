@@ -118,6 +118,12 @@ impl Engine {
         if self.prefetch.policy == policy {
             return;
         }
+        for &source in policy
+            .source_opt_out
+            .difference(&self.prefetch.policy.source_opt_out)
+        {
+            self.prefetch.store.demand.forget(source);
+        }
         self.prefetch.policy = policy;
         self.install_tile_priority(None);
         self.prefetch.ranges.clear();
@@ -573,7 +579,7 @@ impl Engine {
                 continue;
             }
             let store = &mut self.prefetch.store;
-            store.demand.record(b.key, store.entries.len());
+            store.demand.miss(b.key, store.tees);
             while self.prefetch.store.reserved > budget - len {
                 let store = &self.prefetch.store;
                 let needed = store.reserved - (budget - len);
@@ -592,6 +598,12 @@ impl Engine {
                     self.clock_ms.unwrap_or_default(),
                     self.tick,
                 );
+                self.prefetch
+                    .store
+                    .entries
+                    .get_mut(&b.key)
+                    .unwrap()
+                    .last_query = self.active_query_id();
             }
         }
     }
@@ -616,6 +628,7 @@ impl Engine {
         self.resolve_compressed(key, false);
         self.prefetch.store.replays.remove(&key);
         if let Some(e) = self.prefetch.store.entries.remove(&key) {
+            self.prefetch.store.tees -= usize::from(e.origin == CompressedOrigin::Tee);
             self.prefetch.store.reserved -= u64::from(e.block.len);
         }
     }
@@ -699,12 +712,7 @@ impl Engine {
             self.prefetch.governor.stats.promoted_bytes_saved += saved;
         }
         self.resolve_compressed(b.key, true);
-        let store = &mut self.prefetch.store;
-        let residents = store.entries.len();
-        let e = store.entries.get_mut(&b.key).unwrap();
-        if e.origin == CompressedOrigin::Tee {
-            store.demand.record(b.key, residents);
-        }
+        let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
         e.touched = self.tick;
         self.prefetch.store.replays.insert(b.key, (generation, 0));
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
@@ -846,6 +854,7 @@ impl Engine {
                 return true;
             }
             replaying |= self.prefetch.store.replays.remove(k).is_some();
+            self.prefetch.store.tees -= 1;
             self.prefetch.store.reserved -= u64::from(e.block.len);
             false
         });

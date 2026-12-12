@@ -1759,6 +1759,13 @@ impl Engine {
                 if let Some(cb) = self.blocks.get_mut(&key) {
                     self.tick += 1;
                     cb.last_touch = self.tick;
+                    if self.prefetch.store.tees > 0
+                        && self.draining_enabled
+                        && !self.prefetch.policy.source_opt_out.contains(&key.source)
+                        && let Some(q) = &self.query
+                    {
+                        self.prefetch.store.touch_tee(key, q.id, self.tick);
+                    }
                 }
             }
 

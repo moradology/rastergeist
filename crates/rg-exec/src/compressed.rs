@@ -71,6 +71,7 @@ pub(super) struct Entry {
     pub resolved: bool,
     pub producer: Option<FetchId>,
     pub touched: u64,
+    pub last_query: Option<QueryId>,
     pub issued_ms: f64,
 }
 
@@ -91,15 +92,47 @@ impl Entry {
 /// never compressed payloads. A sliding window ages out former hot spots.
 #[derive(Default)]
 pub(super) struct DemandHistory {
+    consecutive_replays: usize,
     recent: VecDeque<BlockKey>,
     counts: BTreeMap<BlockKey, usize>,
 }
 
 impl DemandHistory {
-    pub fn record(&mut self, key: BlockKey, residents: usize) {
+    pub fn miss(&mut self, key: BlockKey, residents: usize) {
+        self.consecutive_replays = 0;
+        // A miss within one cacheful of the previous demand suggests
+        // stale protection. Keep the current working set's evidence only.
+        if self.counts.contains_key(&key)
+            && self.recent.iter().rev().take(residents).any(|&k| k == key)
+        {
+            self.trim(residents);
+        }
+        self.record(key, residents);
+    }
+
+    pub fn replay(&mut self, key: BlockKey, residents: usize) {
+        // Two cachefuls of uninterrupted hits indicate that demand fits.
+        // Drop the frequency bias until pressure resumes, so a new working
+        // set can replace a formerly hot loop in a single pass.
+        self.consecutive_replays = self.consecutive_replays.saturating_add(1);
+        if self.consecutive_replays >= residents.saturating_mul(2) {
+            self.recent.clear();
+            self.counts.clear();
+        } else {
+            self.record(key, residents);
+        }
+    }
+
+    fn record(&mut self, key: BlockKey, residents: usize) {
         // Sample roughly ten cache turnovers, with a hard metadata ceiling.
         let window = residents.max(1).saturating_mul(10).min(4096);
-        while self.recent.len() >= window {
+        self.trim(window - 1);
+        self.recent.push_back(key);
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    fn trim(&mut self, limit: usize) {
+        while self.recent.len() > limit {
             let old = self.recent.pop_front().unwrap();
             let count = self.counts.get_mut(&old).unwrap();
             *count -= 1;
@@ -107,8 +140,6 @@ impl DemandHistory {
                 self.counts.remove(&old);
             }
         }
-        self.recent.push_back(key);
-        *self.counts.entry(key).or_default() += 1;
     }
 
     pub fn frequency(&self, key: &BlockKey) -> usize {
@@ -116,6 +147,7 @@ impl DemandHistory {
     }
 
     pub fn forget(&mut self, source: SourceId) {
+        self.consecutive_replays = 0;
         self.recent.retain(|k| k.source != source);
         self.counts.retain(|k, _| k.source != source);
     }
@@ -124,6 +156,7 @@ impl DemandHistory {
 #[derive(Default)]
 pub(super) struct CompressedStore {
     pub demand: DemandHistory,
+    pub tees: usize,
     pub entries: BTreeMap<BlockKey, Entry>,
     /// Only active subscribers, in deterministic block order. Polling and
     /// cancellation must not scan every retained block on every frame.
@@ -157,11 +190,27 @@ impl CompressedStore {
                 resolved: origin == CompressedOrigin::Tee,
                 producer: Some(producer),
                 touched: tick,
+                last_query: None,
                 issued_ms: now,
             },
         );
         debug_assert!(previous.is_none());
+        self.tees += usize::from(origin == CompressedOrigin::Tee);
         self.reserved += u64::from(block.len);
+    }
+
+    /// Count each admitted key once per query, including decoded arena hits.
+    /// Several output strips may use the same physical block.
+    pub fn touch_tee(&mut self, key: BlockKey, query: QueryId, tick: u64) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.origin == CompressedOrigin::Tee
+            && entry.producer.is_none()
+            && entry.last_query != Some(query)
+        {
+            entry.last_query = Some(query);
+            entry.touched = tick;
+            self.demand.replay(key, self.tees);
+        }
     }
 
     pub fn eviction_candidate(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Option<BlockKey> {
