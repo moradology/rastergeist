@@ -87,6 +87,7 @@ test("a cached item excluded by the filter cannot suppress a gap search", async 
   h.state.filter.fillViewport = true;
   h.catalog.addItems([makeItem("cloudy", ITEM_A.bbox, 40)]);
   assert.equal(h.controller.build().footprintCoverage, 0);
+  assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 50, gapCloudCover: 25 });
   const pending = h.controller.refresh();
   await flush();
   h.calls[0].respond([ITEM_A]);

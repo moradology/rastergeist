@@ -779,7 +779,8 @@
       setStatus,
       onDiscovery,
       assets: ["red", "nir"],
-      stacCloudFloor: 50, // query >= 50% so the cloud slider filters the cache with no re-query
+      stacCloudFloor: 50, // fixed counts use the full slider range for local filtering
+      fillCloudFloor: 0, // Auto already refreshes on slider changes, so request only eligible scenes
     });
 
     // ---- Camera: input mutates `cam`; one camera message + overlay draw per frame ----
