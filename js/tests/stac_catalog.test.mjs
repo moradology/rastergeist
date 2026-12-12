@@ -1491,6 +1491,20 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.equal(filled.footprintCoverage, 1);
   });
 
+  test("clear() drops historical sticky rankings even for callers holding an explicit painterStack", () => {
+    const catalog = new LazyStacCatalog();
+    const viewA = bboxTo3857([0, 0, 1, 1]);
+    const viewB = bboxTo3857([5, 0, 6, 1]);
+    const opts = { sticky: true, filter: { maxScenes: 1 } };
+    catalog.addItems([shaped("cloudy", [0, 0, 1, 1], { cloud: 30 }), shaped("b", [5, 0, 6, 1], { cloud: 10 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(viewA, { ...opts, painterStack: null });
+    ({ painterStack } = catalog.buildVisibleMosaic(viewB, { ...opts, painterStack }));
+    catalog.clear();
+    catalog.addItems([shaped("cloudy", [0, 0, 1, 1], { cloud: 30 }), shaped("clear", [0, 0, 1, 1], { cloud: 1 })]);
+    const after = catalog.buildVisibleMosaic(viewA, { ...opts, painterStack });
+    assert.deepEqual(after.scenes.map((s) => s.id), ["clear"]);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);

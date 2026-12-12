@@ -1838,7 +1838,7 @@ export class LazyStacCatalog {
   private painterStack: PainterStack | null = null;
   // Associate history with the returned stack so independent controllers and speculative
   // previews cannot advance each other's priorities. Only scene keys and orders are retained.
-  private readonly histories = new WeakMap<PainterStack, Map<string, PainterStack["pins"]>>();
+  private histories = new WeakMap<PainterStack, Map<string, PainterStack["pins"]>>();
   /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
   private catalogGeneration = 0;
   private revisionSeq = 0;
@@ -1921,6 +1921,7 @@ export class LazyStacCatalog {
     this.catalogGeneration++;
     this.abort();
     this.rerank();
+    this.histories = new WeakMap();
     this.rerankRequested = false;
     this.recentDelta = emptyDelta();
     this.totalDelta = emptyDelta();

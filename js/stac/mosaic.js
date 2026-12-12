@@ -1327,6 +1327,7 @@ export class LazyStacCatalog {
         this.catalogGeneration++;
         this.abort();
         this.rerank();
+        this.histories = new WeakMap();
         this.rerankRequested = false;
         this.recentDelta = emptyDelta();
         this.totalDelta = emptyDelta();
