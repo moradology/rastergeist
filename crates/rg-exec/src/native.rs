@@ -236,7 +236,7 @@ impl Default for HistogramCache {
                 size_of::<Layer<HistogramParams>>()
                     + 96
                     + l.inputs.capacity() * size_of::<InputBinding>()
-                    + size_of_val(l.program.insns())
+                    + l.program.heap_bytes()
             },
         }))
     }
@@ -309,7 +309,7 @@ struct TileReduction {
     /// Strips by first row, held until the tile's `strips_left` reaches zero
     /// and then merged in row order so the reduction is order-independent.
     pending: BTreeMap<u32, TileAnalytics>,
-    /// Only canonical misses publish into the shared layer.
+    /// Only cacheable misses publish into the shared layer.
     tile_id: Option<u32>,
 }
 
@@ -401,7 +401,8 @@ impl NativeHistogram {
             let group = groups[tile.tile_id as usize];
             let key = tile.coord();
             let mask = &mut masks[tile.tile_id as usize];
-            if !matches!(mask, ClipMask::Empty) && !canonical(group, &tile) {
+            // Preserve the established full-tile cache contract on resume.
+            if matches!(mask, ClipMask::Rows(_)) && !canonical(group, &tile) {
                 // Preinstall the accumulator without a publication ID.
                 // add_strip only assigns one to a newly created entry.
                 sums.insert((group, RowMajor(key)), TileReduction::default());
@@ -862,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn off_grid_resume_neither_consumes_nor_publishes_canonical_sums() {
+    fn off_grid_resume_bypasses_only_clipped_reductions() {
         let tile = NativeTileSpec {
             tile_id: 0,
             primary_ifd: 0,
@@ -874,7 +875,7 @@ mod tests {
             rg_plan::TileMesh::from_parts(tile, rg_plan::MeshLevel::Fine, [0.; 2], vec![], vec![]);
         let program = Program::compile(&Expr::band(0)).unwrap();
         let mut cache = HistogramCache::default();
-        let run = |cache: &mut HistogramCache, rows: u32, complete: bool, hit: bool| {
+        let run = |cache: &mut HistogramCache, rows: u32, complete: bool, hit: bool, full: bool| {
             let mut mask = rg_plan::ClipRowsBuilder::new(4);
             for _ in 0..4 {
                 mask.push_span(0..1);
@@ -888,7 +889,11 @@ mod tests {
                 2,
             );
             let mut native = NativeHistogram::grouped(
-                vec![mask.finish(&mesh)],
+                vec![if full {
+                    ClipMask::Full
+                } else {
+                    mask.finish(&mesh)
+                }],
                 &[tile],
                 vec![0],
                 BTreeMap::from([(0, layer)]),
@@ -919,12 +924,14 @@ mod tests {
             cache.release_leases();
             total.histogram.unwrap().sum.to_bits()
         };
-        assert_eq!(run(&mut cache, 1, false, false), 1f64.to_bits());
+        assert_eq!(run(&mut cache, 1, false, false, false), 1f64.to_bits());
         assert_eq!(cache.bytes, 0);
-        assert_eq!(run(&mut cache, 0, false, false), 0f64.to_bits());
-        assert_eq!(run(&mut cache, 4, false, false), 1f64.to_bits());
-        assert_eq!(run(&mut cache, 2, false, true), 0f64.to_bits());
-        assert_eq!(run(&mut cache, 4, true, true), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 0, false, false, false), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 4, false, false, false), 1f64.to_bits());
+        assert_eq!(run(&mut cache, 2, false, true, false), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 4, true, true, false), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 0, false, false, true), 0f64.to_bits());
+        assert_eq!(run(&mut cache, 1, false, true, true), 0f64.to_bits());
         assert!(NativeHistogram::canonical_bands(
             &tile,
             &BTreeMap::from([(0, 1)]),

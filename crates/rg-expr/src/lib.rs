@@ -806,6 +806,12 @@ impl Program {
         Ok(program)
     }
 
+    /// Retained allocations for bytecode and recognized ratio expressions.
+    pub fn heap_bytes(&self) -> usize {
+        self.insns.capacity() * size_of::<Insn>()
+            + self.ratios.capacity() * size_of::<(usize, LinearForm)>()
+    }
+
     pub fn insns(&self) -> &[Insn] {
         &self.insns
     }
