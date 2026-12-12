@@ -25,7 +25,7 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
       worker.postMessage(message, transfer);
     });
   }
-  await request("ready", { type: "init", canvas, testHooks: true }, [canvas]);
+  await request("ready", { type: "init", canvas, testHooks: true, settledFramesOnly: true }, [canvas]);
   const catalog = await (await fetch(base + "/fixtures/mosaic.json")).json();
   const scenes = catalog.scenes.map(s => ({ url: base + "/fixtures/" + s.file, bounds3857: s.bounds3857 }));
   // This oracle compares settled pixels. Batch uploads to avoid repainting
