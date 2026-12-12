@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { initialQuality, reduceQuality } from "../host/quality.js";
 
-const gpu = (state, ms, extra) => reduceQuality(state, { type: "gpuSample", level: state.level, ms, cpu: 0, upload: 0, ...extra });
+const gpu = (state, ms, extra) => reduceQuality(state, { type: "gpuSample", level: state.level, epoch: state.epoch, ms, cpu: 0, upload: 0, ...extra });
 const times = (n, state, ms) => Array.from({ length: n }).reduce((s) => gpu(s, ms), state);
 // A frame requested right after the previous one ended, `interval` ms after it started.
 const drawn = (state, { interval = 16, work = 4, gpuTimed = false, requested = 1000, start = 1000 + interval } = {}) =>

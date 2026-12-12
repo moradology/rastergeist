@@ -61,7 +61,7 @@ export function reduceQuality(state, event) {
       return drawn(state, event);
     case "gpuSample":
       // A timer result from another level or an earlier quality epoch says nothing about the current one.
-      if (event.level !== state.level || (event.epoch !== undefined && event.epoch !== state.epoch) || !(event.ms > 0)) return state;
+      if (event.level !== state.level || event.epoch !== state.epoch || !(event.ms > 0)) return state;
       return observeFrame(state, Math.max(event.ms, event.cpu) + event.upload, event.cheap);
     case "idle":
       // Restore full quality in one step, so the drawing buffer is reallocated once.
