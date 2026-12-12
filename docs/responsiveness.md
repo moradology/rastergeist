@@ -394,3 +394,36 @@ zero GETs. The 65 ms path trades more worker planning for better coverage.
 It applies only after a fast zero-GET plan with no pending uploads, using
 default timing. A long jump or fast drag into uncached territory can still
 show gaps until new data arrives.
+
+## Testing cache pressure and STAC revisits
+
+Run `cargo test -p rg-sim --lib demand_pressure -- --nocapture` for the
+deterministic comparison. Each trace has its own byte ceiling, holds the
+decoded arena fixed and disables prediction. The simulator supplies real
+Deflate blocks, checks every repeated tile against the first decoded bytes,
+and reports physical GETs including any coalescing. These network cost
+measurements exclude browser rendering time.
+
+Against the demand cache at a4001c3, the selected admission policy reduced
+the first six traces from 2,821,832 to 2,165,592 bytes and the nine withheld
+traces from 4,314,778 to 3,560,102 bytes. All 15 together went from 858
+requests to 691. The policy keeps recent keys, discounts old reuse after
+a run of hits and checks that enough victims can be removed before
+discarding any of them. It adds bounded bookkeeping and extra lookups
+when the compressed store fills.
+
+For a live test, start `node js/demo/server.mjs` and run
+`node js/tests/stac_revisit_bench.mjs` with Playwright Chromium installed.
+Pass the server origin as the first argument for a different port. The
+benchmark counts STAC POSTs and raster range requests across a cold Tahoe
+view, one zoom into finer imagery and three visits back to loaded views.
+New detail can need new blocks. The demo reuses a successfully discovered
+parent viewport for nested zooms while its catalog entry remains valid.
+Query and Reset explicitly refresh discovery. They can reuse unchanged
+imagery. This does not guarantee complete discovery of every scene under
+a narrower search after a truncated result.
+
+The STAC demo uses a 64 MiB decoded arena ceiling for its default eight-scene
+stack. The competition used identical budgets across entries. All retention
+is bounded, and eviction, source changes or a page reload can require more
+network reads.
