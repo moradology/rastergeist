@@ -205,6 +205,8 @@ export interface NormalizedStyle {
 
 export interface SourceInput {
   prefetch?: false;
+  /** Override the matching formula operand. Value = (raw + addOffset) * scale.
+   * RGB mosaics require identical effective calibration across scenes. */
   scale?: number;
   addOffset?: number;
   url: string;
@@ -859,7 +861,7 @@ export declare class RastergeistClient {
   cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
-  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
   /**
    * Value at an EPSG:3857 point from already-resident data (never fetches or renders).

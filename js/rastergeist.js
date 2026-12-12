@@ -1226,11 +1226,12 @@ export class RastergeistClient {
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
-  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   async inspectSeries(x,y,opts = {}) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
     const rendered = this.lastRenderOpts;
-    const ir = rendered?.formula != null ? compileFormula(String(rendered.formula), rendered.env ?? {}) : rendered?.irBytes;
+    const ir = isRgbOpts(rendered) ? compileRgb(rendered)[0]
+      : rendered?.formula != null ? compileFormula(String(rendered.formula), rendered.env ?? {}) : rendered?.irBytes;
     const msg = seriesRequest(x,y,opts,ir);
     const seq = ++this._requestSeq, ms = opts.timeoutMs ?? 20000;
     return new Promise((resolve,reject) => {

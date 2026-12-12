@@ -377,6 +377,7 @@ export declare class RastergeistLayer {
   getStyle(): LayerStyle;
 
   // Queries
+  /** RGB series evaluate the first channel before styling. */
   inspectSeries(lngLat: LngLatLike, scenes?: MosaicScene[], opts?: Omit<InspectSeriesOptions, "scenes">): Promise<SeriesResult>;
   inspect(lngLat: LngLatLike, options?: { timeoutMs?: number }): Promise<InspectResult | null>;
   inspectRendered(lngLat: LngLatLike): InspectResult | null;

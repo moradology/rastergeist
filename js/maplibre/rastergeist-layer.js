@@ -26,7 +26,7 @@ import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
   CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
   SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, lightVector, normalizeColormap, normalizeHillshade,
-  normalizeRange, normalizeSource, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
+  normalizeRange, normalizeSource, resolveSceneUrls, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
 } from "./internals.js";
 
 export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
@@ -498,21 +498,23 @@ export class RastergeistLayer {
     };
   }
 
-  /**
-   * Value under `{ lng, lat }` / `[lng, lat]`. Resolves `{ value, valid, source, … }` from the texel
-   * being drawn (`source: "gpu"`) and the engine's exact readout from its warm cache (`exact`);
-   * `null` where nothing is loaded. Never fetches.
-   */
+  /** Read one sample per acquisition. RGB uses the first channel before styling. */
   async inspectSeries(lngLat, scenes, opts = {}) {
     const point = toLngLat(lngLat);
     if (!point || Math.abs(point[1]) > MAX_LAT) throw new RangeError("Expected longitude and Mercator latitude");
     const [x,y] = lonLatTo3857(...point);
-    const msg = seriesRequest(x,y,{...opts,scenes},this._source?.irBytes);
+    const msg = seriesRequest(x, y, { ...opts, scenes }, this._source?.rgbIrBytes?.[0] ?? this._source?.irBytes);
+    if (msg.scenes) resolveSceneUrls(msg.scenes);
     const reply = await this._request(msg,opts.timeoutMs ?? 20000,opts.onSample);
     if (!reply?.result) throw new Error(reply?.message ?? "Series request did not complete");
     return reply.result;
   }
 
+  /**
+   * Value under `{ lng, lat }` / `[lng, lat]`. Resolves `{ value, valid, source, … }` from the texel
+   * being drawn (`source: "gpu"`) and the engine's exact readout from its warm cache (`exact`);
+   * `null` where nothing is loaded. Never fetches.
+   */
   async inspect(lngLat, { timeoutMs = 2000 } = {}) {
     const ll = toLngLat(lngLat);
     if (!ll) throw new TypeError("inspect() takes { lng, lat } or [lng, lat]");
