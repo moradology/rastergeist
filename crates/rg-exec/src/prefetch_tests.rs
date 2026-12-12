@@ -1021,3 +1021,13 @@ fn tee_tracks_drifting_clusters_and_overlapping_scans() {
         assert!(gets <= misses + 8, "{gets} GETs versus {misses} LRU misses");
     }
 }
+
+#[test]
+fn tee_reversing_scan_keeps_the_recent_end_of_each_pass() {
+    for slots in [4, 8, 16] {
+        let len = 3 * slots;
+        let sweep = (0..len).chain((0..len).rev());
+        let gets = tee_trace(slots, sweep.clone().chain(sweep));
+        assert!(gets.len() <= (4 * len - 3 * slots) as usize);
+    }
+}

@@ -101,17 +101,20 @@ pub(super) struct DemandHistory {
 
 impl DemandHistory {
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
+        let retracing =
+            residents > 1 && self.consecutive_replays >= residents && self.frequency(&key) == 1;
         self.consecutive_replays = 0;
         self.capped = false;
         self.recency_left = self.recency_left.saturating_sub(1);
         // A refetch within one cacheful suggests frequency protection
-        // displaced a useful neighbor. Fall back to LRU for a fill and
-        // two passes of the new working set while relearning demand.
+        // displaced a useful neighbor. A refetch after a cacheful of
+        // hits can also indicate a scan reversing direction. Prefer LRU
+        // until the window of biased counts has had time to turn over.
         if self.counts.contains_key(&key)
-            && self.recent.iter().rev().take(residents).any(|&k| k == key)
+            && (retracing || self.recent.iter().rev().take(residents).any(|&k| k == key))
         {
             self.cap_frequencies();
-            self.recency_left = residents.saturating_mul(3);
+            self.recency_left = Self::window(residents);
         }
         self.record(key, residents);
     }
@@ -149,9 +152,13 @@ impl DemandHistory {
         });
     }
 
-    fn record(&mut self, key: BlockKey, residents: usize) {
+    fn window(residents: usize) -> usize {
         // Sample roughly ten cache turnovers, with a hard metadata ceiling.
-        let window = residents.max(1).saturating_mul(10).min(4096);
+        residents.max(1).saturating_mul(10).min(4096)
+    }
+
+    fn record(&mut self, key: BlockKey, residents: usize) {
+        let window = Self::window(residents);
         self.trim(window - 1);
         self.recent.push_back(key);
         *self.counts.entry(key).or_default() += 1;
