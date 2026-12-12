@@ -522,13 +522,24 @@ for (const mode of ["single", "rgb", "rgb mosaic"]) test(`input calibration agre
   assert.deepEqual(ir, compileFormula("b0", { b0: 0 }));
 });
 
-test("incompatible RGB scene programs report a scoped error before fetching", async t => {
+test("RGB scene order and calibration stay aligned across warm edits and repeated bindings", async t => {
   const h = await setup(t, { autoAll: true, relay: true });
   const ir = compileFormula("b0", { b0: 0 });
-  await h.view({ type: "nativeMosaic3857", viewportId: 17, irBytes: null, rgbIrBytes: [ir, ir, ir],
-    scenes: [2, 3].map(scale => ({ inputs: [{ url: "https://t/a", scale }] })) });
-  assert.match(h.events.find(e => e.type === "error" && e.viewportId === 17)?.message ?? "", /RGB.*calibration/);
-  assert.equal(h.requests.length, 0);
+  const url = "https://t/a", x = 1020.5, y = 1980.5;
+  for (const scales of [[2, 3], [3, 2], [3, 4]]) {
+    h.events.length = 0;
+    const scenes = scales.map(scale => ({ inputs: [{ url, scale, addOffset: 1 }] }));
+    await h.view({ type: "nativeMosaic3857", scenes, irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1 });
+    for (let i = 0; i < 2000 && !h.events.some(e => e.type === "done" || e.type === "error"); i++) await flush();
+    assert.ok(h.events.some(e => e.type === "done"), h.events.find(e => e.type === "error")?.message);
+    await h.send({ type: "inspect", x, y, seq: 21 });
+    await h.send({ type: "inspectSeries", x, y, seq: 22, fetch: false, level: 0xffffffff, irBytes: ir });
+    const hit = h.events.find(e => e.type === "inspected").exact;
+    assert.equal(hit.scene, 1);
+    assert.deepEqual(hit.rgb, Array(3).fill(60 * scales[1]));
+    const { samples } = h.events.find(e => e.type === "inspectedSeries").result;
+    assert.deepEqual(samples.map(s => s.value), scales.map(scale => 60 * scale));
+  }
 });
 
 test("rejected calibration cannot drill or replay the previous source", async t => {

@@ -47,6 +47,11 @@ pub(crate) enum Target {
 
 #[derive(Clone)]
 pub enum QueryProgram {
+    /// RGB programs in canonical painter order, one triplet per scene.
+    SceneRgb {
+        programs: Vec<[Program; 3]>,
+        stretch: RgbStretch,
+    },
     Composite {
         value: Program,
         op: CompositeOp,
@@ -69,6 +74,16 @@ impl QueryProgram {
         match self {
             Self::Scalar(p) | Self::Composite { value: p, .. } => std::slice::from_ref(p),
             Self::Rgb { programs, .. } => programs,
+            Self::SceneRgb { programs, .. } => programs.as_flattened(),
+        }
+    }
+
+    /// Select by canonical scene, independent of visibility or scheduling order.
+    pub(crate) fn rgb_at(&self, scene: usize) -> Option<&[Program; 3]> {
+        match self {
+            Self::Rgb { programs, .. } => Some(programs),
+            Self::SceneRgb { programs, .. } => programs.get(scene),
+            _ => None,
         }
     }
 
@@ -76,20 +91,23 @@ impl QueryProgram {
     pub(crate) fn scalar(&self) -> Option<&Program> {
         match self {
             Self::Scalar(p) | Self::Composite { value: p, .. } => Some(p),
-            Self::Rgb { .. } => None,
+            Self::Rgb { .. } | Self::SceneRgb { .. } => None,
         }
     }
 
-    pub(crate) fn max_inputs(&self) -> usize {
+    pub(crate) fn max_inputs(&self, scene: usize) -> usize {
         match self {
             Self::Scalar(p) => p.num_inputs() as usize,
             Self::Composite { value, op } => usize::from(value.num_inputs())
                 .max(op.key().map_or(0, |k| usize::from(k.num_inputs()))),
-            Self::Rgb { programs, .. } => programs
-                .iter()
-                .map(|p| p.num_inputs() as usize)
-                .max()
-                .unwrap_or(0),
+            Self::Rgb { .. } | Self::SceneRgb { .. } => {
+                self.rgb_at(scene).map_or(usize::MAX, |rgb| {
+                    rgb.iter()
+                        .map(|p| p.num_inputs() as usize)
+                        .max()
+                        .unwrap_or(0)
+                })
+            }
         }
     }
 }
@@ -1299,14 +1317,18 @@ impl Engine {
         self.arena.begin_query();
 
         self.native_stats = NativeStats::default();
-        let invalid = match &target {
-            Target::Mosaic { scenes, .. }
-            | Target::Composite { scenes, .. }
-            | Target::PointSeries { scenes, .. } => scenes.iter().any(|s| {
-                s.inputs.is_empty() || s.inputs.len() > 256 || s.inputs.len() < program.max_inputs()
-            }),
-            _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
-        };
+        let invalid = matches!(&program, QueryProgram::SceneRgb { programs, .. }
+            if !matches!(&target, Target::Mosaic { scenes, .. } if !scenes.is_empty() && scenes.len() == programs.len()))
+            || match &target {
+                Target::Mosaic { scenes, .. }
+                | Target::Composite { scenes, .. }
+                | Target::PointSeries { scenes, .. } => scenes.iter().enumerate().any(|(i, s)| {
+                    s.inputs.is_empty()
+                        || s.inputs.len() > 256
+                        || s.inputs.len() < program.max_inputs(i)
+                }),
+                _ => inputs.len() < program.max_inputs(0) || inputs.len() > 256,
+            };
         let mosaic_slots = match &target {
             Target::PointSeries { scenes, .. } => Some(MosaicSlots::series(scenes)),
             Target::Mosaic { scenes, camera, .. } | Target::Composite { scenes, camera, .. } => {
@@ -2226,7 +2248,9 @@ impl Engine {
         let (programs, stretch): (&[Program], _) = match program {
             QueryProgram::Composite { .. } => return,
             QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
-            QueryProgram::Rgb { programs, stretch } => (programs, Some(stretch)),
+            QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
+                (program.programs(), Some(stretch))
+            }
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {

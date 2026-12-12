@@ -1880,3 +1880,37 @@ fn prefetch_wire_carries_motion_policy_and_expiry() {
         assert_eq!(words[1], 0.0, "no source has been opened");
     }
 }
+
+#[test]
+fn invalid_rgb_scene_programs_preserve_active_query() {
+    let mut s = session();
+    let (live, _) = submit(&mut s, viewport(&[1]));
+    let mut unbound = BAND0_IR.to_vec();
+    unbound[3] = 1;
+    for last in [None, Some(vec![0xff]), Some(unbound)] {
+        let mut scene_values = vec![BAND0_IR.to_vec(); 5];
+        scene_values.extend(last);
+        let events = s.command(Cmd::SubmitWith(
+            Submit::NativeMosaicRgb {
+                bindings: vec![(1, 0), (2, 0)],
+                counts: Some(vec![1, 1]),
+                n_scenes: 2,
+                envelopes: None,
+                bounds: BBOX,
+                width: 64,
+                height: 64,
+                ir: std::array::from_fn(|_| BAND0_IR.to_vec()),
+                vmin: 0.0,
+                vmax: 255.0,
+                gamma: 1.0,
+            },
+            SubmitOptions {
+                scene_values,
+                ..Default::default()
+            },
+        ));
+        assert!(matches!(events.as_slice(), [Event::Rejected { .. }]));
+        assert_eq!(s.active(), Some(live));
+        assert_eq!(s.outcome(live), None);
+    }
+}

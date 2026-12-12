@@ -89,7 +89,7 @@ pub(crate) struct ResidencyLedger {
     programs: Vec<Program>,
     stretch: Option<[u32; 7]>,
     rgba: bool,
-    groups: BTreeMap<Vec<InputBinding>, GroupId>,
+    groups: BTreeMap<(Vec<InputBinding>, Option<usize>), GroupId>,
     /// The query whose manifest is installed (for settling).
     view_query: Option<rg_core::QueryId>,
     fixed_bytes: u64,
@@ -349,7 +349,7 @@ impl ResidencyLedger {
             let sources: BTreeMap<_, _> = self
                 .groups
                 .iter()
-                .filter_map(|(inputs, group)| inputs.first().map(|i| (*group, i.source)))
+                .filter_map(|((inputs, _), group)| inputs.first().map(|i| (*group, i.source)))
                 .collect();
             move |group: GroupId, coord: TileCoord| {
                 sources.get(&group).map_or(i8::MIN, |s| priority(*s, coord))
@@ -561,8 +561,19 @@ impl ResidencyLedger {
     }
 
     pub fn group(&mut self, inputs: &[InputBinding]) -> GroupId {
+        self.binding_group(inputs, None)
+    }
+
+    /// Evaluated RGB pages with different programs cannot share a group,
+    /// even when the physical bindings are identical. Raw bands remain shared.
+    pub fn evaluated_group(&mut self, inputs: &[InputBinding], scene: usize) -> GroupId {
+        let slot = (self.rgba && self.programs.len() > 3).then_some(scene);
+        self.binding_group(inputs, slot)
+    }
+
+    fn binding_group(&mut self, inputs: &[InputBinding], slot: Option<usize>) -> GroupId {
         let next = GroupId(self.groups.len() as u32);
-        *self.groups.entry(inputs.to_vec()).or_insert(next)
+        *self.groups.entry((inputs.to_vec(), slot)).or_insert(next)
     }
 
     /// Await source metadata before selecting the evaluated or band port.
@@ -592,7 +603,11 @@ impl ResidencyLedger {
         }
         self.mode = Some(mode);
         if !mosaic {
-            let keep = self.groups.contains_key(inputs) && self.groups.len() == 1;
+            let keep = self.groups.len() == 1
+                && self
+                    .groups
+                    .keys()
+                    .any(|(key, slot)| slot.is_none() && key == inputs);
             if !keep && self.pages.holds_layer() {
                 self.clear_layer();
             }
@@ -672,7 +687,7 @@ impl ResidencyLedger {
         }
         let groups: Vec<_> = stack
             .iter()
-            .map(|s| self.groups.get(s).copied())
+            .map(|s| self.groups.get(&(s.clone(), None)).copied())
             .collect::<Option<_>>()?;
         let reference = mesh.levels[usize::from(mesh.ref_level)];
         let mut meshes = Vec::new();
@@ -770,7 +785,7 @@ impl ResidencyLedger {
         let dead: BTreeSet<GroupId> = self
             .groups
             .iter()
-            .filter(|(inputs, _)| inputs.iter().any(|i| i.source == source))
+            .filter(|((inputs, _), _)| inputs.iter().any(|i| i.source == source))
             .map(|(_, &g)| g)
             .collect();
         let slots = self.pages.invalidate(&dead);
