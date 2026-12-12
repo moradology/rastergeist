@@ -1529,6 +1529,23 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.deepEqual(back.scenes.map((s) => s.id), ["mid", "west-top"]);
   });
 
+  test("side-trip pins do not block full coverage when zooming back out to a wide viewport", () => {
+    const catalog = new LazyStacCatalog();
+    const wide = bboxTo3857([0, 0, 3, 1]);
+    const eastView = bboxTo3857([1, 0, 2, 1]);
+    const westView = bboxTo3857([0, 0, 1, 1]);
+    const opts = { sticky: true, filter: { maxScenes: 2, fillViewport: true } };
+    catalog.addItems([shaped("west", [0, 0, 1, 1], { cloud: 2 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(wide, { ...opts, painterStack: null });
+    catalog.addItems([shaped("east", [1, 0, 2, 1], { cloud: 35 })]);
+    ({ painterStack } = catalog.buildVisibleMosaic(eastView, { ...opts, painterStack }));
+    ({ painterStack } = catalog.buildVisibleMosaic(westView, { ...opts, painterStack }));
+    catalog.addItems([shaped("clear", [1, 0, 3, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(wide, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["clear", "west"]);
+    assert.equal(back.footprintCoverage, 1);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);

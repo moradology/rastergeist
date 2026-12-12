@@ -1248,9 +1248,10 @@ export class LazyStacCatalog {
         return entry && entry.item === item ? entry.meta : computeItemMeta(item);
     };
     painterStack = null;
-    // Associate persistent sticky priorities with the returned stack so independent controllers
-    // and speculative previews cannot advance each other's priorities. Map insertion order tracks
-    // recency for bounded LRU eviction while each scene keeps its original monotonic rank.
+    // Associate recent per-viewport rankings with the returned stack so independent controllers
+    // and speculative previews cannot advance each other's priorities. Exact or high-overlap
+    // (IoU >= 0.65, similar zoom) revisits restore that viewport's pins without leaking side-trip
+    // pins into unrelated zoom-outs.
     histories = new WeakMap();
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     catalogGeneration = 0;
@@ -1724,8 +1725,39 @@ export class LazyStacCatalog {
         const isolated = opts.painterStack !== undefined;
         const prev = (isolated ? opts.painterStack : this.painterStack) ?? { key: "", pins: new Map() };
         const sameRank = prev.key === key;
+        // Ignore sub-micrometre roundoff from an inverse camera movement, and fall back to the
+        // highest-overlap recent view at a similar zoom (IoU >= 0.65) for approximate pan-backs.
+        // Only priority is restored: eligibility, coverage and gap filling still use live items.
+        const viewKey = viewportBounds3857.map(x => Math.round(x * 1e6)).join(",");
         const history = sticky && sameRank ? this.histories.get(prev) : undefined;
-        const pins = sticky && sameRank ? history?.pins ?? prev.pins : undefined;
+        let matchedPins = history?.get(viewKey)?.pins;
+        if (!matchedPins && history) {
+            const [vx0, vy0, vx1, vy1] = viewportBounds3857;
+            const vw = vx1 - vx0, vh = vy1 - vy0, vArea = vw * vh;
+            if (vw > 0 && vh > 0) {
+                let bestIou = 0.65;
+                for (const entry of history.values()) {
+                    const [ex0, ey0, ex1, ey1] = entry.bounds;
+                    const ew = ex1 - ex0, eh = ey1 - ey0;
+                    if (ew <= 0 || eh <= 0)
+                        continue;
+                    const wr = ew / vw, hr = eh / vh;
+                    if (wr < 0.8 || wr > 1.25 || hr < 0.8 || hr > 1.25)
+                        continue;
+                    const ix = Math.min(vx1, ex1) - Math.max(vx0, ex0);
+                    const iy = Math.min(vy1, ey1) - Math.max(vy0, ey0);
+                    if (ix <= 0 || iy <= 0)
+                        continue;
+                    const inter = ix * iy;
+                    const iou = inter / (vArea + ew * eh - inter);
+                    if (iou >= bestIou) {
+                        bestIou = iou;
+                        matchedPins = entry.pins;
+                    }
+                }
+            }
+        }
+        const pins = sticky && sameRank ? matchedPins ?? prev.pins : undefined;
         // Scenes are chosen to cover the viewport; the caller's filter can still name another area.
         const coverFilter = filter && { coverageBounds3857: viewportBounds3857, ...filter };
         const built = buildMosaicWithMeta(visible, coverFilter ? { ...opts, filter: coverFilter } : opts, this.metaOf, pins);
@@ -1772,18 +1804,13 @@ export class LazyStacCatalog {
         const touched = next.size > 0 || prev.pins.size > 0;
         const painterStack = { key: touched ? key : prev.key, pins: next };
         if (next.size || history) {
-            const remembered = new Map(history?.pins);
-            let nextRank = history?.nextRank ?? 1_000_000_000;
-            // Preserve each scene's original rank so panning away and returning (even to
-            // approximate bounds) restores the same scenes and painter order without seam flips.
-            for (const id of next.keys()) {
-                const rank = remembered.get(id) ?? nextRank--;
-                remembered.delete(id);
-                remembered.set(id, rank);
-            }
-            while (remembered.size > 512)
-                remembered.delete(remembered.keys().next().value);
-            this.histories.set(painterStack, { pins: remembered, nextRank });
+            const recent = new Map(history);
+            recent.delete(viewKey);
+            if (next.size)
+                recent.set(viewKey, { bounds: [...viewportBounds3857], pins: next });
+            if (recent.size > 32)
+                recent.delete(recent.keys().next().value);
+            this.histories.set(painterStack, recent);
         }
         if (!isolated) {
             if (touched)
