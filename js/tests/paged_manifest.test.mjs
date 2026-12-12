@@ -144,6 +144,21 @@ describe("direct executor", () => {
     assert.deepEqual(Object.values(gl.s.pixel).slice(1, 4), [0, 0, 0], "the strip segmentation left the unpack state at its defaults");
   });
 
+  test("worker-owned strip uploads read no GL state and restore row length after errors", () => {
+    const gl = new MockWebGL2(), f = fixture();
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const r = direct(gl, { privateUnpack: true });
+    r.manifest(f.manifest());
+    const prior = { ...gl.s.pixel };
+    gl.getParameter = () => { throw Error("synchronous GL query during strip upload"); };
+    stream(r, f, 0, 5);
+    assertLockstep(r, f);
+    assert.deepEqual(gl.s.pixel, prior);
+    gl.texSubImage3D = () => { throw Error("injected upload failure"); };
+    assert.throws(() => stream(r, f, 1, 5), /injected upload failure/);
+    assert.deepEqual(gl.s.pixel, prior);
+  });
+
   test("the page table reaches the GPU once per frame: only the rows that changed, never per strip", () => {
     const r = direct(), gl = r.gl, f = fixture();
     r.manifest(f.manifest());
@@ -469,6 +484,11 @@ describe("one draw per frame", () => {
     assert.ok(r.panCacheBytes > 0, "a settled paged view reserves the ring");
     assert.equal(r.draw([-320, -320, 320, 320], 64, 64, false).kind, "full");
     assert.equal(r.draw([-310, -320, 330, 320], 64, 64, false).kind, "pan", "a one-pixel pan shifts the ring");
+    const presented = g.presents;
+    const repeat = r.draw([-310, -320, 330, 320], 64, 64, false);
+    assert.equal(repeat.kind, "pan");
+    assert.equal(repeat.scenesDrawn, 0, "the cached pixels need no new scene shading");
+    assert.equal(g.presents, presented + 1, "the ring still reaches the canvas");
     const signature = r.pan.signature;
     r.upload(...f.strip(0, 1, 0, 0, 32));
     assert.equal(r.pan.valid, false, "new texels invalidate the ring");

@@ -24,6 +24,7 @@ import { INSTANCE_ATTRIBUTES, VERTEX_ATTRIBUTES, attributeWords, df64Sum, tileDr
 
 export function gpu(fault = {}) {
   const live = new Set(), formats = new Map(), bindings = new Map(), arrays = new Map();
+  let alignment = 4;
   const unpack = { UNPACK_ROW_LENGTH: 0, UNPACK_SKIP_PIXELS: 0, UNPACK_SKIP_ROWS: 0 };
   const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, instances: 0, glCalls: 0, calls: {}, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
@@ -75,6 +76,9 @@ export function gpu(fault = {}) {
   const gl = {
     NO_ERROR: 0, OUT_OF_MEMORY: 0x505, getError() {const error=state.errors; state.errors=0; return error;},
     getParameter(key) {
+      if (key === "UNPACK_ALIGNMENT") return alignment;
+      if (key === "PIXEL_UNPACK_BUFFER_BINDING") return formats.get("PIXEL_UNPACK_BUFFER") ?? null;
+      if (Object.hasOwn(unpack, key)) return unpack[key];
       return ({ disjoint: !!fault.disjoint, MAX_TEXTURE_SIZE: fault.size ?? 4096, CURRENT_PROGRAM: prog, VIEWPORT: viewport,
         MAX_ARRAY_TEXTURE_LAYERS: fault.layers ?? 2048, MAX_3D_TEXTURE_SIZE: 2048, TEXTURE_BINDING_2D_ARRAY: arrays.get(unit),
         ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
@@ -121,7 +125,10 @@ export function gpu(fault = {}) {
     uniform1fv(name, v) { uniforms.set(name, Array.from(v)); },
     uniform4iv(name, v) { uniforms.set(name, Array.from(v)); },
     uniform4fv(name, v) { uniforms.set(name, Array.from(v)); },
-    pixelStorei(name, value) { if (name in unpack) unpack[name] = value; },
+    pixelStorei(name, value) {
+      if (name === "UNPACK_ALIGNMENT") alignment = value;
+      else if (name in unpack) unpack[name] = value;
+    },
     scissor(x, y, w, h) { box = [x, y, w, h]; },
     clear() { state.clears++; record("clear"); },
     activeTexture(u) { unit = u; },

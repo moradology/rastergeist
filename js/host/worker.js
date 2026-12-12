@@ -2189,7 +2189,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive() }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive(), privateUnpack: true }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -2633,6 +2633,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           const pixels = code === 10 ? abi.bandStrip(rec) : format === 0
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
+          // initWebGL2 owns these defaults. The raw-input probe and bitmap
+          // uploads must restore them. Check once per frame in debug workers.
+          if (testHooks && !frameUploads && gl && native.privateUnpack &&
+              (gl.getParameter(gl.UNPACK_ALIGNMENT) !== 1 ||
+               gl.getParameter(gl.UNPACK_ROW_LENGTH) !== 0 ||
+               gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) !== null)) {
+            throw Error("Local renderer lost private unpack state");
+          }
           const start = performance.now();
           const uploaded = native.upload(desc, pixels);
           if (gl?.isContextLost?.() === true) return;

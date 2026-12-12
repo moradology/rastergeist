@@ -19,7 +19,7 @@ const query = (compileFormula, edits = {}) => ({ type: "nativeTiles3857", source
   irBytes: compileFormula("b0", { b0: 0 }), bounds: [1000, 1936, 1064, 2000], width: 192, height: 192, dpr: 1,
   arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false, ...edits });
 
-async function worker(t, { pagedNative, fault = {} } = {}) {
+async function worker(t, { pagedNative, fault = {}, testHooks = true } = {}) {
   const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
   const g = gpu(fault), events = [], frames = new Map();
@@ -92,7 +92,7 @@ async function worker(t, { pagedNative, fault = {} } = {}) {
     await send({ type: "readPixels" });
     return events.at(-1).counters;
   };
-  const init = { type: "init", canvas, deviceProfile: {}, testHooks: true };
+  const init = { type: "init", canvas, deviceProfile: {}, testHooks };
   if (pagedNative !== undefined) init.pagedNative = pagedNative;
   await send(init);
   const textures = () => [...g.live].filter((o) => o.kind === "Texture");
@@ -110,6 +110,62 @@ function assertParity(h, p, what) {
   assert.equal(p.paged.pool?.used ?? 0, p.pagedLedger.resident, `${what}: resident pages`);
   assert.equal(p.pagedLedger.overflows, 0, what);
 }
+
+test("production worker streams typed strips without querying unpack state", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t, { testHooks: false });
+  const gl = h.g.gl, get = gl.getParameter;
+  gl.getParameter = key => {
+    if ([gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.PIXEL_UNPACK_BUFFER_BINDING].includes(key)) {
+      throw Error("unexpected unpack query");
+    }
+    return get(key);
+  };
+  const done = await h.render(query(compileFormula));
+  assert.ok(done.proof.strips > 1);
+  assert.equal(get(gl.UNPACK_ALIGNMENT), 1);
+  assert.equal(get(gl.UNPACK_ROW_LENGTH), 0);
+  assert.equal(get(gl.PIXEL_UNPACK_BUFFER_BINDING), null);
+});
+
+for (const state of ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "PIXEL_UNPACK_BUFFER"]) {
+  test("debug worker detects leaked " + state + " before a strip upload", { skip }, async t => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t);
+    const gl = h.g.gl;
+    const post = self.postMessage;
+    self.postMessage = message => {
+      post(message);
+      if (message.type !== "nativeView") return;
+      if (state === "PIXEL_UNPACK_BUFFER") gl.bindBuffer(gl[state], gl.createBuffer());
+      else gl.pixelStorei(gl[state], 8);
+    };
+    await h.send(query(compileFormula));
+    await h.until(() => h.errors().length, { failing: true });
+    assert.match(h.errors()[0].message, /lost private unpack state/);
+    assert.equal(h.count("done"), 0);
+  });
+}
+
+test("loss during the debug unpack check defers to context restoration", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const fault = {}, h = await worker(t, { fault });
+  const gl = h.g.gl, get = gl.getParameter;
+  gl.getParameter = key => {
+    if (key !== gl.UNPACK_ALIGNMENT) return get(key);
+    fault.lost = true;
+    return null;
+  };
+  await h.send(query(compileFormula));
+  await h.until(() => fault.lost);
+  assert.equal(h.count("done"), 0);
+  h.lose();
+  gl.getParameter = get;
+  fault.lost = false;
+  h.restore();
+  await h.until(() => h.count("done"));
+  assertParity(h, await h.counters(), "restored after unpack check");
+});
 
 test("a paged worker streams a single view into the pool, draws it once per frame and stays in byte lockstep",
   { skip }, async (t) => {

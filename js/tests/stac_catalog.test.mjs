@@ -1142,6 +1142,56 @@ describe("gap-fill discovery", () => {
     assert.equal(calls.length, 2);
   });
 
+  test("multi-pass sampling covers narrow edge strips even when a row stride would miss them", async () => {
+    // A 64 x 64 grid with the eastern 32 columns empty. Every 16th cell samples
+    // just two columns, leaving both east and west edges of the hole unqueried.
+    const square = [tx0, ty0, tx1, ty0 + tx1 - tx0];
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, limit: 100, maxGapRequests: 3 });
+    const pending = catalog.ensureCoverage(square);
+    await flush();
+    calls[0].respond(Array.from({ length: 100 }, (_, i) => half("W" + i, true)));
+    await flush();
+    const { intersects, limit } = calls[1].body;
+    const points = intersects.coordinates;
+    assert.equal(new Set(points.map(String)).size, 128);
+    assert.ok(points.every(([lon]) => lon > -120.1 && lon < -119.9));
+    assert.ok(points.some(([lon]) => lon < -120.09));
+    assert.ok(points.some(([lon]) => lon > -119.91));
+    assert.equal(limit, 71);
+    calls[1].respond([half("E", false)]);
+    assert.equal((await pending).added, 101);
+  });
+
+  test("multiple passes retarget only the remaining holes and reuse the settled view", async () => {
+    const { calls, catalog, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([makeItem("middle", [-120.1, 38.7, -120, 39.4])]);
+    await flush();
+    assert.equal(calls.length, 3);
+    assert.ok(calls[2].body.intersects.coordinates.every(([lon]) => lon > -120));
+    calls[2].respond([makeItem("east", [-120, 38.7, -119.6, 39.4])]);
+    assert.equal((await pending).added, 3);
+    assert.equal((await catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 })).fetched, false);
+    assert.equal(calls.length, 3);
+  });
+
+  test("a repeated page cannot spin or displace the first page", async () => {
+    const { calls, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([half("W", true)]);
+    assert.equal((await pending).added, 1);
+    assert.equal(calls.length, 2);
+  });
+
+  test("late failure preserves successful gap pages and suppresses immediate retries", async () => {
+    const { calls, catalog, pending } = await begin({ maxGapRequests: 6 });
+    calls[1].respond([makeItem("middle", [-120.1, 38.7, -120, 39.4])]);
+    await flush();
+    calls[2].fail(new Error("unavailable"));
+    assert.equal((await pending).partial, true);
+    assert.equal(catalog.size, 2);
+    assert.equal((await catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 })).fetched, false);
+  });
+
   test("disjoint holes share the single follow-up, however small the limit", async () => {
     const { calls, fetchImpl } = deferredFetch();
     const catalog = new LazyStacCatalog({ fetchImpl, limit: 1 });

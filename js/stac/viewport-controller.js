@@ -116,6 +116,9 @@ export class StacViewportController {
    * @param {string[]} [deps.assets]  default `["red", "nir"]`.
    * @param {number} [deps.stacCloudFloor]  minimum cloud cap pushed to STAC (default 50) so the
    *   local cloud slider filters the cache without re-querying.
+   * @param {number} [deps.fillCloudFloor]  override the floor for fill mode only (default stacCloudFloor).
+   * @param {number} [deps.fillGapRequests]  maximum targeted follow-ups per fill-mode discovery
+   *   (default set by the catalog).
    */
   constructor(deps) {
     this.catalog = deps.catalog;
@@ -132,6 +135,8 @@ export class StacViewportController {
     this.onDiscovery = deps.onDiscovery ?? (() => {});
     this.assets = deps.assets ?? ["red", "nir"];
     this.stacCloudFloor = deps.stacCloudFloor ?? 50;
+    this.fillCloudFloor = deps.fillCloudFloor ?? this.stacCloudFloor;
+    this.fillGapRequests = deps.fillGapRequests;
     this._seq = 0;
     this._inflight = 0;
     this.packReadFailures = 0;
@@ -157,11 +162,16 @@ export class StacViewportController {
   }
 
   /**
-   * Search parameters for the current filter: the cloud cap pushed to STAC is at least
-   * `stacCloudFloor`, so the local cloud slider filters the cache without re-querying.
+   * Fill mode already keys discovery by the slider value. It can use a tighter
+   * cloud floor to avoid spending the first page on ineligible scenes.
    */
   stacQuery() {
-    const cloud = Number(this.getFilter()?.maxCloudCover);
+    const filter = this.getFilter();
+    const cloud = Number(filter?.maxCloudCover);
+    if (filter?.fillViewport && Number.isFinite(cloud)) {
+      return { maxCloudCover: Math.max(this.fillCloudFloor, cloud), gapCloudCover: cloud,
+        ...(this.fillGapRequests !== undefined ? { maxGapRequests: this.fillGapRequests } : {}) };
+    }
     return { maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0) };
   }
 
@@ -214,11 +224,11 @@ export class StacViewportController {
     const bounds = this.getBounds();
     const query = this.stacQuery();
     const covered = this.catalog.isCovered(bounds, query);
-    const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered);
+    const preview = this._build(bounds, effectiveOpts);
+    const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered && preview.footprintCoverage !== 1);
 
     // Record the covered-cell delta before notifying a cache-only render.
     const hit = !shouldFetch && covered ? this.catalog.ensureCoverage(bounds, query) : null;
-    const preview = this._build(bounds, effectiveOpts);
     if (!shouldFetch || preview.scenes.length) {
       if (!shouldFetch) this._rerankPending = false;
       this._commit(preview);

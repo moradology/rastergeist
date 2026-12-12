@@ -120,7 +120,7 @@ export interface ViewportRenderInfo {
    * it even when the client deduplicates the render (the search found nothing new).
    */
   searched: boolean;
-  /** Present (true) when a gap-fill follow-up failed, so only the first page of a search was found. */
+  /** Present (true) when a gap-fill follow-up failed after one or more successful pages. */
   partial?: boolean;
 }
 
@@ -170,10 +170,15 @@ export interface StacViewportControllerOptions<M extends BuiltMosaic = BuiltVisi
   /** Asset keys bound as formula inputs (default: `["red", "nir"]`). */
   assets?: string[];
   /**
-   * Minimum cloud cap pushed to STAC (default: 50), so the local cloud filter can tighten
-   * without re-querying.
+   * Minimum cloud cap pushed to STAC (default: 50). A loose floor lets fixed scene counts
+   * use the cache across slider changes.
    */
   stacCloudFloor?: number;
+  /** Override the first-page floor for fillViewport. Defaults to stacCloudFloor.
+   * Set to zero to query only scenes within the current cloud cap. */
+  fillCloudFloor?: number;
+  /** Maximum targeted follow-ups per discovery when the filter enables fillViewport. */
+  fillGapRequests?: number;
 }
 
 export interface ViewportBuildOptions {
@@ -196,7 +201,7 @@ export interface RefreshResult {
   superseded?: boolean;
   /** The viewport or filter changed during the search and the live one is not covered. */
   drifted?: boolean;
-  /** A gap-fill follow-up failed; the result covers only the first page. */
+  /** A gap-fill follow-up failed. The result retains earlier successful pages. */
   partial?: boolean;
   /** Search failure (also reported through `setStatus` when this refresh was the latest). */
   error?: unknown;
@@ -221,6 +226,8 @@ export declare class StacViewportController<M extends BuiltMosaic = BuiltVisible
   /** Reapply the current sort. Covered cells require no discovery. */
   rerank(): Promise<RefreshResult>;
   readonly stacCloudFloor: number;
+  readonly fillCloudFloor: number;
+  readonly fillGapRequests: number | undefined;
   /** Number of STAC searches this controller is waiting on. */
   readonly fetching: number;
   /** Failed accelerator reads across refreshes, excluding cancelled requests. */
@@ -229,7 +236,8 @@ export declare class StacViewportController<M extends BuiltMosaic = BuiltVisible
   readonly seq: number;
   /** True while the latest refresh is waiting on a STAC search. */
   readonly searching: boolean;
-  /** Search parameters for the current filter (`maxCloudCover` ≥ `stacCloudFloor`). */
+  /** With fillViewport and a finite cloud cap, apply fillCloudFloor to the first page and
+   * use the filter cap for follow-ups. Otherwise apply stacCloudFloor. */
   stacQuery(): CoverageQuery;
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
   build(bounds?: Bounds3857, opts?: ViewportBuildOptions): M;

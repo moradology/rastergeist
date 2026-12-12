@@ -262,10 +262,10 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("stac-mosaic.html glue (real page script)", () => {
-  test("markup: Max Scenes offers 2..64 with 8 selected; no CSS visibility hack", () => {
+  test("markup: Max Scenes defaults to viewport fill with explicit caps 2..64; no CSS visibility hack", () => {
     const dom = buildDom();
-    assert.deepEqual(dom.get("maxScenes").options, ["2", "3", "4", "5", "6", "8", "12", "16", "24", "32", "48", "64"]);
-    assert.equal(dom.get("maxScenes").value, "8");
+    assert.deepEqual(dom.get("maxScenes").options, ["auto", "2", "3", "4", "5", "6", "8", "12", "16", "24", "32", "48", "64"]);
+    assert.equal(dom.get("maxScenes").value, "auto");
     assert.ok(!SCRIPT.includes("style.visibility"));
   });
 
@@ -276,7 +276,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.worker.of("init").length, 1);
     assert.equal(p.worker.renders().length, 0, "nothing renders before discovery");
     assert.equal(p.worker.of("cancel").length, 0, "the pre-init blank posts nothing");
-    assert.equal(p.net.calls[0].body.query["eo:cloud_cover"].lte, 50);
+    assert.equal(p.net.calls[0].body.query["eo:cloud_cover"].lte, 25, "Auto pushes the slider cap to the first page");
     p.net.calls[0].respond(TAHOE_ITEMS);
     await flush();
 

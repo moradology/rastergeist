@@ -412,6 +412,8 @@ export interface PagedNativeOptions {
 }
 
 export interface InitOptions {
+  /** Allow up to 512 MiB of GPU residency on desktop for large mosaics. */
+  largeDesktopMosaic?: boolean;
   testHooks?: boolean;
   pagedNative?: boolean | PagedNativeOptions;
   /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
