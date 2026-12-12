@@ -2633,6 +2633,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           const pixels = code === 10 ? abi.bandStrip(rec) : format === 0
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
+          // initWebGL2 owns these defaults. The raw-input probe and bitmap
+          // uploads must restore them before the next typed strip.
+          if (testHooks && gl && native.privateUnpack &&
+              (gl.getParameter(gl.UNPACK_ALIGNMENT) !== 1 ||
+               gl.getParameter(gl.UNPACK_ROW_LENGTH) !== 0 ||
+               gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) !== null)) {
+            throw Error("Local renderer lost private unpack state");
+          }
           const start = performance.now();
           const uploaded = native.upload(desc, pixels);
           if (gl?.isContextLost?.() === true) return;

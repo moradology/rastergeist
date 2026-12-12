@@ -484,6 +484,11 @@ describe("one draw per frame", () => {
     assert.ok(r.panCacheBytes > 0, "a settled paged view reserves the ring");
     assert.equal(r.draw([-320, -320, 320, 320], 64, 64, false).kind, "full");
     assert.equal(r.draw([-310, -320, 330, 320], 64, 64, false).kind, "pan", "a one-pixel pan shifts the ring");
+    const presented = g.presents;
+    const repeat = r.draw([-310, -320, 330, 320], 64, 64, false);
+    assert.equal(repeat.kind, "pan");
+    assert.equal(repeat.scenesDrawn, 0, "the cached pixels need no new scene shading");
+    assert.equal(g.presents, presented + 1, "the ring still reaches the canvas");
     const signature = r.pan.signature;
     r.upload(...f.strip(0, 1, 0, 0, 32));
     assert.equal(r.pan.valid, false, "new texels invalidate the ring");
