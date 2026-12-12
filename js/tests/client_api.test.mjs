@@ -1251,3 +1251,16 @@ test("RGB series uses the unstyled first channel for every RGB spelling", async 
   }
   client.dispose();
 });
+
+test("series uses the submitted expression even after caller edits", async () => {
+  const { client, worker } = await readyClient();
+  const rgb = ["b0 + 5", "b0", "b0"];
+  client.render({ sources: ["https://t/a"], rgb, env: { b0: 0 } });
+  rgb[0] = "b0 + 99";
+  const pending = client.inspectSeries(0, 0);
+  const req = worker.last("inspectSeries");
+  worker.emit({ type: "inspectedSeries", seq: req.seq, result: { samples: [] } });
+  await pending;
+  assert.deepEqual(req.irBytes, compileFormula("b0 + 5", { b0: 0 }));
+  client.dispose();
+});

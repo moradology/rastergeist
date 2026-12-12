@@ -530,3 +530,19 @@ test("incompatible RGB scene programs report a scoped error before fetching", as
   assert.match(h.events.find(e => e.type === "error" && e.viewportId === 17)?.message ?? "", /RGB.*calibration/);
   assert.equal(h.requests.length, 0);
 });
+
+test("rejected calibration cannot drill or replay the previous source", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  await h.view({ viewportId: 1 });
+  for (let i = 0; i < 2000 && !h.events.some(e => e.type === "done"); i++) await flush();
+  assert.ok(h.events.some(e => e.type === "done"));
+  h.events.length = 0;
+  const irBytes = compileFormula("b0 + 4", { b0: 0 });
+  await h.view({ viewportId: 2, inputs: [{ url: "https://t/new", scale: Infinity }], irBytes });
+  assert.ok(h.events.some(e => e.type === "error" && e.viewportId === 2));
+  await h.send({ type: "inspectSeries", seq: 9, x: 1020.5, y: 1980.5, level: 0xffffffff, fetch: false, irBytes });
+  assert.ok(h.events.some(e => e.type === "seriesError" && e.seq === 9));
+  await h.send({ type: "relayResync", epoch: 2 });
+  await flush();
+  assert.ok(!h.events.some(e => e.viewportId === 1));
+});

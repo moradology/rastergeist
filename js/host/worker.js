@@ -1305,6 +1305,7 @@ async function probe(msg) {
     const previous = replayToken?.msg;
     const scenes = msg.scenes ?? previous?.scenes ?? (previous?.inputs || previous?.sources ?
       [{inputs: previous.inputs ?? previous.sources.map(url => ({url}))}] : null);
+    if (series && !scenes) throw Error("No active stack; supply scenes for a series");
     const stack = series && scenes ? mosaicScenes({
       scenes,
       sourceRevision: msg.sourceRevision ?? (!msg.scenes ? previous?.sourceRevision : undefined),
@@ -1340,7 +1341,6 @@ async function probe(msg) {
         if (["ok","nodata"].includes(sample.status)) fromCache++;
       }
       if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
-      if (!args) throw Error("No active stack; supply scenes for a fetching series");
     }
     retire("settle");
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
@@ -1438,6 +1438,11 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   try {
     msg = prepareRenderPrograms(msg);
   } catch (err) {
+    // Never replay an older source or pair it with the rejected expression.
+    retire("abort");
+    clearReplanTimer();
+    replayToken = null;
+    submittedQid = 0;
     self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
     return;
   }

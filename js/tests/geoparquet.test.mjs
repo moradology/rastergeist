@@ -322,3 +322,17 @@ test("datetime sort compares instants across offsets and leaves unsorted searche
     assert.deepEqual(result.features.map(f => f.id), direction === "asc" ? ["earlier", "later"] : ["later", "earlier"]);
   }
 });
+
+test("sort keys retain INT64 precision, fractional seconds and UTC offsets", async () => {
+  for (const [field, later, earlier] of [
+    ["rank", 10000000000000000n, 9999999999999999n],
+    ["created", "2025-02-01T01:00:00Z", "2025-02-01T02:00:00+03:00"],
+    ["datetime", "2025-02-01T01:00:00.000999Z", "2025-02-01T01:00:00.000001Z"],
+  ]) {
+    const api = reader([item("later", { [field]: later }), item("earlier", { [field]: earlier })], ["id", field]);
+    const backend = new GeoParquetBackend({ ...partition(), reader: api });
+    const result = await backend.search({ sortby: [{ field: "properties." + field, direction: "asc" }] });
+    assert.deepEqual(result.features.map(f => f.id), ["earlier", "later"]);
+    assert.doesNotThrow(() => JSON.stringify(result));
+  }
+});

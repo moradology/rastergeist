@@ -54,6 +54,15 @@ function statsMatch(stats = {}, bbox, time, cap, columns, partitionBBox) {
   return true;
 }
 
+// Preserve sub-millisecond digits in RFC 3339 strings across UTC offsets.
+function timeKey(value) {
+  const ms = millis(value);
+  if (!Number.isSafeInteger(ms)) return null;
+  const fraction = typeof value === "string" && value.match(/\.(\d+)(?:Z|[+-]\d\d:\d\d)$/i);
+  const tail = fraction ? fraction[1].slice(3, 9).padEnd(6, "0") : "0";
+  return BigInt(ms) * 1000000n + BigInt(tail);
+}
+
 // STAC properties are flattened into Parquet columns. Project sort keys even
 // when they are absent from the query, then order the deduplicated result once.
 function ordering(sortby = []) {
@@ -66,17 +75,21 @@ function ordering(sortby = []) {
     if (!path.length || path.some(part => !part)) throw new RangeError("Invalid STAC sort field");
     const top = !property && ["type", "id", "collection", "geometry", "bbox", "assets"].includes(path[0]);
     columns.add(path[0]);
-    const time = !top && path.length === 1 && ["datetime", "start_datetime", "end_datetime"].includes(path[0]);
-    const read = item => {
-      let value = top ? item : item.properties;
+    const time = !top && path.length === 1 && ["datetime", "start_datetime", "end_datetime", "created", "updated"].includes(path[0]);
+    const read = row => {
+      let value = top || Object.hasOwn(row, path[0]) ? row : row.properties;
       for (const part of path) value = value != null && Object.hasOwn(value, part) ? value[part] : undefined;
-      return time && value != null ? millis(value) : value;
+      return time && value != null ? timeKey(value) : value;
     };
     return { read, sign: direction === "asc" ? 1 : -1 };
   });
+  // Preserve typed INT64 keys before stacValue converts them to JSON strings.
+  const values = new WeakMap();
+  const remember = (item, row) => values.set(item, keys.map(k => k.read(row)));
   const compare = (a, b) => {
-    for (const { read, sign } of keys) {
-      const x = read(a), y = read(b);
+    const left = values.get(a), right = values.get(b);
+    for (const [i, { sign }] of keys.entries()) {
+      const x = left[i], y = right[i];
       // Missing values sort last in both directions. Preserve file order on ties.
       if (x == null && y == null) continue;
       if (x == null) return 1;
@@ -86,7 +99,7 @@ function ordering(sortby = []) {
     }
     return 0;
   };
-  return { columns, compare: keys.length ? compare : null };
+  return { columns, remember, compare: keys.length ? compare : null };
 }
 
 function queryPredicate(query) {
@@ -298,6 +311,7 @@ export class GeoParquetBackend {
                   !local(item) || !predicate(item)) continue;
               const key = JSON.stringify([item.collection, item.id]);
               if (items.has(key)) continue;
+              if (sort.compare) sort.remember(item, row);
               items.set(key, item);
               if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
             }
