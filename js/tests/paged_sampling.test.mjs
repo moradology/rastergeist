@@ -468,8 +468,9 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
   async function session(pagedNative) {
     const canvas = document.body.appendChild(document.createElement("canvas"));
     const worker = makeWorker(), waiters = new Map();
-    let failure;
+    let failure, maxFrameDraws = 0;
     worker.onmessage = ({ data }) => {
+      if (data.type === "shadedFrame") maxFrameDraws = Math.max(maxFrameDraws, data.draws);
       if (data.type === "error") {
         failure = Error(data.message);
         for (const { reject } of waiters.values()) reject(failure);
@@ -493,12 +494,14 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
     return {
       ready,
       async render(view) {
+        maxFrameDraws = 0;
         const done = await receive("done", () => send("nativeTiles3857", { ...query, ...view }));
         for (let i = 0; ; i++) {
           const frame = await receive("pixels", () => send("readPixels"));
           if (frame.glError) throw Error("GL error " + frame.glError);
           const taps = frame.counters?.maxTaps;
-          if ((taps === undefined || taps === 24) && frame.width === view.width) return { done, frame };
+          maxFrameDraws = Math.max(maxFrameDraws, frame.counters.draws);
+          if ((taps === undefined || taps === 24) && frame.width === view.width) return { done, frame, maxFrameDraws };
           if (i > 100) throw Error("The renderer did not return to full quality");
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
@@ -552,11 +555,11 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
     frames[name] = {};
     for (const [viewName, view] of Object.entries(VIEWS)) {
       for (const resample of [0, 1]) {
-        const { done, frame } = await s.render({ bounds: view.bounds, width: view.width, height: view.height, resample });
+        const { done, frame, maxFrameDraws } = await s.render({ bounds: view.bounds, width: view.width, height: view.height, resample });
         const c = frame.counters, key = viewName + (resample ? ".bilinear" : ".nearest");
         frames[name][key] = frame.pixels;
         record.views[key] = { ...check(frame, view, Boolean(resample), resample && view.texel > 1 ? 1 : 0),
-          draws: c.draws, instances: c.instances, scenesDrawn: c.scenesDrawn, resident: c.resident, gpuBytes: c.gpuBytes,
+          maxFrameDraws, draws: c.draws, instances: c.instances, scenesDrawn: c.scenesDrawn, resident: c.resident, gpuBytes: c.gpuBytes,
           ledgerGpuBytes: c.pagedLedger?.gpuBytes ?? null, ledger: c.pagedLedger, paged: c.paged, strips: done.proof?.strips };
       }
     }
@@ -739,6 +742,21 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
     if (!box) return t.skip("Set CHROME_BIN to run the WebGL2 paged sampling oracles");
     // File URLs keep the test offline: give the built worker HTTP range and MIME semantics.
     await writeFile(join(box.dir, "worker.js"), `
+      // A scheduled paint may populate the pan cache before every readPixels.
+      // Count the actual instanced data draws in those frames as well.
+      const raf = self.requestAnimationFrame.bind(self);
+      const proto = WebGL2RenderingContext.prototype;
+      const draw = proto.drawElementsInstanced;
+      let draws = 0;
+      proto.drawElementsInstanced = function(...args) {
+        draws++;
+        return draw.apply(this, args);
+      };
+      self.requestAnimationFrame = cb => raf(stamp => {
+        draws = 0;
+        cb(stamp);
+        if (draws) postMessage({ type: "shadedFrame", draws });
+      });
       const localFetch = self.fetch.bind(self);
       self.fetch = async (url, opts) => {
         const file = await localFetch(url, { signal: opts?.signal });
@@ -787,7 +805,7 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
         if (key.startsWith("x1")) assert.equal(v.off1, 0, `${where}: 0 differences at texel centres`);
         if (key.endsWith("nearest")) assert.equal(v.off1, 0, `${where}: nearest sampling is exact`);
       }
-      assert.equal(Math.max(...Object.values(config.views).map((v) => v.draws)), 1, name + ": a shaded frame is exactly one draw");
+      assert.equal(Math.max(...Object.values(config.views).map((v) => v.maxFrameDraws)), 1, name + ": a shaded frame is exactly one draw");
       assert.deepEqual([config.pan.httpGets, config.pan.frags, config.pan.rows], [0, 0, 0], name + ": a warm pan streams nothing");
       assert.deepEqual([config.pan.bad, config.pan.divergences], [0, 0], name + ": the panned frame");
       assert.ok(config.pan.draws <= 1, name + ": the panned frame draws at most once");

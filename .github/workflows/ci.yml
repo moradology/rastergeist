@@ -99,7 +99,9 @@ jobs:
         run: |
           # Keep the planning clock independent of CPU-bound SwiftShader workers.
           node --test js/tests/mosaic_first_paint.test.mjs
-          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | grep -vFx js/tests/mosaic_first_paint.test.mjs | sort)
+          # The stress test deadline includes waiting for the shared browser lock.
+          node --test js/tests/mobile_webgl2_stress.test.mjs
+          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | grep -vFx -e js/tests/mosaic_first_paint.test.mjs -e js/tests/mobile_webgl2_stress.test.mjs | sort)
           echo "node --test" $tests
           node --test $tests
 
