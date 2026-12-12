@@ -999,6 +999,7 @@ impl Engine {
                 &key_locs,
                 primary,
                 &key_program,
+                t,
             );
             if !sample.valid {
                 continue;
@@ -1041,6 +1042,7 @@ impl Engine {
                         &locs,
                         primary,
                         &QueryProgram::Scalar(program.clone()),
+                        t,
                     )
                     .valid
                     {
@@ -1082,6 +1084,7 @@ impl Engine {
                 &locs,
                 locs[0]?,
                 calibrated.as_ref().unwrap_or(value),
+                usize::from(scene.0),
             );
             hit.scene = u32::from(scene.0);
             hit.contributors = contributors;

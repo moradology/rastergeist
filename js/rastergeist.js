@@ -569,6 +569,7 @@ export class RastergeistClient {
     this._pixelWaiters = [];
     this._queued = null;
     this.lastRenderOpts = null;
+    this._seriesIr = null;
     this.lastStyle = {};
     this._renderSeq = 0;
     this._sketch = null;
@@ -724,7 +725,7 @@ export class RastergeistClient {
       if (this._queued && !this.disposed) {
         const q = this._queued;
         this._queued = null;
-        try { this._post(q); } catch (e) { this._lastKey = null; setTimeout(() => { throw e; }, 0); }
+        try { if (this._post(q)) this._seriesIr = Uint8Array.from(q.rgbIrBytes?.[0] ?? q.irBytes); } catch (e) { this._lastKey = null; setTimeout(() => { throw e; }, 0); }
       }
       this._emit("ready", m);
       return;
@@ -1049,12 +1050,16 @@ export class RastergeistClient {
       this._lastKey = key;
       this._renderSeq = viewportId;
       this._sketch = null;
+      // A queued message has not crossed the structured-clone boundary yet.
+      if (msg.rgbIrBytes) msg.rgbIrBytes = msg.rgbIrBytes.map(ir => Uint8Array.from(ir));
+      else msg.irBytes = Uint8Array.from(msg.irBytes);
       this._queued = msg;
       return { status: "queued", renderId: viewportId };
     }
     // A render posted from a `ready` listener supersedes the queued pre-ready one. The dedup key
     // is committed only once the post succeeded: a clone failure must stay retryable.
     const posted = this._post(msg);
+    if (posted) this._seriesIr = Uint8Array.from(msg.rgbIrBytes?.[0] ?? msg.irBytes);
     this._queued = null;
     this._lastKey = key;
     this._renderSeq = viewportId;
@@ -1226,12 +1231,10 @@ export class RastergeistClient {
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
-  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   async inspectSeries(x,y,opts = {}) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
-    const rendered = this.lastRenderOpts;
-    const ir = rendered?.formula != null ? compileFormula(String(rendered.formula), rendered.env ?? {}) : rendered?.irBytes;
-    const msg = seriesRequest(x,y,opts,ir);
+    const msg = seriesRequest(x, y, opts, this._seriesIr);
     const seq = ++this._requestSeq, ms = opts.timeoutMs ?? 20000;
     return new Promise((resolve,reject) => {
       const timer = ms > 0 && Number.isFinite(ms) ? setTimeout(() => {

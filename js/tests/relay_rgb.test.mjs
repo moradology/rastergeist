@@ -10,6 +10,7 @@ function installTiffs(buildTiff, wasmUrl) {
   const files = Array.from({length: 6}, (_, i) =>
     buildTiff((x, y) => i === 5 && (x + y) % 2 ? 0 : i + 1, "u16", 0));
   files.push(buildTiff(() => 0.5, "f32"), buildTiff(() => 3e38, "f32"));
+  files.push(buildTiff(x => x < 64 ? 0 : 4, "u16", 0));
   const fetch = self.fetch.bind(self);
   self.fetch = (url, options) => {
     if (String(url).endsWith("/wasm/rg_wasm.wasm")) return fetch(wasmUrl, options);
@@ -24,6 +25,8 @@ function installTiffs(buildTiff, wasmUrl) {
 
 async function inspectViews(root, workerUrl) {
   const mod = path => import(new URL(path, root));
+  const { RastergeistClient } = await mod("../rastergeist.js");
+  const client = new RastergeistClient({workerUrl});
   const { RastergeistLayer } = await mod("../maplibre/rastergeist-layer.js");
   const { FakeMap, maplibreMatrix } = await mod("./maplibre_harness.mjs");
   const { mercator3857ToLonLat } = await mod("../geo/mercator.js");
@@ -77,8 +80,36 @@ async function inspectViews(root, workerUrl) {
       const hit = await layer.inspect(at(64.5));
       packing.push({display: [...pixel], cursor: hit.gpu.rgba, cpu: hit.exact.rgba});
     }
-    return {views, packing, leaks: layer.getTelemetry().stateHygiene.leaks, error: gl.getError()};
+    await client.init(new OffscreenCanvas(width, height));
+    const calibrated = [];
+    const lower = {url: url(0), scale: 3, addOffset: 1};
+    const upper = {url: url(8), scale: 2, addOffset: 3};
+    // Eight bindings exceed the raw GPU expression limit of seven.
+    const wide = scene => ({ inputs: Array.from({length: 8}, () => ({...scene})) });
+    for (const stack of [[lower, upper], [lower, {...upper, scale: 4}], [upper, lower],
+                         [wide(lower), wide(upper)], [wide(lower), wide({...lower, scale: 5})],
+                         [wide(lower), wide({...lower, scale: 6})]]) {
+      const rgb = ["b0", "b0+1", "b0+2"];
+      await settle(64.5, { scenes: stack, rgb, range: [0, 255] });
+      await new Promise((resolve, reject) => {
+        const off = client.on("done", () => { off(); fail(); resolve(); });
+        const fail = client.on("error", e => reject(new Error(e.message)));
+        client.render({ mosaic: stack, rgb, env: { b0: 0 }, bounds: [0, 0, 128, 128],
+          width, height, vmin: 0, vmax: 255, resample: 0 });
+      });
+      const hits = [];
+      for (const [px, x] of [[40, 62.7], [64, 64.5]]) {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(px, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        const hit = await layer.inspect(at(x));
+        const standalone = await client.inspect(x, 64.5);
+        hits.push({ rgb: hit.exact?.rgb, standalone: standalone?.rgb, styled: standalone?.rgba, display: [...pixel], gpu: hit.gpu?.rgba, cpu: hit.exact?.rgba });
+      }
+      calibrated.push({ hits, raw: Boolean(layer._renderer.gpuLayer), gets: lastDone.httpGets });
+    }
+    return {views, packing, calibrated, leaks: layer.getTelemetry().stateHygiene.leaks, error: gl.getError()};
   } finally {
+    client.dispose();
     layer.onRemove(map, gl);
   }
 }
@@ -98,6 +129,20 @@ test("RGB relay matches Rust residency across pans and WASM packing at half-byte
   assert.equal(out?.error, 0, out?.error);
   t.diagnostic(JSON.stringify(out));
   assert.equal(out.leaks, 0);
+  const expectedViews = [[6, 14], [6, 28], [6, 6], [6, 14], [10, 10], [12, 12]];
+  for (const [i, { hits, raw, gets }] of out.calibrated.entries()) {
+    assert.equal(raw, i < 3);
+    if (i > 0) assert.equal(gets, 0);
+    for (const [j, hit] of hits.entries()) {
+      const v = expectedViews[i][j], expected = [v, v + 1, v + 2, 255];
+      assert.deepEqual(hit.rgb, expected.slice(0, 3));
+      assert.deepEqual(hit.standalone, expected.slice(0, 3));
+      assert.deepEqual(hit.styled, expected);
+      assert.deepEqual(hit.display, expected);
+      assert.deepEqual(hit.cpu, expected);
+      if (raw) assert.deepEqual(hit.gpu, expected);
+    }
+  }
   assert.deepEqual(out.views.map(v => [v.installed, v.scenes, v.claim]), [[0,0,0], [2,2,128*128*8], [0,0,0]]);
   for (const {rust, host} of out.views) assert.equal(host, rust);
   for (const [i, expected] of [[0,[1,1,1,255]], [1,[0,0,0,255]]]) {

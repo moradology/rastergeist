@@ -98,10 +98,11 @@ fn inspect(
     frame: &mut Frame,
     inputs: &[InputBinding],
     program: &QueryProgram,
+    scene: usize,
     x: f64,
     y: f64,
 ) -> Option<PointInspection> {
-    if inputs.is_empty() || inputs.len() < program.max_inputs() {
+    if inputs.is_empty() || inputs.len() < program.max_inputs(scene) {
         return None;
     }
     // Each input's CRS model and point in that CRS (`None` outside the projection's domain).
@@ -158,7 +159,9 @@ fn inspect(
             continue 'level;
         }
 
-        return Some(evaluate_point(blocks, frame, &locs, primary, program));
+        return Some(evaluate_point(
+            blocks, frame, &locs, primary, program, scene,
+        ));
     }
     None
 }
@@ -169,6 +172,7 @@ pub(super) fn evaluate_point(
     locs: &[Option<PointBlock>],
     primary: PointBlock,
     program: &QueryProgram,
+    scene: usize,
 ) -> PointInspection {
     let mut views = vec![RowView::Invalid; locs.len()];
     let mut raw = f64::NAN;
@@ -221,7 +225,8 @@ pub(super) fn evaluate_point(
                 hit.value = f64::from(v);
             }
         }
-        QueryProgram::Rgb { programs, stretch } => {
+        QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
+            let programs = program.rgb_at(scene).expect("validated RGB scene");
             let mut regs = [(F32Reg::default(), Mask::default(), Summary::NoneValid); 3];
             let mut channels = [f64::NAN; 3];
             for (c, prog) in programs.iter().enumerate() {
@@ -318,6 +323,7 @@ impl Engine {
                 &mut self.frame,
                 inputs,
                 calibrated.as_ref().unwrap_or(program),
+                scene,
                 x,
                 y,
             ) else {

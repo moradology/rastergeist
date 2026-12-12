@@ -972,11 +972,22 @@ export function lightVector(azimuth, altitude) {
   return [Math.sin(az) * Math.cos(alt), Math.cos(az) * Math.cos(alt), Math.sin(alt)];
 }
 
+// Resolve every input on the map page before the worker can interpret a
+// relative path against its own module URL. normalizeMosaic owns these copies.
+export function resolveSceneUrls(scenes) {
+  for (const scene of scenes) {
+    for (const input of scene.inputs) {
+      [input.url] = parseSourceUrls([input.url], globalThis.location?.href);
+    }
+  }
+  return scenes;
+}
+
 export function normalizeSource(source) {
   if (typeof source === "string" || Array.isArray(source)) source = { url: source };
   if (!source || typeof source !== "object") throw new TypeError("A source needs `url` (string or array of band URLs)");
   if (source.scenes || source.mosaic) {
-    const scenes = normalizeMosaic(source.scenes ?? source.mosaic);
+    const scenes = resolveSceneUrls(normalizeMosaic(source.scenes ?? source.mosaic));
     const normalized = normalizeSource({...source, mosaic: undefined, scenes: undefined,
       urls: scenes[0].inputs.map(input => input.url)});
     return {...normalized, scenes};

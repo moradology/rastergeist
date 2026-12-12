@@ -105,7 +105,7 @@ fn paged_mosaic(
     for (index, mesh) in meshes.iter().rev() {
         let index = *index;
         let inputs = &scenes[index].inputs;
-        let group = ledger.group(inputs);
+        let group = ledger.evaluated_group(inputs, index);
         geometries.extend(mesh.levels.iter().map(|l| LevelGeometry {
             dims: l.dims,
             tile: l.tile,
@@ -334,6 +334,7 @@ impl Engine {
                                             &self.sources,
                                             inputs,
                                             &q.program,
+                                            *id,
                                             Some(mesh),
                                             display.nearest,
                                         )?;
@@ -828,6 +829,7 @@ impl Engine {
                                         &self.sources,
                                         &q.inputs,
                                         &q.program,
+                                        0,
                                         mesh.as_ref(),
                                         display.nearest,
                                     )

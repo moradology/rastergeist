@@ -1194,7 +1194,12 @@ impl MosaicLayout {
                         continue;
                     };
                     progress = true;
-                    planner.push(&scenes[*id].inputs, t, select(*id, &t))?;
+                    planner.push_scene(
+                        rg_core::SceneIndex(*id as u16),
+                        &scenes[*id].inputs,
+                        t,
+                        select(*id, &t),
+                    )?;
                 }
                 if !progress {
                     break;

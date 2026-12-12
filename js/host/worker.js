@@ -1255,7 +1255,7 @@ function scenePrograms(ir, scenes) {
         const input = scene.inputs[bytes[at]];
         for (const [offset, coefficient] of [[at + 1, input?.scale], [at + 5, input?.addOffset]]) {
           if (coefficient == null) continue;
-          if (!Number.isFinite(coefficient)) throw Error("Invalid scene calibration");
+          if (!Number.isFinite(coefficient) || !Number.isFinite(Math.fround(coefficient))) throw Error("Invalid scene calibration");
           if (!Object.is(view.getFloat32(offset, true), Math.fround(coefficient))) {
             view.setFloat32(offset, coefficient, true);
             changed = true;
@@ -1268,6 +1268,33 @@ function scenePrograms(ir, scenes) {
   });
   return changed ? programs : [];
 }
+
+// A scene coefficient overrides the corresponding band operand. Start from the
+// original IR on every edit so a warm calibration change never compounds.
+function prepareRenderPrograms(msg) {
+  const mosaic = msg.type === "nativeMosaic3857";
+  const scenes = mosaic ? msg.scenes : msg.inputs ? [{ inputs: msg.inputs }] : null;
+  if (!scenes || msg.sceneValues) return msg;
+  if (msg.rgbIrBytes) {
+    // Keep the shared program when all referenced bands have the same
+    // coefficients. Otherwise send R/G/B triplets in canonical painter order.
+    const channels = msg.rgbIrBytes.map(ir => scenePrograms(ir, scenes));
+    if (channels.every(programs => !programs.length)) return msg;
+    const rgbIrBytes = channels.map((programs, c) => programs[0] ?? msg.rgbIrBytes[c]);
+    const varies = channels.some((programs, c) =>
+      programs.some(p => p.some((byte, i) => byte !== rgbIrBytes[c][i])));
+    if (!varies) return { ...msg, rgbIrBytes };
+    const sceneValues = scenes.flatMap((_, i) => channels.map((programs, c) => programs[i] ?? rgbIrBytes[c]));
+    return { ...msg, rgbIrBytes, sceneValues };
+  }
+  const sceneValues = scenePrograms(msg.irBytes, scenes);
+  if (!mosaic) return sceneValues.length ? { ...msg, irBytes: sceneValues[0] } : msg;
+  const sceneKeys = scenePrograms(msg.composite?.keyIr, scenes);
+  if (!sceneValues.length && !sceneKeys.length) return msg;
+  // Calibrated first-valid uses the derived-layer display.
+  return { ...msg, composite: msg.composite ?? { op: 0 }, sceneValues, sceneKeys };
+}
+
 // Header probes and fetching point drills share the same cancellable network pump.
 async function probe(msg) {
   const series = msg.type === "inspectSeries";
@@ -1280,6 +1307,7 @@ async function probe(msg) {
     const previous = replayToken?.msg;
     const scenes = msg.scenes ?? previous?.scenes ?? (previous?.inputs || previous?.sources ?
       [{inputs: previous.inputs ?? previous.sources.map(url => ({url}))}] : null);
+    if (series && !scenes) throw Error("No active stack; supply scenes for a series");
     const stack = series && scenes ? mosaicScenes({
       scenes,
       sourceRevision: msg.sourceRevision ?? (!msg.scenes ? previous?.sourceRevision : undefined),
@@ -1315,7 +1343,6 @@ async function probe(msg) {
         if (["ok","nodata"].includes(sample.status)) fromCache++;
       }
       if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
-      if (!args) throw Error("No active stack; supply scenes for a fetching series");
     }
     retire("settle");
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
@@ -1410,13 +1437,16 @@ async function probe(msg) {
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
-  if (msg.type === "nativeMosaic3857" && !msg.rgbIrBytes && !msg.sceneValues) {
-    // Calibrated first-valid uses the same derived-layer display as a constant-key argmax.
-    const sceneValues = scenePrograms(msg.irBytes, msg.scenes);
-    const sceneKeys = scenePrograms(msg.composite?.keyIr, msg.scenes);
-    if (sceneValues.length || sceneKeys.length) {
-      msg = {...msg, composite: msg.composite ?? {op: 0}, sceneValues, sceneKeys};
-    }
+  try {
+    msg = prepareRenderPrograms(msg);
+  } catch (err) {
+    // Never replay an older source or pair it with the rejected expression.
+    retire("abort");
+    clearReplanTimer();
+    replayToken = null;
+    submittedQid = 0;
+    self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
+    return;
   }
   const kind = queryKind(msg);
   if (resubmit && replayToken) {
@@ -2173,7 +2203,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     width = planW;
     height = planH;
     const exprKey = isRgb
-      ? `rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
+      ? `rgb/${vmin}/${vmax}/${gamma}/${(msg.sceneValues ?? rgbIrBytes).map((b) => b.join(",")).join("|")}`
       : irBytes.join(",");
     if (msg.composite) {
       display.touch();
@@ -2276,7 +2306,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
       bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
       bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
-    }, {projection,nearestFilter:!native.bilinear}) : nativeMode
+    }, {projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       }, { projection, nearestFilter: !native.bilinear })

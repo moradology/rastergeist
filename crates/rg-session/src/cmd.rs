@@ -57,7 +57,7 @@ pub struct SubmitOptions {
     /// Select the nearest paged mip. For mosaics, hidden tiles need not be
     /// kept as bilinear gutter donors when the host samples nearest.
     pub nearest_filter: bool,
-    /// Per-scene scalar expression and comparison key overrides (STAC calibration).
+    /// Per-scene scalar expressions, or consecutive R/G/B triplets for RGB mosaics.
     pub scene_values: Vec<Vec<u8>>,
     pub scene_keys: Vec<Vec<u8>>,
     /// Optional actual drawable camera for perspective-correct page planning.

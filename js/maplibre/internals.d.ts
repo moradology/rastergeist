@@ -15,6 +15,7 @@ export declare const TELEMETRY_INTERVAL_MS: number;
 export declare const RGB_DEFAULT_RANGE: readonly [number, number];
 export declare function normalizeHillshade(base: Required<HillshadeOptions>, value: boolean | HillshadeOptions | undefined): Required<HillshadeOptions>;
 export declare function normalizeRange(range: RangeSpec | null | undefined): { auto: boolean; vmin: number | null; vmax: number | null };
+export declare function resolveSceneUrls<T extends { inputs: { url: string }[] }[]>(scenes: T): T;
 export declare function normalizeSource(source: SourceSpec | string | readonly string[]): {
   urls: string[]; env: Record<string, unknown>; formula: string; rgb: string[] | null; gamma: number;
   irBytes: Uint8Array | null; rgbIrBytes: Uint8Array[] | null;

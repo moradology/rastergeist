@@ -493,3 +493,67 @@ test("malformed installHeaderPack and attachBlockStats emit scoped packError/sta
   assert.ok(h.events.some(e => e.type === "statsError"), "malformed stats must emit statsError");
   assert.equal(h.events.filter(e => e.type === "error").length, 0, "must not emit unscoped error");
 });
+
+for (const mode of ["single", "rgb", "rgb mosaic"]) test(`input calibration agrees with series for ${mode}`, async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const url = "https://t/calibration.tif", x = 1020.5, y = 1980.5;
+  const ir = compileFormula("b0", { b0: 0 });
+  for (const scale of [2, 3]) {
+    h.events.length = 0;
+    const inputs = [{ url, scale, addOffset: 1 }];
+    await h.view({
+      ...(mode === "rgb mosaic" ? { type: "nativeMosaic3857", scenes: [{ inputs }, { inputs }] }
+        : { sources: [url], inputs }),
+      ...(mode === "single" ? { irBytes: ir } : { irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1 }),
+    });
+    for (let n = 0; n < 2000 && !h.events.some(e => e.type === "done" || e.type === "error"); n++) await flush();
+    assert.ok(h.events.some(e => e.type === "done"), h.events.find(e => e.type === "error")?.message);
+    await h.send({ type: "inspect", x, y, seq: 20 });
+    await h.send({ type: "inspectSeries", x, y, seq: 21, fetch: false, level: 0xffffffff, irBytes: ir });
+    const hit = h.events.find(e => e.type === "inspected").exact;
+    const samples = h.events.find(e => e.type === "inspectedSeries").result.samples;
+    // seam_3857 at (20,19) is 1 + 20 + 2*19.
+    const expected = (59 + 1) * scale;
+    assert.equal(hit.raw, 59);
+    if (mode === "single") assert.equal(hit.value, expected);
+    else assert.deepEqual(hit.rgb, [expected, expected, expected]);
+    assert.deepEqual(samples.map(s => s.value), Array(mode === "rgb mosaic" ? 2 : 1).fill(expected));
+  }
+  assert.deepEqual(ir, compileFormula("b0", { b0: 0 }));
+});
+
+test("RGB scene order and calibration stay aligned across warm edits and repeated bindings", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const ir = compileFormula("b0", { b0: 0 });
+  const url = "https://t/a", x = 1020.5, y = 1980.5;
+  for (const scales of [[2, 3], [3, 2], [3, 4]]) {
+    h.events.length = 0;
+    const scenes = scales.map(scale => ({ inputs: [{ url, scale, addOffset: 1 }] }));
+    await h.view({ type: "nativeMosaic3857", scenes, irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1 });
+    for (let i = 0; i < 2000 && !h.events.some(e => e.type === "done" || e.type === "error"); i++) await flush();
+    assert.ok(h.events.some(e => e.type === "done"), h.events.find(e => e.type === "error")?.message);
+    await h.send({ type: "inspect", x, y, seq: 21 });
+    await h.send({ type: "inspectSeries", x, y, seq: 22, fetch: false, level: 0xffffffff, irBytes: ir });
+    const hit = h.events.find(e => e.type === "inspected").exact;
+    assert.equal(hit.scene, 1);
+    assert.deepEqual(hit.rgb, Array(3).fill(60 * scales[1]));
+    const { samples } = h.events.find(e => e.type === "inspectedSeries").result;
+    assert.deepEqual(samples.map(s => s.value), scales.map(scale => 60 * scale));
+  }
+});
+
+test("rejected calibration cannot drill or replay the previous source", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  await h.view({ viewportId: 1 });
+  for (let i = 0; i < 2000 && !h.events.some(e => e.type === "done"); i++) await flush();
+  assert.ok(h.events.some(e => e.type === "done"));
+  h.events.length = 0;
+  const irBytes = compileFormula("b0 + 4", { b0: 0 });
+  await h.view({ viewportId: 2, inputs: [{ url: "https://t/new", scale: Infinity }], irBytes });
+  assert.ok(h.events.some(e => e.type === "error" && e.viewportId === 2));
+  await h.send({ type: "inspectSeries", seq: 9, x: 1020.5, y: 1980.5, level: 0xffffffff, fetch: false, irBytes });
+  assert.ok(h.events.some(e => e.type === "seriesError" && e.seq === 9));
+  await h.send({ type: "relayResync", epoch: 2 });
+  await flush();
+  assert.ok(!h.events.some(e => e.viewportId === 1));
+});

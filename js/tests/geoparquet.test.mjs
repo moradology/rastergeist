@@ -297,3 +297,42 @@ test("readRows and validator errors fall back to fallbackBackend while abort sti
   );
   assert.equal(fallbackCalls, 2);
 });
+
+test("sortby projects additional properties and sorts across groups after deduplication", async () => {
+  const rows = [item("b", { rank: 2 }), item("z", { rank: 1 }), item("a", { rank: 2 }),
+    item("absent"), item("a", { rank: 3 })];
+  const api = reader(rows, ["id", "rank", "collection"]);
+  api.readFooter = () => ({ columns: ["id", "rank", "collection"], rowGroups: [
+    { rowStart: 0, rowEnd: 2 }, { rowStart: 2, rowEnd: 5 },
+  ] });
+  const backend = new GeoParquetBackend({ ...partition(), reader: api });
+  const result = await backend.search({ sortby: [
+    { field: "properties.rank", direction: "desc" }, { field: "id", direction: "asc" },
+  ] });
+  assert.deepEqual(result.features.map(f => f.id), ["a", "b", "z", "absent"]);
+  assert.ok(api.calls.every(c => c.projected.includes("rank")));
+});
+
+test("datetime sort compares instants across offsets and leaves unsorted searches in file order", async () => {
+  const api = reader([item("later", { datetime: "2025-02-01T01:00:00Z" }),
+    item("earlier", { datetime: "2025-02-01T02:00:00+03:00" })]);
+  const backend = new GeoParquetBackend({ ...partition(), reader: api });
+  for (const direction of ["asc", "desc", undefined]) {
+    const result = await backend.search(direction ? { sortby: [{ field: "properties.datetime", direction }] } : {});
+    assert.deepEqual(result.features.map(f => f.id), direction === "asc" ? ["earlier", "later"] : ["later", "earlier"]);
+  }
+});
+
+test("sort keys retain INT64 precision, fractional seconds and UTC offsets", async () => {
+  for (const [field, later, earlier] of [
+    ["rank", 10000000000000000n, 9999999999999999n],
+    ["created", "2025-02-01T01:00:00Z", "2025-02-01T02:00:00+03:00"],
+    ["datetime", "2025-02-01T01:00:00.000999Z", "2025-02-01T01:00:00.000001Z"],
+  ]) {
+    const api = reader([item("later", { [field]: later }), item("earlier", { [field]: earlier })], ["id", field]);
+    const backend = new GeoParquetBackend({ ...partition(), reader: api });
+    const result = await backend.search({ sortby: [{ field: "properties." + field, direction: "asc" }] });
+    assert.deepEqual(result.features.map(f => f.id), ["earlier", "later"]);
+    assert.doesNotThrow(() => JSON.stringify(result));
+  }
+});
