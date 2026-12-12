@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 rg-core.workspace = true
 rg-expr.workspace = true
+
+[[bench]]
+name = "cold"
+harness = false

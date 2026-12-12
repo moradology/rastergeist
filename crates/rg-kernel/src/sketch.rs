@@ -82,13 +82,14 @@ impl PackedSketch {
 /// goes away, so no reader can see a `mean`/`m2` that lags the samples.
 pub(crate) struct SketchWriter<'a> {
     sketch: &'a mut DdSketch,
-    buckets: [LocalBucket; 1024],
+    pages: [Option<Box<Page>>; 512],
     groups: [LocalGroup; 256],
 }
 
-// Nearby magnitudes tend to occupy adjacent keys. Keep eight exponents'
-// worth of buckets direct-mapped on the stack, spilling any collisions
-// immediately to the canonical sparse representation.
+// Bias signed keys into u16 order. Allocate only the 128-key pages visited
+// by this strip, so opposite signs and distant exponents never evict each other.
+type Page = [[u16; 2]; 128];
+
 #[derive(Clone, Copy, Default)]
 struct LocalBucket {
     key: i16,
@@ -133,7 +134,7 @@ impl<'a> SketchWriter<'a> {
     pub(crate) fn new(sketch: &'a mut DdSketch) -> Self {
         Self {
             sketch,
-            buckets: [LocalBucket::default(); 1024],
+            pages: [const { None }; 512],
             groups: [LocalGroup::default(); 256],
         }
     }
@@ -146,17 +147,16 @@ impl<'a> SketchWriter<'a> {
             return;
         }
         let (key, half, exponent, significand) = sample_parts(v);
-        let bucket = &mut self.buckets[key as usize & 1023];
-        if bucket.key != key || bucket.counts[half] == u16::MAX {
-            if bucket.counts != [0; 2] {
-                self.sketch.add_bucket(*bucket);
-            }
-            *bucket = LocalBucket {
+        let index = usize::from(key as u16 ^ 0x8000);
+        let page = self.pages[index >> 7].get_or_insert_with(|| Box::new([[0; 2]; 128]));
+        let counts = &mut page[index & 127];
+        if counts[half] == u16::MAX {
+            self.sketch.add_bucket(LocalBucket {
                 key,
-                counts: [0; 2],
-            };
+                counts: std::mem::take(counts),
+            });
         }
-        bucket.counts[half] += 1;
+        counts[half] += 1;
 
         let group = &mut self.groups[usize::from(exponent)];
         if group.n == u16::MAX {
@@ -177,10 +177,24 @@ impl<'a> SketchWriter<'a> {
 
 impl Drop for SketchWriter<'_> {
     fn drop(&mut self) {
-        for &bucket in &self.buckets {
-            if bucket.counts != [0; 2] {
-                self.sketch.add_bucket(bucket);
+        // A fresh strip can publish in key order without searches or inserts.
+        // Existing data (including counter spills) needs a sorted merge.
+        let mut buckets = Vec::new();
+        for (i, page) in self.pages.iter().enumerate() {
+            let Some(page) = page else { continue };
+            for (j, &counts) in page.iter().enumerate() {
+                if counts != [0; 2] {
+                    buckets.push(Bucket {
+                        key: (i * 128 + j) as i32 - 0x8000,
+                        counts: counts.map(u64::from),
+                    });
+                }
             }
+        }
+        if self.sketch.buckets.is_empty() {
+            self.sketch.buckets = buckets;
+        } else {
+            self.sketch.merge_buckets(buckets.into_iter());
         }
         for (exponent, &group) in self.groups.iter().enumerate() {
             if group.n != 0 {
@@ -558,7 +572,7 @@ mod tests {
         {
             let mut writer = SketchWriter::new(&mut streamed);
             // Overflow both a half-bucket and a group at maximum significand,
-            // then force repeated collisions eight exponents apart.
+            // then exercise separate pages eight exponents apart.
             for v in std::iter::repeat_n(f32::MAX, 65537).chain(
                 [
                     1.,
@@ -580,6 +594,33 @@ mod tests {
             }
         }
         assert_eq!(streamed, direct);
+    }
+
+    #[test]
+    fn paged_strips_match_scalar_across_signed_exponent_boundaries() {
+        let mut direct = DdSketch::new();
+        let mut streamed = DdSketch::new();
+        // Exercise both fresh publication and merging into populated pages.
+        for sign in [0, 1 << 31, 0] {
+            let mut writer = SketchWriter::new(&mut streamed);
+            for exponent in 0..=255 {
+                for fraction in [0, 0x8000, 0x7e_ffff, 0x7f_0000, 0x7f_ffff] {
+                    let v = f32::from_bits(sign | (exponent << 23) | fraction);
+                    direct.add(v);
+                    writer.record::<false>(v);
+                }
+            }
+            drop(writer);
+            assert_eq!(streamed, direct);
+            assert_eq!(streamed.mean().to_bits(), direct.mean().to_bits());
+            assert_eq!(streamed.m2().to_bits(), direct.m2().to_bits());
+            for p in 0..=7 {
+                assert_eq!(
+                    streamed.to_coarse(p).unwrap().encode(),
+                    direct.to_coarse(p).unwrap().encode()
+                );
+            }
+        }
     }
 
     #[test]
