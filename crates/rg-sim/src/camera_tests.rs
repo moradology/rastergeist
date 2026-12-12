@@ -399,7 +399,7 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
             .all(|m| m.level == rg_plan::MeshLevel::Fine)
     );
 
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     let mut net = SimNet::new(42, 37, 127);
     net.add_source(SourceId(1), GRADIENT.to_vec(), "gradient");
     let query = |e: &mut Engine, camera, expr, have| {

@@ -146,7 +146,7 @@ fn probed(files: &[Vec<u8>]) -> (Engine, SimNet, QueryStats) {
     for (id, f) in ids.iter().zip(files) {
         net.add_source(*id, f.clone(), "v1");
     }
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     assert!(engine.source_bounds_3857(ids[0]).is_none());
     engine.submit_probe(&ids);
     let stats = net

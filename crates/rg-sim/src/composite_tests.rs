@@ -117,7 +117,7 @@ fn render(f: &Fixture, seed: u64, order: [usize; 3], op: CompositeOp) -> Vec<u32
     let mut net = SimNet::new(seed, 3, 29);
     let mut engine = Engine::new(Config {
         arena_bytes: ARENA,
-        ..Default::default()
+        ..cold_block_config()
     });
     let scenes: Vec<_> = order
         .iter()

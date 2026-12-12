@@ -933,7 +933,12 @@ impl Engine {
                 return Ok(());
             }
             sources::PinOutcome::Changed(old) => {
-                if self.invalidate_stale_tees(source) {
+                if self.invalidate_stale_foreground(source)
+                    && self
+                        .query
+                        .as_ref()
+                        .is_some_and(|q| q.retry_target.is_some())
+                {
                     self.restart_after_speculation(source, true);
                     return Ok(());
                 }
@@ -1311,9 +1316,15 @@ impl Engine {
                 };
                 match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
+                        let prefix = std::mem::take(parser).into_prefix();
                         if !self.sources.packed_index_fits(source, &index) {
                             self.retry_stale_pack(source);
                             return Action::Yield;
+                        }
+                        if !self.sources.packed(source)
+                            && let Some(bytes) = prefix
+                        {
+                            self.seed_probe(source, &index, &bytes);
                         }
                         self.sources.install(source, *index);
                     }
@@ -1705,6 +1716,18 @@ impl Engine {
             .iter()
             .enumerate()
             .filter(|(_, span)| {
+                // A suffix must never overtake local replay of its prefix.
+                if span.blocks.first().is_some_and(|b| {
+                    b.offset < span.start
+                        && self
+                            .prefetch
+                            .store
+                            .entries
+                            .get(&b.key)
+                            .is_some_and(|e| e.replay.is_some())
+                }) {
+                    return false;
+                }
                 span.blocks
                     .first()
                     .and_then(|b| self.blocks.get(&b.key))

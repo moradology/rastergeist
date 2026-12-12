@@ -77,6 +77,17 @@ impl SparseCogParser {
         }
     }
 
+    /// Consume a finished parser, returning the actual file prefix (which
+    /// may be shorter than the requested probe at EOF).
+    pub fn into_prefix(self) -> Option<Vec<u8>> {
+        let ParserState::Parsing { chunks, .. } = self.state else {
+            return None;
+        };
+        chunks
+            .into_iter()
+            .find_map(|(offset, bytes)| (offset == 0).then_some(bytes))
+    }
+
     /// Attempt to parse the COG index. Returns `Ok(SparseParseResult::NeedsRanges(..))`
     /// with the next byte ranges to fetch, or `Ok(SparseParseResult::Complete(index))`.
     pub fn poll_parse(
