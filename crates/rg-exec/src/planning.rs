@@ -506,7 +506,7 @@ impl Engine {
                         groups.extend(stage.mosaic_extra.iter().map(|e| e.0));
                         let mut layers = BTreeMap::new();
                         for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
-                            if matches!(mask, ClipMask::Full) && !layers.contains_key(&id) {
+                            if !matches!(mask, ClipMask::Empty) && !layers.contains_key(&id) {
                                 let layer = self.histogram_cache.select(
                                     &scenes[id].inputs,
                                     program,
@@ -958,14 +958,18 @@ impl Engine {
                             view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
                         // Neither do tiles outside the view.
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
-                        let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
-                            self.histogram_cache.select(
-                                &q.inputs,
-                                program,
-                                q.output.histogram,
-                                self.cfg.streaming_band_rows,
-                            )
-                        });
+                        let layer =
+                            masks
+                                .iter()
+                                .any(|m| !matches!(m, ClipMask::Empty))
+                                .then(|| {
+                                    self.histogram_cache.select(
+                                        &q.inputs,
+                                        program,
+                                        q.output.histogram,
+                                        self.cfg.streaming_band_rows,
+                                    )
+                                });
                         let mut hist =
                             NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
                         if raw_work.is_none() && self.ledger_residency && self.page_readback {

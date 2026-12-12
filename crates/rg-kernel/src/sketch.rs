@@ -33,6 +33,50 @@ pub struct DdSketch {
     m2: f64,
 }
 
+/// Immutable cache form. The largest finite f32 bucket key is 32640.
+/// A tile with even one oversized half-count keeps its original wide buckets.
+pub struct PackedSketch {
+    sketch: DdSketch,
+    narrow: Box<[(i16, [u16; 2])]>,
+}
+
+impl PackedSketch {
+    pub fn new(mut sketch: DdSketch) -> Self {
+        let mut narrow = Vec::with_capacity(sketch.buckets.len());
+        for bucket in &sketch.buckets {
+            let [left, right] = bucket.counts;
+            if left.max(right) > u64::from(u16::MAX) {
+                return Self {
+                    sketch,
+                    narrow: Box::default(),
+                };
+            }
+            narrow.push((bucket.key as i16, [left as u16, right as u16]));
+        }
+        sketch.buckets = Vec::new();
+        Self {
+            sketch,
+            narrow: narrow.into_boxed_slice(),
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.sketch.heap_bytes() + size_of_val(self.narrow.as_ref())
+    }
+
+    pub fn merge_into(&self, dst: &mut DdSketch) {
+        if self.narrow.is_empty() {
+            dst.merge(&self.sketch);
+        } else {
+            dst.merge_buckets(self.narrow.iter().map(|&(key, counts)| Bucket {
+                key: i32::from(key),
+                counts: counts.map(u64::from),
+            }));
+            dst.merge_moments(&self.sketch);
+        }
+    }
+}
+
 /// The only route for streaming samples into a [`DdSketch`] from outside this
 /// module. It holds the sketch exclusively and materializes the moments when it
 /// goes away, so no reader can see a `mean`/`m2` that lags the samples.
@@ -178,18 +222,46 @@ impl DdSketch {
     }
 
     pub fn merge(&mut self, other: &Self) {
+        self.merge_buckets(other.buckets.iter().cloned());
+        self.merge_moments(other);
+    }
+
+    fn merge_buckets(&mut self, incoming: impl ExactSizeIterator<Item = Bucket>) {
+        // Strip and tile reductions are already sorted. Merge long runs in
+        // one pass instead of repeatedly shifting the destination suffix.
+        if incoming.len() >= 32 && incoming.len() * 12 >= self.buckets.len() {
+            let mut merged = Vec::with_capacity(self.buckets.len() + incoming.len());
+            let mut old = self.buckets.iter().peekable();
+            for mut b in incoming {
+                while old.peek().is_some_and(|a| a.key < b.key) {
+                    merged.push(old.next().unwrap().clone());
+                }
+                if old.peek().is_some_and(|a| a.key == b.key) {
+                    let a = old.next().unwrap();
+                    b.counts[0] += a.counts[0];
+                    b.counts[1] += a.counts[1];
+                }
+                merged.push(b);
+            }
+            merged.extend(old.cloned());
+            self.buckets = merged;
+        } else {
+            for b in incoming {
+                match self.buckets.binary_search_by_key(&b.key, |a| a.key) {
+                    Ok(i) => {
+                        self.buckets[i].counts[0] += b.counts[0];
+                        self.buckets[i].counts[1] += b.counts[1];
+                    }
+                    Err(i) => self.buckets.insert(i, b),
+                }
+            }
+        }
+    }
+
+    fn merge_moments(&mut self, other: &Self) {
         self.valid_count += other.valid_count;
         self.invalid_count += other.invalid_count;
         self.include_extrema(other.min_val, other.max_val);
-        for b in &other.buckets {
-            match self.buckets.binary_search_by_key(&b.key, |a| a.key) {
-                Ok(i) => {
-                    self.buckets[i].counts[0] += b.counts[0];
-                    self.buckets[i].counts[1] += b.counts[1];
-                }
-                Err(i) => self.buckets.insert(i, b.clone()),
-            }
-        }
         for g in &other.groups {
             match self
                 .groups
@@ -371,6 +443,25 @@ mod tests {
             frame.accumulate_sketch(0, chunk.len(), &mut s, None);
         }
         s
+    }
+
+    #[test]
+    fn packed_and_wide_counts_merge_exactly() {
+        let mut values = vec![f32::MIN, f32::MAX, -0., 0., f32::NAN];
+        values.extend((-512..512).map(|i| i as f32 / 512.));
+        let mut source = sketch(&values);
+        for wide in [false, true] {
+            if wide {
+                source.buckets[0].counts[0] = 65536;
+            }
+            let packed = PackedSketch::new(source.clone());
+            assert_eq!(packed.narrow.is_empty(), wide);
+            let mut dest = sketch(&values[32..]);
+            let mut expected = dest.clone();
+            expected.merge(&source);
+            packed.merge_into(&mut dest);
+            assert_eq!(dest, expected);
+        }
     }
 
     #[test]
