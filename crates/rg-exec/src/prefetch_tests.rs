@@ -890,7 +890,7 @@ fn tee_trace(slots: u32, path: impl IntoIterator<Item = u32>) -> Vec<u32> {
         compressed_bytes: slots as usize * 16,
         ..Config::default()
     });
-    index(&mut e, 4, slots * 3, 16, Compression::None);
+    index(&mut e, 4, 128, 16, Compression::None);
     let mut gets = vec![];
     for tile in path {
         let x = tile * 4;
@@ -988,4 +988,36 @@ fn tee_history_caps_once_when_residents_shrink_during_a_hit_streak() {
     history.forget(SOURCE);
     history.replay(key, 2);
     assert_eq!(history.frequency(&key), 1);
+}
+
+#[test]
+fn tee_tracks_drifting_clusters_and_overlapping_scans() {
+    let clusters = (0..12).flat_map(|i| {
+        let base = i * 3;
+        (0..3).flat_map(move |j| {
+            let noise = 40 + i * 6 + j * 2;
+            [base, base + 1, base + 2, base + 3, noise, noise + 1]
+        })
+    });
+    let bookmarks = (0..75).flat_map(|i| {
+        let left = if i % 3 == 0 { 16 + i / 3 } else { 2 * (i % 4) };
+        [left, left + 1]
+    });
+    for path in [clusters.collect::<Vec<_>>(), bookmarks.collect()] {
+        let mut lru = Vec::new();
+        let mut misses = 0;
+        for &key in &path {
+            if let Some(i) = lru.iter().position(|&k| k == key) {
+                lru.remove(i);
+            } else {
+                misses += 1;
+                if lru.len() == 8 {
+                    lru.remove(0);
+                }
+            }
+            lru.push(key);
+        }
+        let gets = tee_trace(8, path).len();
+        assert!(gets <= misses + 8, "{gets} GETs versus {misses} LRU misses");
+    }
 }

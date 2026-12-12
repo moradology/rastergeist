@@ -94,6 +94,7 @@ impl Entry {
 pub(super) struct DemandHistory {
     consecutive_replays: usize,
     capped: bool,
+    recency_left: usize,
     recent: VecDeque<BlockKey>,
     counts: BTreeMap<BlockKey, usize>,
 }
@@ -102,23 +103,21 @@ impl DemandHistory {
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
         self.consecutive_replays = 0;
         self.capped = false;
-        // An immediate refetch suggests a change in locality. Restrict
-        // this signal to a fraction of the cache so longer cycles keep
-        // their protection against scans.
+        self.recency_left = self.recency_left.saturating_sub(1);
+        // A refetch within one cacheful suggests frequency protection
+        // displaced a useful neighbor. Fall back to LRU for a fill and
+        // two passes of the new working set while relearning demand.
         if self.counts.contains_key(&key)
-            && self
-                .recent
-                .iter()
-                .rev()
-                .take((residents / 4).max(1))
-                .any(|&k| k == key)
+            && self.recent.iter().rev().take(residents).any(|&k| k == key)
         {
             self.cap_frequencies();
+            self.recency_left = residents.saturating_mul(3);
         }
         self.record(key, residents);
     }
 
     pub fn replay(&mut self, key: BlockKey, residents: usize) {
+        self.recency_left = self.recency_left.saturating_sub(1);
         // Two cachefuls of uninterrupted hits indicate that demand fits.
         // Drop the frequency bias until pressure resumes, so a new working
         // set can replace a formerly hot loop in a single pass.
@@ -174,6 +173,7 @@ impl DemandHistory {
     }
 
     pub fn forget(&mut self, source: SourceId) {
+        self.recency_left = 0;
         self.consecutive_replays = 0;
         self.capped = false;
         self.recent.retain(|k| k.source != source);
@@ -270,7 +270,11 @@ impl CompressedStore {
             {
                 continue;
             }
-            let frequency = self.demand.frequency(&key);
+            let frequency = if self.demand.recency_left > 0 {
+                0
+            } else {
+                self.demand.frequency(&key)
+            };
             if frequency < threshold {
                 available += u64::from(entry.block.len);
                 let rank = (frequency, entry.touched, key);
