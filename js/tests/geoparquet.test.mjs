@@ -297,3 +297,18 @@ test("readRows and validator errors fall back to fallbackBackend while abort sti
   );
   assert.equal(fallbackCalls, 2);
 });
+
+test("sortby projects additional properties and sorts across groups after deduplication", async () => {
+  const rows = [item("b", { rank: 2 }), item("z", { rank: 1 }), item("a", { rank: 2 }),
+    item("absent"), item("a", { rank: 3 })];
+  const api = reader(rows, ["id", "rank", "collection"]);
+  api.readFooter = () => ({ columns: ["id", "rank", "collection"], rowGroups: [
+    { rowStart: 0, rowEnd: 2 }, { rowStart: 2, rowEnd: 5 },
+  ] });
+  const backend = new GeoParquetBackend({ ...partition(), reader: api });
+  const result = await backend.search({ sortby: [
+    { field: "properties.rank", direction: "desc" }, { field: "id", direction: "asc" },
+  ] });
+  assert.deepEqual(result.features.map(f => f.id), ["a", "b", "z", "absent"]);
+  assert.ok(api.calls.every(c => c.projected.includes("rank")));
+});

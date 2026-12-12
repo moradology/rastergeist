@@ -493,3 +493,40 @@ test("malformed installHeaderPack and attachBlockStats emit scoped packError/sta
   assert.ok(h.events.some(e => e.type === "statsError"), "malformed stats must emit statsError");
   assert.equal(h.events.filter(e => e.type === "error").length, 0, "must not emit unscoped error");
 });
+
+for (const mode of ["single", "rgb", "rgb mosaic"]) test(`input calibration agrees with series for ${mode}`, async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const url = "https://t/calibration.tif", x = 1020.5, y = 1980.5;
+  const ir = compileFormula("b0", { b0: 0 });
+  for (const scale of [2, 3]) {
+    h.events.length = 0;
+    const inputs = [{ url, scale, addOffset: 1 }];
+    await h.view({
+      ...(mode === "rgb mosaic" ? { type: "nativeMosaic3857", scenes: [{ inputs }, { inputs }] }
+        : { sources: [url], inputs }),
+      ...(mode === "single" ? { irBytes: ir } : { irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1 }),
+    });
+    for (let n = 0; n < 2000 && !h.events.some(e => e.type === "done" || e.type === "error"); n++) await flush();
+    assert.ok(h.events.some(e => e.type === "done"), h.events.find(e => e.type === "error")?.message);
+    await h.send({ type: "inspect", x, y, seq: 20 });
+    await h.send({ type: "inspectSeries", x, y, seq: 21, fetch: false, level: 0xffffffff, irBytes: ir });
+    const hit = h.events.find(e => e.type === "inspected").exact;
+    const samples = h.events.find(e => e.type === "inspectedSeries").result.samples;
+    // seam_3857 at (20,19) is 1 + 20 + 2*19.
+    const expected = (59 + 1) * scale;
+    assert.equal(hit.raw, 59);
+    if (mode === "single") assert.equal(hit.value, expected);
+    else assert.deepEqual(hit.rgb, [expected, expected, expected]);
+    assert.deepEqual(samples.map(s => s.value), Array(mode === "rgb mosaic" ? 2 : 1).fill(expected));
+  }
+  assert.deepEqual(ir, compileFormula("b0", { b0: 0 }));
+});
+
+test("incompatible RGB scene programs report a scoped error before fetching", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const ir = compileFormula("b0", { b0: 0 });
+  await h.view({ type: "nativeMosaic3857", viewportId: 17, irBytes: null, rgbIrBytes: [ir, ir, ir],
+    scenes: [2, 3].map(scale => ({ inputs: [{ url: "https://t/a", scale }] })) });
+  assert.match(h.events.find(e => e.type === "error" && e.viewportId === 17)?.message ?? "", /RGB.*calibration/);
+  assert.equal(h.requests.length, 0);
+});

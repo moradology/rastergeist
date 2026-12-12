@@ -2491,3 +2491,23 @@ test("a single-source layer drills an explicit temporal stack at its Mercator co
   assert.deepEqual((await pending).samples, samples);
   assert.equal(h.worker.posted.filter(m => m.type === "nativeMosaic3857").length, 0);
 });
+
+test("MapLibre resolves every scene against the page and drills the first RGB expression", async t => {
+  const h = setup(t);
+  drain(h);
+  const original = globalThis.location;
+  globalThis.location = { href: "https://app.example/maps/index.html" };
+  t.after(() => { if (original) globalThis.location = original; else delete globalThis.location; });
+  const scenes = ["./a.tif", { inputs: [{ url: "../b.tif?x=1", band: 2 }] }];
+  h.layer.setSource({ scenes, rgb: ["b0 + 1", "b0", "b0"] });
+  const expected = ["https://app.example/maps/a.tif", "https://app.example/b.tif?x=1"];
+  const urls = msg => msg.scenes.map(s => s.inputs[0].url);
+  assert.deepEqual(urls(h.worker.last("nativeMosaic3857")), expected);
+  assert.equal(scenes[1].inputs[0].url, "../b.tif?x=1");
+  const pending = h.layer.inspectSeries([VIEW.lng, VIEW.lat], scenes);
+  const req = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "inspectedSeries", seq: req.seq, result: { samples: [] } });
+  await pending;
+  assert.deepEqual(urls(req), expected);
+  assert.deepEqual(req.irBytes, compileFormula("b0 + 1", { b0: 0 }));
+});
