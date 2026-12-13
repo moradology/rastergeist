@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Compare the working tree with the last main revision before PR #74.
+# Default to the last main revision before PR #74. Auto needs a newer baseline.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ref=2eb09e319703a7a6d56a652253f2ca0341a78690
+ref=$(git rev-parse --verify --end-of-options "${MOSAIC_BASE:-2eb09e319703a7a6d56a652253f2ca0341a78690}^{commit}")
 base="$PWD/target/mosaic-oracle/$ref"
 mkdir -p "$base"
 if [[ ! -f "$base/oracle.wasm" ]]; then
