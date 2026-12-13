@@ -218,9 +218,24 @@ export interface FormulaBandBinding {
 
 export type FormulaBandEnv = Record<string, FormulaBandBinding>;
 
+/**
+ * One band input to bind from each STAC item: either an asset key (band 0, e.g. `"red"`) or an
+ * explicit `{ asset, band?, name? }` spec for multi-band COGs (e.g. `{ asset: "visual", band: 0, name: "r" }`).
+ */
+export interface MosaicAssetBinding {
+  /** STAC asset key on each item (e.g. `"visual"`, `"image"`, `"red"`). */
+  asset: string;
+  /** 0-based band index within the COG (default: 0). */
+  band?: number;
+  /** Optional formula variable name (defaults to `bandNames[asset]` or `asset` for band 0). */
+  name?: string;
+}
+
+export type MosaicAssetSpec = string | MosaicAssetBinding;
+
 export interface BuildMosaicOptions {
-  /** Ordered STAC asset keys to bind as formula inputs `0..N-1` (default: `["red", "nir"]`). */
-  assets?: readonly string[];
+  /** Ordered STAC asset keys or `{ asset, band?, name? }` specs to bind as formula inputs `0..N-1` (default: `["red", "nir"]`). */
+  assets?: readonly MosaicAssetSpec[];
   /** Optional mapping from asset key to formula variable name (defaults to asset key). */
   bandNames?: Record<string, string>;
   /** Optional STAC filter; when provided, `filterAndOrderStacItems` is applied automatically. */
@@ -1109,6 +1124,7 @@ function orderStacItems(
   metaOf: MetaLookup,
   pins?: ReadonlyMap<string, number>,
   excluded?: ExcludedScene[],
+  assetSpecs?: readonly NormalizedAssetSpec[],
 ): StacItem[] {
   const {
     maxCloudCover,
@@ -1172,10 +1188,12 @@ function orderStacItems(
   } else if (area && area.every(Number.isFinite) && area[2] > area[0] && area[3] > area[1]) {
     // One formula env serves every scene, so only one band scaling can cover: the most common
     // one (ties: the higher priority), so a lone odd scene cannot empty the mosaic.
+    const scalingTargets: readonly { asset: string; band: number }[] =
+      assetSpecs ?? requiredAssets.map((asset) => ({ asset, band: 0 }));
     const scaling = (item: StacItem) => {
       let out = "";
-      for (const key of requiredAssets) {
-        const band = item.assets[key]?.["raster:bands"]?.[0];
+      for (const { asset, band: bandIdx } of scalingTargets) {
+        const band = item.assets[asset]?.["raster:bands"]?.[bandIdx];
         out += `${band?.scale ?? 1},${band?.offset ?? 0};`;
       }
       return out;
@@ -1329,24 +1347,52 @@ function computeAddOffset(scale: number, offset: number): number {
   return offset / scale;
 }
 
+interface NormalizedAssetSpec {
+  asset: string;
+  band: number;
+  name?: string;
+}
+
+function normalizeAssetSpecs(assets?: readonly MosaicAssetSpec[]): NormalizedAssetSpec[] {
+  const raw: readonly MosaicAssetSpec[] = assets && assets.length > 0 ? assets : ["red", "nir"];
+  if (raw.length > MAX_SCENE_INPUTS) {
+    throw new RangeError(`At most ${MAX_SCENE_INPUTS} assets per mosaic scene (got ${raw.length})`);
+  }
+  return raw.map((spec) => {
+    if (typeof spec === "string") {
+      if (!spec.trim()) throw new TypeError("Asset key must be a non-empty string");
+      return { asset: spec, band: 0 };
+    }
+    if (!spec || typeof spec.asset !== "string" || !spec.asset.trim()) {
+      throw new TypeError("Asset spec must be a non-empty string or { asset, band?, name? }");
+    }
+    const band = spec.band ?? 0;
+    if (!Number.isInteger(band) || band < 0) {
+      throw new RangeError(`Asset band must be a non-negative integer (got ${spec.band})`);
+    }
+    const name = typeof spec.name === "string" && spec.name.trim() ? spec.name.trim() : undefined;
+    return name !== undefined ? { asset: spec.asset, band, name } : { asset: spec.asset, band };
+  });
+}
+
 type Candidate = Omit<MosaicSceneSpec, "painterOrder">;
 
-function sceneCandidate(item: StacItem, assetKeys: readonly string[], metaOf: MetaLookup): Candidate | null {
+function sceneCandidate(item: StacItem, specs: readonly NormalizedAssetSpec[], metaOf: MetaLookup): Candidate | null {
   const inputs: MosaicInputSpec[] = [];
   const rasterBands: Record<string, RasterBandInfo | null> = {};
 
-  for (const key of assetKeys) {
+  for (const { asset: key, band } of specs) {
     const asset = item.assets?.[key];
     if (!asset || typeof asset.href !== "string" || !asset.href.trim()) {
       return null;
     }
-    const rb = asset["raster:bands"]?.[0] ?? null;
-    rasterBands[key] = rb;
+    const rb = asset["raster:bands"]?.[band] ?? null;
+    if (!(key in rasterBands)) rasterBands[key] = asset["raster:bands"]?.[0] ?? null;
     const scale = typeof rb?.scale === "number" && Number.isFinite(rb.scale) ? rb.scale : 1.0;
     const offset = typeof rb?.offset === "number" && Number.isFinite(rb.offset) ? rb.offset : 0.0;
     inputs.push({
       url: asset.href.trim(),
-      band: 0,
+      band,
       assetKey: key,
       scale,
       offset,
@@ -1379,22 +1425,22 @@ export function buildStack(
   { order = "datetime", ...opts }: BuildMosaicOptions & { order?: "datetime" | "painter" } = {},
 ): MosaicSceneSpec[] {
   if (order !== "datetime" && order !== "painter") throw new RangeError("Unknown stack order");
-  const assets = opts.assets?.length ? opts.assets : ["red", "nir"];
-  if (assets.length > MAX_SCENE_INPUTS) throw new RangeError("Too many stack assets");
+  const specs = normalizeAssetSpecs(opts.assets);
+  const requiredKeys = Array.from(new Set(specs.map((s) => s.asset)));
   const unique = new Map<string, StacItem>();
   for (const item of items) unique.set(itemKey(item), item);
   const metaOf = perCallMeta();
   const selected = orderStacItems([...unique.values()], {
     dedupeByGridCode: false,
     ...opts.filter,
-    requiredAssets: [...new Set([...assets, ...(opts.filter?.requiredAssets ?? [])])],
-  }, metaOf);
+    requiredAssets: [...new Set([...requiredKeys, ...(opts.filter?.requiredAssets ?? [])])],
+  }, metaOf, undefined, undefined, specs);
   if (order === "datetime") {
     selected.sort((a, b) =>
       (metaOf(a).timestamp ?? -Infinity) - (metaOf(b).timestamp ?? -Infinity) ||
       a.id.localeCompare(b.id) || (a.collection ?? "").localeCompare(b.collection ?? ""));
   }
-  return selected.map((item, painterOrder) => ({ ...sceneCandidate(item, assets, metaOf)!, painterOrder }));
+  return selected.map((item, painterOrder) => ({ ...sceneCandidate(item, specs, metaOf)!, painterOrder }));
 }
 
 /**
@@ -1420,10 +1466,8 @@ function buildMosaicWithMeta(
   metaOf: MetaLookup,
   pins?: ReadonlyMap<string, number>,
 ): BuiltMosaic {
-  const assetKeys = opts.assets && opts.assets.length > 0 ? [...opts.assets] : ["red", "nir"];
-  if (assetKeys.length > MAX_SCENE_INPUTS) {
-    throw new RangeError(`At most ${MAX_SCENE_INPUTS} assets per mosaic scene (got ${assetKeys.length})`);
-  }
+  const specs = normalizeAssetSpecs(opts.assets);
+  const requiredKeys = Array.from(new Set(specs.map((s) => s.asset)));
   const bandNames = opts.bandNames ?? {};
   const excluded: ExcludedScene[] = [];
 
@@ -1433,12 +1477,13 @@ function buildMosaicWithMeta(
         {
           ...opts.filter,
           requiredAssets: opts.filter.requiredAssets
-            ? Array.from(new Set([...opts.filter.requiredAssets, ...assetKeys]))
-            : assetKeys,
+            ? Array.from(new Set([...opts.filter.requiredAssets, ...requiredKeys]))
+            : requiredKeys,
         },
         metaOf,
         pins,
         excluded,
+        specs,
       )
     : pins?.size
       ? [...items].sort((a, b) => (pins.get(itemKey(a)) ?? -1) - (pins.get(itemKey(b)) ?? -1))
@@ -1446,7 +1491,7 @@ function buildMosaicWithMeta(
 
   const candidates: Candidate[] = [];
   for (const item of ordered) {
-    const scene = sceneCandidate(item, assetKeys, metaOf);
+    const scene = sceneCandidate(item, specs, metaOf);
     if (scene) candidates.push(scene);
     else excluded.push({ id: item.id, reason: "missing-asset" });
   }
@@ -1499,15 +1544,18 @@ function buildMosaicWithMeta(
   // Formula bindings from the top scene's raster:bands (shared by every kept scene).
   const topScene = scenes[scenes.length - 1];
   const formulaEnv: FormulaBandEnv = {};
-  assetKeys.forEach((key, idx) => {
+  specs.forEach((spec, idx) => {
     const input = topScene?.inputs[idx];
     const binding: FormulaBandBinding = {
       idx,
       scale: input?.scale ?? 1.0,
       addOffset: input?.addOffset ?? 0.0,
     };
-    const varName = bandNames[key] ?? key;
-    formulaEnv[varName] = binding;
+    const varName =
+      spec.name ??
+      bandNames[spec.asset] ??
+      (spec.band === 0 ? spec.asset : `${spec.asset}_${spec.band}`);
+    if (!(varName in formulaEnv)) formulaEnv[varName] = binding;
     formulaEnv[`b${idx}`] = binding;
   });
 

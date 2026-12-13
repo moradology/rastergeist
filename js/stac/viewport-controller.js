@@ -136,6 +136,7 @@ export class StacViewportController {
     this.setStatus = deps.setStatus ?? (() => {});
     this.onDiscovery = deps.onDiscovery ?? (() => {});
     this.assets = deps.assets ?? ["red", "nir"];
+    this.getAssets = deps.getAssets;
     this.stacCloudFloor = deps.stacCloudFloor ?? 50;
     this.fillCloudFloor = deps.fillCloudFloor ?? this.stacCloudFloor;
     this.fillGapRequests = deps.fillGapRequests;
@@ -188,7 +189,7 @@ export class StacViewportController {
     if (typeof opts === "boolean") opts = { sticky: opts };
     const sticky = opts.sticky ?? (typeof this.sticky === "function" ? this.sticky() : this.sticky);
     return this.catalog.buildVisibleMosaic(bounds, {
-      assets: this.assets, filter: this.getFilter(), formula: this.getFormula?.(), sticky,
+      assets: this.getAssets?.() ?? this.assets, filter: this.getFilter(), formula: this.getFormula?.(), sticky,
       rankKey: opts.rankKey ?? this.getRankKey?.() ?? this.rankKey,
       painterStack: this._stack,
     });

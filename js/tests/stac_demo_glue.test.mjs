@@ -175,7 +175,10 @@ function item(id, bbox, cloud) {
     properties: { datetime: "2026-08-01T18:50:00Z", "eo:cloud_cover": cloud, "grid:code": `MGRS-${id}`, "proj:epsg": 32610 },
     assets: {
       red: { href: `https://e.test/${id}/B04.tif`, type, "raster:bands": band },
+      green: { href: `https://e.test/${id}/B03.tif`, type, "raster:bands": band },
+      blue: { href: `https://e.test/${id}/B02.tif`, type, "raster:bands": band },
       nir: { href: `https://e.test/${id}/B08.tif`, type, "raster:bands": band },
+      visual: { href: `https://e.test/${id}/TCI.tif`, type },
     },
   };
 }
@@ -967,5 +970,49 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(titles.some((t) => t.startsWith("2026-07-01T18:50:00Z")));
     assert.ok(titles.some((t) => t.startsWith("2026-07-15T18:50:00Z")));
     assert.ok(!titles.some((t) => t.includes("2026-08-10")), "rejected scene date must not leak into tooltips");
+  });
+
+  test("switching Band Mode to visual streams 3-band RGB from cached items with zero new STAC requests", async () => {
+    const p = await boot();
+    assert.equal(p.net.calls.length, 1);
+    assert.equal(p.$("maxScenes").value, "auto", "Auto · fill viewport stays default");
+
+    p.$("renderMode").value = "visual";
+    p.$("renderMode").dispatch("change");
+    p.frame();
+    await flush();
+
+    assert.equal(p.net.calls.length, 1, "switching to visual reuses cached STAC items");
+    assert.equal(p.$("ramp").disabled, true);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    assert.equal(p.$("vmin").value, "0");
+    assert.equal(p.$("vmax").value, "255");
+
+    const rgbRender = p.worker.renders().at(-1);
+    assert.equal(rgbRender.rgbIrBytes?.length, 3, "compiled 3-channel RGB IR");
+    assert.equal(rgbRender.irBytes, null);
+    assert.equal(rgbRender.vmin, 0);
+    assert.equal(rgbRender.vmax, 255);
+    assert.equal(rgbRender.gamma, 1);
+    assert.deepEqual(rgbRender.scenes[0].inputs, [
+      { url: "https://e.test/T20/TCI.tif", band: 0 },
+      { url: "https://e.test/T20/TCI.tif", band: 1 },
+      { url: "https://e.test/T20/TCI.tif", band: 2 },
+    ]);
+
+    // rgb(...) wrapper syntax compiles identically and deduplicates.
+    p.$("exprInput").value = "rgb(r, g, b)";
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    assert.equal(p.worker.renders().length, 2, "rgb(r, g, b) matches r, g, b");
+
+    // Switching back to NDVI restores scalar mode and ramp controls.
+    p.$("renderMode").value = "ndvi";
+    p.$("renderMode").dispatch("change");
+    p.frame();
+    await flush();
+    assert.equal(p.$("ramp").disabled, false);
+    const ndviRender = p.worker.renders().at(-1);
+    assert.ok(ndviRender.irBytes instanceof Uint8Array);
+    assert.equal(ndviRender.rgbIrBytes, undefined);
   });
 });
