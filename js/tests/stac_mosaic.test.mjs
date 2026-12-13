@@ -667,3 +667,71 @@ test("fillViewport keeps a narrow UTM-seam sliver between coarse 7000-sample col
   }).map((i) => i.id);
   assert.deepEqual([...kept].sort(), ["east", "sliver", "west"]);
 });
+
+test("multi-band STAC asset specs bind bands 0..2 of one COG with per-band scaling and names", () => {
+  const type = "image/tiff; application=geotiff; profile=cloud-optimized";
+  const makeRgbItem = (id, cloud, bands) => ({
+    id,
+    type: "Feature",
+    bbox: [-120.5, 38.8, -119.5, 39.4],
+    properties: {
+      datetime: "2026-08-01T18:50:00Z",
+      "eo:cloud_cover": cloud,
+      "grid:code": `MGRS-${id}`,
+      "proj:epsg": 32610,
+    },
+    assets: {
+      visual: { href: `https://example.test/${id}/TCI.tif`, type, "raster:bands": bands },
+    },
+  });
+
+  const stdBands = [
+    { scale: 1, offset: 0, nodata: 0 },
+    { scale: 1, offset: 0, nodata: 0 },
+    { scale: 1, offset: 0, nodata: 0 },
+  ];
+  const oddBand2 = [
+    { scale: 1, offset: 0, nodata: 0 },
+    { scale: 1, offset: 0, nodata: 0 },
+    { scale: 0.5, offset: 0, nodata: 0 },
+  ];
+
+  const assets = [
+    { asset: "visual", band: 0, name: "r" },
+    { asset: "visual", band: 1, name: "g" },
+    { asset: "visual", band: 2, name: "b" },
+  ];
+  const built = buildRastergeistMosaic(
+    [makeRgbItem("A", 5, stdBands), makeRgbItem("B", 10, oddBand2)],
+    { assets, filter: { maxCloudCover: 25 } },
+  );
+
+  assert.equal(built.scenes.length, 1);
+  assert.equal(built.scenes[0].id, "A");
+  assert.deepEqual(built.excluded, [{ id: "B", reason: "band-scaling" }]);
+  assert.deepEqual(built.mosaic[0].inputs, [
+    { url: "https://example.test/A/TCI.tif", band: 0 },
+    { url: "https://example.test/A/TCI.tif", band: 1 },
+    { url: "https://example.test/A/TCI.tif", band: 2 },
+  ]);
+  assert.equal(built.formulaEnv.r.idx, 0);
+  assert.equal(built.formulaEnv.g.idx, 1);
+  assert.equal(built.formulaEnv.b.idx, 2);
+  assert.equal(built.formulaEnv.b0.idx, 0);
+  assert.equal(built.formulaEnv.b1.idx, 1);
+  assert.equal(built.formulaEnv.b2.idx, 2);
+  assert.deepEqual(normalizeMosaic(built.mosaic)[0].inputs, built.mosaic[0].inputs);
+
+  // Without explicit names, bands > 0 get `<asset>_<band>` rather than overwriting `<asset>`.
+  const unnamed = buildRastergeistMosaic([makeRgbItem("A", 5, stdBands)], {
+    assets: [{ asset: "visual", band: 0 }, { asset: "visual", band: 1 }, { asset: "visual", band: 2 }],
+  });
+  assert.equal(unnamed.formulaEnv.visual.idx, 0);
+  assert.equal(unnamed.formulaEnv.visual_1.idx, 1);
+  assert.equal(unnamed.formulaEnv.visual_2.idx, 2);
+
+  // Validation rejects empty asset names and invalid band numbers.
+  assert.throws(() => buildRastergeistMosaic([], { assets: [""] }), TypeError);
+  assert.throws(() => buildRastergeistMosaic([], { assets: [{ asset: "visual", band: -1 }] }), RangeError);
+  assert.throws(() => buildRastergeistMosaic([], { assets: [{ asset: "visual", band: 1.5 }] }), RangeError);
+});

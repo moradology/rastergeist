@@ -336,7 +336,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
     const wasm = (await WebAssembly.instantiate(compiledWasm, {})).exports;
     const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
     abi.setDrainingEnabled(false);
-    const size = 64;
+    const size = 512; // full tile so early-stop never cancels the fetch before L2 commit
     const stage = wasm.rg_alloc(65536);
     const output = new Uint8Array(size * size * 4);
     let done = null, failure = null, l2Responses = 0, httpCounted = 0, overrunsSeen = 0;
