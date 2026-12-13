@@ -483,6 +483,7 @@ pub struct Engine {
     validity: ValidityCache,
     /// The host's native tile residency and GPU budget: every eviction decision.
     residency: ResidencyLedger,
+    residency_cancellation: Option<QueryId>,
     /// Hosted by a GPU renderer: native views are emitted as Manifest v4 and
     /// planned against the ledger's resident set instead of a submitted `have`.
     ledger_residency: bool,
@@ -551,6 +552,7 @@ impl Engine {
             mask_cache: rg_mosaic::MaskCache::default(),
             validity: ValidityCache::default(),
             residency,
+            residency_cancellation: None,
             ledger_residency: cfg.gpu_expr,
             stack_limit: 0,
             page_readback: false,
@@ -754,9 +756,19 @@ impl Engine {
             return;
         }
         self.clear_pending_manifests();
-        if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
+        if let Some(q) = &self.query
+            && q.phase.run().is_some()
+        {
+            self.residency_cancellation = Some(q.id);
             self.finish_query(QueryExit::Cancelled);
         }
+    }
+
+    /// Take the last running query cancelled by a residency change. Hosts that
+    /// track terminal outcomes should drain this after each command, since
+    /// cancellation produces no poll action.
+    pub fn take_residency_cancellation(&mut self) -> Option<QueryId> {
+        self.residency_cancellation.take()
     }
 
     /// What the page pool of the paged native path holds.
