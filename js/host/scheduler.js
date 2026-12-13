@@ -200,9 +200,24 @@ export function deadline(promise, ms, phase, url, onExpire = () => {}, setTimer 
 /** A transferred slab is the credit. A waiter only observes availability;
  * it must take again after waking because another reader may have resumed. */
 export class CreditPool {
-  constructor(slabs = []) {
-    this.free = [...slabs];
-    this.total = slabs.length;
+  constructor(slabs = [], slabBytes = slabs[0]?.byteLength ?? 0) {
+    if (!Number.isInteger(slabBytes) || slabBytes < 0 || (slabs.length > 0 && slabBytes === 0)) {
+      throw new Error("invalid slab size");
+    }
+    this.slabBytes = slabBytes;
+    this.free = [];
+    for (const slab of slabs) {
+      if (
+        !(slab instanceof ArrayBuffer) ||
+        !slab.byteLength ||
+        slab.byteLength !== this.slabBytes ||
+        this.free.includes(slab)
+      ) {
+        throw new Error("invalid slab");
+      }
+      this.free.push(slab);
+    }
+    this.total = this.free.length;
     this.outstanding = 0;
     this.pending = null;
   }
@@ -212,8 +227,15 @@ export class CreditPool {
     return slab;
   }
   put(slab) {
-    if (!(slab instanceof ArrayBuffer) || !slab.byteLength ||
-        !this.outstanding || this.free.includes(slab)) throw new Error("invalid slab return");
+    if (
+      !(slab instanceof ArrayBuffer) ||
+      !slab.byteLength ||
+      slab.byteLength !== this.slabBytes ||
+      !this.outstanding ||
+      this.free.includes(slab)
+    ) {
+      throw new Error("invalid slab return");
+    }
     this.outstanding--;
     this.free.push(slab);
     this.wake();

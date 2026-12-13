@@ -76,14 +76,25 @@ export class DecodePool {
     this.samples.length = this.firstSample = this.loadMs = 0;
   }
 
+  readyCount() {
+    let n = 0;
+    for (const l of this.lanes.values()) if (l.ready) n++;
+    return n;
+  }
+
   // Activation requires consecutive lane IDs. Start the next lane only
   // after its predecessor is admitted. Never block startup on a slow worker.
   prime(count, timeoutMs = 5000) {
     const target = Math.min(count, this.cap);
-    if (!target || this.lanes.size >= target) return Promise.resolve();
-    if (this.priming) return this.priming;
+    if (!target || this.readyCount() >= target) return Promise.resolve();
+    if (this.priming && this.primingGen === this.generation) {
+      this.primeTarget = Math.max(this.primeTarget ?? 0, target);
+      return this.priming;
+    }
     this.clearLoad();
     const gen = this.generation;
+    this.primingGen = gen;
+    this.primeTarget = target;
     const TIMED_OUT = Symbol("timeout");
     const run = (async () => {
       let timer;
@@ -95,7 +106,7 @@ export class DecodePool {
             })
           : null;
       try {
-        while (this.generation === gen && this.lanes.size < target) {
+        while (this.generation === gen && this.readyCount() < this.primeTarget) {
           const pending = [...this.lanes.values()].find((l) => !l.ready);
           const ready = pending
             ? pending.readyPromise
@@ -113,7 +124,10 @@ export class DecodePool {
         }
       } finally {
         clearTimeout(timer);
-        if (this.priming === run) this.priming = null;
+        if (this.priming === run) {
+          this.priming = null;
+          this.primeTarget = 0;
+        }
       }
     })();
     this.priming = run;
@@ -189,8 +203,8 @@ export class DecodePool {
     try {
       if (!current()) return;
       if (m.type === "ready") {
-        if (!current() || lane.generation !== this.generation) {
-          this.drop(lane);
+        if (!current() || lane.ready || lane.generation !== this.generation) {
+          if (!lane.ready) this.drop(lane);
           return;
         }
         lane.memBytes = m.memBytes;
@@ -280,6 +294,8 @@ export class DecodePool {
   reset(epoch) {
     this.epoch = epoch;
     this.generation++;
+    this.priming = null;
+    this.primeTarget = 0;
     this.clearLoad();
     for (const id of this.routes.keys()) this.cancel(id);
     for (const l of [...this.lanes.values()]) {

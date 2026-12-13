@@ -7,8 +7,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush, setTimeout as sleep } from "node:timers/promises";
 import {
-  FetchTimeoutError, FrameSlice, PaceGate, deadline, macrotask,
+  CreditPool, FetchTimeoutError, FrameSlice, PaceGate, deadline, macrotask,
 } from "../host/scheduler.js";
+import { DecodePool } from "../host/decode_pool.js";
 import { compileFormula } from "../../dist/host/expr.js";
 import { serveDecoder } from "../host/decode_worker.js";
 import { gpu } from "./gl_mock.mjs";
@@ -103,6 +104,73 @@ test("deadline rejects with an actionable TimeoutError and aborts the request", 
   assert.equal(await deadline(Promise.resolve(7), 5, "body", "x"), 7);
   assert.equal(await deadline(Promise.resolve(8), 0, "body", "x"), 8, "0 disables the deadline");
   await assert.rejects(deadline(sleep(50), 5, "body", "https://cog.example/a.tif"), /stalled: no response bytes for 5 ms/);
+});
+
+test("CreditPool rejects malformed slab byteLength without corrupting conservation and leaves jumbo path unaffected", async (t) => {
+  assert.throws(() => new CreditPool([new ArrayBuffer(32)], 64), /invalid slab/);
+  const credits = new CreditPool([new ArrayBuffer(64), new ArrayBuffer(64)], 64);
+  const s0 = credits.take();
+  const s1 = credits.take();
+  assert.equal(credits.size, 0);
+  assert.equal(credits.outstanding, 2);
+  assert.equal(credits.conserved(2), true);
+
+  let woke = 0;
+  const waiting = credits.wait().then(() => { woke++; });
+
+  // Malformed slab sizes (too small, too large, zero-length) are rejected without changing credits or waking waiters.
+  for (const bad of [new ArrayBuffer(1), new ArrayBuffer(63), new ArrayBuffer(65), new ArrayBuffer(0)]) {
+    assert.throws(() => credits.put(bad), /invalid slab return/);
+  }
+  await flush();
+  assert.equal(woke, 0, "malformed slab return must not wake waiters");
+  assert.equal(credits.size, 0);
+  assert.equal(credits.outstanding, 2);
+  assert.equal(credits.conserved(2), true);
+
+  // Returning valid 64-byte slabs restores credits and wakes waiters normally.
+  credits.put(structuredClone(s0, { transfer: [s0] }));
+  await waiting;
+  assert.equal(woke, 1);
+  credits.put(structuredClone(s1, { transfer: [s1] }));
+  assert.equal(credits.size, 2);
+  assert.equal(credits.outstanding, 0);
+  assert.equal(credits.conserved(2), true);
+
+  // Jumbo strips bypass CreditPool credit returns while normal slabs still validate against slabBytes.
+  const sent = [], consumed = [];
+  const port = { postMessage: (m) => sent.push(m) };
+  const pool = new DecodePool({
+    cap: 1,
+    epoch: 1,
+    slabs: 1,
+    slabBytes: 64,
+    spawn: () => port,
+    activate: () => true,
+    lost: () => {},
+    consume: async (m) => consumed.push({ jumbo: Boolean(m.jumbo), byteLen: m.byteLen }),
+  });
+  t.after(() => pool.shrink());
+  await pool.start();
+  port.onmessage({ data: { type: "ready", epoch: 1 } });
+  await flush();
+  const laneCredits = new CreditPool([new ArrayBuffer(64)], 64);
+  const normalSlab = laneCredits.take();
+  pool.dispatch({ worker: 0, fetchId: 1n, epoch: 1, tables: [], blob: new Uint8Array(41) }, { url: "https://example.test" });
+  port.onmessage({
+    data: { type: "strip", worker: 0, epoch: 1, fetchId: 1n, rowStart: 0, rows: 1, byteLen: 128, slab: new ArrayBuffer(128), jumbo: true },
+  });
+  port.onmessage({
+    data: { type: "strip", worker: 0, epoch: 1, fetchId: 1n, rowStart: 1, rows: 1, byteLen: 64, slab: normalSlab },
+  });
+  await flush();
+  await pool.lanes.get(0).queue;
+  assert.deepEqual(consumed, [{ jumbo: true, byteLen: 128 }, { jumbo: false, byteLen: 64 }]);
+  const creditMsgs = sent.filter((m) => m.type === "credit");
+  assert.equal(creditMsgs.length, 1, "only the normal slab returns a credit");
+  laneCredits.put(creditMsgs[0].slabs[0]);
+  assert.equal(laneCredits.size, 1);
+  assert.equal(laneCredits.conserved(1), true);
 });
 
 // ---------------------------------------------------------------------------
