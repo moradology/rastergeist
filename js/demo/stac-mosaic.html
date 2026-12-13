@@ -369,7 +369,9 @@
     const urlParams = new URLSearchParams(globalThis.location?.search);
     const preset = urlParams.get("preset");
     const singleViewport = urlParams.get("frames") === "single";
+    const WORLD = 2 * Math.PI * 6378137;
     let paintedBounds = null;
+    let lastRenderedBounds = null;
     let pendingPaintedBounds = null;
     let pendingTransformClear = false;
     if (singleViewport) mapCanvas.style.transformOrigin = "0 0";
@@ -632,8 +634,16 @@
       showTileSavings(null);
     }
 
+    function boundsOverlap(a, b) {
+      if (!a || !b) return false;
+      if (a[1] >= b[3] || a[3] <= b[1]) return false;
+      const k = Math.floor((b[0] - a[2]) / WORLD) + 1;
+      return a[0] + k * WORLD < b[2] && a[2] + k * WORLD > b[0];
+    }
+
     // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
     function clearFrame() {
+      lastRenderedBounds = null;
       if (singleViewport) {
         paintedBounds = null;
         pendingPaintedBounds = null;
@@ -675,12 +685,14 @@
         return null;
       }
       const [w, h] = getViewSize();
+      const bounds = getBounds();
+      lastRenderedBounds = bounds;
       return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
         mosaic: mosaic.mosaic,
         formula: currentFormula(),
         env: mosaic.formulaEnv,
-        bounds: getBounds(),
+        bounds,
         width: w,
         height: h,
         mesh: $("showMesh").checked,
@@ -752,10 +764,10 @@
 
     function onDiscovery(e) {
       if (e.state === "searching") {
-        // Nothing cached here: the previous viewport's scenes and frame would describe another
-        // place, so blank both until the search settles (resident tiles stay warm).
+        // Nothing cached here: only blank the frame when the previous rendered bounds
+        // have zero overlap with the new camera (periodic world-wrap aware).
         if (!e.cached) {
-          clearFrame();
+          if (!boundsOverlap(lastRenderedBounds, getBounds())) clearFrame();
           showSearchingStack();
         }
         return;

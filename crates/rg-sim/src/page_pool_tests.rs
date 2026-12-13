@@ -2071,3 +2071,174 @@ fn shrinking_arena_budget_below_block_size_fails_instead_of_idling() {
         "expected BudgetInfeasible failure, got {failed:?}"
     );
 }
+
+#[test]
+fn band_pools_preserve_residency_across_scene_count_whipsaw_and_warm_toggle() {
+    let make_band = |bbox: [f64; 4], seed: u16| {
+        let spec = GeoTiffSpec {
+            width: 512,
+            height: 512,
+            bands: 1,
+            sample: GeoTiffSample::U16,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox,
+            epsg: 3857,
+        };
+        write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(256),
+                overviews: true,
+                ..Default::default()
+            },
+            |buf| {
+                for i in 0..(512 * 512) {
+                    let v = ((i as u16).wrapping_add(seed) % 500) + 1;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            },
+        )
+        .to_vec()
+    };
+
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 256,
+        retain_warm: true,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    // Tight cap: holds ~18 two-band pools (~5-6 slots each + tables) with 20% warm headroom,
+    // but would overflow if zooming 8->2 regrew active pools 4x.
+    let cap: u64 = 16 * MIB;
+    e.set_native_residency_cap(cap);
+    let mut net = SimNet::new(125, 64, 8192);
+    let mut scenes = Vec::new();
+    for s in 0..9u32 {
+        let x0 = f64::from(s) * 64.0;
+        let bbox = [x0, 0.0, x0 + 512.0, 512.0];
+        let red = SourceId(1 + s * 2);
+        let nir = SourceId(2 + s * 2);
+        for (id, seed) in [(red, (s * 17) as u16), (nir, (s * 31 + 5) as u16)] {
+            let file = make_band(bbox, seed);
+            e.register_source_index(id, parse_cog(&file).unwrap());
+            net.add_source(id, file, "s2");
+        }
+        scenes.push(rg_exec::MosaicScene {
+            inputs: vec![InputBinding::auto(red, 0), InputBinding::auto(nir, 0)],
+            bounds: Some(bbox),
+        });
+    }
+    let prog = Program::compile(&Expr::norm_diff(Expr::band(1), Expr::band(0))).unwrap();
+    let run = |e: &mut Engine, net: &mut SimNet, indices: &[usize], cam: rg_exec::Camera3857| {
+        let pick: Vec<_> = indices.iter().map(|&i| scenes[i].clone()).collect();
+        e.submit_native_mosaic_with_sketch(pick, cam, prog.clone(), Default::default(), false, None);
+        let (mut pools, mut frees, mut strips) = (0usize, 0usize, 0usize);
+        let stats = net
+            .drive(e, |e, a| {
+                match a {
+                    Action::GpuLayer(blob) => {
+                        let d = manifest_v4::decode(&blob).unwrap();
+                        pools += d.commands.iter().filter(|w| w[0] & 255 == OP_POOL).count();
+                        frees += d
+                            .commands
+                            .iter()
+                            .filter(|w| w[0] & 255 == OP_FREE_POOL)
+                            .count();
+                    }
+                    Action::NativeBandStrip { token, .. } => {
+                        strips += 1;
+                        e.release(token);
+                    }
+                    a => panic!("unexpected action: {a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            e.residency_gpu_bytes() <= cap,
+            "residency {} exceeded cap {cap}",
+            e.residency_gpu_bytes()
+        );
+        (pools, frees, strips, stats.http_block_fetches)
+    };
+
+    let wide = camera(512.0, 256.0, 512, 2.0);
+    let zoomed = camera(256.0, 256.0, 256, 1.0);
+
+    // 1. Cold 8-scene load: allocates 16 band pools.
+    let (pools, frees, strips, _) = run(&mut e, &mut net, &[0, 1, 2, 3, 4, 5, 6, 7], wide);
+    assert_eq!((pools, frees), (16, 0));
+    assert!(strips > 0);
+
+    // 2. Zoom in 8 -> 2 scenes: 0 OP_POOL wipes, 0 OP_FREE_POOL evictions.
+    let (pools, frees, _, _) = run(&mut e, &mut net, &[0, 1], zoomed);
+    assert_eq!((pools, frees), (0, 0), "8->2 must not regrow/wipe or evict warm pools");
+
+    // 3. Zoom back out 2 -> 8 scenes: 0 OP_POOL wipes, 0 OP_FREE_POOL, 0 strips, 0 HTTP fetches.
+    let (pools, frees, strips, gets) = run(&mut e, &mut net, &[0, 1, 2, 3, 4, 5, 6, 7], wide);
+    assert_eq!(
+        (pools, frees, strips, gets),
+        (0, 0, 0, 0),
+        "2->8 must reuse all resident scenes without re-streaming"
+    );
+
+    // 4. Alternating 9th scene enters (scene 7 leaves, scene 8 enters): only 2 new pools, 0 evictions.
+    let (pools, frees, _, _) = run(&mut e, &mut net, &[0, 1, 2, 3, 4, 5, 6, 8], wide);
+    assert_eq!(
+        (pools, frees),
+        (2, 0),
+        "warm headroom must hold the 8th scene while the 9th scene allocates"
+    );
+
+    // 5. Toggle back to original 8 scenes: 0 OP_POOL, 0 OP_FREE_POOL, 0 strips, 0 HTTP fetches.
+    let (pools, frees, strips, gets) = run(&mut e, &mut net, &[0, 1, 2, 3, 4, 5, 6, 7], wide);
+    assert_eq!(
+        (pools, frees, strips, gets),
+        (0, 0, 0, 0),
+        "toggling back must hit warm scene without ping-pong"
+    );
+
+    // 6. Cold 2 -> 8 under tight cap: gracefully shrinks oversized pools instead of overflowing.
+    let mut tight = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 256,
+        retain_warm: true,
+        ..Default::default()
+    });
+    tight.set_ledger_residency(true);
+    let tight_cap: u64 = 5 * MIB;
+    tight.set_native_residency_cap(tight_cap);
+    for s in 0..8u32 {
+        let x0 = f64::from(s) * 64.0;
+        let bbox = [x0, 0.0, x0 + 512.0, 512.0];
+        for (id, seed) in [(SourceId(1 + s * 2), (s * 17) as u16), (SourceId(2 + s * 2), (s * 31 + 5) as u16)] {
+            let file = make_band(bbox, seed);
+            tight.register_source_index(id, parse_cog(&file).unwrap());
+        }
+    }
+    let pick2: Vec<_> = [0, 1].iter().map(|&i| scenes[i].clone()).collect();
+    tight.submit_native_mosaic_with_sketch(pick2, zoomed, prog.clone(), Default::default(), false, None);
+    net.drive(&mut tight, |e, a| {
+        if let Action::NativeBandStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(tight.residency_gpu_bytes() <= tight_cap);
+    let pick8: Vec<_> = (0..8).map(|i| scenes[i].clone()).collect();
+    tight.submit_native_mosaic_with_sketch(pick8, wide, prog, Default::default(), false, None);
+    net.drive(&mut tight, |e, a| {
+        if let Action::NativeBandStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(tight.residency_gpu_bytes() <= tight_cap);
+}

@@ -342,6 +342,94 @@ impl BandPools {
                 true
             }
         });
+        // Stabilize per-band pool caps against the global budget rather than
+        // dividing by instantaneous `scene_count`: keeping compatible resident
+        // pools avoids destructive OP_POOL regrow/shrink whipsaw across zooms.
+        let total_pool_cap = limits.cap.saturating_sub(fixed + self.mesh_bytes);
+        struct ActiveBand {
+            weight: u64,
+            min_bytes: u64,
+            existing_bytes: Option<u64>,
+        }
+        let mut active: BTreeMap<(GroupId, BandKey), ActiveBand> = BTreeMap::new();
+        for v in &views {
+            let log2 = limits.page_log2(&v.levels);
+            let table = limits.table_geometry(&v.levels);
+            let probe = PagedLimits {
+                fixed: 0,
+                cap: total_pool_cap,
+                page_size: 1 << log2,
+                ..limits
+            };
+            for b in &v.expr.inputs {
+                active.entry((v.group, b.key)).or_insert_with(|| {
+                    let existing_bytes = self
+                        .pools
+                        .get(&(v.group, b.key))
+                        .and_then(|p| p.pages.compatible_pool_bytes(probe, &v.levels, b.format));
+                    let slot = b.format.slot_bytes(log2);
+                    ActiveBand {
+                        weight: b.format.bytes_per_texel(),
+                        // Account for POOL_SLACK_SHIFT (1/16) so PoolGeometry::choose fits >= 1 slot.
+                        min_bytes: table.bytes() + slot.saturating_mul(16).div_ceil(15),
+                        existing_bytes,
+                    }
+                });
+            }
+        }
+        let total_weight: u64 = active.values().map(|a| a.weight).sum::<u64>().max(1);
+        // In a mosaic, reserve 20% of the pool budget as warm-scene headroom so
+        // scenes scrolling just offscreen (e.g. an alternating 9th scene in an
+        // 8-scene stack) stay resident instead of ping-ponging OP_FREE_POOL/OP_POOL.
+        let active_budget = if mosaic && active.len() > 2 {
+            total_pool_cap.saturating_mul(4) / 5
+        } else {
+            total_pool_cap
+        };
+        let fair_share = |a: &ActiveBand| active_budget.saturating_mul(a.weight) / total_weight;
+        let mut kept: BTreeSet<(GroupId, BandKey)> = active
+            .iter()
+            .filter_map(|(&k, a)| a.existing_bytes.map(|_| k))
+            .collect();
+        let mut kept_bytes: u64 = active.values().filter_map(|a| a.existing_bytes).sum();
+        let mut new_min_bytes: u64 = active
+            .values()
+            .filter(|a| a.existing_bytes.is_none())
+            .map(|a| a.min_bytes)
+            .sum();
+        while kept_bytes.saturating_add(new_min_bytes) > total_pool_cap {
+            let Some(victim) = kept.iter().copied().max_by_key(|k| {
+                let a = &active[k];
+                let cur = a.existing_bytes.unwrap_or(0);
+                (cur.saturating_sub(fair_share(a)), cur)
+            }) else {
+                break;
+            };
+            kept.remove(&victim);
+            let a = &active[&victim];
+            kept_bytes -= a.existing_bytes.unwrap_or(0);
+            new_min_bytes = new_min_bytes.saturating_add(a.min_bytes);
+        }
+        let rem_cap = total_pool_cap.saturating_sub(kept_bytes);
+        let rem_weight: u64 = active
+            .iter()
+            .filter(|(k, _)| !kept.contains(*k))
+            .map(|(_, a)| a.weight)
+            .sum::<u64>()
+            .max(1);
+        let band_cap = |id: &(GroupId, BandKey)| -> u64 {
+            let a = &active[id];
+            if kept.contains(id) {
+                a.existing_bytes.unwrap()
+            } else {
+                let rem_share = rem_cap.saturating_mul(a.weight) / rem_weight;
+                if mosaic {
+                    rem_share.min(fair_share(a).max(a.min_bytes))
+                } else {
+                    rem_share
+                }
+            }
+        };
         for BandScene {
             index,
             group,
@@ -371,12 +459,7 @@ impl BandPools {
                 let bytes = format.bytes_per_texel();
                 let share = PagedLimits {
                     fixed: 0,
-                    cap: limits
-                        .cap
-                        .saturating_sub(fixed + self.mesh_bytes)
-                        .saturating_mul(bytes)
-                        / weight
-                        / scene_count,
+                    cap: band_cap(&(group, key)),
                     page_size: 1 << log2,
                     ..limits
                 };

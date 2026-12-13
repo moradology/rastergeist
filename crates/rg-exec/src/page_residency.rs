@@ -991,6 +991,24 @@ impl PageState {
         self.hidden_tiles
     }
 
+    /// Current pool + page-table bytes if the existing pool matches the format,
+    /// page size, table geometry and device limits (ignoring cap / regrow).
+    pub(crate) fn compatible_pool_bytes(
+        &self,
+        limits: PagedLimits,
+        layer: &[LevelGeometry],
+        format: impl Into<PoolFormat> + Copy,
+    ) -> Option<u64> {
+        let pool = self.pool?;
+        let table = limits.table_geometry(layer);
+        (pool.page_log2 == limits.page_log2(layer)
+            && pool.format == format.into()
+            && self.table.geometry == Some(table)
+            && pool.side() <= limits.max_texture
+            && u32::from(pool.layers) <= limits.max_layers)
+            .then(|| pool.bytes() + table.bytes())
+    }
+
     fn keeps(
         &self,
         pool: PoolGeometry,

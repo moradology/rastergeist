@@ -883,4 +883,23 @@ describe("stac-mosaic.html glue (real page script)", () => {
     p.frame();
     assert.equal(canvas.style.transform, "");
   });
+
+  test("issue #125: uncached STAC search keeps the rendered frame when camera bounds overlap", async () => {
+    const p = await boot();
+    assert.equal(p.worker.renders().length, 1, "initial render posted");
+    const clearsBefore = p.worker.of("cancel").filter((m) => m.clear).length;
+
+    // Click zoomOut once: new bounds overlap the previous rendered bounds even if STAC isn't cached.
+    p.$("zoomOut").dispatch("click");
+    await flush(6);
+    const clearsAfterOverlap = p.worker.of("cancel").filter((m) => m.clear).length;
+    assert.equal(clearsAfterOverlap, clearsBefore, "overlapping uncached search must not blank the frame");
+
+    // Jump to Alps preset (zero overlap with Lake Tahoe): MUST blank the frame.
+    p.$("jumpPreset").value = "alps";
+    p.$("jumpPreset").dispatch("change");
+    await flush(6);
+    const clearsAfterDisjoint = p.worker.of("cancel").filter((m) => m.clear).length;
+    assert.ok(clearsAfterDisjoint > clearsBefore, "disjoint uncached search must blank the frame");
+  });
 });

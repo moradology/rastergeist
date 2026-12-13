@@ -187,8 +187,8 @@ export class NativeRenderer {
     return lost;
   }
 
-  /** GPU bytes held outside tiles (LUT, world-copy origins, drawable, patches): Rust's ledger input. */
-  fixedGpuBytes() { return this.gpuBytes - this.bytes; }
+  /** GPU bytes held outside tiles and the evictable pan cache: Rust's ledger input. */
+  fixedGpuBytes() { return this.gpuBytes - this.bytes - this.panCacheBytes; }
 
   /** A replacement engine restarts its sequence at 1. */
   resetSequence() { this.lastSeq = 0; }
@@ -205,6 +205,7 @@ export class NativeRenderer {
     if (!this.ownsDrawable) return;
     const bytes = (this.gl.canvas?.width || 0) * (this.gl.canvas?.height || 0) * 8;
     const delta = bytes - (this.drawableBytes ?? 0);
+    if (delta > 0) this.fitPanBeforeAllocation(delta);
     this.drawableBytes = bytes;
     this.accountFixed(delta);
   }

@@ -10,7 +10,7 @@ import { BG, MAX_LEVELS } from "./programs.js";
 import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FREE_POOL, V4_POOL, readV4 } from "./manifest_codec.js";
 import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, poolBytes, pageTableBytes, poolGeometry } from "./page_pool.js";
 import { RawPass } from "./raw_pass.js";
-import { SceneGeometry } from "./scene_geometry.js";
+import { SceneGeometry, sceneGeometryBytes } from "./scene_geometry.js";
 import { decodeR32ui, meshFromVertices, meshPixel } from "./coverage.js";
 
 const RGBA8_FORMAT = 0, R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
@@ -143,7 +143,7 @@ export class PagedView {
           if (!pool) {
             const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
             pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
-              delta => this.accountFixed(delta));
+              delta => { if (delta > 0) this.fitPanBeforeAllocation(delta); this.accountFixed(delta); });
             pool.privateUnpack = this.privateUnpack;
             this.pools.set(id, pool);
           }
@@ -244,6 +244,7 @@ export class PagedView {
       const geometry = scene.geometry ?? new SceneGeometry(this.gl, this.origins, (delta) => this.accountTiles(delta));
       try {
         geometry.add(scene);
+        this.fitPanBeforeAllocation(sceneGeometryBytes(geometry.vertices, geometry.indices) - geometry.bytes);
         geometry.upload();
       } catch (error) {
         geometry.dispose();
@@ -288,6 +289,7 @@ export class PagedView {
   enableRaw() {
     if (!this.rawPass) {
       this.rawPass = new RawPass(this.gl, this.rawSources);
+      this.fitPanBeforeAllocation(this.rawPass.ring.size);
       this.accountFixed(this.rawPass.ring.size);
     }
   }

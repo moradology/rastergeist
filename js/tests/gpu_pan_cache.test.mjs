@@ -1463,3 +1463,30 @@ test("audit regressions: exact settle/readback strictness, polar-cap parity, sin
   c.r.dispose();
   assert.equal(c.g.live.size, 0);
 });
+
+test("issue #125: fixedGpuBytes excludes evictable panCacheBytes and scene geometry evicts pan cache before allocating", () => {
+  const h = setup({ width: 64, height: 48 });
+  let fixedNotifications = 0;
+  h.r.fixedChanged = () => { fixedNotifications++; };
+  const fixedBefore = h.r.fixedGpuBytes();
+  assert.equal(h.r.panCacheBytes, 0);
+  h.r.commit(64, 48);
+  assert.equal(h.r.panCacheBytes, 64 * 48 * 4);
+  assert.equal(h.r.fixedGpuBytes(), fixedBefore, "allocating the pan cache must not inflate fixedGpuBytes");
+  assert.equal(fixedNotifications, 0, "pan cache allocation must not fire fixedChanged");
+  h.r.releasePan("budget");
+  assert.equal(h.r.panCacheBytes, 0);
+  assert.equal(h.r.fixedGpuBytes(), fixedBefore, "releasing the pan cache must not change fixedGpuBytes");
+  assert.equal(fixedNotifications, 0, "pan cache release must not fire fixedChanged");
+
+  // Re-reserve the ring, tighten byteCap to current gpuBytes, then verify fitPanBeforeAllocation evicts
+  // the ring before a new SceneGeometry upload would exceed byteCap.
+  h.r.commit(64, 48);
+  assert.equal(h.r.panCacheBytes, 64 * 48 * 4);
+  h.r.byteCap = h.r.gpuBytes + 16;
+  h.r.fitPanBeforeAllocation(1024);
+  assert.equal(h.r.panCacheBytes, 0, "pan cache yields before allocation exceeds byteCap");
+  assert.ok(h.r.gpuBytes + 1024 <= h.r.byteCap);
+  h.r.dispose();
+  assert.equal(h.g.live.size, 0);
+});
