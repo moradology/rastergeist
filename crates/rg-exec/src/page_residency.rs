@@ -997,29 +997,32 @@ impl PageState {
         wanted: PageTableGeometry,
     ) -> Option<PageTableGeometry> {
         let existing = self.table.geometry?;
-        let ok = if limits.band {
-            existing.side_log2 >= wanted.side_log2 && existing.windows() >= wanted.windows()
-        } else {
-            existing == wanted
-        };
+        let [w, h] = existing.size();
+        let ok = w <= limits.max_texture
+            && h <= limits.max_texture
+            && if limits.band {
+                existing.side_log2 >= wanted.side_log2 && existing.windows() >= wanted.windows()
+            } else {
+                existing == wanted
+            };
         ok.then_some(existing)
     }
 
-    /// Current pool + page-table bytes if the existing pool matches the format,
-    /// page size, table geometry and device limits (ignoring cap / regrow).
-    pub(crate) fn compatible_pool_bytes(
+    /// Current `(pool + page-table bytes, slot count)` if the existing pool matches
+    /// the format, page size, table geometry and device limits (ignoring cap / regrow).
+    pub(crate) fn compatible_pool_info(
         &self,
         limits: PagedLimits,
         layer: &[LevelGeometry],
         format: impl Into<PoolFormat> + Copy,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let pool = self.pool?;
         let table = self.compatible_table(limits, limits.table_geometry(layer))?;
         (pool.page_log2 == limits.page_log2(layer)
             && pool.format == format.into()
             && pool.side() <= limits.max_texture
             && u32::from(pool.layers) <= limits.max_layers)
-            .then(|| pool.bytes() + table.bytes())
+            .then(|| (pool.bytes() + table.bytes(), u64::from(pool.slots())))
     }
 
     fn keeps(

@@ -370,16 +370,27 @@ impl BandPools {
             };
             for b in &v.expr.inputs {
                 active.entry((v.group, b.key)).or_insert_with(|| {
+                    let min_pool = min_pool_bytes(
+                        root_pages,
+                        log2,
+                        b.format,
+                        limits.max_texture,
+                        limits.max_layers,
+                    );
+                    // Reserve table + atlas-rounded root pages (with 1/16 POOL_SLACK_SHIFT
+                    // headroom) so PoolGeometry::choose always fits at least the root level.
+                    let min_bytes = table.bytes() + min_pool.saturating_mul(16).div_ceil(15);
+                    // Do not pin an existing pool that cannot hold the current root_pages,
+                    // so a pool created under a tighter cap can regrow instead of overflowing.
                     let existing_bytes = self
                         .pools
                         .get(&(v.group, b.key))
-                        .and_then(|p| p.pages.compatible_pool_bytes(probe, &v.levels, b.format));
-                    let min_pool = b.format.slot_bytes(log2).saturating_mul(root_pages);
+                        .and_then(|p| p.pages.compatible_pool_info(probe, &v.levels, b.format))
+                        .filter(|&(_, slots)| slots >= root_pages)
+                        .map(|(bytes, _)| bytes);
                     ActiveBand {
                         weight: b.format.bytes_per_texel(),
-                        // Reserve table + root pages (with 1/16 POOL_SLACK_SHIFT headroom)
-                        // so PoolGeometry::choose always fits at least the root level.
-                        min_bytes: table.bytes() + min_pool.saturating_mul(16).div_ceil(15),
+                        min_bytes,
                         existing_bytes,
                     }
                 });
@@ -743,6 +754,31 @@ fn page_runs(
         x += n;
         Some((start, n as usize * bpp, offset))
     })
+}
+
+/// Minimum pool storage bytes required to hold `root_pages` under WebGL2
+/// atlas/layer rounding (matching `PoolGeometry::choose`).
+fn min_pool_bytes(
+    root_pages: u64,
+    page_log2: u8,
+    format: crate::page_pool::PoolFormat,
+    max_texture: u32,
+    max_layers: u32,
+) -> u64 {
+    let side_limit = u64::from(max_texture.min(4096));
+    let max_layers = u64::from(max_layers.clamp(1, u32::from(u16::MAX)));
+    let slot_bytes = format.slot_bytes(page_log2);
+    for atlas_log2 in 0u8.. {
+        if (1u64 << (page_log2 + atlas_log2)) > side_limit {
+            break;
+        }
+        let shift = 2 * u32::from(atlas_log2);
+        let layers = root_pages.div_ceil(1u64 << shift);
+        if layers <= max_layers {
+            return slot_bytes.saturating_mul(layers << shift);
+        }
+    }
+    slot_bytes.saturating_mul(root_pages)
 }
 
 pub(crate) fn free_pool(id: u32) -> [u32; 5] {

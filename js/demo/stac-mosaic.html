@@ -733,9 +733,11 @@
     }
 
     /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
+    let localBuilt = null, localOpts = null, localPending = false, localSeq = 0, localFactorySeq = 0;
     function submitMosaic(mosaic, info = null) {
       const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching);
       if (!opts) return;
+      localSeq++; // invalidate any superseded scheduled local render's bounds capture
       let result;
       try {
         result = client.requestRender(opts);
@@ -748,16 +750,19 @@
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
     // A coalesced burst shares one promise; attach its result handler once.
-    let localBuilt = null, localOpts = null, localPending = false;
     function scheduleLocalRender() {
       if (catalog.size === 0) return;
-      const burst = client.scheduleRender(() => (localOpts = prepare(localBuilt = controller.build(), controller.searching)),
-        { frame: true });
+      const burst = client.scheduleRender(() => {
+        localFactorySeq = ++localSeq;
+        return (localOpts = prepare(localBuilt = controller.build(), controller.searching));
+      }, { frame: true });
       if (localPending) return;
       localPending = true;
       void burst.then((result) => {
         localPending = false;
-        onRenderResult(result, localBuilt, null, localOpts?.bounds ?? null);
+        const isCurrent = localFactorySeq > 0 && localFactorySeq === localSeq &&
+          (result.renderId === undefined || result.renderId === client.renderId);
+        onRenderResult(result, localBuilt, null, isCurrent ? localOpts?.bounds ?? null : null);
       });
     }
 
