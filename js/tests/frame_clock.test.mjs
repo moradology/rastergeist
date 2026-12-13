@@ -51,6 +51,39 @@ test("a stale callback does not run or clear the newer request", () => {
   assert.equal(ran, 0);
 });
 
+test("retired callback with no-op cancelAnimationFrame cannot run or clear replacement pending flag", () => {
+  const callbacks = [];
+  let now = 10;
+  const clock = new FrameClock({
+    request: (fn) => (callbacks.push(fn), callbacks.length),
+    cancel: () => {}, // ineffective / no-op cancelAnimationFrame
+    setTimer: () => 0,
+    clearTimer: () => {},
+    now: () => now,
+  });
+  const ran = [];
+  clock.schedule(() => false, (t) => ran.push(["first", t]));
+  assert.equal(clock.pending, true);
+  clock.reset();
+  assert.equal(clock.pending, false);
+  now = 25;
+  clock.schedule(() => false, (t) => ran.push(["second", t]));
+  assert.equal(clock.pending, true);
+
+  // Retired first callback fires in the same generation (isStale() === false).
+  callbacks[0]();
+  assert.equal(clock.pending, true, "retired callback must not clear replacement pending flag");
+  assert.deepEqual(ran, [], "retired callback must not invoke run");
+  assert.equal(clock.lastEnd, -Infinity);
+
+  // Replacement callback still runs normally.
+  now = 40;
+  callbacks[1]();
+  assert.equal(clock.pending, false);
+  assert.deepEqual(ran, [["second", 25]]);
+  assert.equal(clock.lastEnd, 40);
+});
+
 test("labels are throttled, deferred until due, and can be expired", () => {
   const h = fake();
   assert.equal(h.clock.takeLabels(1000), true);

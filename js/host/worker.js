@@ -599,6 +599,7 @@ function resize(width, height) {
   // Reallocating the drawing buffer clears it.
   presentedBounds = null;
   display.unpaint();
+  discardQueries();
   resizes++;
   // The pan cache ring matches the drawable size. Free it before the drawing buffer
   // grows, so the ledger peak never holds the old ring and the larger buffer at once.
@@ -686,10 +687,11 @@ function drawFrame(epoch, requested) {
     requestDraw();
     return;
   }
-  pollGpuTime();
   sizeNative();
+  pollGpuTime();
   if (governor.changed) {
     govern({ type: "reported" });
+    sizeNative();
     self.postMessage({ type: "quality", gpuBudgetBytes: byteCap, ...quality() });
   }
   const start = performance.now();
