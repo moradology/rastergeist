@@ -809,9 +809,7 @@
       }
     }
     function positionViewport() {
-      if (!singleViewport) return false;
-      applyPendingViewport();
-      if (!paintedBounds || frameCleared) return false;
+      if (!singleViewport || !paintedBounds || frameCleared) return false;
       const [left, bottom, right, top] = paintedBounds;
       const [x0, y0, x1, y1] = getBounds();
       const sx = (right - left) / (x1 - x0), sy = (top - bottom) / (y1 - y0);
@@ -823,6 +821,7 @@
       return Math.max(dx, dy, 1 - dx - sx, 1 - dy - sy) < 0.15 && Math.max(sx, sy) < 2;
     }
     const viewportFrame = createFrameBatcher(() => {
+      applyPendingViewport();
       positionViewport();
     });
     let refreshTimer = null;
@@ -850,6 +849,7 @@
       client.setCamera(getBounds(), w, h);
     }
     const cameraFrame = createFrameBatcher(() => {
+      applyPendingViewport();
       pushCamera(true);
       scheduleRefresh(refreshDelay);
     });
@@ -1078,13 +1078,13 @@
 
     client.on("labels", (next, message) => {
       if (singleViewport) {
-        if (message?.bounds && !frameCleared) {
-          pendingTransformClear = false;
-          pendingPaintedBounds = message.bounds;
-          viewportFrame.request();
-        } else if (message?.cleared && frameCleared) {
+        if (message?.cleared) {
           pendingPaintedBounds = null;
           pendingTransformClear = true;
+          viewportFrame.request();
+        } else if (message?.bounds && !frameCleared) {
+          pendingTransformClear = false;
+          pendingPaintedBounds = message.bounds;
           viewportFrame.request();
         }
       }

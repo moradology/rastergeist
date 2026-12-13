@@ -827,4 +827,60 @@ describe("stac-mosaic.html glue (real page script)", () => {
     p.frame();
     assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
   });
+
+  test("single viewport processes late cleared acknowledgement even after replacement render submits", async (t) => {
+    const { p, painted, canvas, cameras } = await bootSingle();
+    fakeTimers(t);
+
+    // Jump to uncached Alps: sends cancel({ clear: true }) and moves Tahoe off-screen.
+    p.set("jumpPreset", "alps", "change");
+    assert.deepEqual(p.worker.of("cancel"), [{ type: "cancel", clear: true }]);
+    assert.notEqual(canvas.style.transform, "");
+
+    // STAC resolves and submits the Alps replacement render BEFORE the worker's cleared: true arrives.
+    p.net.calls.at(-1).respond(ALPS_ITEMS);
+    await flush();
+    const alpsBounds = p.worker.renders().at(-1).bounds;
+    assert.notEqual(canvas.style.transform, "", "stale transform still present before worker blank paints");
+
+    // Worker's cleared: true arrives after frameCleared became false: must still clear on rAF.
+    p.worker.emit({ type: "manifestLabels", labels: [], cleared: true });
+    assert.notEqual(canvas.style.transform, "", "clear transform waits for rAF");
+    p.frame();
+    assert.equal(canvas.style.transform, "", "late cleared acknowledgement resets stale transform on rAF");
+
+    // Replacement Alps paint arrives and re-anchors cleanly.
+    painted(alpsBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+    assert.deepEqual(cameras().at(-1).bounds, alpsBounds);
+  });
+
+  test("single viewport jumpToPreset does not consume pending refill bounds before rAF", async (t) => {
+    const { p, bounds: tahoePresetBounds, painted, canvas, wrap, cameras } = await bootSingle();
+    fakeTimers(t);
+
+    // Drag past 15% to trigger a refill; worker posts refill bounds, pending next rAF.
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 1, clientX: 344, clientY: 300 });
+    p.frame();
+    const refillBounds = cameras().at(-1).bounds;
+    wrap.dispatch("pointerup", { pointerId: 1 });
+    p.frame();
+    painted(refillBounds); // queued in pendingPaintedBounds; rAF has not run yet
+
+    // Click Reset synchronously before rAF: must project against currently presented tahoePresetBounds,
+    // leaving pendingPaintedBounds (refillBounds) unconsumed until rAF.
+    p.$("resetBtn").dispatch("click");
+    assert.equal(canvas.style.transform, "", "synchronous Reset uses currently presented bounds, not pending refill");
+
+    // Next rAF consumes the pending refill bounds and aligns the refill frame to the Reset camera.
+    p.frame();
+    assert.equal(canvas.style.transform, "translate(25%, 0%) scale(1, 1)", "pending refill is consumed on rAF");
+
+    // Replacement Reset frame paints and clears transform on rAF.
+    painted(tahoePresetBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+  });
 });
