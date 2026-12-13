@@ -705,9 +705,9 @@ function drawFrame(epoch, requested) {
     if (painted !== display.labelsPainted) clock.expireLabels();
     display.unpaint();
     frame = drawNative({ exact, repaint });
-    display.presented({ painted, camera: curBounds });
-    if (current.viewed && frame.kind !== "lost" && current.hasSamples) {
-      current.paintedData = true;
+    if (frame.kind !== "lost") {
+      display.presented({ painted, camera: curBounds });
+      if (current.viewed && current.hasSamples) current.paintedData = true;
     }
   } finally {
     if (query) {
@@ -2067,11 +2067,12 @@ self.onmessage = async (ev) => {
   if (testHooks && msg.type === "readPixels" && nativeMode && native && surface.name === "active") {
     sizeNative();
       const painted = !frameCleared;
+    let frame;
     if (frameCleared) drawFrame(generation, performance.now());
-    else drawNative(true);
+    else { display.unpaint(); frame = drawNative(true); }
     // Publish labels when a readback redraws a previously cleared frame.
     if (painted !== display.labelsPainted) requestDraw();
-    display.presented({ painted, camera: curBounds });
+    if (!frameCleared && frame?.kind !== "lost") display.presented({ painted, camera: curBounds });
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({

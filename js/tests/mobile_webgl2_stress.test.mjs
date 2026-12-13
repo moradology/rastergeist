@@ -1489,3 +1489,55 @@ test("issue #125: deferred drawable shrink never gives Rust premature credit or 
   h.lose();
   assert.equal(h.g.live.size, 0);
 });
+
+test("a lost draw leaves display uninspectable while preserving exact readout, and restoration republishes normally", async t => {
+  const fault = {};
+  const h = await worker(t, fault);
+  await h.run({});
+  h.frame();
+
+  const readState = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+  const inspect = async (seq) => {
+    const before = h.events.length;
+    await h.send({ type: "inspect", x: 1020.5, y: 1980.5, seq });
+    return h.events.slice(before).find(e => e.type === "inspected" && e.seq === seq);
+  };
+
+  let s = await readState();
+  assert.equal(s.inspectable, true, "healthy presented frame is inspectable");
+  const healthy = await inspect(1);
+  assert.ok(healthy.gpu?.valid, "healthy frame has valid GPU lookup");
+  assert.ok(healthy.exact?.valid, "healthy frame has valid exact lookup");
+
+  // Simulate GL context loss detected inside drawFrame (frame.kind === "lost")
+  // before the browser delivers the asynchronous webglcontextlost event.
+  fault.lost = true;
+  await h.send({ type: "camera", bounds, width: 192, height: 192, dpr: 3 });
+  h.frame();
+
+  s = await readState();
+  assert.equal(s.inspectable, false, "lost draw must keep display unpainted / uninspectable");
+  const lostHit = await inspect(2);
+  assert.equal(lostHit.gpu, null, "GPU lookup must be null when display is uninspectable after lost draw");
+  assert.ok(lostHit.exact?.valid, "exact engine readout must still be preserved");
+
+  // Context loss + restoration republishes normally.
+  fault.lost = false;
+  const doneBefore = h.count("done");
+  h.lose();
+  h.restore();
+  await h.until(() => h.count("done") > doneBefore);
+  h.frame();
+
+  s = await readState();
+  assert.equal(s.inspectable, true, "restored frame must be inspectable again");
+  const restored = await inspect(3);
+  assert.ok(restored.gpu?.valid, "restored frame has valid GPU lookup");
+  assert.ok(restored.exact?.valid, "restored frame has valid exact lookup");
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});

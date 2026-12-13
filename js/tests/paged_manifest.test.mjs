@@ -905,3 +905,40 @@ test("PagePool.upload unconditionally saves and restores UNPACK_ALIGNMENT (e.g. 
   assert.deepEqual(gl.violations, []);
   r.dispose();
 });
+
+test("paged and raw-band lookup return null when GL context is lost", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture();
+  r.manifest(f.manifest());
+  stream(r, f, 0);
+  const x = 1000 + 10.5 * 10, y = 2000 - 12.5 * 10;
+
+  let lost = false;
+  gl.isContextLost = () => lost;
+
+  // Legacy scalar pool path.
+  const scalarHit = r.lookup(x, y);
+  assert.equal(scalarHit?.valid, true);
+  lost = true;
+  assert.equal(r.lookup(x, y), null, "scalar lookup must return null on lost GL context");
+  lost = false;
+  assert.equal(r.lookup(x, y)?.valid, true);
+
+  // Raw-band GPU layer path (uses CPU mirrors in PagePool.rawWord).
+  const savedPools = r.pools;
+  r.gpuLayer = { kind: "scalar" };
+  r.pools = new Map([[0, { rawWord: () => 42 }]]);
+  r.pagedScenes[0].rawLayer = { bindings: [{ poolId: 0, windows: [{ ifd: 0 }, { ifd: 1 }] }] };
+  r.evalLane = () => Uint32Array.of(encodeR32ui(123));
+
+  const rawHit = r.lookup(x, y);
+  assert.equal(rawHit?.valid, true);
+  assert.equal(rawHit?.value, 123);
+  lost = true;
+  assert.equal(r.lookup(x, y), null, "raw-band lookup must return null on lost GL context");
+  lost = false;
+  assert.equal(r.lookup(x, y)?.valid, true);
+
+  r.gpuLayer = null;
+  r.pools = savedPools;
+  r.dispose();
+});
