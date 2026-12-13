@@ -29,12 +29,12 @@
 //! smooth curves at tile scale, which cannot enclose a block's interior
 //! without crossing its stencil. Results are identical to the per-pixel
 //! reference (`exclude_occluded_reference`, used by the differential tests).
-use rg_mesh::*;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::CogIndex;
 use rg_core::Rect;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend};
 use rg_georef::{PlanError, Point};
+use rg_mesh::*;
 use rg_mesh::{ClipMask, ClipRowsBuilder, Projection};
 use std::cell::Cell;
 use std::ops::Range;
@@ -110,7 +110,7 @@ impl Occluder {
         }
     }
 
-    fn overlaps(&self, bbox: Bounds) -> bool {
+    pub(crate) fn overlaps(&self, bbox: Bounds) -> bool {
         let shift =
             ((bbox[0] + bbox[2] - self.bbox[0] - self.bbox[2]) * 0.5 / WORLD).round() * WORLD;
         self.bbox[0] + shift <= bbox[2]

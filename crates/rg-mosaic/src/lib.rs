@@ -10,9 +10,9 @@ mod occlusion;
 
 pub use frontier::{Host, InitialReleases, MosaicFrontier, StripProgress, UnprimedFrontier};
 pub use mosaic::{
-    DrawRequirements, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner, MosaicReady,
-    MosaicResidency, MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ResidentPixels,
-    ScreenMask, Step, StepOutcome, same_grid,
+    DrawRequirements, MaskCache, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner,
+    MosaicReady, MosaicResidency, MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder,
+    ResidentPixels, ScreenMask, Step, StepOutcome, same_grid,
 };
 pub use rg_mesh::cover::MOSAIC_MIN_DRAW_FRACTION;
 

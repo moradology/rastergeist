@@ -286,17 +286,24 @@ impl Engine {
                     };
                     let outcome = match if paged {
                         let sources = self.sources.indices();
-                        planner.step_paged_with(sources, scenes, budget, |inputs, _, masks| {
-                            self.scene_fits
-                                .fit(sources, inputs, display, masks, q.resample)
-                        })
+                        planner.step_paged_cached(
+                            sources,
+                            scenes,
+                            budget,
+                            Some(&mut self.mask_cache),
+                            |inputs, _, masks| {
+                                self.scene_fits
+                                    .fit(sources, inputs, display, masks, q.resample)
+                            },
+                        )
                     } else {
-                        planner.step_with_resident_pixels(
+                        planner.step_cached(
                             self.sources.indices(),
                             scenes,
                             have,
                             pixels,
                             budget,
+                            Some(&mut self.mask_cache),
                         )
                     } {
                         Ok(outcome) => outcome,

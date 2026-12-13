@@ -236,6 +236,41 @@ mod tests {
     }
 
     #[test]
+    fn mask_cache_tracks_upper_revisions_and_session_clear() {
+        for replace in [true, false] {
+            let mut engine = Engine::new(Config {
+                gpu_expr: false,
+                ..Default::default()
+            });
+            engine.set_ledger_residency(true);
+            engine.set_paged_native(true, 256);
+            let scenes = [1, 2].map(|id| {
+                engine.register_source_index(SourceId(id), index());
+                MosaicScene {
+                    inputs: vec![InputBinding::auto(SourceId(id), 0)],
+                    bounds: None,
+                }
+            });
+            let empty = engine.mask_cache.retained_bytes();
+            geometry(&mut engine, &scenes, CAMERA);
+            for _ in 0..10 {
+                engine.poll(WorkBudget::UNLIMITED);
+                if engine.mask_cache.retained_bytes() > empty {
+                    break;
+                }
+            }
+            assert!(engine.mask_cache.retained_bytes() > empty);
+            engine.supersede_active();
+            if replace {
+                engine.register_source_index(SourceId(2), index());
+            } else {
+                engine.clear_native_residency();
+            }
+            assert_eq!(engine.mask_cache.retained_bytes(), empty);
+        }
+    }
+
+    #[test]
     fn exact_view_and_overview_required() {
         let id = SourceId(1);
         let sources = BTreeMap::from([(id, index())]);
