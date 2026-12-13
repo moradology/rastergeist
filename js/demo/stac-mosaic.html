@@ -685,14 +685,12 @@
         return null;
       }
       const [w, h] = getViewSize();
-      const bounds = getBounds();
-      lastRenderedBounds = bounds;
       return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
         mosaic: mosaic.mosaic,
         formula: currentFormula(),
         env: mosaic.formulaEnv,
-        bounds,
+        bounds: getBounds(),
         width: w,
         height: h,
         mesh: $("showMesh").checked,
@@ -711,9 +709,10 @@
     }
 
     const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
-    function onRenderResult(result, mosaic, info = null) {
+    function onRenderResult(result, mosaic, info = null, bounds = null) {
       const n = mosaic?.scenes.length ?? 0;
       if (result.status === "submitted" || result.status === "queued") {
+        if (bounds) lastRenderedBounds = bounds;
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
         clearAlert("formula");
@@ -744,21 +743,21 @@
         showFormulaError(err);
         return;
       }
-      onRenderResult(result, mosaic, info);
+      onRenderResult(result, mosaic, info, opts.bounds);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
     // A coalesced burst shares one promise; attach its result handler once.
-    let localBuilt = null, localPending = false;
+    let localBuilt = null, localOpts = null, localPending = false;
     function scheduleLocalRender() {
       if (catalog.size === 0) return;
-      const burst = client.scheduleRender(() => prepare(localBuilt = controller.build(), controller.searching),
+      const burst = client.scheduleRender(() => (localOpts = prepare(localBuilt = controller.build(), controller.searching)),
         { frame: true });
       if (localPending) return;
       localPending = true;
       void burst.then((result) => {
         localPending = false;
-        onRenderResult(result, localBuilt);
+        onRenderResult(result, localBuilt, null, localOpts?.bounds ?? null);
       });
     }
 

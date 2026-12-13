@@ -991,6 +991,20 @@ impl PageState {
         self.hidden_tiles
     }
 
+    fn compatible_table(
+        &self,
+        limits: PagedLimits,
+        wanted: PageTableGeometry,
+    ) -> Option<PageTableGeometry> {
+        let existing = self.table.geometry?;
+        let ok = if limits.band {
+            existing.side_log2 >= wanted.side_log2 && existing.windows() >= wanted.windows()
+        } else {
+            existing == wanted
+        };
+        ok.then_some(existing)
+    }
+
     /// Current pool + page-table bytes if the existing pool matches the format,
     /// page size, table geometry and device limits (ignoring cap / regrow).
     pub(crate) fn compatible_pool_bytes(
@@ -1000,10 +1014,9 @@ impl PageState {
         format: impl Into<PoolFormat> + Copy,
     ) -> Option<u64> {
         let pool = self.pool?;
-        let table = limits.table_geometry(layer);
+        let table = self.compatible_table(limits, limits.table_geometry(layer))?;
         (pool.page_log2 == limits.page_log2(layer)
             && pool.format == format.into()
-            && self.table.geometry == Some(table)
             && pool.side() <= limits.max_texture
             && u32::from(pool.layers) <= limits.max_layers)
             .then(|| pool.bytes() + table.bytes())
@@ -1017,13 +1030,15 @@ impl PageState {
         format: impl Into<PoolFormat> + Copy,
         wanted: usize,
     ) -> bool {
-        let (ideal, table) = limits.geometry(layer, format);
+        let (ideal, wanted_table) = limits.geometry(layer, format);
+        let Some(table) = self.compatible_table(limits, wanted_table) else {
+            return false;
+        };
         let fits = limits.fixed + pool.bytes() + table.bytes() + self.mesh_bytes <= limits.cap;
         let regrow = wanted > pool.slots() as usize
             && ideal.is_some_and(|i| u64::from(i.slots()) * 2 >= u64::from(pool.slots()) * 3);
         pool.page_log2 == limits.page_log2(layer)
             && pool.format == format.into()
-            && self.table.geometry == Some(table)
             && pool.side() <= limits.max_texture
             && u32::from(pool.layers) <= limits.max_layers
             && fits

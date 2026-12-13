@@ -421,7 +421,9 @@ let nativeConfigured = false;
 let fixedHold = 0, reportedFixed = null, pendingDrawableBytes = null;
 function syncFixedGpuBytes() {
   if (!nativeConfigured || !native || !abi?.handle || fixedHold) return;
-  const drawableDelta = pendingDrawableBytes !== null ? pendingDrawableBytes - bufferBytes : 0;
+  // Never report a negative delta when a shrink is deferred: WebGL still holds
+  // the old drawing buffer until drawFrame() physically executes resize().
+  const drawableDelta = pendingDrawableBytes !== null ? Math.max(0, pendingDrawableBytes - bufferBytes) : 0;
   const bytes = native.fixedGpuBytes() + drawableDelta;
   if (bytes === reportedFixed) return;
   reportedFixed = bytes;

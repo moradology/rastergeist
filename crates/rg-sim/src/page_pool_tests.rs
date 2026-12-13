@@ -2242,3 +2242,54 @@ fn band_pools_preserve_residency_across_scene_count_whipsaw_and_warm_toggle() {
     .unwrap();
     assert!(tight.residency_gpu_bytes() <= tight_cap);
 }
+
+#[test]
+fn band_pool_single_scene_regrows_when_cap_rises() {
+    let file = make_cog(512, 128, true, |x, y| ((x + y) % 400 + 1) as u16);
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 128,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(126, 64, 8192);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    net.add_source(SourceId(1), file, "single");
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let cam = camera(256.0, 256.0, 512, 1.0);
+
+    // Start under a tight cap that fits only a few pages (< 16 pages of the 512x512 level).
+    e.set_native_residency_cap(200 * 1024);
+    e.submit_native_camera(vec![InputBinding::auto(SourceId(1), 0)], cam, prog.clone(), vec![]);
+    net.drive(&mut e, |e, a| {
+        if let Action::NativeBandStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let small_bytes = e.residency_gpu_bytes();
+
+    // Raise the cap: a non-mosaic single-scene band pool must be allowed to regrow.
+    e.set_native_residency_cap(4 * MIB);
+    e.submit_native_camera(vec![InputBinding::auto(SourceId(1), 0)], cam, prog, vec![]);
+    let mut regrew = false;
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::GpuLayer(blob) => {
+                let d = manifest_v4::decode(&blob).unwrap();
+                regrew |= d.commands.iter().any(|w| w[0] & 255 == OP_POOL);
+            }
+            Action::NativeBandStrip { token, .. } => e.release(token),
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(regrew, "single-scene band pool should regrow when cap rises");
+    assert!(
+        e.residency_gpu_bytes() > small_bytes,
+        "regrown pool ({}) must exceed small pool ({small_bytes})",
+        e.residency_gpu_bytes()
+    );
+}

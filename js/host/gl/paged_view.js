@@ -288,8 +288,8 @@ export class PagedView {
 
   enableRaw() {
     if (!this.rawPass) {
+      this.fitPanBeforeAllocation(RawPass.ringBytes(this.gl));
       this.rawPass = new RawPass(this.gl, this.rawSources);
-      this.fitPanBeforeAllocation(this.rawPass.ring.size);
       this.accountFixed(this.rawPass.ring.size);
     }
   }

@@ -168,6 +168,10 @@ function layerMeta(layer) {
 }
 
 export class RawPass {
+  static ringBytes(gl) {
+    return ExpressionRing.ringSize(gl, EXPR_BLOCK_BYTES);
+  }
+
   constructor(gl, sources = [TILE_VS, PAGED_SCALAR_FS, PAGED_RGBA_FS]) {
     this.gl = gl;
     this.sources = sources;

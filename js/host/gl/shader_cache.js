@@ -75,6 +75,11 @@ export class ShaderCache {
 }
 
 export class ExpressionRing {
+  static ringSize(gl, bytes) {
+    const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) || 256;
+    return Math.ceil(bytes / align) * align * 3;
+  }
+
   constructor(gl, bytes) {
     this.gl = gl;
     this.bytes = bytes;

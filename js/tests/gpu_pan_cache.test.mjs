@@ -1487,6 +1487,27 @@ test("issue #125: fixedGpuBytes excludes evictable panCacheBytes and scene geome
   h.r.fitPanBeforeAllocation(1024);
   assert.equal(h.r.panCacheBytes, 0, "pan cache yields before allocation exceeds byteCap");
   assert.ok(h.r.gpuBytes + 1024 <= h.r.byteCap);
+
+  // Verify enableRaw() evicts the pan cache BEFORE gl.bufferData allocates the ExpressionRing UBO,
+  // so peak GL bytes never exceed byteCap during RawPass construction.
+  h.r.byteCap = 64 * 1024 * 1024;
+  h.r.commit(64, 48);
+  assert.equal(h.r.panCacheBytes, 64 * 48 * 4);
+  const nonPanBytes = h.g.bytes - h.r.panCacheBytes;
+  const ringBytes = 3 * 12544; // >= ExpressionRing.ringSize (3 * aligned EXPR_BLOCK_BYTES)
+  // Fits non-pan + ExpressionRing, does NOT fit non-pan + panCache + ExpressionRing.
+  const tightCap = nonPanBytes + ringBytes + 1024;
+  assert.ok(h.g.bytes + ringBytes > tightCap);
+  h.r.byteCap = tightCap;
+  let peakDuringBufferData = 0;
+  const origBufferData = h.g.gl.bufferData.bind(h.g.gl);
+  h.g.gl.bufferData = (...args) => {
+    origBufferData(...args);
+    peakDuringBufferData = Math.max(peakDuringBufferData, h.g.bytes);
+  };
+  h.r.enableRaw();
+  assert.equal(h.r.panCacheBytes, 0, "enableRaw must evict pan cache before allocating ExpressionRing");
+  assert.ok(peakDuringBufferData <= tightCap, `peak ${peakDuringBufferData} exceeded cap ${tightCap}`);
   h.r.dispose();
   assert.equal(h.g.live.size, 0);
 });
