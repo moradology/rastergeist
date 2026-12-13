@@ -511,6 +511,59 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   assert.equal(h.g.gl.getError(), 0);
 });
 
+test("pre-resize GPU timer query is discarded on resize() and cannot increment slowFrames", async t => {
+  const fault = { timer: true };
+  const h = await worker(t, fault);
+  h.g.measureWork = false;
+  await h.run({});
+
+  let queryReady = true;
+  const origGetQueryParam = h.g.gl.getQueryParameter.bind(h.g.gl);
+  h.g.gl.getQueryParameter = (q, name) => {
+    if (name === "QUERY_RESULT_AVAILABLE" && !queryReady) return false;
+    return origGetQueryParam(q, name);
+  };
+  const deleted = [];
+  const origDeleteQuery = h.g.gl.deleteQuery.bind(h.g.gl);
+  h.g.gl.deleteQuery = (q) => {
+    deleted.push(q);
+    return origDeleteQuery(q);
+  };
+
+  // Frame at 192x192 records a slow (60 ms+) GPU timer query that is still in flight when resize occurs.
+  queryReady = false;
+  h.g.load = 150;
+  await h.send({ type: "camera", bounds });
+  h.frame();
+  const preResizeQueries = [...h.g.live].filter(o => o.kind === "Query");
+  assert.ok(preResizeQueries.length >= 1, "pre-resize draw created a GPU timer query");
+
+  // Resize drawable to 96x96 while the pre-resize query is still pending: resize() must discard it.
+  h.g.load = 0;
+  await h.send({ type: "camera", bounds, width: 96, height: 96, dpr: 3 });
+  h.frame();
+  assert.equal(h.canvas.width, 96);
+  assert.equal(h.canvas.height, 96);
+  for (const q of preResizeQueries) {
+    assert.ok(deleted.includes(q), "pre-resize GPU timer query must be deleted by resize()");
+  }
+
+  // Queries become available again: one single slow post-resize frame must NOT step down quality
+  // (level 0 requires 2 slowFrames; if the pre-resize slow query had survived, slowFrames would hit 2).
+  queryReady = true;
+  h.g.load = 150;
+  await h.send({ type: "camera", bounds });
+  h.frame();
+  h.g.load = 0;
+  await h.send({ type: "camera", bounds });
+  h.frame();
+  assert.equal(h.count("quality"), 0, "discarded pre-resize slow query cannot contribute to slowFrames");
+
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
 test("an upper page losing its mapping exposes the lower scene with its original binding", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
