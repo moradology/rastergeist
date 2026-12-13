@@ -634,7 +634,12 @@ impl Session {
 
     /// Apply one command and return the events it caused.
     pub fn command(&mut self, cmd: Cmd) -> Vec<Event> {
-        let events = self.apply_command(cmd);
+        let mut events = self.apply_command(cmd);
+        if let Some(q) = self.engine.take_residency_cancellation()
+            && let Some(t) = self.finish(q, RunOutcome::Cancelled)
+        {
+            events.push(Event::Terminal(t));
+        }
         // A command can cancel an external job while peek_len still owns its blob.
         if let Some(DecodeAttachment::Jpeg {
             epoch,
@@ -686,15 +691,7 @@ impl Session {
             Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
-                let mut events = vec![Event::Reply(Reply::ManifestAck(ok))];
-                if ok
-                    && self.engine.active_query_id().is_none()
-                    && let Some(q) = self.active
-                    && let Some(t) = self.finish(q, RunOutcome::Cancelled)
-                {
-                    events.push(Event::Terminal(t));
-                }
-                return events;
+                return vec![Event::Reply(Reply::ManifestAck(ok))];
             }
             Cmd::ClearNativeResidency => self.engine.clear_native_residency(),
             Cmd::SetTransport {

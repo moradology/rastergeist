@@ -1467,6 +1467,124 @@ fn resident_band_formula_changes_and_one_missing_band() {
     }
 }
 
+fn native_camera() -> Submit {
+    Submit::NativeCamera {
+        bindings: vec![(1, 0)],
+        bounds: BBOX,
+        width: 256,
+        height: 256,
+        ir: BAND0_IR.to_vec(),
+    }
+}
+
+fn hold_gpu_manifest(s: &mut Session) -> QueryId {
+    let (q, _) = submit(s, native_camera());
+    assert_eq!(s.peek_len(WorkBudget::UNLIMITED), 24);
+    assert!(
+        rg_exec::manifest_v4::decode(s.view(q))
+            .unwrap()
+            .gpu_layer
+            .is_some()
+    );
+    q
+}
+
+#[test]
+fn dropping_a_held_gpu_manifest_cancels_the_running_query_once() {
+    let file = cog_bytes();
+    for cmd in [
+        Cmd::ClearNativeResidency,
+        Cmd::SetNativeFixedGpuBytes(1024),
+        Cmd::SetNativeResidencyCap(64 << 20),
+        Cmd::SetNativeMaxTextureSize(4096),
+        Cmd::SetGpuLimits {
+            max_texture_size: 4096,
+            max_array_layers: 64,
+        },
+        Cmd::SetPagedNative {
+            on: true,
+            page_size: 128,
+        },
+        // Replacing an unrelated source also invalidates the queued proposal.
+        Cmd::RegisterSource {
+            source: SourceId(2),
+            index: Box::new(parse_cog(&file).unwrap()),
+        },
+    ] {
+        let mut s = Session::new(SessionConfig {
+            gpu_expr: true,
+            ..Default::default()
+        });
+        register(&mut s, 1, &file);
+        register(&mut s, 2, &file);
+        let q = hold_gpu_manifest(&mut s);
+        assert!(s.command(Cmd::SetNativeFixedGpuBytes(0)).is_empty());
+        assert!(!s.view(q).is_empty());
+        assert_eq!(
+            s.command(cmd),
+            [Event::Terminal(Terminal {
+                query: q,
+                kind: RunKind::Render,
+                outcome: Outcome::Cancelled,
+            })]
+        );
+        assert_eq!(s.active(), None);
+        assert_eq!(s.outcome(q), Some(Outcome::Cancelled));
+        assert!(s.view(q).is_empty());
+        assert_eq!(s.poll(WorkBudget::UNLIMITED), PollRecord::idle());
+        assert!(s.command(Cmd::ClearNativeResidency).is_empty());
+        assert!(s.command(Cmd::CancelActive).is_empty());
+    }
+}
+
+#[test]
+fn clearing_a_staged_analytics_manifest_replans_the_same_query() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: false,
+        ..Default::default()
+    });
+    register(&mut s, 1, &cog_bytes());
+    let events = s.command(Cmd::SubmitWith(
+        native_camera(),
+        SubmitOptions {
+            native_histogram: Some((0., 9., 32)),
+            ..Default::default()
+        },
+    ));
+    let [Event::Submitted { query, .. }] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    let q = *query;
+    assert_eq!(s.peek_len(WorkBudget::UNLIMITED), 24);
+    let seq = rg_exec::manifest_v4::decode(s.view(q)).unwrap().seq;
+    assert!(s.command(Cmd::ClearNativeResidency).is_empty());
+    assert!(s.view(q).is_empty());
+    let rec = s.poll(WorkBudget::UNLIMITED);
+    assert_eq!((rec.query, rec.tag), (q.0, PollTag::NativeView));
+    assert!(rg_exec::manifest_v4::decode(s.view(q)).unwrap().seq > seq);
+    assert_eq!(s.active(), Some(q));
+    assert_eq!(s.outcome(q), None);
+}
+
+#[test]
+fn clearing_residency_preserves_a_queued_source_failure() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    register(&mut s, 1, &file);
+    let q = hold_gpu_manifest(&mut s);
+    register(&mut s, 1, &file);
+    assert!(s.command(Cmd::ClearNativeResidency).is_empty());
+    assert_eq!(s.active(), Some(q));
+    let rec = s.poll(WorkBudget::UNLIMITED);
+    assert_eq!((rec.query, rec.tag), (q.0, PollTag::Failed));
+    assert!(matches!(s.outcome(q), Some(Outcome::Failed { .. })));
+    assert_eq!(s.active(), None);
+    assert_eq!(s.poll(WorkBudget::UNLIMITED), PollRecord::idle());
+}
+
 #[test]
 fn superseding_a_held_gpu_manifest_reissues_its_allocations() {
     let mut s = Session::new(SessionConfig {
@@ -1475,18 +1593,11 @@ fn superseding_a_held_gpu_manifest_reissues_its_allocations() {
     });
     let file = cog_bytes();
     register(&mut s, 1, &file);
-    let camera = || Submit::NativeCamera {
-        bindings: vec![(1, 0)],
-        bounds: BBOX,
-        width: 256,
-        height: 256,
-        ir: BAND0_IR.to_vec(),
-    };
-    let (first, _) = submit(&mut s, camera());
+    let (first, _) = submit(&mut s, native_camera());
     // The WASM host asked for the record's length, but has not consumed it.
     assert_eq!(s.peek_len(WorkBudget(u64::MAX)), 24);
     let rejected = rg_exec::manifest_v4::decode(s.view(first)).unwrap();
-    let (second, _) = submit(&mut s, camera());
+    let (second, _) = submit(&mut s, native_camera());
     let r = s.poll(WorkBudget(u64::MAX));
     assert_eq!((r.query, r.tag), (second.0, PollTag::GpuLayer));
     let retried = rg_exec::manifest_v4::decode(s.view(second)).unwrap();
@@ -1509,14 +1620,7 @@ fn rejected_held_native_view_preserves_delivered_mailboxes() {
     });
     let file = cog_bytes();
     register(&mut s, 1, &file);
-    let camera = || Submit::NativeCamera {
-        bindings: vec![(1, 0)],
-        bounds: BBOX,
-        width: 256,
-        height: 256,
-        ir: BAND0_IR.to_vec(),
-    };
-    let (first, _) = submit(&mut s, camera());
+    let (first, _) = submit(&mut s, native_camera());
     let record = s.poll(WorkBudget::UNLIMITED);
     assert_eq!((record.query, record.tag), (first.0, PollTag::GpuLayer));
     let installed = s.view(first).to_vec();
@@ -1524,7 +1628,7 @@ fn rejected_held_native_view_preserves_delivered_mailboxes() {
     let stats = s.command(Cmd::PagePoolStats);
 
     s.command(Cmd::SetGpuExpr(false));
-    let (next, _) = submit(&mut s, camera());
+    let (next, _) = submit(&mut s, native_camera());
     assert_eq!(s.peek_len(WorkBudget::UNLIMITED), 24);
     let proposed = rg_exec::manifest_v4::decode(s.view(next)).unwrap();
     assert_eq!(
