@@ -51,6 +51,13 @@ export class PagedView {
       !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry);
   }
 
+  /** Total resident GPU pages across pool 0 and all raw band pools (mapped + parked). */
+  get residentPages() {
+    let total = 0;
+    for (const p of this.pools.values()) total += p.used;
+    return total;
+  }
+
   /** Counters of the Manifest v4 executor and the pool (RFC #68 section 5.3). */
   get pagedStats() {
     const pool = this.pool, g = pool?.geometry;
@@ -60,6 +67,7 @@ export class PagedView {
     }
     return {
       ...stats,
+      residentPages: this.residentPages,
       bandPools: Array.from(this.pools, ([id,p]) => ({id,format:p.geometry?.format,
         storageBytes:p.geometry ? poolBytes(p.geometry) : 0, cpuSampleBytes:p.sampleBytes})).filter(p=>p.id),
       pool: g ? { pageSize: 1 << g.pageLog2, atlas: 1 << g.atlasLog2, layers: g.layers, slots: pool.slotCount,

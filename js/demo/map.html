@@ -983,7 +983,8 @@
       $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
       $("warp").textContent = p.warpPx.toLocaleString() + " px · " + p.warpCalls + " calls";
       if (mode === "native") {
-        $("tiles").textContent = p.visible + " visible · " + p.resident + " resident · " +
+        const resident = p.paged?.residentPages ?? p.pagedLedger?.resident ?? p.resident ?? 0;
+        $("tiles").textContent = p.visible + " visible · " + resident + " resident · " +
           fmtBytes(p.gpuBytes);
         $("geometry").textContent = p.verts + " · " + p.cells + "×" + p.cells + " · " + p.error.toFixed(3) +
           " px";
