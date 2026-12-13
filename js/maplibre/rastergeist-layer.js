@@ -274,7 +274,7 @@ export class RastergeistLayer {
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
     const scope = frameGuardScope(renderer, this._queue, this._queueHead, this._uploadBudget.bytes, Boolean(this._source?.scenes));
-    this._guard.save(scope);
+    this._guard.save(scope, verify);
     try {
       if (pending) this._drainUploads();
       if (this._renderer && renderer.drawsData) {

@@ -474,16 +474,20 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.ok(scoped.getParameter <= 38, `mixed upload+draw getParameter ${scoped.getParameter} <= 38`);
   });
 
-  test("frameGuardScope falls back conservatively on manifest and unknown ops, and scopes stack/composite/readback", () => {
+  test("frameGuardScope falls back conservatively on transition and unknown ops, and scopes stack/composite/readback", () => {
     const emptyRenderer = { drawsData: false, installed: false, stale: false, mosaicClaims: false, pools: new Map() };
-    assert.deepEqual(
-      frameGuardScope(emptyRenderer, [{ op: { op: "manifest", bytes: new Uint8Array(0) }, cost: 0 }], 0, Infinity, false),
-      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
-    );
-    assert.deepEqual(
-      frameGuardScope(emptyRenderer, [{ op: { op: "unknownFutureOp" }, cost: 0 }], 0, Infinity, false),
-      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
-    );
+    for (const op of [
+      { op: "manifest", bytes: new Uint8Array(0) },
+      { op: "layer", sources: "s", expr: "b0", rgba: false },
+      { op: "viewportComposite", bounds: [0, 0, 1, 1], width: 8, height: 8 },
+      { op: "unknownFutureOp" },
+    ]) {
+      assert.deepEqual(
+        frameGuardScope(emptyRenderer, [{ op, cost: 0 }], 0, Infinity, false),
+        { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
+        `conservative fallback for ${op.op}`,
+      );
+    }
     assert.deepEqual(
       frameGuardScope(emptyRenderer, [{ op: { op: "stackAnalytics" }, cost: 0 }], 0, Infinity, false),
       { units: [], full: true, upload: true, draw: false, ubo: false },
@@ -496,6 +500,96 @@ describe("1. WebGL2 state hygiene spy", () => {
       frameGuardScope({ ...emptyRenderer, drawsData: true, stack: { op: 1 } }, [], 0, Infinity, false),
       { units: [0, 1, 2], full: false, upload: false, draw: true, ubo: false },
     );
+  });
+
+  test("scoped GLStateGuard regression: 2-input raw expression + pending viewportComposite with 0 ms budget leaks 0 state", (t) => {
+    const h = setup(t, { dirty: true, gl: { rawInputs: true }, layer: { verifyState: "always", uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    const blob = encodeRawManifest(h.cx, h.cy, resAt(VIEW.zoom), 2);
+    h.worker.emit({
+      type: "relay", epoch: h.init.epoch, bytes: blob.byteLength,
+      ops: [
+        { op: "layer", sources: "raw-2", expr: "raw", rgba: false },
+        { op: "style", min: 0, max: 100, bilinear: true, lut: LUT, discrete: false },
+        { op: "manifest", bytes: blob },
+      ],
+    });
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), initial, "after 2-input raw manifest");
+
+    // 0 ms budget stops after the first op so viewportComposite stays queued while raw still draws.
+    h.layer._uploadBudget.ms = 0;
+    h.worker.emit({
+      type: "relay", epoch: h.init.epoch, bytes: 0,
+      ops: [
+        { op: "style", min: 0, max: 100, bilinear: true, lut: null, discrete: false },
+        { op: "viewportComposite", bounds: [h.cx - 100, h.cy - 100, h.cx + 100, h.cy + 100], width: 16, height: 16 },
+      ],
+    });
+    assert.deepEqual(
+      frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false),
+      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
+    );
+    h.gl.draws.length = 0;
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.layer.getTelemetry().queuedUploads, 1, "viewportComposite was deferred by 0 ms upload budget");
+    assert.equal(h.gl.draws.length, 1, "2-input raw expression still drew");
+    assertSameState(h.gl.state(), initial, "0 leaks across all 16 units + UBO");
+    assert.deepEqual(h.gl.violations, []);
+    assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
+  });
+
+  test("scoped GLStateGuard regression: stale RGB layer reactivating scalar view leaks 0 state on unit 1", (t) => {
+    const h = setup(t, { dirty: true, layer: { verifyState: "always", uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), nx: 1, ny: 1 }));
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), initial, "after initial scalar install");
+
+    // Switch to RGB layer (marks installed scalar view stale -> drawsData = false, isRgba = true).
+    h.worker.emit({
+      type: "relay", epoch: h.init.epoch, bytes: 0,
+      ops: [{ op: "layer", sources: "https://example.test/rgb.tif,0", expr: "rgb", rgba: true }],
+    });
+    h.gl.draws.length = 0;
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.gl.draws.length, 0);
+    assert.equal(h.layer._renderer.stale, true);
+    assert.equal(h.layer._renderer.isRgba, true);
+    assertSameState(h.gl.state(), initial, "after RGB stale transition");
+
+    // Restore original scalar layer (reactivates scalar draw using LUT on unit 1).
+    h.worker.emit({
+      type: "relay", epoch: h.init.epoch, bytes: 0,
+      ops: [{ op: "layer", sources: "https://example.test/dem.tif,0", expr: "b0", rgba: false }],
+    });
+    assert.deepEqual(
+      frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false),
+      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
+    );
+    h.gl.draws.length = 0;
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.gl.draws.length, 1, "scalar view reactivated and drew");
+    assertSameState(h.gl.state(), initial, "0 leaks on unit 1 or any other unit");
+    assert.deepEqual(h.gl.violations, []);
+    assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
+  });
+
+  test("GLStateGuard verify mode captures an independent full snapshot that catches unguarded leaks", () => {
+    const gl = new MockWebGL2({ rawInputs: true });
+    dirtyAllUnits(gl);
+    const guard = new GLStateGuard(gl);
+    guard.save({ units: [0], full: false, upload: false, draw: true, ubo: false }, true);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.bindBuffer(gl.UNIFORM_BUFFER, gl.createBuffer());
+    const leaked = guard.restore(true);
+    assert.ok(leaked.includes("textures[3]"), `expected textures[3] in ${JSON.stringify(leaked)}`);
+    assert.ok(leaked.includes("ubo"), `expected ubo in ${JSON.stringify(leaked)}`);
+    assert.ok(guard.leaks >= 2);
   });
 });
 

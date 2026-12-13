@@ -65,14 +65,20 @@ export class HeaderPackClient {
     this.session = session;
     this.pageCache = new Map();
     this._cachedRev = null;
+    this._generation = 0;
     this._directoryCache = new Map();
+    this._directoryInFlight = new Map();
+    this._pageInFlight = new Map();
     this._sessionInstalledObj = new WeakMap();
     this._sessionInstalledKey = new Map();
   }
 
   invalidate() {
+    this._generation++;
     this._directoryCache.delete(this.url);
+    this._directoryInFlight.clear();
     this.pageCache.clear();
+    this._pageInFlight.clear();
     this._cachedRev = null;
     this._sessionInstalledObj = new WeakMap();
     this._sessionInstalledKey.clear();
@@ -80,19 +86,19 @@ export class HeaderPackClient {
 
   _installedFor(session) {
     if (session !== null && (typeof session === "object" || typeof session === "function")) {
-      let map = this._sessionInstalledObj.get(session);
-      if (!map) {
-        map = new Map();
-        this._sessionInstalledObj.set(session, map);
+      let state = this._sessionInstalledObj.get(session);
+      if (!state) {
+        state = { revKey: null, pages: new Map() };
+        this._sessionInstalledObj.set(session, state);
       }
-      return map;
+      return state;
     }
-    let map = this._sessionInstalledKey.get(session);
-    if (!map) {
-      map = new Map();
-      this._sessionInstalledKey.set(session, map);
+    let state = this._sessionInstalledKey.get(session);
+    if (!state) {
+      state = { revKey: null, pages: new Map() };
+      this._sessionInstalledKey.set(session, state);
     }
-    return map;
+    return state;
   }
 
   async range(start, length, signal, pin) {
@@ -128,63 +134,86 @@ export class HeaderPackClient {
 
   async _loadDirectory({signal, revision, forceRefresh}) {
     const cached = this._directoryCache.get(this.url);
-    const cacheHit = !forceRefresh && cached && (
-      revision === undefined ||
+    const cacheHit = !forceRefresh && revision != null && cached && (
       cached.revision === revision ||
       (cached.validator != null && cached.validator === revision) ||
       cached.rev === revision
     );
     if (cacheHit) return cached;
 
-    const prefix = await this.range(0n, PREFIX, signal);
-    const bytes = prefix.bytes, dv = view(bytes);
-    check(bytes.length >= 128 && dv.getUint32(0, true) === 0x4b504752 && dv.getUint16(4, true) === 1 &&
-      dv.getUint32(8, true) === 128 && dv.getUint32(64, true) === 4326 &&
-      dv.getUint32(124, true) === crc32c(bytes.subarray(0, 124)));
-    const n = dv.getUint32(12, true), off = dv.getBigUint64(24, true), len = n * 64;
-    check(len <= MAX_TABLE && dv.getBigUint64(32, true) === BigInt(len) &&
-      off >= 128n && off % 8n === 0n && off + BigInt(len) <= prefix.total);
-    const directory = off + BigInt(len) <= BigInt(bytes.length)
-      ? bytes.subarray(Number(off), Number(off) + len)
-      : (await this.range(off, len, signal, prefix)).bytes;
-    const records = view(directory);
-    const entries = [];
-    let entriesCount = 0n, previousEnd = off + BigInt(len);
-    for (let i = 0; i < len; i += 64) {
-      const pageOffset = records.getBigUint64(i + 32, true), pageLen = records.getBigUint64(i + 40, true);
-      const count = records.getUint32(i + 48, true);
-      check(pageLen <= MAX_PAGE && pageLen >= BigInt(count) * 80n && pageOffset >= previousEnd &&
-        pageOffset % 8n === 0n && pageOffset + pageLen <= prefix.total);
-      entriesCount += BigInt(count); previousEnd = pageOffset + pageLen;
-      entries.push({
-        index: i / 64,
-        recordOffset: i,
-        hull: [0, 4, 8, 12].map(k => records.getFloat32(i + k, true)),
-        minTime: Number(records.getBigInt64(i + 16, true)),
-        maxTime: records.getBigInt64(i + 24, true),
-        pageOffset,
-        pageLen: Number(pageLen),
-        crc: records.getUint32(i + 52, true),
-      });
+    const inflightKey = revision ?? "";
+    if (!forceRefresh) {
+      const inflight = this._directoryInFlight.get(inflightKey);
+      if (inflight) {
+        const dir = await inflight;
+        signal?.throwIfAborted();
+        return dir;
+      }
     }
-    check(entriesCount === dv.getBigUint64(16, true));
-    const rev = packRevHex(bytes);
-    const revIdentity = `${prefix.validator ?? ""}:${rev}`;
-    if (this._cachedRev !== null && this._cachedRev !== revIdentity) this.pageCache.clear();
-    this._cachedRev = revIdentity;
-    const dir = {
-      url: this.url,
-      revision: revision ?? prefix.validator ?? rev,
-      validator: prefix.validator,
-      total: prefix.total,
-      rev,
-      revIdentity,
-      prefixBytes: bytes,
-      directory,
-      entries,
-    };
-    this._directoryCache.set(this.url, dir);
-    return dir;
+
+    const gen = this._generation;
+    const load = (async () => {
+      const prefix = await this.range(0n, PREFIX, signal);
+      const bytes = prefix.bytes, dv = view(bytes);
+      check(bytes.length >= 128 && dv.getUint32(0, true) === 0x4b504752 && dv.getUint16(4, true) === 1 &&
+        dv.getUint32(8, true) === 128 && dv.getUint32(64, true) === 4326 &&
+        dv.getUint32(124, true) === crc32c(bytes.subarray(0, 124)));
+      const n = dv.getUint32(12, true), off = dv.getBigUint64(24, true), len = n * 64;
+      check(len <= MAX_TABLE && dv.getBigUint64(32, true) === BigInt(len) &&
+        off >= 128n && off % 8n === 0n && off + BigInt(len) <= prefix.total);
+      const directory = off + BigInt(len) <= BigInt(bytes.length)
+        ? bytes.subarray(Number(off), Number(off) + len)
+        : (await this.range(off, len, signal, prefix)).bytes;
+      const records = view(directory);
+      const entries = [];
+      let entriesCount = 0n, previousEnd = off + BigInt(len);
+      for (let i = 0; i < len; i += 64) {
+        const pageOffset = records.getBigUint64(i + 32, true), pageLen = records.getBigUint64(i + 40, true);
+        const count = records.getUint32(i + 48, true);
+        check(pageLen <= MAX_PAGE && pageLen >= BigInt(count) * 80n && pageOffset >= previousEnd &&
+          pageOffset % 8n === 0n && pageOffset + pageLen <= prefix.total);
+        entriesCount += BigInt(count); previousEnd = pageOffset + pageLen;
+        entries.push({
+          index: i / 64,
+          recordOffset: i,
+          hull: [0, 4, 8, 12].map(k => records.getFloat32(i + k, true)),
+          minTime: Number(records.getBigInt64(i + 16, true)),
+          maxTime: records.getBigInt64(i + 24, true),
+          pageOffset,
+          pageLen: Number(pageLen),
+          crc: records.getUint32(i + 52, true),
+        });
+      }
+      check(entriesCount === dv.getBigUint64(16, true));
+      const rev = packRevHex(bytes);
+      const revIdentity = `${prefix.validator ?? ""}:${rev}`;
+      const dir = {
+        url: this.url,
+        revision: revision ?? prefix.validator ?? rev,
+        validator: prefix.validator,
+        total: prefix.total,
+        rev,
+        revIdentity,
+        prefixBytes: bytes,
+        directory,
+        entries,
+      };
+      if (gen === this._generation) {
+        if (this._cachedRev !== null && this._cachedRev !== revIdentity) {
+          this.pageCache.clear();
+          this._pageInFlight.clear();
+        }
+        this._cachedRev = revIdentity;
+        this._directoryCache.set(this.url, dir);
+      }
+      return dir;
+    })();
+    if (!forceRefresh) this._directoryInFlight.set(inflightKey, load);
+    try {
+      return await load;
+    } finally {
+      if (this._directoryInFlight.get(inflightKey) === load) this._directoryInFlight.delete(inflightKey);
+    }
   }
 
   async read(bbox, {datetime, signal, install = this.install, revision = this.revision, session = this.session, forceRefresh = false} = {}) {
@@ -210,36 +239,59 @@ export class HeaderPackClient {
       }
     };
     const destSession = session ?? install;
-    const installed = this._installedFor(destSession);
+    const sessionState = this._installedFor(destSession);
+    const revKey = `${dir.revIdentity}:${this.trust}`;
+    if (sessionState.revKey !== revKey) {
+      sessionState.revKey = revKey;
+      sessionState.pages = new Map();
+    }
+    const installed = sessionState.pages;
+    const gen = this._generation;
+    const fetchPage = (entry, cacheKey) => {
+      const cachedPage = this.pageCache.get(cacheKey);
+      if (cachedPage) return Promise.resolve(cachedPage);
+      const inflight = this._pageInFlight.get(cacheKey);
+      if (inflight) return inflight;
+      const promise = (async () => {
+        const page = await readPage(entry.pageOffset, entry.pageLen);
+        check(crc32c(page) === entry.crc);
+        if (gen === this._generation) this.pageCache.set(cacheKey, page);
+        return page;
+      })();
+      this._pageInFlight.set(cacheKey, promise);
+      promise.finally(() => {
+        if (this._pageInFlight.get(cacheKey) === promise) this._pageInFlight.delete(cacheKey);
+      }).catch(() => {});
+      return promise;
+    };
     let cursor = 0;
     const next = async () => {
       while (cursor < selected.length) {
         signal?.throwIfAborted();
         const entry = selected[cursor++];
         const cacheKey = `${dir.revIdentity}:${entry.index}`;
-        const installKey = `${cacheKey}:${this.trust}`;
-        const existing = installed.get(installKey);
+        const pageKey = entry.index;
+        const existing = installed.get(pageKey);
         if (existing === true) continue;
         if (existing) {
           await existing;
+          signal?.throwIfAborted();
           continue;
         }
-        let page = this.pageCache.get(cacheKey);
-        if (!page) {
-          page = await readPage(entry.pageOffset, entry.pageLen);
+        const pending = (async () => {
+          const page = await fetchPage(entry, cacheKey);
           signal?.throwIfAborted();
-          check(crc32c(page) === entry.crc);
-          this.pageCache.set(cacheKey, page);
-        }
-        const pending = Promise.resolve(
-          install(singlePage(dir.prefixBytes, dir.directory.subarray(entry.recordOffset, entry.recordOffset + 64), page), this.trust),
-        );
-        installed.set(installKey, pending);
+          await install(
+            singlePage(dir.prefixBytes, dir.directory.subarray(entry.recordOffset, entry.recordOffset + 64), page),
+            this.trust,
+          );
+        })();
+        installed.set(pageKey, pending);
         try {
           await pending;
-          installed.set(installKey, true);
+          if (installed.get(pageKey) === pending) installed.set(pageKey, true);
         } catch (error) {
-          if (installed.get(installKey) === pending) installed.delete(installKey);
+          if (installed.get(pageKey) === pending) installed.delete(pageKey);
           throw error;
         }
       }
