@@ -591,6 +591,81 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.ok(leaked.includes("ubo"), `expected ubo in ${JSON.stringify(leaked)}`);
     assert.ok(guard.leaks >= 2);
   });
+
+  test("_runProbe() calls prepareDraw() so dirty host colorMask/culling/samplers do not fail self-test", (t) => {
+    const gl = new MockWebGL2();
+    gl.colorMask(false, false, false, false);
+    gl.enable(gl.CULL_FACE);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.bindSampler(0, gl.createSampler());
+    const initial = gl.state();
+
+    let observedColorMask = null;
+    let observedCull = null;
+    let observedSampler0 = null;
+    const origDrawArrays = gl.drawArrays.bind(gl);
+    gl.drawArrays = (...args) => {
+      if (!observedColorMask) {
+        observedColorMask = Array.from(gl.getParameter(gl.COLOR_WRITEMASK));
+        observedCull = gl.isEnabled(gl.CULL_FACE);
+        gl.activeTexture(gl.TEXTURE0);
+        observedSampler0 = gl.getParameter(gl.SAMPLER_BINDING);
+      }
+      return origDrawArrays(...args);
+    };
+
+    const map = new FakeMap(gl);
+    const workers = [];
+    const layer = new RastergeistLayer({
+      id: "cog",
+      url: "https://example.test/dem.tif",
+      range: [0, 4000],
+      verifyState: "always",
+      workerFactory: (url) => { const w = new FakeWorker(url); workers.push(w); return w; },
+    });
+    t.after(() => { if (layer.map) layer.onRemove(map, gl); });
+    layer.onAdd(map, gl);
+    workers[0]?.emit({ type: "ready", renderer: "relay" });
+
+    assert.equal(layer.ready, true, "self-test must succeed despite dirty host draw state");
+    assert.equal(layer.getTelemetry().selfTest.tested, true);
+    assert.deepEqual(observedColorMask, [true, true, true, true], "probe must run with all color channels enabled");
+    assert.equal(observedCull, false, "probe must run with CULL_FACE disabled");
+    assert.equal(observedSampler0, null, "probe must clear sampler bindings on unit 0");
+    assertSameState(gl.state(), initial, "dirty host state must be fully restored after _runProbe()");
+    assert.equal(layer.getTelemetry().stateHygiene.leaks, 0);
+  });
+
+  test("nested full save (inspectRendered in error listener) inside lean draw guard restores pack state", () => {
+    const gl = new MockWebGL2();
+    const hostPackBuf = gl.createBuffer();
+    const hostReadFbo = gl.createFramebuffer();
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, hostPackBuf);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 8);
+    gl.pixelStorei(gl.PACK_ROW_LENGTH, 17);
+    gl.pixelStorei(gl.PACK_SKIP_PIXELS, 3);
+    gl.pixelStorei(gl.PACK_SKIP_ROWS, 2);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, hostReadFbo);
+    const initial = gl.state();
+
+    const guard = new GLStateGuard(gl);
+    // Outer lean draw-only guard (full: false).
+    guard.save({ units: [0, 1], full: false, upload: false, draw: true, ubo: false }, true);
+    assert.equal(guard.saved.full, false, "outer lean guard does not snapshot full state eagerly");
+    // Nested full readback guard (as called by inspectRendered() inside an error listener).
+    guard.run(() => {
+      guard.prepareReadback();
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, gl.createFramebuffer());
+      assert.equal(gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING), null);
+      assert.equal(gl.getParameter(gl.PACK_ALIGNMENT), 4);
+      assert.equal(gl.getParameter(gl.PACK_ROW_LENGTH), 0);
+    }, { full: true });
+    const leaked = guard.restore(true);
+    assert.deepEqual(leaked, [], `nested full readback must leak 0 state, got ${JSON.stringify(leaked)}`);
+    assertSameState(gl.state(), initial, "host pack buffer, pack store, and read framebuffer must be restored");
+    assert.equal(guard.leaks, 0);
+  });
 });
 
 // ==========================================================================================

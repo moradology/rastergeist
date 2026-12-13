@@ -182,6 +182,7 @@ export class RawPass {
     this.meta = new WeakMap();
     this.shapes = new Set();
     this._seenShapes = new Set();
+    this._requested = new Set();
     this.boundLayer = null;
   }
 
@@ -197,6 +198,7 @@ export class RawPass {
   install(layer, layers = null) {
     this.layer = layer;
     this._seenShapes.clear();
+    this._requested.clear();
     const primary = this._meta(layer);
     this.rgb = primary.rgb;
     this.signature = primary.signature;
@@ -224,9 +226,13 @@ export class RawPass {
     return this.sources[rgb ? 2 : 1].replace(chunk, () => rawSampling(layer, compiled, rgb));
   }
 
+  beginFrame() {
+    this._requested.clear();
+  }
+
   get pending() {
-    if (!this.cache.ext) return false;
-    for (const shape of this.shapes.size ? this.shapes : [this.shape]) {
+    if (!this.cache.ext || this._requested.size > this.cache.limit) return false;
+    for (const shape of this._requested) {
       const entry = this.cache.entries.get(shape);
       if (!entry || (entry.program && !entry.ready)) return true;
     }
@@ -235,6 +241,7 @@ export class RawPass {
 
   pass(layer = this.layer) {
     const { rgb, signature, shape } = layer === this.layer ? this : this._meta(layer);
+    this._requested.add(shape);
     const first = !this._seenShapes.has(shape);
     this._seenShapes.add(shape);
     if (!this.tiers.has(signature)) {

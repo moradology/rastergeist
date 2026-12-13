@@ -6,17 +6,50 @@ export function openJpegResources() {
   return { frames, decoders };
 }
 
+function abortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(typeof signal?.reason === "string" ? signal.reason : "native JPEG decode aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+export function isAbortError(_error, signal) {
+  return Boolean(signal?.aborted);
+}
+
+function raceAbort(promise, signal, onAbort) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    try { onAbort?.(); } catch {}
+    promise?.catch?.(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  let onSignal;
+  const aborted = new Promise((_, reject) => {
+    onSignal = () => {
+      try { onAbort?.(); } catch {}
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onSignal, { once: true });
+  });
+  promise?.catch?.(() => {});
+  return Promise.race([promise, aborted]).finally(() => {
+    signal.removeEventListener("abort", onSignal);
+  });
+}
+
 export class JpegFallback {
   constructor() {
     this.failed = new Set();
   }
   async decode(key, bytes, spec, opts) {
+    if (opts?.signal?.aborted) throw abortError(opts.signal);
     const id = key[0] + "/" + key[1];
     if (this.failed.has(id)) throw new FallbackError("native JPEG disabled for this IFD");
     try {
       return await decodeJpegNative(bytes, spec, opts);
     } catch (error) {
-      this.failed.add(id);
+      if (!isAbortError(error, opts?.signal)) this.failed.add(id);
       throw error;
     }
   }
@@ -122,7 +155,8 @@ function identityRgbFrame(frame, {width, height}) {
 // Return null only after the host synchronously accepted the same image that
 // the byte path would have copied. Failing to upload leaves that image open
 // for copyFrame or canvas readback without a second JPEG decode.
-export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, uploadBitmap } = {}) {
+export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, uploadBitmap, signal } = {}) {
+  if (signal?.aborted) throw abortError(signal);
   const { width, height, spp } = spec;
   if (spec.nativeEligible === false || !(width > 0 && height > 0 && (spp === 1 || spp === 3)))
     throw new FallbackError("unsupported JPEG block layout");
@@ -130,27 +164,54 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, 
     typeof env.createImageBitmap === "function" && plainJpeg(spliced);
   let reason;
   if (typeof env.ImageDecoder === "function") {
-    let decoder, image;
+    let decoder, image, decoderClosed = false;
+    const closeDecoder = () => {
+      if (decoder && !decoderClosed) {
+        decoderClosed = true;
+        decoders--;
+        decoder.close();
+      }
+    };
     try {
-      if (env.ImageDecoder.isTypeSupported && !(await env.ImageDecoder.isTypeSupported("image/jpeg")))
+      if (
+        env.ImageDecoder.isTypeSupported &&
+        !(await raceAbort(env.ImageDecoder.isTypeSupported("image/jpeg"), signal))
+      )
         throw new Error("JPEG unsupported by ImageDecoder");
+      if (signal?.aborted) throw abortError(signal);
       decoder = new env.ImageDecoder({ data: spliced, type: "image/jpeg", colorSpaceConversion: "none" });
       decoders++;
-      ({ image } = await decoder.decode({ frameIndex: 0, completeFramesOnly: true }));
+      let decodeAborted = false;
+      const decodePromise = decoder.decode({ frameIndex: 0, completeFramesOnly: true });
+      decodePromise.then((res) => {
+        if (decodeAborted) res?.image?.close?.();
+      }, () => {});
+      ({ image } = await raceAbort(decodePromise, signal, () => {
+        decodeAborted = true;
+        closeDecoder();
+      }));
       frames++;
       if (direct && identityRgbFrame(image, spec)) {
-        let bitmap;
+        let bitmap, bitmapAborted = false;
         try {
-          bitmap = await env.createImageBitmap(image, bitmapOptions);
+          const bitmapPromise = env.createImageBitmap(image, bitmapOptions);
+          bitmapPromise.then((bm) => {
+            if (bitmapAborted) bm?.close?.();
+          }, () => {});
+          bitmap = await raceAbort(bitmapPromise, signal, () => {
+            bitmapAborted = true;
+          });
           if (bitmap.width >= width && bitmap.height >= height && uploadBitmap(bitmap)) return null;
-        } catch {
+        } catch (e) {
+          if (isAbortError(e, signal)) throw e;
           // Drivers can reject VideoFrame sources even when Blob sources work.
         } finally {
           bitmap?.close();
         }
       }
-      return await copyFrame(image, spec, wasm);
+      return await raceAbort(copyFrame(image, spec, wasm), signal);
     } catch (e) {
+      if (isAbortError(e, signal)) throw e;
       if (e instanceof FallbackError) throw e;
       reason = e;
     } finally {
@@ -160,17 +221,21 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, 
           frames--;
         }
       } finally {
-        if (decoder) {
-          decoder.close();
-          decoders--;
-        }
+        closeDecoder();
       }
     }
   }
+  if (signal?.aborted) throw abortError(signal);
   if (typeof env.createImageBitmap === "function" && typeof env.OffscreenCanvas === "function") {
-    let bitmap;
+    let bitmap, bitmapAborted = false;
     try {
-      bitmap = await env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), bitmapOptions);
+      const bitmapPromise = env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), bitmapOptions);
+      bitmapPromise.then((bm) => {
+        if (bitmapAborted) bm?.close?.();
+      }, () => {});
+      bitmap = await raceAbort(bitmapPromise, signal, () => {
+        bitmapAborted = true;
+      });
       if (bitmap.width < width || bitmap.height < height)
         throw new Error("JPEG bitmap dimensions smaller than TIFF");
       if (direct) {
@@ -185,6 +250,7 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, 
       ctx.drawImage(bitmap, 0, 0, width, height, 0, 0, width, height);
       return unpack(ctx.getImageData(0, 0, width, height).data, false, spp);
     } catch (e) {
+      if (isAbortError(e, signal)) throw e;
       reason = e;
     } finally {
       bitmap?.close();

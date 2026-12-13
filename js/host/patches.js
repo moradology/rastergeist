@@ -58,8 +58,10 @@ export class Patches {
   allocate(gl, width, height, preserveFront) {
     this.fit(width, height);
     if (this.#textures) {
-      this.#clear(this.#textures.back);
-      this.#clear(this.#textures.mask);
+      if (!this.#clear(this.#textures.back) || !this.#clear(this.#textures.mask)) {
+        this.release();
+        throw new Error(`WebGL2 texture clear failed for ${width}x${height}`);
+      }
       this.hasBackPixels = false;
       if (!preserveFront) this.state = stateOf(null, this.back);
       return;
@@ -100,7 +102,11 @@ export class Patches {
   /** Forget the completed frame, including its pixels (cold reload). */
   dropFront() {
     this.state = stateOf(null, this.back);
-    if (this.#textures) this.#clear(this.#textures.front);
+    if (this.#textures && !this.#clear(this.#textures.front)) {
+      this.release();
+      return false;
+    }
+    return true;
   }
 
   /** Start streaming a frame covering `bounds` (null: no map transform). */
@@ -112,11 +118,15 @@ export class Patches {
   swap() {
     const t = this.#textures;
     if (t) {
+      if (!this.#clear(t.mask)) {
+        this.release();
+        return false;
+      }
       [t.front, t.back] = [t.back, t.front];
-      this.#clear(t.mask);
     }
     this.hasBackPixels = false;
     this.state = stateOf(this.back, null);
+    return true;
   }
 
   /** Bind back, mask and front to texture units 0, 1 and 2. */

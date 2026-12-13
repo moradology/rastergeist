@@ -1447,13 +1447,22 @@ async function probe(msg) {
       self.postMessage({type:"inspectedSeries",seq:msg.seq,result:{x:msg.x,y:msg.y,samples:samples.map(label),
         bytesFetched,httpGets,fromCache,ms:performance.now()-started}});
     };
+    let warm = null, warmReady = null;
     if (series) {
-      const warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      warmReady = [];
+      const warmScenes = new Set();
       for (const sample of warm) {
-        if (!["not-resident","error"].includes(sample.status)) publish(sample);
-        if (["ok","nodata"].includes(sample.status)) fromCache++;
+        if (!["not-resident", "error"].includes(sample.status) && !warmScenes.has(sample.scene)) {
+          warmScenes.add(sample.scene);
+          warmReady.push(sample);
+        }
+        if (["ok", "nodata"].includes(sample.status)) fromCache++;
       }
-      if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
+      if (!msg.fetch || (warm.length && warmScenes.size === warm.length)) {
+        warmReady.forEach(publish);
+        return done(warm, 0, 0);
+      }
     }
     if (stack?.inputs) {
       for (const id of srcIds) {
@@ -1469,7 +1478,10 @@ async function probe(msg) {
       return current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
     });
     run.series = series;
-    if (series) self.postMessage({type:"seriesStarted",seq:msg.seq});
+    if (series) {
+      self.postMessage({ type: "seriesStarted", seq: msg.seq });
+      warmReady.forEach(publish);
+    }
     let completed = [], httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
       if (series) {
@@ -1729,6 +1741,7 @@ function restoreContext(restoring) {
     setContext(ACTIVE);
     reportReady("restored");
     if (replayToken) void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+    else if (frameCleared) requestDraw();
   } catch (error) {
     if (glProg) gl?.deleteProgram(glProg);
     glProg = gl = null;
@@ -2011,6 +2024,7 @@ self.onmessage = async (ev) => {
       transition(under);
       if (under.name === "restoring") return restoreContext(under);
       if (under.name === "active" && resumeQuery) await submit(resumeQuery, { camera: replayCamera(), resubmit: true });
+      else if (under.name === "active" && frameCleared) requestDraw();
     }
     return;
   }
@@ -2460,7 +2474,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
     width = canvas.width;
     height = canvas.height;
-    if (cold) patches.dropFront();
+    if (cold && !patches.dropFront()) {
+      throw new Error(`WebGL2 texture clear failed for ${width}x${height}`);
+    }
     curBounds = isMap ? bounds : null;
     patches.stream(curBounds);
     presentFrame(!isMap);
@@ -2871,7 +2887,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         else if (isMap && gl && patches.back) {
           // Swap first, then present with the active curBounds so nothing ever snaps back!
-          patches.swap();
+          if (!patches.swap()) throw new Error("WebGL2 patch mask clear failed");
           presentFrame(false);
         } else {
           presentFrame(true);
