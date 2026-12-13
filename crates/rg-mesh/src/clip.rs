@@ -4,6 +4,7 @@ use crate::polar_clip::PolarClip;
 use crate::*;
 use std::ops::Range;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipMask {
     Empty,
     Full,
@@ -12,9 +13,23 @@ pub enum ClipMask {
 
 /// Immutable packed row spans. Offsets include a sentinel for the last row.
 /// Built only by [`ClipRowsBuilder::finish`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipRows {
     offsets: Vec<u32>,
     spans: Vec<Range<u32>>,
+}
+
+impl ClipMask {
+    /// Retained allocations, excluding the inline mask itself.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Rows(rows) => {
+                rows.offsets.capacity() * size_of::<u32>()
+                    + rows.spans.capacity() * size_of::<Range<u32>>()
+            }
+            Self::Empty | Self::Full => 0,
+        }
+    }
 }
 
 impl ClipRows {

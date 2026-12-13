@@ -478,6 +478,7 @@ pub struct Engine {
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
     scene_fits: scene_fits::SceneFits,
+    mask_cache: rg_mosaic::MaskCache,
     /// Validity of fully streamed mosaic textures, for later coverage proofs.
     validity: ValidityCache,
     /// The host's native tile residency and GPU budget: every eviction decision.
@@ -547,6 +548,7 @@ impl Engine {
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             scene_fits: scene_fits::SceneFits::default(),
+            mask_cache: rg_mosaic::MaskCache::default(),
             validity: ValidityCache::default(),
             residency,
             ledger_residency: cfg.gpu_expr,
@@ -726,6 +728,7 @@ impl Engine {
 
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     pub fn clear_native_residency(&mut self) {
+        self.mask_cache.clear();
         let dropped = self.residency.clear();
         self.residency_event(dropped);
     }

@@ -10,6 +10,8 @@ use crate::cover::{Conservativeness, OcclusionRule, Seam, SeamEdges, mesh_box};
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
 use std::collections::VecDeque;
 
+mod mask_cache;
+pub use mask_cache::MaskCache;
 mod resident;
 use resident::{RectangleProof, ResidentFootprint};
 use std::ops::Range;
@@ -1313,6 +1315,16 @@ impl MosaicMasks {
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
     ) -> Result<bool, PlanError> {
+        self.advance_with_cache(layout, sources, scenes, None)
+    }
+
+    fn advance_with_cache(
+        &mut self,
+        layout: &MosaicLayout,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        cache: Option<&mut MaskCache>,
+    ) -> Result<bool, PlanError> {
         while self.group < self.groups.len() && self.tile >= self.groups[self.group].1.len() {
             self.group += 1;
             self.tile = 0;
@@ -1324,23 +1336,76 @@ impl MosaicMasks {
         let (id, group_len) = (*id, range.len());
         let tiles = &layout.view.tiles[range.clone()];
         let cog = &sources[&scenes[id].inputs[0].source];
-        let uppers: Vec<_> = self.occluders[self.group + 1..].iter().flatten().collect();
         let step = self.tile..(self.tile + MASK_TILES_PER_STEP).min(group_len);
         let resolved_ifd = layout.resolved[&id];
-        let (scene, points) =
-            rg_mesh::clip_masks(&tiles[step.clone()], resolved_ifd, self.camera, cog)?;
-        self.proj_points += points;
-        self.last_cost = tiles_area(&tiles[step.clone()]);
-        for (mask, mesh) in scene.into_iter().zip(&tiles[step.clone()]) {
-            self.masks.push((self.exclude)(
-                mask,
-                mesh,
-                cog,
-                resolved_ifd,
-                self.camera,
-                &uppers,
-            )?);
+        let tiles = &tiles[step.clone()];
+        let uppers = &self.occluders[self.group + 1..];
+        if let Some(cache) = cache {
+            // The only use of upper geometry is setup's periodic overlap
+            // test. After that, each predicate depends solely on IFD0 and
+            // the CRS of its primary source. Mark binding boundaries so a
+            // secondary can never alias another scene's primary.
+            self.last_cost = 0;
+            let mut key = Vec::new();
+            let mut hits = Vec::new();
+            for mesh in tiles {
+                key.clear();
+                hits.clear();
+                let mut bind = |scene: &MosaicScene| {
+                    key.extend(
+                        scene
+                            .inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| (b.source, i == 0)),
+                    );
+                };
+                bind(&scenes[id]);
+                let bbox = mesh_box(mesh, Conservativeness::Footprint(self.camera));
+                for (upper, (idx, _)) in uppers.iter().zip(&self.groups[self.group + 1..]) {
+                    if let Some(o) = upper
+                        && o.overlaps(bbox)
+                    {
+                        hits.push(o);
+                        bind(&scenes[*idx]);
+                    }
+                }
+                if let Some(mask) = cache.get(self.camera, resolved_ifd, &key, mesh) {
+                    self.masks.push(mask);
+                    continue;
+                }
+                let one = std::slice::from_ref(mesh);
+                let (mut masks, points) = rg_mesh::clip_masks(one, resolved_ifd, self.camera, cog)?;
+                self.proj_points += points;
+                self.last_cost = self.last_cost.saturating_add(tiles_area(one));
+                let mask = (self.exclude)(
+                    masks.pop().unwrap(),
+                    mesh,
+                    cog,
+                    resolved_ifd,
+                    self.camera,
+                    &hits,
+                )?;
+                cache.put(self.camera, resolved_ifd, &key, mesh, &mask);
+                self.masks.push(mask);
+            }
+        } else {
+            let uppers: Vec<_> = uppers.iter().flatten().collect();
+            let (scene, points) = rg_mesh::clip_masks(tiles, resolved_ifd, self.camera, cog)?;
+            self.proj_points += points;
+            self.last_cost = tiles_area(tiles);
+            for (mask, mesh) in scene.into_iter().zip(tiles) {
+                self.masks.push((self.exclude)(
+                    mask,
+                    mesh,
+                    cog,
+                    resolved_ifd,
+                    self.camera,
+                    &uppers,
+                )?);
+            }
         }
+        self.last_cost = self.last_cost.max(1);
         self.tile = step.end;
         Ok(self.group == self.groups.len() - 1 && self.tile >= group_len)
     }
@@ -1493,6 +1558,23 @@ impl MosaicPlanner {
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
         budget: u64,
+        fit: impl FnMut(
+            &[InputBinding],
+            Camera3857,
+            bool,
+        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+    ) -> Result<StepOutcome, PlanError> {
+        self.step_paged_cached(sources, scenes, budget, None, fit)
+    }
+
+    /// As [`Self::step_paged_with`], with a session-local analytics cache.
+    // Keep the paged path separate so WASM can discard legacy fit and overlap.
+    pub fn step_paged_cached(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        budget: u64,
+        mut cache: Option<&mut MaskCache>,
         mut fit: impl FnMut(
             &[InputBinding],
             Camera3857,
@@ -1551,7 +1633,8 @@ impl MosaicPlanner {
                         mut layout,
                         mut job,
                     } => {
-                        let done = job.advance(&layout, sources, scenes)?;
+                        let done =
+                            job.advance_with_cache(&layout, sources, scenes, cache.as_deref_mut())?;
                         let step_cost = job.last_step_cost();
                         if !done {
                             self.stage = PlannerStage::Masks { layout, job };
@@ -1593,10 +1676,24 @@ impl MosaicPlanner {
         pixels: &ResidentPixels,
         budget: u64,
     ) -> Result<StepOutcome, PlanError> {
+        self.step_cached(sources, scenes, have, pixels, budget, None)
+    }
+
+    /// As [`Self::step_with_resident_pixels`], with a session-local analytics cache.
+    pub fn step_cached(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        have: &MosaicResidency,
+        pixels: &ResidentPixels,
+        budget: u64,
+        mut cache: Option<&mut MaskCache>,
+    ) -> Result<StepOutcome, PlanError> {
         let mut cost = 0u64;
         loop {
             let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
-            let (unit, fitted, ready) = self.unit(sources, scenes, have, pixels)?;
+            let (unit, fitted, ready) =
+                self.unit(sources, scenes, have, pixels, cache.as_deref_mut())?;
             cost = cost.saturating_add(unit.max(1));
             if scene_step || fitted || ready.is_some() || cost >= budget {
                 return Ok(StepOutcome {
@@ -1614,6 +1711,7 @@ impl MosaicPlanner {
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         pixels: &ResidentPixels,
+        cache: Option<&mut MaskCache>,
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
             PlannerStage::Finished => panic!("MosaicPlanner::step after completion"),
@@ -1677,7 +1775,7 @@ impl MosaicPlanner {
                 mut layout,
                 mut job,
             } => {
-                let done = job.advance(&layout, sources, scenes)?;
+                let done = job.advance_with_cache(&layout, sources, scenes, cache)?;
                 let cost = job.last_step_cost();
                 if !done {
                     self.stage = PlannerStage::Masks { layout, job };
@@ -2481,6 +2579,172 @@ mod tests {
             .collect()
     }
 
+    fn cached_masks(
+        cache: &mut MaskCache,
+        layout: &MosaicLayout,
+        camera: Camera3857,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+    ) -> (Vec<ClipMask>, u64) {
+        let mut job = MosaicMasks::new(layout, camera, sources, scenes).unwrap();
+        while !job
+            .advance_with_cache(layout, sources, scenes, Some(cache))
+            .unwrap()
+        {}
+        job.finish()
+    }
+
+    fn paged_layout(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+    ) -> MosaicLayout {
+        let mut planner = MosaicPlanner::paged(scenes, camera, true).unwrap();
+        while !planner
+            .step_paged(sources, scenes, u64::MAX)
+            .unwrap()
+            .fitted
+        {}
+        let PlannerStage::Masks { layout, .. } = planner.stage else {
+            panic!()
+        };
+        layout
+    }
+
+    #[test]
+    fn warm_and_edited_stack_reuses_only_unchanged_occlusion() {
+        let camera = Camera3857 {
+            bounds: [0., 0., 128., 64.],
+            width: 128,
+            height: 64,
+        };
+        let sources = (0..67)
+            .map(|id| {
+                let x = if id == 66 { 90. } else { f64::from(id % 20) };
+                let mut cog = scene(3857, [x, 40.], 32, 32, [1., 1.]);
+                cog.nodata = Some(0.);
+                (SourceId(id), cog)
+            })
+            .collect();
+        let mut scenes: Vec<_> = (0..67)
+            .map(|id| MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(id), 0)],
+                bounds: None,
+            })
+            .collect();
+        let separate = scenes.pop().unwrap();
+        let middle = scenes.pop().unwrap();
+        let bottom = scenes.pop().unwrap();
+        let mut cache = MaskCache::default();
+        let mut check = |stack: &[MosaicScene], expected| {
+            let mut layout = paged_layout(&sources, stack, camera);
+            assert_eq!(layout.view.tiles.len(), stack.len());
+            let reference = layout
+                .clip_masks_with(
+                    camera,
+                    &sources,
+                    stack,
+                    crate::occlusion::exclude_occluded_reference,
+                )
+                .unwrap();
+            assert_eq!(
+                reference,
+                layout.clip_masks(camera, &sources, stack).unwrap()
+            );
+            let before = cache.misses;
+            let (actual, points) = cached_masks(&mut cache, &layout, camera, &sources, stack);
+            assert_eq!(actual, reference);
+            assert_eq!(cache.misses - before, expected);
+            if expected == 0 {
+                assert_eq!(points, 0);
+            }
+        };
+        check(&scenes, 64);
+        check(&scenes, 0);
+        scenes.insert(0, bottom);
+        check(&scenes, 1);
+        scenes.insert(3, middle);
+        check(&scenes, 4);
+        scenes.push(separate);
+        check(&scenes, 1);
+        scenes.swap(0, 1);
+        check(&scenes, 2);
+        check(&scenes, 0);
+    }
+
+    #[test]
+    #[ignore = "release timing of the mask stage only"]
+    fn measure_warm_masks() {
+        let [x, y] = project(3857, -120., 39.);
+        let camera = Camera3857 {
+            bounds: [x - 5000., y - 5000., x + 5000., y + 5000.],
+            width: 1024,
+            height: 1024,
+        };
+        for (count, side, spacing, added) in [(64, 8, 1000., 0), (97, 10, 800., 3)] {
+            let sources: BTreeMap<_, _> = (0..count)
+                .map(|id| {
+                    let epsg = 32610 + (id % 2) as u16;
+                    let [e, n] = project(epsg, -120., 39.);
+                    (
+                        SourceId(id),
+                        scene(
+                            epsg,
+                            [
+                                e - 4700. + f64::from(id % side) * spacing,
+                                n + 4700. - f64::from(id / side) * spacing,
+                            ],
+                            256,
+                            256,
+                            [10., 10.],
+                        ),
+                    )
+                })
+                .collect();
+            let scenes: Vec<_> = sources
+                .keys()
+                .map(|&source| MosaicScene {
+                    inputs: vec![InputBinding::auto(source, 0)],
+                    bounds: None,
+                })
+                .collect();
+            let mut layout = paged_layout(&sources, &scenes, camera);
+            let mut cache = MaskCache::default();
+            let expected = layout.clip_masks(camera, &sources, &scenes).unwrap();
+            assert_eq!(expected.len(), count as usize);
+            let previous = &scenes[added..];
+            let old = paged_layout(&sources, previous, camera);
+            assert_eq!(old.view.tiles.len(), previous.len());
+            let mut times = [Vec::new(), Vec::new()];
+            for _ in 0..15 {
+                cache.clear();
+                cached_masks(&mut cache, &old, camera, &sources, previous);
+                let misses = cache.misses;
+                for (i, t) in times.iter_mut().enumerate() {
+                    let start = std::time::Instant::now();
+                    let masks = if i == 0 {
+                        layout.clip_masks(camera, &sources, &scenes).unwrap()
+                    } else {
+                        cached_masks(&mut cache, &layout, camera, &sources, &scenes).0
+                    };
+                    t.push(start.elapsed());
+                    assert_eq!(masks, expected);
+                }
+                assert_eq!(cache.misses - misses, added);
+            }
+            eprintln!(
+                "{} -> {} tiles, {} bytes, uncached/warm medians {:?}",
+                previous.len(),
+                expected.len(),
+                cache.retained_bytes(),
+                times.map(|mut t| {
+                    t.sort();
+                    t[7]
+                })
+            );
+        }
+    }
+
     /// Plan a mosaic and compare its masks with the per-center reference.
     /// Returns the number of lower centers removed by occlusion.
     fn differential(cogs: Vec<CogIndex>, center: [f64; 2], half: f64, px: u32) -> u64 {
@@ -2530,6 +2794,15 @@ mod tests {
                 crate::occlusion::exclude_occluded_reference,
             )
             .unwrap();
+        let mut cache = MaskCache::default();
+        assert_eq!(
+            cached_masks(&mut cache, &fast, camera, &sources, &scenes).0,
+            b
+        );
+        let misses = cache.misses;
+        let (warm, points) = cached_masks(&mut cache, &fast, camera, &sources, &scenes);
+        assert_eq!(warm, b);
+        assert_eq!((cache.misses, points), (misses, 0));
         assert_eq!(a.len(), b.len());
         let mut unoccluded = layout();
         let c = unoccluded
