@@ -102,6 +102,7 @@ class FakeElement {
     this.ctx = null;
     this.width = 300;
     this.height = 150;
+    this.rect = { left: 0, top: 0, width: 1024, height: 768 };
   }
   get valueAsNumber() {
     if (this.type !== "number" && this.type !== "range") return NaN;
@@ -124,7 +125,7 @@ class FakeElement {
   setPointerCapture() {}
   getContext(kind) { assert.equal(kind, "2d"); return (this.ctx ??= fakeContext()); }
   transferControlToOffscreen() { return { offscreen: this.id }; }
-  getBoundingClientRect() { return { left: 0, top: 0, width: 1024, height: 768 }; }
+  getBoundingClientRect() { return this.rect; }
 }
 
 /** One FakeElement per `id` in the page, with initial value/checked/selected from the markup. */
@@ -200,6 +201,7 @@ async function mount(search = "") {
   saved = Object.fromEntries(GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const dom = buildDom();
   const frames = [];
+  const resizeObservers = [];
   const net = stacFetch();
   const workers = [];
   Object.assign(globalThis, {
@@ -211,7 +213,11 @@ async function mount(search = "") {
     },
     window: { addEventListener() {} },
     location: { search },
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe() { resizeObservers.push(this.cb); }
+      disconnect() {}
+    },
     requestAnimationFrame: (cb) => frames.push(cb),
     cancelAnimationFrame: (id) => { frames[id - 1] = null; },
     fetch: net.fetchImpl,
@@ -226,6 +232,10 @@ async function mount(search = "") {
     frame() {
       const batch = frames.splice(0);
       for (const cb of batch) cb?.(performance.now());
+    },
+    resize(width, height) {
+      $("mapWrap").rect = { left: 0, top: 0, width, height };
+      for (const cb of resizeObservers) cb();
     },
     status: () => $("status").textContent,
     el: $,
@@ -543,19 +553,44 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.match(texts.at(-1), /more tile labels hidden/);
   });
 
-  test("single viewport moves the painted canvas and refills exposed edges", async (t) => {
+  function fakeTimers(t) {
+    let nextId = 1;
+    const pending = new Map();
+    t.mock.method(globalThis, "setTimeout", (fn, delay = 0) => {
+      const id = nextId++;
+      pending.set(id, { fn, delay });
+      return id;
+    });
+    t.mock.method(globalThis, "clearTimeout", (id) => {
+      pending.delete(id);
+    });
+    return {
+      get count() { return pending.size; },
+      delays: () => [...pending.values()].map((e) => e.delay),
+      runAll() {
+        const batch = [...pending.entries()];
+        pending.clear();
+        for (const [, { fn }] of batch) fn();
+      },
+    };
+  }
+
+  async function bootSingle() {
     const p = await mount("?frames=single");
     p.net.calls[0].respond(TAHOE_ITEMS);
     await flush();
-    assert.equal(p.worker.of("init")[0].singleViewport, true);
     const bounds = p.worker.renders()[0].bounds;
-    const painted = (bounds) => p.worker.emit({ type: "manifestLabels", bounds, labels: [] });
+    const painted = (b) => p.worker.emit({ type: "manifestLabels", bounds: b, labels: [] });
     painted(bounds);
-    const canvas = p.$("mapCanvas");
-    const wrap = p.$("mapWrap");
-    const cameras = () => p.worker.of("camera");
+    p.frame();
+    return { p, bounds, painted, canvas: p.$("mapCanvas"), wrap: p.$("mapWrap"), cameras: () => p.worker.of("camera") };
+  }
+
+  test("single viewport moves the painted canvas, refills exposed edges, and synchronizes re-anchoring to rAF", async (t) => {
+    const { p, painted, canvas, wrap, cameras } = await bootSingle();
+    assert.equal(p.worker.of("init")[0].singleViewport, true);
     const before = cameras().length;
-    t.mock.method(globalThis, "setTimeout", () => 0);
+    fakeTimers(t);
     wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 600, clientY: 300 });
     const drag = (clientX) => {
       wrap.dispatch("pointermove", { pointerId: 1, clientX, clientY: 300 });
@@ -570,9 +605,226 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(cameras().length, before + 1);
     const refill = cameras().at(-1).bounds;
     drag(280);
+    const beforeFrameTransform = canvas.style.transform;
     painted(refill);
+    assert.equal(canvas.style.transform, beforeFrameTransform, "re-anchoring waits for rAF");
+    p.frame();
     assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
     painted(cameras().at(-1).bounds);
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)", "clearing transform waits for rAF");
+    p.frame();
     assert.equal(canvas.style.transform, "");
+  });
+
+  test("single viewport gesture settlement re-syncs camera, including returning to original bounds during pending refill", async (t) => {
+    const { p, bounds: initialBounds, painted, canvas, wrap, cameras } = await bootSingle();
+    const timers = fakeTimers(t);
+
+    // Short drag within CSS budget (< 15%): no camera posted during drag, settlement syncs camera.
+    const beforeShort = cameras().length;
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 1, clientX: 536, clientY: 300 });
+    p.frame();
+    assert.equal(cameras().length, beforeShort);
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
+    wrap.dispatch("pointerup", { pointerId: 1 });
+    p.frame();
+    assert.equal(cameras().length, beforeShort, "pointerup schedules 0ms settle before sending camera");
+    assert.deepEqual(timers.delays(), [0]);
+    timers.runAll();
+    await flush();
+    assert.equal(cameras().length, beforeShort + 1, "settlement sends final camera to worker");
+    const settledBounds = cameras().at(-1).bounds;
+    assert.notDeepEqual(settledBounds, initialBounds);
+    painted(settledBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // Drag past 15% to trigger a refill, then drag back to settledBounds BEFORE the refill paints.
+    const beforeReturn = cameras().length;
+    wrap.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 2, clientX: 344, clientY: 300 });
+    p.frame();
+    assert.equal(cameras().length, beforeReturn + 1, "large drag triggers refill camera");
+    const pendingRefill = cameras().at(-1).bounds;
+    // Return to exact starting point before pendingRefill arrives.
+    wrap.dispatch("pointermove", { pointerId: 2, clientX: 600, clientY: 300 });
+    p.frame();
+    assert.equal(canvas.style.transform, "", "returned to currently painted bounds");
+    assert.equal(cameras().length, beforeReturn + 1, "CSS budget suppresses immediate camera on return");
+    wrap.dispatch("pointerup", { pointerId: 2 });
+    p.frame();
+    timers.runAll();
+    await flush();
+    assert.equal(cameras().length, beforeReturn + 2, "settlement re-syncs original bounds over pending refill");
+    assert.deepEqual(cameras().at(-1).bounds, settledBounds);
+
+    // Worker paints intermediate refill, then paints the settled original bounds.
+    painted(pendingRefill);
+    p.frame();
+    assert.notEqual(canvas.style.transform, "", "intermediate refill shifts relative to returned camera");
+    painted(settledBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "", "settled paint re-anchors to identity");
+  });
+
+  test("single viewport handles pointer-anchored wheel zoom and zoom buttons", async (t) => {
+    const { p, painted, canvas, wrap, cameras } = await bootSingle();
+    const timers = fakeTimers(t);
+
+    // Small wheel zoom-in anchored at (256, 192) (top-left quadrant, off-center): within CSS budget.
+    const beforeWheel = cameras().length;
+    wrap.dispatch("wheel", { deltaY: -100, clientX: 256, clientY: 192 });
+    p.frame();
+    assert.equal(cameras().length, beforeWheel, "small wheel zoom stays within CSS budget");
+    const m = /^translate\(([-\d.]+)%, ([-\d.]+)%\) scale\(([-\d.]+), ([-\d.]+)\)$/.exec(canvas.style.transform);
+    assert.ok(m, `expected translate+scale transform, got ${canvas.style.transform}`);
+    const [, dx, dy, sx, sy] = m.map(Number);
+    assert.ok(sx > 1 && sx < 2 && Math.abs(sx - sy) < 1e-6, "uniform zoom-in scale");
+    // Pointer at (25% width, 25% height): dx = 25% * (1 - sx), dy = 25% * (1 - sy).
+    assert.ok(Math.abs(dx - 25 * (1 - sx)) < 1e-4, `pointer-anchored dx=${dx}, expected ${25 * (1 - sx)}`);
+    assert.ok(Math.abs(dy - 25 * (1 - sy)) < 1e-4, `pointer-anchored dy=${dy}, expected ${25 * (1 - sy)}`);
+
+    // Settlement timer re-syncs wheel zoom.
+    assert.deepEqual(timers.delays(), [140]);
+    timers.runAll();
+    await flush();
+    assert.equal(cameras().length, beforeWheel + 1);
+    painted(cameras().at(-1).bounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // Single zoomIn button click: scale 1.6 (< 2), centered (-30%, -30%), no immediate camera.
+    const beforeBtn = cameras().length;
+    p.$("zoomIn").dispatch("click");
+    p.frame();
+    assert.equal(cameras().length, beforeBtn);
+    const mIn = /^translate\(([-\d.]+)%, ([-\d.]+)%\) scale\(([-\d.]+), ([-\d.]+)\)$/.exec(canvas.style.transform);
+    assert.ok(mIn);
+    assert.ok(Math.abs(Number(mIn[1]) - -30) < 1e-4);
+    assert.ok(Math.abs(Number(mIn[3]) - 1.6) < 1e-4);
+    assert.deepEqual(timers.delays(), [80]);
+
+    // Second rapid zoomIn click pushes scale to 2.56 (>= 2), triggering an immediate camera refill.
+    p.$("zoomIn").dispatch("click");
+    p.frame();
+    assert.equal(cameras().length, beforeBtn + 1, "scale >= 2 triggers immediate refill");
+    painted(cameras().at(-1).bounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // zoomOut shrinks to 0.625 (exposes 18.75% >= 15% per edge), triggering an immediate camera refill.
+    const beforeOut = cameras().length;
+    p.$("zoomOut").dispatch("click");
+    p.frame();
+    assert.equal(cameras().length, beforeOut + 1, "zoomOut exposing >= 15% triggers immediate refill");
+    painted(cameras().at(-1).bounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+  });
+
+  test("single viewport transforms on small resize, refills on large resize, and re-anchors on paint", async (t) => {
+    const { p, painted, canvas, cameras } = await bootSingle();
+    const timers = fakeTimers(t);
+
+    // Small width increase (1024 -> 1100): exposes ~3.45% per side (< 15%), CSS-only until settle.
+    const beforeSmall = cameras().length;
+    p.resize(1100, 768);
+    p.frame();
+    assert.equal(cameras().length, beforeSmall, "small resize stays within CSS budget");
+    assert.match(canvas.style.transform, /^translate\(/);
+    assert.deepEqual(timers.delays(), [140]);
+    timers.runAll();
+    await flush();
+    assert.equal(cameras().length, beforeSmall + 1);
+    assert.equal(cameras().at(-1).width, 1100);
+    assert.equal(cameras().at(-1).height, 768);
+    painted(cameras().at(-1).bounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // Large vertical shrink (768 -> 384): sy = 2 (>= 2) triggers immediate camera refill.
+    const beforeShrink = cameras().length;
+    p.resize(1100, 384);
+    p.frame();
+    assert.equal(cameras().length, beforeShrink + 1, "vertical scale >= 2 triggers immediate refill");
+    assert.equal(cameras().at(-1).width, 1100);
+    assert.equal(cameras().at(-1).height, 384);
+    painted(cameras().at(-1).bounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+  });
+
+  test("single viewport holds transform across preset jumps and clearFrame until replacement or cleared pixels paint", async (t) => {
+    const { p, bounds: tahoePresetBounds, painted, canvas, wrap, cameras } = await bootSingle();
+    fakeTimers(t);
+
+    // 1. Same-region Reset after a refill: transform re-projects instead of clearing prematurely.
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 1, clientX: 344, clientY: 300 });
+    p.frame();
+    const refillBounds = cameras().at(-1).bounds;
+    wrap.dispatch("pointerup", { pointerId: 1 });
+    p.frame();
+    painted(refillBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    const beforeReset = cameras().length;
+    p.$("resetBtn").dispatch("click");
+    assert.equal(cameras().length, beforeReset + 1);
+    assert.deepEqual(cameras().at(-1).bounds, tahoePresetBounds);
+    assert.equal(canvas.style.transform, "translate(25%, 0%) scale(1, 1)", "Reset holds re-projected transform until new frame paints");
+    painted(tahoePresetBounds);
+    assert.equal(canvas.style.transform, "translate(25%, 0%) scale(1, 1)", "transform waits for rAF");
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // 2. Cross-region jump to uncached Alps: old canvas moves off-screen and clears only after worker blank paints.
+    p.set("jumpPreset", "alps", "change");
+    assert.deepEqual(p.worker.of("cancel"), [{ type: "cancel", clear: true }]);
+    assert.notEqual(canvas.style.transform, "", "old Tahoe canvas does not snap to (0,0) before worker clears");
+    p.worker.emit({ type: "manifestLabels", labels: [], cleared: true });
+    assert.notEqual(canvas.style.transform, "", "clear transform waits for rAF");
+    p.frame();
+    assert.equal(canvas.style.transform, "", "cleared frame resets transform on rAF");
+
+    // Alps STAC resolves and renders.
+    p.net.calls.at(-1).respond(ALPS_ITEMS);
+    await flush();
+    const alpsBounds = p.worker.renders().at(-1).bounds;
+    painted(alpsBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // 3. Zero-scene clearFrame() after dragging Alps, then re-render cycle.
+    wrap.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 2, clientX: 536, clientY: 300 });
+    p.frame();
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
+    wrap.dispatch("pointerup", { pointerId: 2 });
+    p.frame();
+
+    p.set("maxCloud", 0);
+    p.frame();
+    await flush();
+    assert.equal(p.worker.of("cancel").length, 2);
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)", "clearFrame holds transform until worker clears");
+    p.worker.emit({ type: "manifestLabels", labels: [], cleared: true });
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+
+    // Re-enable scenes and re-render: new painted bounds restore single-viewport dragging.
+    p.set("maxCloud", 25);
+    p.frame();
+    await flush();
+    const rerenderBounds = p.worker.renders().at(-1).bounds;
+    painted(rerenderBounds);
+    p.frame();
+    assert.equal(canvas.style.transform, "");
+    wrap.dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 600, clientY: 300 });
+    wrap.dispatch("pointermove", { pointerId: 3, clientX: 536, clientY: 300 });
+    p.frame();
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
   });
 });

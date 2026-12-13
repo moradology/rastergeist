@@ -370,6 +370,8 @@
     const preset = urlParams.get("preset");
     const singleViewport = urlParams.get("frames") === "single";
     let paintedBounds = null;
+    let pendingPaintedBounds = null;
+    let pendingTransformClear = false;
     if (singleViewport) mapCanvas.style.transformOrigin = "0 0";
     if (preset === "wide64" || preset === "wide") {
       PRESETS.tahoe.res *= 1.6 ** 3;
@@ -631,13 +633,11 @@
     }
 
     // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
-    function resetViewportTransform() {
-      if (!singleViewport) return;
-      paintedBounds = null;
-      mapCanvas.style.transform = "";
-    }
     function clearFrame() {
-      resetViewportTransform();
+      if (singleViewport) {
+        paintedBounds = null;
+        pendingPaintedBounds = null;
+      }
       if (!frameCleared) {
         frameCleared = true;
         // The worker aborts the query and draws only the background (with no tile labels) until
@@ -796,7 +796,21 @@
     // ---- Camera: input mutates `cam`; one camera message + overlay draw per frame ----
     // The worker owns the only image. Keep every gesture relative to the
     // last painted camera, never to the previous CSS transform.
+    function applyPendingViewport() {
+      if (!singleViewport) return;
+      if (pendingTransformClear) {
+        pendingTransformClear = false;
+        paintedBounds = null;
+        mapCanvas.style.transform = "";
+      }
+      if (pendingPaintedBounds) {
+        paintedBounds = pendingPaintedBounds;
+        pendingPaintedBounds = null;
+      }
+    }
     function positionViewport() {
+      if (!singleViewport) return false;
+      applyPendingViewport();
       if (!paintedBounds || frameCleared) return false;
       const [left, bottom, right, top] = paintedBounds;
       const [x0, y0, x1, y1] = getBounds();
@@ -806,8 +820,11 @@
         ? `translate(${100 * dx}%, ${100 * dy}%) scale(${sx}, ${sy})` : "";
       // Refill exposed edges during longer gestures instead of letting the
       // old image slide or shrink entirely out of view.
-      return Math.max(dx, dy, 1 - dx - sx, 1 - dy - sy) < 0.15 && sx < 2;
+      return Math.max(dx, dy, 1 - dx - sx, 1 - dy - sy) < 0.15 && Math.max(sx, sy) < 2;
     }
+    const viewportFrame = createFrameBatcher(() => {
+      positionViewport();
+    });
     let refreshTimer = null;
     let refreshDelay = 140;
     function scheduleRefresh(delayMs) {
@@ -825,7 +842,10 @@
     }
     function pushCamera(moving = false) {
       drawOverlay();
-      if (singleViewport && moving && positionViewport()) return;
+      if (singleViewport) {
+        const covered = positionViewport();
+        if (moving && covered) return;
+      }
       const [w, h] = getViewSize();
       client.setCamera(getBounds(), w, h);
     }
@@ -843,8 +863,8 @@
       [cam.cx, cam.cy] = lonLatTo3857(p.lon, p.lat);
       cam.res = p.res;
       labels = [];
-      resetViewportTransform();
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      // Hold/re-project the existing CSS transform until replacement or cleared pixels paint.
       pushCamera(); // instant reprojection of anything resident, before STAC answers
       void controller.refresh();
     }
@@ -1057,9 +1077,16 @@
     });
 
     client.on("labels", (next, message) => {
-      if (singleViewport && message?.bounds && !frameCleared) {
-        paintedBounds = message.bounds;
-        positionViewport();
+      if (singleViewport) {
+        if (message?.bounds && !frameCleared) {
+          pendingTransformClear = false;
+          pendingPaintedBounds = message.bounds;
+          viewportFrame.request();
+        } else if (message?.cleared && frameCleared) {
+          pendingPaintedBounds = null;
+          pendingTransformClear = true;
+          viewportFrame.request();
+        }
       }
       labels = frameCleared ? [] : next; // a blanked frame shows no tile labels
       overlayFrame.request();

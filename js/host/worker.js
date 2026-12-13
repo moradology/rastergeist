@@ -575,6 +575,7 @@ function resize(width, height) {
   if (relay) return; // The host's drawable is not part of this worker's budget.
   if (canvas.width === width && canvas.height === height) return;
   // Reallocating the drawing buffer clears it.
+  presentedBounds = null;
   display.unpaint();
   resizes++;
   // The pan cache ring matches the drawable size. Free it before the drawing buffer
@@ -644,6 +645,7 @@ function drawFrame(epoch, requested) {
       ctx2d.fillStyle = "#0b0f17";
       ctx2d.fillRect(0, 0, canvas.width, canvas.height);
     }
+    if (singleViewport) self.postMessage({ type: "manifestLabels", labels: [], cleared: true });
     return;
   }
   if (!nativeMode || !native || !curBounds) {
@@ -714,7 +716,7 @@ function drawFrame(epoch, requested) {
   const moved = frame.kind !== "lost" &&
     !presentedBounds?.every((v, i) => v === curBounds[i]);
   if (frame.kind !== "lost") presentedBounds = curBounds;
-  if (clock.takeLabels(start) || (singleViewport && moved)) {
+  if (clock.takeLabels(start) || (singleViewport && (moved || repaint))) {
     display.labelsPainted = painted;
     const message = { type: "manifestLabels", labels: painted ? frame.labels : [] };
     if (singleViewport && frame.kind !== "lost") message.bounds = curBounds;
