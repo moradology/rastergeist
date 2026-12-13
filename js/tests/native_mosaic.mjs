@@ -97,7 +97,8 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const limited = await request("done", { ...message, gpuBytes });
   // Smaller pages or coarser levels can satisfy the cap without truncating any requests.
   const pool = limited.proof.pagedLedger;
-  if (limited.proof.gpuBytes > gpuBytes || limited.proof.gpuBytes !== pool.gpuBytes ||
+  if (limited.proof.gpuBytes > gpuBytes ||
+      limited.proof.gpuBytes - (limited.proof.panCacheBytes ?? 0) !== pool.gpuBytes ||
       pool.poolBytes >= resident.proof.pagedLedger.poolBytes || !pool.mapped || pool.complete < pool.mapped) {
     throw Error("Invalid limited mosaic allocation: " + JSON.stringify({ gpuBytes, host: limited.proof.gpuBytes,
       pool, original: resident.proof.pagedLedger }));

@@ -25,6 +25,7 @@ export class Patches {
   #maskFill = null; // reusable 0xFF buffer for marking arrived patches in the mask
   width = 0;
   height = 0;
+  hasBackPixels = false;
   state = EMPTY;
 
   constructor(ledger, createTexture) {
@@ -59,6 +60,7 @@ export class Patches {
     if (this.#textures) {
       this.#clear(this.#textures.back);
       this.#clear(this.#textures.mask);
+      this.hasBackPixels = false;
       if (!preserveFront) this.state = stateOf(null, this.back);
       return;
     }
@@ -91,6 +93,7 @@ export class Patches {
     }
     this.#textures = this.#gl = this.#maskFill = null;
     this.width = this.height = 0;
+    this.hasBackPixels = false;
     this.state = EMPTY;
   }
 
@@ -105,12 +108,15 @@ export class Patches {
     this.state = stateOf(this.front, bounds);
   }
 
-  /** Promote a completed back layer to front. Needs textures and back bounds. */
+  /** Promote a completed (or interrupted partial) back layer to front. Needs textures and back bounds. */
   swap() {
     const t = this.#textures;
-    [t.front, t.back] = [t.back, t.front];
+    if (t) {
+      [t.front, t.back] = [t.back, t.front];
+      this.#clear(t.mask);
+    }
+    this.hasBackPixels = false;
     this.state = stateOf(this.back, null);
-    this.#clear(t.mask);
   }
 
   /** Bind back, mask and front to texture units 0, 1 and 2. */
@@ -128,6 +134,7 @@ export class Patches {
   upload(x, y, w, h, pixels) {
     const gl = this.#gl;
     if (!gl) return;
+    this.hasBackPixels = true;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.#textures.back);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);

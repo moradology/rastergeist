@@ -418,10 +418,13 @@ class Display {
 }
 const display = new Display();
 let nativeConfigured = false;
-let fixedHold = 0, reportedFixed = null;
+let fixedHold = 0, reportedFixed = null, pendingDrawableBytes = null;
 function syncFixedGpuBytes() {
   if (!nativeConfigured || !native || !abi?.handle || fixedHold) return;
-  const bytes = native.fixedGpuBytes();
+  // Never report a negative delta when a shrink is deferred: WebGL still holds
+  // the old drawing buffer until drawFrame() physically executes resize().
+  const drawableDelta = pendingDrawableBytes !== null ? Math.max(0, pendingDrawableBytes - bufferBytes) : 0;
+  const bytes = native.fixedGpuBytes() + drawableDelta;
   if (bytes === reportedFixed) return;
   reportedFixed = bytes;
   abi.setNativeFixedGpuBytes(bytes);
@@ -467,6 +470,7 @@ function disposeNative(retract = true) {
   }
   nativeConfigured = false;
   reportedFixed = null;
+  pendingDrawableBytes = null;
   display.dropAll("dispose");
 }
 // Camera messages received since the host's last submit, merged. A replay (visibility, context
@@ -499,7 +503,7 @@ function snap(size, full) {
   return size >= full ? full : size < SIZE_STEP ? size : size - size % SIZE_STEP;
 }
 
-function sizeNative(maxDrawable = Infinity) {
+function sizeNative(maxDrawable = Infinity, { defer = false } = {}) {
   // Keep room for a tile working set. Apply the quality multiplier *after*
   // fitting the base size, so it still saves work on a budget-limited display.
   const base = fitScale(fullWidth, fullHeight, byteCap / 16);
@@ -515,9 +519,26 @@ function sizeNative(maxDrawable = Infinity) {
   const shrink = w < canvas.width || h < canvas.height;
   const full = w === fullWidth && h === fullHeight;
   if (!shrink && !full && w * h < canvas.width * canvas.height * GROW_MARGIN ** 2) {
+    pendingDrawableBytes = null;
     syncFixedGpuBytes(); // the coverage floor may have moved without the drawable
     return;
   }
+  if (w === canvas.width && h === canvas.height) {
+    pendingDrawableBytes = null;
+    syncFixedGpuBytes();
+    return;
+  }
+  const coldCanvas = !native || canvas.width === 0 || canvas.height === 0;
+  const capShrink = shrink && native && byteCap < native.byteCap && bufferBytes > byteCap / 2;
+  if ((defer && !coldCanvas && !capShrink) || native?.installing) {
+    // Defer the drawing-buffer reallocation to drawFrame() so an off-frame
+    // resize never clears a live or mid-install frame to black; still report
+    // the target drawable bytes so Rust's residency budget stays exact.
+    pendingDrawableBytes = gl && !relay ? w * h * 8 : null;
+    syncFixedGpuBytes();
+    return;
+  }
+  pendingDrawableBytes = null;
   resize(w, h);
 }
 // Bytes the drawable may use. The pan cache ring is optional and yields to the drawable and
@@ -572,6 +593,7 @@ function resetFrames() {
 }
 
 function resize(width, height) {
+  pendingDrawableBytes = null;
   if (relay) return; // The host's drawable is not part of this worker's budget.
   if (canvas.width === width && canvas.height === height) return;
   // Reallocating the drawing buffer clears it.
@@ -1537,7 +1559,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget } = {}) {
     if (native?.mosaicClaims && !capabilities?.reason && ledger.bytes - bufferBytes + 8 <= byteCap) {
       patches.release();
       if (gl && surface.name === "active") {
-        sizeNative();
+        sizeNative(Infinity, { defer: true });
         requestDraw();
       }
       self.postMessage({ type: "error", message, ...stamp });
@@ -2210,7 +2232,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     if (camera?.width && camera.height) ({ width: fullWidth, height: fullHeight } = camera);
     if (camera?.dpr) dpr = Math.max(1, camera.dpr);
     curBounds = camera?.bounds ?? bounds;
-    sizeNative();
+    sizeNative(Infinity, { defer: true });
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
@@ -2223,6 +2245,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       return fallback(msg, error.message, { camera });
     }
     native.byteCap = byteCap;
+    native.fitPanBeforeAllocation?.(0);
     native.maxTaps = TAP_LEVELS[governor.level];
     meshOverlay = msg.mesh ?? true;
     width = planW;
@@ -2232,7 +2255,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       : irBytes.join(",");
     if (msg.composite) {
       display.touch();
-      native.layer(`composite/${bindings.join(",")}/${mosaic.counts.join(",")}`, exprKey + "/" + JSON.stringify(msg.composite), false);
+      native.layer("composite", exprKey + "/" + JSON.stringify(msg.composite), false);
       native.setScenes(null);
     } else if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
@@ -2304,6 +2327,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   } else {
     disposeNative();
     resetFrames();
+    if (isMap && !cold && !patches.front && patches.back && patches.hasBackPixels) {
+      patches.swap();
+    }
     ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
     width = canvas.width;
     height = canvas.height;

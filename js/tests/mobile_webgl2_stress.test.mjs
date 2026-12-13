@@ -586,11 +586,11 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   await h.send({ type: "readPixels" });
   const pixels = h.events.at(-1);
   assert.equal(pixels.glError, 0);
-  const { paged, pagedLedger, gpuBytes } = pixels.counters;
+  const { paged, pagedLedger, gpuBytes, panCacheBytes } = pixels.counters;
   assert.equal(paged.pools, 1);
   assert.ok(pagedLedger.complete > 0);
   assert.equal(pagedLedger.complete, pagedLedger.mapped);
-  assert.equal(pagedLedger.gpuBytes, gpuBytes);
+  assert.equal(pagedLedger.gpuBytes, gpuBytes - panCacheBytes);
   assert.equal(gpuBytes, h.g.bytes);
   const pool = [...h.g.live].find(o => o.depth > 0);
   assert.ok(pool.image.some(word => word !== 0));
@@ -646,7 +646,7 @@ test("a three-scene mosaic rejects caps smaller than its pool and recovers with 
   await h.run({...pairMosaic,scenes,gpuBytes:4<<20});
   const p = h.events.findLast(e => e.type==="done").proof;
   assert.equal(p.pagedLedger.mapped,p.pagedLedger.complete);
-  assert.equal(p.pagedLedger.gpuBytes,h.g.bytes);
+  assert.equal(p.pagedLedger.gpuBytes,h.g.bytes - p.panCacheBytes);
   assert.ok(p.gpuBytes <= 4<<20);
   h.lose();
   assert.equal(h.g.live.size,0);
@@ -856,7 +856,7 @@ test("cancelling a sliced POOL install leaves coherent empty pages for a subsequ
   await h.run(screenMosaic);
   await h.send({type:"readPixels"});
   const {counters}=h.events.at(-1);
-  assert.equal(counters.pagedLedger.gpuBytes,h.g.bytes);
+  assert.equal(counters.pagedLedger.gpuBytes,h.g.bytes - counters.panCacheBytes);
   assert.equal(counters.paged.divergences,0);
   // Let the retired run's queued slice and fetch callbacks settle.
   for (let i = 0; i < 50; i++) await flush();
@@ -1437,4 +1437,55 @@ test("Chrome SwiftShader preserves pixels over five interrupted restores and acc
     return;
   }
   assert.fail("Chrome exited before reporting its WebGL2 pixel comparison");
+});
+
+test("issue #125: runQuery defers canvas resize to drawFrame so a live frame is never cleared off-frame", async t => {
+  const h = await worker(t);
+  await h.run({ ...pairMosaic, width: 192, height: 192, dpr: 1 });
+  assert.equal(h.canvas.width, 192);
+  assert.equal(h.canvas.height, 192);
+  const doneBefore = h.events.findLast(e => e.type === "done").proof;
+  // Submit a new query with a smaller target size: runQuery must NOT mutate canvas.width/height
+  // synchronously before drawFrame() runs.
+  await h.send({ ...pairMosaic, width: 128, height: 128, dpr: 1 });
+  assert.equal(h.canvas.width, 192, "canvas width must not mutate synchronously in runQuery");
+  assert.equal(h.canvas.height, 192, "canvas height must not mutate synchronously in runQuery");
+  // Drive frames until done and one present frame: drawFrame() performs the resize right before drawing.
+  for (let i = 0; i < 200 && h.events.filter(e => e.type === "done").length < 2; i++) {
+    await flush();
+    h.frame();
+  }
+  h.frame();
+  assert.equal(h.canvas.width, 128, "drawFrame must apply the deferred resize");
+  assert.equal(h.canvas.height, 128, "drawFrame must apply the deferred resize");
+  await h.send({ type: "readPixels" });
+  const after = h.events.at(-1).counters;
+  assert.equal(after.resizes, doneBefore.resizes + 1);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+
+test("issue #125: deferred drawable shrink never gives Rust premature credit or overruns gpuBytes cap", async t => {
+  const h = await worker(t);
+  await h.run({ ...pairMosaic, width: 192, height: 192, dpr: 1 });
+  assert.equal(h.canvas.width, 192);
+  // Track peak GL bytes across a deferred shrink query (192x192 -> 64x64) with a tight cap
+  // while the old 192x192 drawing buffer is still physically allocated in WebGL.
+  const tightCap = h.g.bytes + 64 * 1024;
+  let peakBytes = h.g.bytes;
+  await h.send({ ...pairMosaic, width: 64, height: 64, dpr: 1, gpuBytes: tightCap });
+  peakBytes = Math.max(peakBytes, h.g.bytes);
+  assert.equal(h.canvas.width, 192, "shrink must still be deferred until drawFrame");
+  assert.ok(peakBytes <= tightCap, `deferred shrink overran cap: ${peakBytes} > ${tightCap}`);
+  for (let i = 0; i < 200 && h.events.filter(e => e.type === "done").length < 2; i++) {
+    await flush();
+    peakBytes = Math.max(peakBytes, h.g.bytes);
+    h.frame();
+    peakBytes = Math.max(peakBytes, h.g.bytes);
+  }
+  h.frame();
+  assert.equal(h.canvas.width, 64);
+  assert.ok(peakBytes <= tightCap, `peak GL bytes ${peakBytes} exceeded cap ${tightCap}`);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
 });

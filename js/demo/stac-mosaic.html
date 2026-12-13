@@ -369,7 +369,9 @@
     const urlParams = new URLSearchParams(globalThis.location?.search);
     const preset = urlParams.get("preset");
     const singleViewport = urlParams.get("frames") === "single";
+    const WORLD = 2 * Math.PI * 6378137;
     let paintedBounds = null;
+    let lastRenderedBounds = null;
     let pendingPaintedBounds = null;
     let pendingTransformClear = false;
     if (singleViewport) mapCanvas.style.transformOrigin = "0 0";
@@ -632,8 +634,16 @@
       showTileSavings(null);
     }
 
+    function boundsOverlap(a, b) {
+      if (!a || !b) return false;
+      if (a[1] >= b[3] || a[3] <= b[1]) return false;
+      const k = Math.floor((b[0] - a[2]) / WORLD) + 1;
+      return a[0] + k * WORLD < b[2] && a[2] + k * WORLD > b[0];
+    }
+
     // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
     function clearFrame() {
+      lastRenderedBounds = null;
       if (singleViewport) {
         paintedBounds = null;
         pendingPaintedBounds = null;
@@ -699,9 +709,10 @@
     }
 
     const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
-    function onRenderResult(result, mosaic, info = null) {
+    function onRenderResult(result, mosaic, info = null, bounds = null) {
       const n = mosaic?.scenes.length ?? 0;
       if (result.status === "submitted" || result.status === "queued") {
+        if (bounds) lastRenderedBounds = bounds;
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
         clearAlert("formula");
@@ -722,9 +733,11 @@
     }
 
     /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
+    let localBuilt = null, localOpts = null, localPending = false, localSeq = 0, localFactorySeq = 0;
     function submitMosaic(mosaic, info = null) {
       const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching);
       if (!opts) return;
+      localSeq++; // invalidate any superseded scheduled local render's bounds capture
       let result;
       try {
         result = client.requestRender(opts);
@@ -732,30 +745,33 @@
         showFormulaError(err);
         return;
       }
-      onRenderResult(result, mosaic, info);
+      onRenderResult(result, mosaic, info, opts.bounds);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
     // A coalesced burst shares one promise; attach its result handler once.
-    let localBuilt = null, localPending = false;
     function scheduleLocalRender() {
       if (catalog.size === 0) return;
-      const burst = client.scheduleRender(() => prepare(localBuilt = controller.build(), controller.searching),
-        { frame: true });
+      const burst = client.scheduleRender(() => {
+        localFactorySeq = ++localSeq;
+        return (localOpts = prepare(localBuilt = controller.build(), controller.searching));
+      }, { frame: true });
       if (localPending) return;
       localPending = true;
       void burst.then((result) => {
         localPending = false;
-        onRenderResult(result, localBuilt);
+        const isCurrent = localFactorySeq > 0 && localFactorySeq === localSeq &&
+          (result.renderId === undefined || result.renderId === client.renderId);
+        onRenderResult(result, localBuilt, null, isCurrent ? localOpts?.bounds ?? null : null);
       });
     }
 
     function onDiscovery(e) {
       if (e.state === "searching") {
-        // Nothing cached here: the previous viewport's scenes and frame would describe another
-        // place, so blank both until the search settles (resident tiles stay warm).
+        // Nothing cached here: only blank the frame when the previous rendered bounds
+        // have zero overlap with the new camera (periodic world-wrap aware).
         if (!e.cached) {
-          clearFrame();
+          if (!boundsOverlap(lastRenderedBounds, getBounds())) clearFrame();
           showSearchingStack();
         }
         return;

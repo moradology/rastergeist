@@ -104,7 +104,7 @@ async function worker(t, { pagedNative, fault = {}, testHooks = true } = {}) {
 // Host and ledger agree: every byte Rust believes this context holds is one the GL ledger counted
 // (and the mock context actually allocated), and both sides count the same resident pages.
 function assertParity(h, p, what) {
-  assert.equal(p.pagedLedger.gpuBytes, p.gpuBytes, `${what}: the residency ledger's bytes equal the GL ledger's`);
+  assert.equal(p.pagedLedger.gpuBytes, p.gpuBytes - p.panCacheBytes, `${what}: the residency ledger's bytes equal the GL ledger's excluding evictable pan cache`);
   assert.equal(p.gpuBytes, h.g.bytes, `${what}: the GL ledger counts exactly what the context holds`);
   assert.equal(p.paged.divergences, 0, `${what}: no command named something the host does not hold`);
   assert.equal(p.paged.pool?.used ?? 0, p.pagedLedger.resident, `${what}: resident pages`);

@@ -80,3 +80,20 @@ test("bounds are tracked without textures (2D canvas fallback)", () => {
   patches.dropFront();
   assert.deepEqual(patches.state, { name: "streaming", back: a });
 });
+
+test("issue #125: interrupted first streaming render preserves partial back pixels as front", () => {
+  const { g, patches } = setup();
+  patches.allocate(g.gl, 8, 4, true);
+  patches.stream(a);
+  assert.equal(patches.hasBackPixels, false);
+  patches.upload(0, 0, 2, 2, new Uint8Array(16));
+  assert.equal(patches.hasBackPixels, true);
+  assert.equal(patches.front, null);
+  // Interrupted before completion: promote arrived back pixels to front before starting next zoom.
+  patches.swap();
+  assert.equal(patches.hasBackPixels, false);
+  assert.deepEqual(patches.front, a);
+  patches.allocate(g.gl, 8, 4, true);
+  patches.stream(b);
+  assert.deepEqual(patches.state, { name: "swapping", front: a, back: b });
+});
