@@ -25,7 +25,7 @@ import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, no
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
   CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
-  SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, lightVector, normalizeColormap, normalizeHillshade,
+  SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, frameGuardScope, lightVector, normalizeColormap, normalizeHillshade,
   normalizeRange, normalizeSource, resolveSceneUrls, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
 } from "./internals.js";
 
@@ -273,7 +273,8 @@ export class RastergeistLayer {
     const verify = this._verifyState === true || this._verifyState === "always" ||
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
-    this._guard.save(Boolean(this._source?.scenes || renderer.mosaicClaims));
+    const scope = frameGuardScope(renderer, this._queue, this._queueHead, this._uploadBudget.bytes, Boolean(this._source?.scenes));
+    this._guard.save(scope);
     try {
       if (pending) this._drainUploads();
       if (this._renderer && renderer.drawsData) {
