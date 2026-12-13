@@ -185,6 +185,17 @@ fn count<const MASKED: bool, const FINITE: bool, const FINITE_ONLY: bool, C: Cou
         let bins = histogram_bins4(v, min, scale, last);
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         let bins = v.map(index);
+        if FINITE && !MASKED {
+            for k in 0..4 {
+                if let Some(sketch) = &mut sketch {
+                    sketch.record::<true>(v[k]);
+                }
+                total += f64::from(v[k]);
+                counters.add(k, bins[k], 1);
+            }
+            valid += 4;
+            continue;
+        }
         let ok: [bool; 4] =
             std::array::from_fn(|k| valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0));
         for k in 0..4 {
@@ -294,12 +305,30 @@ impl<'a> HistogramStrip<'a> {
     /// texture mirror). Encoded nodata decodes to +infinity and follows the
     /// camera's finite-only validity, exactly as the evaluated strip would.
     pub fn accumulate_r32ui(&mut self, words: &[u32]) {
+        self.decode_r32ui(words, |word| word);
+    }
+
+    /// Count little-endian R32UI pixels, including unaligned display slices.
+    pub fn accumulate_r32ui_bytes(&mut self, bytes: &[u8]) {
+        let (words, tail) = bytes.as_chunks::<4>();
+        assert!(tail.is_empty(), "incomplete R32UI pixel");
+        self.decode_r32ui(words, u32::from_le_bytes);
+    }
+
+    fn decode_r32ui<T: Copy>(&mut self, words: &[T], decode: impl Fn(T) -> u32) {
         let mut values = [0f32; 256];
         for chunk in words.chunks(values.len()) {
+            let mut largest = 0u32;
             for (dst, &word) in values.iter_mut().zip(chunk) {
-                *dst = f32::from_bits(word ^ rg_core::r32ui::XOR_MASK);
+                let bits = decode(word) ^ rg_core::r32ui::XOR_MASK;
+                largest = largest.max(bits & 0x7fff_ffff);
+                *dst = f32::from_bits(bits);
             }
-            self.values::<false, false, true>(&values[..chunk.len()], &[]);
+            if largest < f32::INFINITY.to_bits() {
+                self.values::<false, true, true>(&values[..chunk.len()], &[]);
+            } else {
+                self.values::<false, false, true>(&values[..chunk.len()], &[]);
+            }
         }
     }
 
@@ -525,5 +554,97 @@ mod tests {
     fn dropping_an_unfinished_strip_is_a_debug_error() {
         let mut hist = Histogram::new(0., 1., 1);
         drop(HistogramStrip::new(&mut hist));
+    }
+
+    #[test]
+    fn fused_r32ui_bytes_analytics_match_vm_bit_for_bit() {
+        use crate::{R32uiPlan, RowView, WriteRowOutcome};
+        use rg_core::{ByteOrder, SampleType};
+        use rg_expr::{Expr, Program};
+
+        let w = 257usize;
+        let mut red = Vec::with_capacity(w * 2);
+        let mut nir = Vec::with_capacity(w * 2);
+        for x in 0..w {
+            let (r, n): (u16, u16) = match x % 11 {
+                0 => (0, 0),
+                1 => (0, 500),
+                2 => (500, 0),
+                3 => (1000, 1000),
+                4 => (4000, 1200),
+                5 => (1200, 4000),
+                _ => (((x * 37) % 6000 + 1) as u16, ((x * 53) % 6000 + 1) as u16),
+            };
+            red.extend_from_slice(&r.to_le_bytes());
+            nir.extend_from_slice(&n.to_le_bytes());
+        }
+        let views = [
+            RowView::Raw {
+                bytes: &red,
+                sample_type: SampleType::Uint16,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(0.0),
+            },
+            RowView::Raw {
+                bytes: &nir,
+                sample_type: SampleType::Uint16,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(0.0),
+            },
+        ];
+        let prog = Program::compile(&Expr::norm_diff(Expr::band(1), Expr::band(0))).unwrap();
+        let plan = R32uiPlan::compile(&prog).unwrap();
+        let spans = [3..19, 25..256, 256..257];
+
+        // Reference: VM + pack_r32ui + accumulate
+        let mut frame = Frame::new();
+        let mut vm_out = vec![0u8; w * 4];
+        let mut vm_hist = Histogram::new(-1.0, 1.0, 128);
+        let mut vm_sketch = DdSketch::new();
+        {
+            let mut strip = HistogramStrip::with_sketch(&mut vm_sketch, Some(&mut vm_hist));
+            let mut x = 0;
+            while x < w {
+                let end = (x + LANES).min(w);
+                let len = end - x;
+                let reg = frame.eval_chunk(&prog, &views, x, len);
+                let chunk_spans = spans
+                    .iter()
+                    .filter(|s| s.end > x && s.start < end)
+                    .map(|s| s.start.saturating_sub(x)..s.end.min(end) - x);
+                strip.pack_r32ui(&frame, reg, len, chunk_spans, &mut vm_out[x * 4..end * 4]);
+                x = end;
+            }
+            strip.finish();
+        }
+
+        // Fused: R32uiPlan::write_row + accumulate_r32ui_bytes
+        let mut fused_out = vec![0u8; w * 4];
+        let mut fused_hist = Histogram::new(-1.0, 1.0, 128);
+        let mut fused_sketch = DdSketch::new();
+        {
+            let mut strip = HistogramStrip::with_sketch(&mut fused_sketch, Some(&mut fused_hist));
+            assert_eq!(
+                plan.write_row(&views, 0, &mut fused_out),
+                WriteRowOutcome::Written
+            );
+            for span in &spans {
+                strip.accumulate_r32ui_bytes(&fused_out[span.start * 4..span.end * 4]);
+            }
+            strip.finish();
+        }
+
+        assert_eq!(fused_out, vm_out);
+        assert_eq!(fused_hist, vm_hist);
+        assert_eq!(fused_hist.sum.to_bits(), vm_hist.sum.to_bits());
+        assert_eq!(fused_sketch, vm_sketch);
+        assert_eq!(fused_sketch.min_val.to_bits(), vm_sketch.min_val.to_bits());
+        assert_eq!(fused_sketch.max_val.to_bits(), vm_sketch.max_val.to_bits());
+        assert_eq!(fused_sketch.mean().to_bits(), vm_sketch.mean().to_bits());
+        assert_eq!(fused_sketch.m2().to_bits(), vm_sketch.m2().to_bits());
     }
 }

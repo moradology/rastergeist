@@ -165,8 +165,7 @@ impl Engine {
                 _ => None,
             };
 
-            // Histogram units always use the VM register so every counted lane is the value the
-            // VM would display. The fused path serves display-only scalar R32UI strips.
+            // Display-only fusion. Camera analytics consume fused bytes below.
             let r32ui_only = q.output.format == PixelFormat::R32ui
                 && unit_hist.is_none()
                 && unit_sketch.is_none()
@@ -313,6 +312,27 @@ impl Engine {
                 // sketch and its moments are integer accumulators and need no order.
                 let mut strip_hist =
                     rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
+                let program = q
+                    .program
+                    .scalar()
+                    .expect("camera histograms are scalar-only");
+                let fused_camera = if fill_reg.is_none()
+                    && (histogram_only || q.output.format == PixelFormat::R32ui)
+                {
+                    rg_kernel::R32uiPlan::compile(program)
+                } else {
+                    None
+                };
+                let dep_specs: Vec<_> = unit
+                    .deps
+                    .iter()
+                    .map(|dep| BlockRows::spec(&self.blocks, &dep.block))
+                    .collect();
+                let mut scratch = if histogram_only && fused_camera.is_some() {
+                    vec![0; w * 4]
+                } else {
+                    Vec::new()
+                };
                 let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -324,8 +344,7 @@ impl Engine {
                     if histogram_only && spans.is_empty() {
                         continue;
                     }
-                    for dep in &unit.deps {
-                        let spec = BlockRows::spec(&self.blocks, &dep.block);
+                    for (dep, &spec) in unit.deps.iter().zip(&dep_specs) {
                         let row = dep.row_start + local_y as u32;
                         let mut band = self.blocks.plane_rows(
                             &dep.block,
@@ -371,6 +390,25 @@ impl Engine {
                         &combined
                     };
                     let row_out_base = local_y * w * bpp;
+                    if let Some(plan) = &fused_camera {
+                        let row = if histogram_only {
+                            &mut scratch[..]
+                        } else {
+                            &mut out[row_out_base..row_out_base + w * 4]
+                        };
+                        let writes = if histogram_only { spans } else { &full };
+                        if let Some(lanes) = write_camera_row(plan, row_views, writes, row) {
+                            evaluated_lanes += lanes;
+                            for span in spans {
+                                let start = span.start as usize;
+                                let end = (span.end as usize).min(w);
+                                if start < end {
+                                    strip_hist.accumulate_r32ui_bytes(&row[start * 4..end * 4]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let mut x = 0usize;
                     while x < w {
                         let end = (x + LANES).min(w);
@@ -385,10 +423,6 @@ impl Engine {
                         if fill_reg.is_none() {
                             evaluated_lanes += len as u64;
                         }
-                        let program = q
-                            .program
-                            .scalar()
-                            .expect("camera histograms are scalar-only");
                         let reg = fill_reg.unwrap_or_else(|| {
                             self.frame.eval_chunk(program, row_views, x, len)
                         });
@@ -743,4 +777,43 @@ pub(super) fn warped_rows(
 
         visit(local_y, &row_views, &u_scratch[row_off..row_off + w]);
     }
+}
+
+/// Stage the entire row before committing analytics or lane counts. On fallback
+/// the VM replays the row, overwriting any partial display output.
+fn write_camera_row(
+    plan: &rg_kernel::R32uiPlan,
+    views: &[RowView<'_>],
+    spans: &[std::ops::Range<u32>],
+    row: &mut [u8],
+) -> Option<u64> {
+    let mut lanes = 0;
+    for span in spans {
+        let start = span.start as usize;
+        let end = (span.end as usize).min(row.len() / 4);
+        if start < end {
+            if plan.write_row(views, start, &mut row[start * 4..end * 4])
+                == rg_kernel::WriteRowOutcome::FallbackToVm
+            {
+                return None;
+            }
+            lanes += (end - start) as u64;
+        }
+    }
+    Some(lanes)
+}
+
+#[test]
+fn late_camera_fallback_discards_staged_lane_count() {
+    let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+    let plan = rg_kernel::R32uiPlan::compile(&program).unwrap();
+    // Only the first span fits the loader. A partial write must never commit.
+    let views = [RowView::ResampledF32 {
+        values: &[1.0],
+        valid: &[255],
+    }];
+    let mut row = [0; 12];
+    assert_eq!(write_camera_row(&plan, &views, &[0..1, 2..3], &mut row), None);
+    assert_ne!(&row[..4], &[0; 4]);
+    assert_eq!(&row[8..], &[0; 4]);
 }
