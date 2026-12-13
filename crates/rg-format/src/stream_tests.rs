@@ -1418,3 +1418,149 @@ fn internal_masks_unpack_msb_first_with_per_row_padding_in_all_lossless_codecs()
         }
     }
 }
+
+fn raw_deflate(bytes: &[u8], level: flate2::Compression) -> Vec<u8> {
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn raw_deflate_decodes_single_chunk_and_split_first_chunks() {
+    let (w, h) = (32_u32, 16_u32);
+    let expected = samples((w * h) as usize);
+    let block = spec(Compression::Deflate, w, h);
+
+    for level in [
+        flate2::Compression::none(),
+        flate2::Compression::fast(),
+        flate2::Compression::default(),
+    ] {
+        let compressed = raw_deflate(&expected, level);
+        // Single chunk
+        accepts(block, &[&compressed], &expected);
+        // 1-byte first chunk, then rest
+        accepts(block, &[&compressed[..1], &compressed[1..]], &expected);
+        // 1-byte, 1-byte, then rest
+        accepts(
+            block,
+            &[&compressed[..1], &compressed[1..2], &compressed[2..]],
+            &expected,
+        );
+        // Arbitrary chunk sizes including 1-byte streaming
+        for chunk in [1, 2, 3, 7, 64] {
+            check_chunks(block, &compressed, &expected, chunk);
+        }
+        // Windowed sink with 1-byte first chunk
+        let mut dec =
+            StreamBlockDecoder::with_mode(block, Vec::new(), None, SinkMode::Window { rows: 1 })
+                .unwrap();
+        let mut decoded = Vec::with_capacity(expected.len());
+        let mut chunks: Vec<&[u8]> = vec![&compressed[..1], &compressed[1..]];
+        for mut part in chunks.drain(..) {
+            while !part.is_empty() {
+                let n = dec.push_partial(part).unwrap();
+                part = &part[n..];
+                let rows = dec.exportable_rows();
+                if !rows.is_empty() {
+                    decoded.extend_from_slice(dec.rows_bytes(rows.clone()));
+                    dec.ack_rows(rows.end);
+                }
+            }
+        }
+        dec.finish_in_place().unwrap();
+        let rows = dec.exportable_rows();
+        if !rows.is_empty() {
+            decoded.extend_from_slice(dec.rows_bytes(rows.clone()));
+            dec.ack_rows(rows.end);
+        }
+        assert_eq!(decoded, expected);
+    }
+}
+
+#[test]
+fn zlib_deflate_and_corrupt_streams_behave_cleanly_with_split_chunks() {
+    let (w, h) = (16_u32, 8_u32);
+    let expected = samples((w * h) as usize);
+    let block = spec(Compression::Deflate, w, h);
+    let wrapped = zlib(&expected);
+
+    // Zlib-wrapped deflate still works across 1-byte and split first chunks
+    accepts(block, &[&wrapped], &expected);
+    accepts(block, &[&wrapped[..1], &wrapped[1..]], &expected);
+    accepts(
+        block,
+        &[&wrapped[..1], &wrapped[1..2], &wrapped[2..]],
+        &expected,
+    );
+    for chunk in [1, 2, 7] {
+        check_chunks(block, &wrapped, &expected, chunk);
+    }
+
+    // Corrupt non-zlib garbage fails cleanly (both whole and 1-byte-first)
+    let garbage = [0xff_u8, 0xff, 0xff, 0xff, 0x00, 0xaa];
+    for parts in [
+        vec![&garbage[..]],
+        vec![&garbage[..1], &garbage[1..]],
+        vec![&garbage[..1], &garbage[1..2], &garbage[2..]],
+    ] {
+        let mut dec = StreamBlockDecoder::new(block).unwrap();
+        let res = parts
+            .into_iter()
+            .try_for_each(|p| dec.push_bytes(p).map(|_| ()))
+            .and_then(|()| dec.finish().map(|_| ()));
+        assert!(matches!(res, Err(FormatError::Deflate(_))), "{res:?}");
+    }
+
+    // Valid zlib header followed by corrupt body fails cleanly
+    let mut bad_body = wrapped.clone();
+    bad_body[2] ^= 0xff;
+    bad_body[3] ^= 0xff;
+    for parts in [
+        vec![&bad_body[..]],
+        vec![&bad_body[..1], &bad_body[1..2], &bad_body[2..]],
+    ] {
+        let mut dec = StreamBlockDecoder::new(block).unwrap();
+        let res = parts
+            .into_iter()
+            .try_for_each(|p| dec.push_bytes(p).map(|_| ()))
+            .and_then(|()| dec.finish().map(|_| ()));
+        assert!(res.is_err(), "expected error for corrupt zlib body");
+    }
+
+    // Single truncated byte fails cleanly on finish
+    let mut dec = StreamBlockDecoder::new(block).unwrap();
+    let _ = dec.push_bytes(&[0x78]);
+    assert!(dec.finish().is_err());
+}
+
+#[test]
+fn oversized_unpacked_block_rejected_before_allocation() {
+    use crate::MAX_DECODED_TILE_BYTES;
+
+    assert_eq!(MAX_DECODED_TILE_BYTES, 128 * 1024 * 1024);
+
+    // Just over the 128 MiB cap (128 MiB + 1 byte)
+    let just_over = spec(Compression::Deflate, (MAX_DECODED_TILE_BYTES + 1) as u32, 1);
+    assert!(matches!(
+        StreamBlockDecoder::new(just_over),
+        Err(FormatError::BlockTooLarge)
+    ));
+    assert!(matches!(
+        StreamBlockDecoder::with_buffer(just_over, Vec::new()),
+        Err(FormatError::BlockTooLarge)
+    ));
+    assert!(matches!(
+        StreamBlockDecoder::with_mode(just_over, Vec::new(), None, SinkMode::Window { rows: 1 }),
+        Err(FormatError::BlockTooLarge)
+    ));
+
+    // Multi-GiB block that does not overflow usize on 64-bit targets must fail
+    // immediately at construction time without attempting to allocate.
+    let four_gib = spec(Compression::None, 65_536, 65_536);
+    assert_eq!(four_gib.total_decoded_bytes().unwrap(), 4 * 1024 * 1024 * 1024);
+    assert!(matches!(
+        StreamBlockDecoder::new(four_gib),
+        Err(FormatError::BlockTooLarge)
+    ));
+}

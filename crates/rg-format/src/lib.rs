@@ -17,8 +17,8 @@ pub use zarr::ZarrIndex;
 
 pub use block::{BlockSpec, SampleLayout};
 pub use codec::{
-    JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables,
-    zstd_frame_window, zstd_scratch_bytes,
+    JpegInfo, MAX_DECODED_TILE_BYTES, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff,
+    splice_jpeg_tables, zstd_frame_window, zstd_scratch_bytes,
 };
 #[cfg(feature = "metadata")]
 pub use cog::{SparseCogParser, block_byte_range, tile_block_index};
