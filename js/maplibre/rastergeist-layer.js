@@ -133,10 +133,10 @@ export class RastergeistLayer {
     const range = normalizeRange(o.range ?? (o.vmin !== undefined ? [o.vmin, o.vmax] : rgb ? RGB_DEFAULT_RANGE : "auto"));
     this._style = {
       rampKind: cmap.rampKind ?? 2, paletteBytes: cmap.paletteBytes, discrete: cmap.discrete,
-      colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1, autoRange: range.auto,
+      colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1,
       resample: normalizeResample(o.filter ?? o.resample ?? "bilinear"),
     };
-    // Range intent: manual | awaitingSketch(rev) | provisional(rev, range) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
+    // Range intent: manual | awaitingSketch(rev) | provisional(rev, range) | applied(rev, range).
     this._range = range.auto ? { kind: "awaitingSketch", rev: this._sourceRev } : { kind: "manual" };
     this._opacity = 1;
     this.setOpacity(o.opacity ?? 1);
@@ -384,7 +384,6 @@ export class RastergeistLayer {
   /** Commit a range intent (`state`) and, for a fixed range, its values. */
   _setRange(state, range) {
     this._range = state;
-    this._style.autoRange = state.kind === "awaitingSketch";
     if (state.kind === "manual" && !range.auto) Object.assign(this._style, { vmin: range.vmin, vmax: range.vmax });
   }
 
@@ -495,7 +494,9 @@ export class RastergeistLayer {
   getStyle() {
     const s = this._style;
     return {
-      colormap: s.colormap, range: [s.vmin, s.vmax], autoRange: s.autoRange, filter: filterName(s.resample),
+      colormap: s.colormap, range: [s.vmin, s.vmax],
+      autoRange: this._range.kind === "awaitingSketch" || this._range.kind === "provisional",
+      filter: filterName(s.resample),
       discrete: s.discrete, opacity: this._opacity, hillshade: { ...this._hillshade }, meshOverlay: this._showMesh,
     };
   }
@@ -1024,7 +1025,6 @@ export class RastergeistLayer {
     if (!sketch?.valid || !(sketch.p2 < sketch.p98)) return false;
     this._style.vmin = sketch.p2;
     this._style.vmax = sketch.p98;
-    this._style.autoRange = false;
     this._range = { kind: "applied", rev: this._sourceRev, range: [sketch.p2, sketch.p98] };
     this._sendStyle({ vmin: sketch.p2, vmax: sketch.p98 });
     return true;
@@ -1157,7 +1157,7 @@ export class RastergeistLayer {
         this._emit("progress", m);
         break;
       case "provisionalStretch": {
-        if (!this._isCurrent(m, true) || !this._style.autoRange || this._range.rev !== this._sourceRev ||
+        if (!this._isCurrent(m, true) || this._range.kind !== "awaitingSketch" || this._range.rev !== this._sourceRev ||
             !Number.isFinite(m.p02) || !Number.isFinite(m.p98) || !(m.p02 < m.p98)) return;
         this._range = { kind: "provisional", rev: this._sourceRev, range: [m.p02, m.p98] };
         this._style.vmin = m.p02;
