@@ -93,7 +93,7 @@ fn engine(variant: Sidecar, paged: bool) -> (Engine, SimNet) {
     let mut engine = Engine::new(Config {
         streaming_band_rows: 8,
         coalesce_max_gap_bytes: 0,
-        ..Config::default()
+        ..cold_block_config()
     });
     let mut net = SimNet::new(701, 43, 211);
     engine.set_ledger_residency(paged);
@@ -362,7 +362,7 @@ fn ndvi_prune_efficiency_against_decoded_output() {
 #[test]
 fn overview_stats_never_certify_a_fill() {
     let bytes = include_bytes!("../../../js/demo/fixtures/seam_3857.tif");
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     let mut net = SimNet::new(701, 43, 211);
     let id = SourceId(0);
     net.add_source(id, bytes.to_vec(), TAG);
@@ -500,7 +500,7 @@ fn joint_sketch_requires_exact_bytecode_physical_band_order_and_coverage() {
         ] {
             let mut net = SimNet::new(19, 100, 300);
             net.add_source(SourceId(0), file.to_vec(), TAG);
-            let mut e = Engine::new(Config::default());
+            let mut e = Engine::new(cold_block_config());
             e.submit_probe(&[SourceId(0)]);
             net.drive(&mut e, |_, a| panic!("{a:?}")).unwrap();
             assert!(e.attach_stats(SourceId(0), BlockStatsTable::parse(stats.clone()).unwrap()));
@@ -698,13 +698,13 @@ fn cold_packed_stats_emit_provisional_stretch_before_fetch_and_never_prune_stale
         // Live control
         let mut ctrl_net = SimNet::new(701, 43, 211);
         ctrl_net.add_source(SourceId(0), live_f0.clone(), TAG);
-        let mut ctrl_e = Engine::new(Config::default());
+        let mut ctrl_e = Engine::new(cold_block_config());
         let (expected_pixels, expected_stats) = ctrl_net.run_query(&mut ctrl_e, q.clone()).unwrap();
 
         // Cold stale pack + matching stale stats
         let mut net = SimNet::new(701, 43, 211);
         net.add_source(SourceId(0), live_f0, TAG);
-        let mut e = Engine::new(Config::default());
+        let mut e = Engine::new(cold_block_config());
         let (_, stale_chunks) = rg_index::snapshot(&mut &stale_f0[..]).unwrap();
         assert_eq!(
             e.install_pack_snapshot(
@@ -751,7 +751,7 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
             predecode_occlusion: enabled,
             page_size: TILE,
             streaming_band_rows: 8,
-            ..Config::default()
+            ..cold_block_config()
         });
         e.set_ledger_residency(paged);
         e.set_lut_opaque(true);

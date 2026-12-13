@@ -82,14 +82,16 @@ impl Engine {
         for (index, probe) in headers.queue.iter().enumerate() {
             let key = probe.key;
             let len = probe.compressed_len.min(18) as usize;
-            let store = &self.prefetch.store;
-            let entry = store.entries.get(&key).filter(|e| {
-                self.prefetch_allowed(key.source)
-                    && e.can_subscribe(self.prefetch.forecast.is_some())
-                    && e.validator_epoch == store.epoch(key.source)
-                    && e.block.offset == probe.offset
-                    && e.block.len == probe.compressed_len
-                    && e.block.object == rg_core::ObjectId::ROOT
+            let block = CoalescedBlock {
+                key,
+                object: rg_core::ObjectId::ROOT,
+                offset: probe.offset,
+                len: probe.compressed_len,
+            };
+            let entry = self.prefetch.store.matching(block).filter(|e| {
+                e.origin == CompressedOrigin::Probe
+                    || (self.prefetch_allowed(key.source)
+                        && e.can_subscribe(self.prefetch.forecast.is_some()))
             });
             if let Some(e) = entry {
                 if e.bytes.len() >= len {

@@ -146,7 +146,7 @@ describe("1. WebGL2 state hygiene spy", () => {
   ];
   for (const v of variants) {
     test(`render(): ${v.name} uploads and draws restore every touched state`, (t) => {
-      const h = setup(t, { dirty: true, layer: { hillshade: v.hillshade, showMesh: v.mesh, verifyState: "always" } });
+      const h = setup(t, { dirty: true, layer: { hillshade: v.hillshade, showMesh: v.mesh, verifyState: "always", uploadBudget: { bytes: Infinity, ms: Infinity } } });
       const tiles = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) });
       feed(h.mirror, tiles, { rgba: v.rgba });
       h.mirror.flush(h.worker);

@@ -1804,6 +1804,9 @@ impl Engine {
                         .min()
                 });
             }
+            for span in &mut spans {
+                self.reuse_probe_prefix(span);
+            }
             self.observe_wave(&spans);
             self.planned_ranges.extend(spans);
         }

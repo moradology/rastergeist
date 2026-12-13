@@ -64,6 +64,8 @@ pub struct SimNet {
     max_chunk: usize,
     #[cfg(test)]
     truncate_once: bool,
+    #[cfg(test)]
+    requests: Vec<std::ops::Range<u64>>,
     /// Work budget of every `Engine::poll` (default unlimited).
     poll_budget: WorkBudget,
 }
@@ -85,6 +87,8 @@ impl SimNet {
             rng: Rng::new(seed),
             #[cfg(test)]
             truncate_once: false,
+            #[cfg(test)]
+            requests: Vec::new(),
             min_chunk: min_chunk.max(1),
             max_chunk: max_chunk.max(min_chunk.max(1)),
         }
@@ -155,6 +159,8 @@ impl SimNet {
                         len,
                         ..
                     } => {
+                        #[cfg(test)]
+                        self.requests.push(offset..offset + len);
                         let file_len = self.files[&source].len() as u64;
                         let end = (offset + len).min(file_len);
                         self.inflight.insert(
@@ -256,6 +262,16 @@ impl SimNet {
     }
 }
 
+/// Force cold block GETs for transport assertions and fault injection, even
+/// when an entire small fixture fits inside the metadata probe.
+#[cfg(test)]
+fn cold_block_config() -> rg_exec::Config {
+    rg_exec::Config {
+        compressed_bytes: 0,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +307,136 @@ mod tests {
             ..GeoTiffWriteOptions::default()
         };
         encode_geotiff_f32_with_options(width, height, &raw, bbox, epsg, false, opts).to_vec()
+    }
+
+    fn probe_query(source: SourceId, width: u32) -> QuerySpec {
+        QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, width, 256),
+            reproj: None,
+            resample: ResampleMode::Nearest,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        }
+    }
+
+    #[test]
+    fn header_probe_reuses_whole_tile_and_prefix_in_one_coalesced_get() {
+        let bytes = synth_f32_cog(768, 256, [-122.5, 37.5, -122., 38.], 4326, 7.);
+        let cog = parse_cog(&bytes).unwrap();
+        let level = &cog.ifds[0];
+        let start = level.tile_offsets[0];
+        let probe = level.tile_offsets[1] + u64::from(level.tile_byte_counts[1]) / 2;
+        let end = level.tile_offsets[2] + u64::from(level.tile_byte_counts[2]);
+        let source = SourceId(1);
+        let mut net = SimNet::new(42, 127, 4096).with_poll_budget(WorkBudget(4096));
+        net.add_source(source, bytes, "v1");
+        let mut run = |compressed_bytes| {
+            let mut engine = Engine::new(Config {
+                header_probe_bytes: probe,
+                compressed_bytes,
+                ..Config::default()
+            });
+            let (pixels, _) = net
+                .run_query(&mut engine, probe_query(source, 768))
+                .unwrap();
+            let stats = engine.prefetch_stats();
+            assert_eq!(stats.issued_bytes, 0);
+            assert_eq!(stats.compressed_bytes, compressed_bytes as u64);
+            (pixels, std::mem::take(&mut net.requests))
+        };
+        let (control, cold) = run(0);
+        assert_eq!(cold, [0..probe, start..end]);
+        let (pixels, requests) = run((probe - start) as usize);
+        assert_eq!(requests, [0..probe, probe..end]);
+        assert_eq!(pixels, control);
+    }
+
+    #[test]
+    fn header_probe_replays_overview_after_short_eof_during_prefetch_probation() {
+        let bytes = include_bytes!("../../../js/demo/fixtures/seam_3857.tif");
+        let source = SourceId(1);
+        let mut query = probe_query(source, 16);
+        query.inputs = vec![InputBinding::fixed(source, 1, 0)];
+        query.window = Rect::new(0, 0, 16, 16);
+        let mut net = SimNet::new(17, 13, 137);
+        net.add_source(source, bytes.to_vec(), "v1");
+        let mut cold = Engine::new(cold_block_config());
+        let (expected, stats) = net.run_query(&mut cold, query.clone()).unwrap();
+        assert!(stats.http_block_fetches > 0);
+        net.requests.clear();
+
+        let cfg = Config::default();
+        assert!(cfg.header_probe_bytes > bytes.len() as u64);
+        let mut engine = Engine::new(cfg);
+        engine.set_prefetch(rg_exec::PrefetchPolicy {
+            enabled: true,
+            ..Default::default()
+        });
+        let (pixels, stats) = net.run_query(&mut engine, query).unwrap();
+        assert_eq!(net.requests, [0..cfg.header_probe_bytes]);
+        assert_eq!(pixels, expected);
+        assert_eq!(stats.http_block_fetches, 0);
+        let prefetch = engine.prefetch_stats();
+        assert_eq!(prefetch.state, rg_exec::GovernorState::Probation);
+        assert_eq!((prefetch.pending_bytes, prefetch.hit_bytes), (0, 0));
+    }
+
+    #[test]
+    fn header_probe_eviction_and_replacement_release_retained_tiles() {
+        let bytes = synth_f32_cog(256, 256, [-122.5, 37.5, -122., 38.], 4326, 7.);
+        let cog = parse_cog(&bytes).unwrap();
+        let start = cog.ifds[0].tile_offsets[0];
+        let len = u64::from(cog.ifds[0].tile_byte_counts[0]);
+        let end = start + len;
+        let mut engine = Engine::new(Config {
+            header_probe_bytes: end,
+            compressed_bytes: len as usize,
+            retain_warm: false,
+            ..Config::default()
+        });
+        let mut net = SimNet::new(42, 127, 4096);
+        for id in [SourceId(1), SourceId(2)] {
+            net.add_source(id, bytes.clone(), "v1");
+            net.run_query(&mut engine, probe_query(id, 256)).unwrap();
+            assert_eq!(std::mem::take(&mut net.requests), [0..end]);
+            assert_eq!(engine.prefetch_stats().compressed_bytes, len);
+        }
+        // Source 2 displaced source 1. Replacing 2 must free the last reservation.
+        engine.register_source_index(SourceId(2), cog);
+        assert_eq!(engine.prefetch_stats().compressed_bytes, 0);
+        for id in [SourceId(1), SourceId(2)] {
+            net.run_query(&mut engine, probe_query(id, 256)).unwrap();
+            assert_eq!(std::mem::take(&mut net.requests), [start..end]);
+        }
+    }
+
+    #[test]
+    fn header_probe_rejects_changed_validator_before_appending_suffix() {
+        let bytes = synth_f32_cog(256, 256, [-122.5, 37.5, -122., 38.], 4326, 7.);
+        let cog = parse_cog(&bytes).unwrap();
+        let start = cog.ifds[0].tile_offsets[0];
+        let len = u64::from(cog.ifds[0].tile_byte_counts[0]);
+        let source = SourceId(1);
+        let mut engine = Engine::new(Config {
+            header_probe_bytes: start + len / 2,
+            ..Config::default()
+        });
+        let mut net = SimNet::new(42, 127, 4096);
+        net.add_source(source, bytes, "v1");
+        engine.submit_probe(&[source]);
+        net.drive(&mut engine, |_, a| panic!("{a:?}")).unwrap();
+        assert_eq!(engine.prefetch_stats().compressed_bytes, len / 2);
+        net.etags.insert(source, "v2".into());
+        let err = net
+            .run_query(&mut engine, probe_query(source, 256))
+            .unwrap_err();
+        assert!(err.contains("validator changed"), "{err}");
+        assert_eq!(engine.prefetch_stats().compressed_bytes, 0);
     }
 
     #[test]
@@ -789,7 +935,7 @@ mod tests {
                         engine.fetch_end(id, Err("simulated TCP reset".to_string()));
                     }
                 }
-                Action::Cancel { .. } => continue,
+                Action::Cancel { .. } | Action::Yield => continue,
                 Action::Failed { .. } => break,
                 other => panic!("unexpected action during error test: {other:?}"),
             }

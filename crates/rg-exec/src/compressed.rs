@@ -1,4 +1,5 @@
-//! Reservations cover a block's full compressed length from dispatch to eviction.
+//! Producers reserve the full compressed length from dispatch to eviction.
+//! A completed metadata probe is charged only for the bytes it supplied.
 //! In-flight and replaying entries are pinned, including their unwritten suffix.
 use super::*;
 use rg_plan::predict::CameraForecast;
@@ -60,6 +61,8 @@ pub struct PrefetchStats {
 pub enum CompressedOrigin {
     Speculative,
     Tee,
+    /// Already validated metadata GET. May cover only the start of a tile.
+    Probe,
 }
 
 pub(super) struct Entry {
@@ -76,11 +79,24 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    pub fn charge(&self) -> u64 {
+        if self.origin == CompressedOrigin::Probe {
+            self.bytes.len() as u64
+        } else {
+            u64::from(self.block.len)
+        }
+    }
+
     /// A speculative range supports promotion while its producer runs. A tee
     /// is private to its foreground decoder until the entire GET passed EOF.
     pub fn can_subscribe(&self, moving: bool) -> bool {
-        self.origin == CompressedOrigin::Speculative
-            || moving && self.producer.is_none() && self.bytes.len() == self.block.len as usize
+        match self.origin {
+            CompressedOrigin::Speculative => true,
+            CompressedOrigin::Probe => self.bytes.len() == self.block.len as usize,
+            CompressedOrigin::Tee => {
+                moving && self.producer.is_none() && self.bytes.len() == self.block.len as usize
+            }
+        }
     }
 }
 
@@ -95,6 +111,16 @@ impl CompressedStore {
     pub fn epoch(&self, source: SourceId) -> u64 {
         self.epochs.get(&source).copied().unwrap_or(0)
     }
+
+    pub fn matching(&self, block: CoalescedBlock) -> Option<&Entry> {
+        self.entries.get(&block.key).filter(|e| {
+            e.validator_epoch == self.epoch(block.key.source)
+                && e.block.offset == block.offset
+                && e.block.len == block.len
+                && e.block.object == block.object
+        })
+    }
+
     pub fn reserve(
         &mut self,
         block: CoalescedBlock,
@@ -138,6 +164,81 @@ impl CompressedStore {
             .filter(|(_, e)| !e.resolved && now - e.issued_ms >= SPEC_TTL_MS)
             .map(|(&k, _)| k)
             .collect()
+    }
+}
+
+impl Engine {
+    /// Seed only pixel bytes. Never evict a pinned decoder or resolve a
+    /// prediction to make room for incidental data from a metadata GET.
+    pub(super) fn seed_probe(&mut self, source: SourceId, index: &CogIndex, prefix: &[u8]) {
+        let budget = self.cfg.compressed_bytes.min(prefix.len());
+        if budget == 0 {
+            return;
+        }
+        let store = &mut self.prefetch.store;
+        let validator_epoch = store.epoch(source);
+        let mut remaining = budget;
+        for (ifd, level) in index.ifds.iter().enumerate() {
+            for (block_idx, (&offset, &len)) in level
+                .tile_offsets
+                .iter()
+                .zip(&level.tile_byte_counts)
+                .enumerate()
+            {
+                if len == 0 || offset == 0 || offset >= prefix.len() as u64 {
+                    continue;
+                }
+                let bytes = &prefix[offset as usize..];
+                let bytes = &bytes[..bytes.len().min(len as usize)];
+                let key = BlockKey {
+                    source,
+                    ifd: ifd as u16,
+                    block_idx: block_idx as u32,
+                };
+                if bytes.len() > remaining || store.entries.contains_key(&key) {
+                    continue;
+                }
+                let limit = (self.cfg.compressed_bytes - bytes.len()) as u64;
+                while store.reserved > limit {
+                    let Some(old) = store
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.origin == CompressedOrigin::Probe && e.replay.is_none())
+                        .min_by_key(|(_, e)| e.touched)
+                        .map(|(&k, _)| k)
+                    else {
+                        return;
+                    };
+                    store.reserved -= store.entries.remove(&old).unwrap().charge();
+                }
+                self.tick += 1;
+                store.entries.insert(
+                    key,
+                    Entry {
+                        block: CoalescedBlock {
+                            key,
+                            offset,
+                            len,
+                            object: rg_core::ObjectId::ROOT,
+                        },
+                        bytes: bytes.to_vec(),
+                        validator_epoch,
+                        origin: CompressedOrigin::Probe,
+                        p_use: 0.,
+                        resolved: true,
+                        producer: None,
+                        replay: None,
+                        touched: self.tick,
+                        issued_ms: 0.,
+                    },
+                );
+                remaining -= bytes.len();
+                store.reserved += bytes.len() as u64;
+                if remaining == 0 {
+                    return;
+                }
+            }
+        }
     }
 }
 

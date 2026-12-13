@@ -515,7 +515,7 @@ fn key_first_uses_live_value_stats_and_intersects_the_warped_value_footprint() {
     let render = |enabled, float, attach, hole| {
         let mut engine = Engine::new(Config {
             key_first: enabled,
-            ..Default::default()
+            ..cold_block_config()
         });
         let mut net = SimNet::new(73, 31, 137);
         let mut scenes = Vec::new();

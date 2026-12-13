@@ -593,7 +593,8 @@ impl Engine {
             if !matches!(
                 (spec.samples_per_pixel, spec.photometric),
                 (1, 0 | 1) | (3, 2 | 6)
-            ) || !self.external_jpeg_enabled(key)
+            ) || cb.bytes_seen != 0
+                || !self.external_jpeg_enabled(key)
                 || spec.compression != cogzilla_codec::Compression::Jpeg
                 || !matches!(
                     cb.state,

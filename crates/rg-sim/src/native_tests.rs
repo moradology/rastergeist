@@ -121,7 +121,7 @@ fn native_strips(
     for (i, file) in files.iter().enumerate() {
         net.add_source(SourceId(i as u32), file.clone(), "v1");
     }
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     let qid = engine.submit_native(spec.clone());
     let mut results: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let stats = net
@@ -1833,7 +1833,7 @@ fn multiplexed_cold_window_and_pan_match_every_source_pixel() {
     let file = single(256, 64, 13, Compression::Deflate);
     let cog = parse_cog(&file).unwrap();
     for seed in [4, 13, 29] {
-        let mut engine = Engine::new(Config::default());
+        let mut engine = Engine::new(cold_block_config());
         engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
         let mut net = SimNet::new(seed, 1, 1536);
         net.add_source(source, file.clone(), "v1");
@@ -2105,7 +2105,7 @@ fn detached_tail_is_excluded_from_live_query_bytes() {
 
 fn run_native_rgb(files: &[Vec<u8>], spec: NativeRgbQuerySpec) -> (Vec<u8>, QueryStats) {
     let mut net = SimNet::new(0x5247_4201, 29, 1009);
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     for (i, file) in files.iter().enumerate() {
         net.add_source(SourceId(i as u32), file.clone(), "v1");
     }

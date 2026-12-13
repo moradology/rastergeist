@@ -618,7 +618,7 @@ fn run_scenario(
     camera: Camera3857,
     extra_probes: &[[f64; 2]],
 ) -> ScenarioReport {
-    run_scenario_with(name, fixtures, camera, extra_probes, true)
+    run_scenario_with(name, fixtures, camera, extra_probes, config(true))
 }
 
 fn run_scenario_with(
@@ -626,10 +626,10 @@ fn run_scenario_with(
     fixtures: &[SceneFixture],
     camera: Camera3857,
     extra_probes: &[[f64; 2]],
-    dynamic: bool,
+    cfg: Config,
 ) -> ScenarioReport {
     let mut link = Http11Link::new(fixtures);
-    let mut engine = Engine::new(config(dynamic));
+    let mut engine = Engine::new(cfg);
     let prog = Program::compile(&Expr::band(0)).unwrap();
     engine.submit_native_mosaic(
         fixtures.iter().map(scene_spec).collect(),
@@ -848,13 +848,14 @@ fn run_all_with(dynamic: bool) -> Vec<ScenarioReport> {
     let (s5_fix, s5_cam) = build_s5();
     let (s6_fix, s6_cam) = build_s6();
 
+    let cfg = config(dynamic);
     vec![
-        run_scenario_with("S1_stacked_4x", &s1_fix, s1_cam, &[], dynamic),
-        run_scenario_with("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe], dynamic),
-        run_scenario_with("S3_disjoint_4quad", &s3_fix, s3_cam, &[], dynamic),
-        run_scenario_with("S4_mixed_2x2", &s4_fix, s4_cam, &[], dynamic),
-        run_scenario_with("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[], dynamic),
-        run_scenario_with("S6_rescaled_no_exact", &s6_fix, s6_cam, &[], dynamic),
+        run_scenario_with("S1_stacked_4x", &s1_fix, s1_cam, &[], cfg),
+        run_scenario_with("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe], cfg),
+        run_scenario_with("S3_disjoint_4quad", &s3_fix, s3_cam, &[], cfg),
+        run_scenario_with("S4_mixed_2x2", &s4_fix, s4_cam, &[], cfg),
+        run_scenario_with("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[], cfg),
+        run_scenario_with("S6_rescaled_no_exact", &s6_fix, s6_cam, &[], cfg),
     ]
 }
 
@@ -1118,21 +1119,29 @@ mod tests {
                     assert!(bytes <= 0.47 && sharp <= 0.76, "{bytes} {sharp}");
                 }
                 "S3_disjoint_4quad" => {
+                    // Preserve the original cold HTTP schedule as the control.
+                    let (fixtures, camera) = build_s3();
+                    let mut cfg = config(true);
+                    cfg.compressed_bytes = 0;
+                    let cold = run_scenario_with(r.name, &fixtures, camera, &[], cfg);
                     assert_eq!(
                         (
-                            r.tiles_cancelled_or_skipped,
-                            r.http_gets,
-                            r.bytes_transferred
+                            cold.tiles_cancelled_or_skipped,
+                            cold.http_gets,
+                            cold.bytes_transferred
                         ),
                         (0, 12, 6_555_102)
                     );
                     assert_eq!(
                         (
-                            (r.coarse_ms * 10.).round() as u32,
-                            (r.sharp_ms * 10.).round() as u32
+                            (cold.coarse_ms * 10.).round() as u32,
+                            (cold.sharp_ms * 10.).round() as u32
                         ),
                         (2421, 5022)
                     );
+                    assert_eq!((r.tiles_cancelled_or_skipped, r.http_gets), (0, 12));
+                    assert_eq!(cold.bytes_transferred - r.bytes_transferred, 165_762);
+                    assert!(r.coarse_ms <= cold.coarse_ms && r.sharp_ms <= cold.sharp_ms);
                 }
                 // The lower scene of each stack, coarse tiles included.
                 "S4_mixed_2x2" => {

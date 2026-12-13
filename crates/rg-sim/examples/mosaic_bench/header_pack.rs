@@ -106,7 +106,7 @@ enum Mode {
 struct Observation {
     metadata_requests: u64,
     metadata_bytes: u64,
-    first_data_ms: f64,
+    first_data_ms: Option<f64>,
     first_tile_ms: f64,
     first_tile: Vec<u8>,
 }
@@ -192,7 +192,7 @@ fn run(stack: &Stack, rtt: f64, mode: Mode) -> Observation {
                     return Observation {
                         metadata_requests,
                         metadata_bytes,
-                        first_data_ms: first_data.unwrap(),
+                        first_data_ms: first_data,
                         first_tile_ms: link.now_ms,
                         first_tile: paint.remove(&tile_id).unwrap(),
                     };
@@ -236,15 +236,19 @@ pub fn benchmark() {
             (Mode::Pack, &packed),
             (Mode::Perfect, &perfect),
         ] {
+            // Live probes can supply the first tile without a separate data GET.
+            let first_get = obs
+                .first_data_ms
+                .map_or_else(|| "none".into(), |ms| format!("{ms:.2}"));
             println!(
-                "{rtt:.0} | {mode:?} | {} | {} | {:.2} | {:.2}",
-                obs.metadata_requests, obs.metadata_bytes, obs.first_data_ms, obs.first_tile_ms
+                "{rtt:.0} | {mode:?} | {} | {} | {first_get} | {:.2}",
+                obs.metadata_requests, obs.metadata_bytes, obs.first_tile_ms
             );
         }
         assert!(live.metadata_requests >= 128);
         assert!(live.metadata_bytes >= wire as u64 * 10);
         assert_eq!((packed.metadata_requests, packed.metadata_bytes), (0, 0));
-        assert!((packed.first_data_ms - perfect.first_data_ms).abs() <= rtt);
+        assert!((packed.first_data_ms.unwrap() - perfect.first_data_ms.unwrap()).abs() <= rtt);
         assert_eq!(packed.first_tile, perfect.first_tile);
         assert_eq!(live.first_tile, perfect.first_tile);
     }

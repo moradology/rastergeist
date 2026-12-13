@@ -86,7 +86,7 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
 }
 
 test("render supersession ends the first run Superseded and the second Done", async t => {
-  const h = await setup(t);
+  const h = await setup(t, { hold: true });
   await h.view();
   await flush();
   const first = (await h.log()).current;

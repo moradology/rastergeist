@@ -285,7 +285,7 @@ test("a server that never sends headers fails the query with an actionable timeo
       return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
   });
-  await h.send({ ...query, fetchTimeouts: { headerMs: 20 } });
+  await h.send({ ...query, slowMo: "paced", fetchTimeouts: { headerMs: 20 } });
   for (let i = 0; i < 200 && !h.count("error"); i++) await sleep(2);
   const error = h.events.find((e) => e.type === "error");
   assert.ok(error, "the stalled request must fail the query");
@@ -297,7 +297,7 @@ test("a stalled body times out, but time parked on backpressure is never charged
   // Part 1: the body stops after its first chunk.
   const stalled = [];
   const h = await worker(t, { serve: (s, e, signal) => (s > 0 ? heldBody(s, e, signal, stalled) : null) });
-  await h.send({ ...query, fetchTimeouts: { idleMs: 25 } });
+  await h.send({ ...query, slowMo: "paced", fetchTimeouts: { idleMs: 25 } });
   for (let i = 0; i < 200 && !h.count("error"); i++) { await sleep(2); h.frame(); }
   assert.match(h.events.find((e) => e.type === "error")?.message ?? "", /stalled: no response bytes for 25 ms/);
 });
@@ -479,7 +479,7 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
         },
       });
       const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
-      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
       let ports = 0;
       for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
         for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
@@ -528,7 +528,7 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
         },
       });
       const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
-      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
       let ports = 0;
       for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
         for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
@@ -544,7 +544,7 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
       assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
       const done = h.events.find((e) => e.type === "done");
       assert.ok(done);
-      assert.ok(ranges.length > scenes.length);
+      assert.ok(ranges.length >= scenes.length);
       if (decodeWorkers !== 0) {
         assert.deepEqual(ranges.sort(), baseline, "ungated HTTP ranges must match 0-worker baseline");
       } else {

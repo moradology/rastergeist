@@ -29,7 +29,7 @@ fn query() -> QuerySpec {
 #[test]
 fn stale_snapshot_restarts_once_under_same_query_id_before_ingesting_data() {
     let run = |pack: Option<(&str, u64)>| {
-        let mut engine = Engine::new(Config::default());
+        let mut engine = Engine::new(cold_block_config());
         if let Some((validator, size)) = pack {
             assert_eq!(
                 engine.install_snapshot(
@@ -275,13 +275,13 @@ fn stale_packed_sparse_tile_cannot_suppress_the_only_data_read() {
     sparse[offset..offset + 4].fill(0);
     let old = cogzilla_tiff::parse_cog(&sparse).unwrap();
     assert_eq!(old.ifds[0].tile_byte_counts[0], 0);
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     install(&mut engine, 1, &sparse, "\"old\"");
     let mut net = SimNet::new(12, 131, 151);
     net.add_source(SourceId(1), TIFF.to_vec(), TAG);
     let (got, stats) = net.run_query(&mut engine, query()).unwrap();
     let (expected, live) = net
-        .run_query(&mut Engine::new(Config::default()), query())
+        .run_query(&mut Engine::new(cold_block_config()), query())
         .unwrap();
     assert_eq!(got, expected);
     assert_eq!(stats.bytes_ingested_blocks, live.bytes_ingested_blocks);
@@ -297,7 +297,7 @@ fn stale_geometry_cannot_fail_a_valid_multi_input_plan() {
         .map(|id| InputBinding::fixed(SourceId(id), 0, 0))
         .collect();
     let mut net = SimNet::new(10, 51, 151);
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(cold_block_config());
     for id in 1..=3 {
         net.add_source(SourceId(id), TIFF.to_vec(), TAG);
         if id == 1 {
@@ -308,7 +308,7 @@ fn stale_geometry_cannot_fail_a_valid_multi_input_plan() {
     }
     let (got, stats) = net.run_query(&mut engine, spec.clone()).unwrap();
     let (expected, live) = net
-        .run_query(&mut Engine::new(Config::default()), spec)
+        .run_query(&mut Engine::new(cold_block_config()), spec)
         .unwrap();
     assert_eq!(got, expected);
     assert_eq!(stats.bytes_ingested_blocks, live.bytes_ingested_blocks);

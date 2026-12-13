@@ -45,9 +45,10 @@ test("lossless witnesses preserve both paged manifests and the cold underlay", a
   const {instance: {exports: w}} = await WebAssembly.instantiate(await readFile(
     new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url)));
   const lower = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+  const firstTile = 418;
   const upper = Buffer.from(lower);
   upper.writeUInt32LE(0, 214); // remove overview IFD link
-  for (let p = 0; p < 4096; p++) upper.writeUInt16LE(p % 32 + 1, 418 + 2 * p);
+  for (let p = 0; p < 4096; p++) upper.writeUInt16LE(p % 32 + 1, firstTile + 2 * p);
 
   function render(stats) {
     const abi = new Abi(w, w.rg_engine_new(8 << 20, 8));
@@ -60,7 +61,9 @@ test("lossless witnesses preserve both paged manifests and the cold underlay", a
         if (r.code === POLL.done) return {view, blocks: r.stats.blocksFetched};
         if (r.code === POLL.fetch) {
           const file = r.source === high ? upper : lower;
-          const offset = Number(r.offset), end = Math.min(file.length, offset + Number(r.len));
+          // Keep tiles cold across the probe for both sources.
+          const offset = Number(r.offset);
+          const end = Math.min(offset === 0 ? firstTile : file.length, offset + Number(r.len));
           abi.responseHeaders({fetchId:r.fetchId, status:206, crStart:offset, crEnd:end - 1,
             len:end - offset, completeLength:file.length, validator:r.source === high ? '"v"' : null});
           new Uint8Array(w.memory.buffer, stage, end - offset).set(file.subarray(offset, end));

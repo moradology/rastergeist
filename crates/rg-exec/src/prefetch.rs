@@ -563,7 +563,7 @@ impl Engine {
                     .entries
                     .iter()
                     .filter(|(_, e)| {
-                        e.origin == CompressedOrigin::Tee
+                        e.origin != CompressedOrigin::Speculative
                             && e.producer.is_none()
                             && e.replay.is_none()
                     })
@@ -605,7 +605,7 @@ impl Engine {
     pub(super) fn remove_compressed(&mut self, key: BlockKey) {
         self.resolve_compressed(key, false);
         if let Some(e) = self.prefetch.store.entries.remove(&key) {
-            self.prefetch.store.reserved -= u64::from(e.block.len);
+            self.prefetch.store.reserved -= e.charge();
         }
     }
 
@@ -666,22 +666,13 @@ impl Engine {
     }
 
     pub(super) fn subscribe_compressed(&mut self, b: CoalescedBlock, generation: u32) -> bool {
-        if !self.prefetch_allowed(b.key.source)
-            || self.query.as_ref().is_none_or(|q| q.retry_target.is_none())
-        {
-            return false;
-        }
-        let store = &self.prefetch.store;
-        let Some(e) = store.entries.get(&b.key) else {
+        let Some(e) = self.prefetch.store.matching(b) else {
             return false;
         };
-        if !e.can_subscribe(self.prefetch.forecast.is_some()) {
-            return false;
-        }
-        if e.block.offset != b.offset
-            || e.block.len != b.len
-            || e.block.object != b.object
-            || e.validator_epoch != store.epoch(b.key.source)
+        if !e.can_subscribe(self.prefetch.forecast.is_some())
+            || (e.origin != CompressedOrigin::Probe
+                && (!self.prefetch_allowed(b.key.source)
+                    || self.query.as_ref().is_none_or(|q| q.retry_target.is_none())))
         {
             return false;
         }
@@ -699,6 +690,31 @@ impl Engine {
         e.replay = Some((generation, 0));
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
         true
+    }
+
+    /// Trim only after coalescing so a boundary tile and its neighbours
+    /// still share one GET. Aliased ranges must keep all their input bytes.
+    pub(super) fn reuse_probe_prefix(&mut self, span: &mut CoalescedRange) {
+        let Some(b) = span.blocks.first() else { return };
+        let Some(e) = self.prefetch.store.matching(*b) else {
+            return;
+        };
+        if e.origin != CompressedOrigin::Probe
+            || span.start != b.offset
+            || e.bytes.len() >= b.len as usize
+        {
+            return;
+        }
+        let end = b.offset + e.bytes.len() as u64;
+        if span.blocks.iter().skip(1).any(|other| other.offset < end) {
+            return;
+        }
+        let generation = self.blocks[&b.key].generation;
+        let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
+        e.touched = self.tick;
+        e.replay = Some((generation, 0));
+        span.start = end;
+        self.query.as_mut().unwrap().warmup = Warmup::Warm;
     }
 
     /// All incoming suffixes append to the same reserved buffer while a promoted
@@ -789,8 +805,9 @@ impl Engine {
                 Err(err) => {
                     // Reset all derived rows before a foreground refetch. The original
                     // query id and output contract survive the bad cached stream.
+                    let probe = self.prefetch.store.entries[&key].origin == CompressedOrigin::Probe;
                     self.remove_compressed(key);
-                    if self.restart_after_speculation(key.source, false) {
+                    if !probe && self.restart_after_speculation(key.source, false) {
                         return Ok(true);
                     }
                     return Err(err.into());
@@ -804,7 +821,8 @@ impl Engine {
             b.generation == generation && matches!(b.state, BlockState::Decoding { .. })
         });
         if let Some(e) = self.prefetch.store.entries.get_mut(&key) {
-            e.replay = (!last && streaming).then_some((generation, end));
+            let prefix_done = e.origin == CompressedOrigin::Probe && end == e.bytes.len();
+            e.replay = (!last && !prefix_done && streaming).then_some((generation, end));
         }
         Ok(true)
     }
@@ -822,14 +840,14 @@ impl Engine {
 
     /// Drop foreground copies on a validator mismatch. If the active query
     /// was still decoding one, invalidate all of its partial output and retry.
-    pub(super) fn invalidate_stale_tees(&mut self, source: SourceId) -> bool {
+    pub(super) fn invalidate_stale_foreground(&mut self, source: SourceId) -> bool {
         let mut replaying = false;
         self.prefetch.store.entries.retain(|k, e| {
-            if k.source != source || e.origin != CompressedOrigin::Tee {
+            if k.source != source || e.origin == CompressedOrigin::Speculative {
                 return true;
             }
             replaying |= e.replay.is_some();
-            self.prefetch.store.reserved -= u64::from(e.block.len);
+            self.prefetch.store.reserved -= e.charge();
             false
         });
         replaying
