@@ -367,6 +367,70 @@ describe("filter-keyed coverage and discovery reporting", () => {
     await h.controller.refresh();
     assert.deepEqual(h.infos.at(-1), { phase: "final", seq: 4, searched: false });
   });
+
+  test("abort() settles active discovery once and is a no-op for discovery when idle", async () => {
+    const h = harness();
+    // Idle abort emits no discovery event.
+    h.controller.abort();
+    assert.deepEqual(h.discovery, []);
+
+    const p = h.controller.refresh();
+    assert.equal(h.controller.searching, true);
+    assert.deepEqual(h.discovery, [{ state: "searching", seq: 2, cached: 0 }]);
+    await flush();
+
+    h.controller.abort();
+    assert.equal(h.controller.searching, false);
+    assert.equal(h.discovery.length, 2);
+    assert.equal(h.discovery[1].state, "settled");
+    assert.equal(h.discovery[1].seq, 3);
+    assert.equal(h.discovery[1].aborted, true);
+    assert.equal(h.discovery[1].error?.name, "AbortError");
+
+    // A second abort while idle does not emit a duplicate settled event.
+    h.controller.abort();
+    assert.equal(h.discovery.length, 2);
+
+    const r = await p;
+    assert.equal(r.superseded, true);
+    assert.equal(r.error?.name, "AbortError");
+    assert.equal(h.controller.fetching, 0);
+    assert.equal(h.queryButton.disabled, false);
+    assert.equal(h.discovery.length, 2, "aborted refresh catch does not emit a second settled");
+  });
+
+  test("a cache-only refresh superseding an in-flight search settles discovery", async () => {
+    const h = harness();
+    // Pre-cover VIEW_B so a refresh on VIEW_B is cache-only (!shouldFetch).
+    h.catalog.addItems([ITEM_B], VIEW_B);
+
+    // Start searching uncovered VIEW_A.
+    const pSearch = h.controller.refresh();
+    assert.equal(h.controller.searching, true);
+    assert.deepEqual(h.discovery, [{ state: "searching", seq: 1, cached: 0 }]);
+    await flush();
+
+    // Supersede with a cache-only refresh on covered VIEW_B.
+    h.state.view = VIEW_B;
+    const rCache = await h.controller.refresh();
+    assert.deepEqual(rCache, { fetched: false });
+    assert.equal(h.controller.searching, false);
+    assert.deepEqual(h.discovery, [
+      { state: "searching", seq: 1, cached: 0 },
+      { state: "settled", seq: 2 },
+    ]);
+    assert.deepEqual(h.infos.at(-1), { phase: "final", seq: 2, searched: false });
+
+    // Once the superseded search finishes, fetching drops to 0 without extra settled events.
+    const rSearch = await pSearch;
+    assert.equal(rSearch.superseded, true);
+    assert.equal(h.controller.fetching, 0);
+    assert.equal(h.queryButton.disabled, false);
+    assert.deepEqual(h.discovery, [
+      { state: "searching", seq: 1, cached: 0 },
+      { state: "settled", seq: 2 },
+    ]);
+  });
 });
 
 describe("discovery key, per-viewport painter stack and cleanup", () => {

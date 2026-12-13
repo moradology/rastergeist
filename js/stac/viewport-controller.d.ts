@@ -135,6 +135,8 @@ export type DiscoveryEvent =
   | {
       state: "settled";
       seq: number;
+      /** True when the search wait was explicitly abandoned via `abort()`. */
+      aborted?: boolean;
       /** Present when the search failed, timed out (`TimeoutError`) or was aborted. */
       error?: unknown;
       /** True when a gap-fill follow-up failed and the viewport is only partly covered. */
