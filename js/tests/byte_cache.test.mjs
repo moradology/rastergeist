@@ -740,7 +740,8 @@ test("enabled-mode clear() rejects on first and second calls when indexedDB.open
 
 test("clear() rejects promptly within opTimeoutMs when an IDB transaction stalls", async () => {
   const env = environment();
-  const c = createByteCache({ mode: "idb", opTimeoutMs: 10 }, env);
+  // Keep opTimeoutMs well below the 500ms default/assertion while giving init()+put() CI headroom.
+  const c = createByteCache({ mode: "idb", opTimeoutMs: 80 }, env);
   await put(c, 0, 4);
   await c.flush();
   // Stall the next IDB transaction so clearAll() never completes
