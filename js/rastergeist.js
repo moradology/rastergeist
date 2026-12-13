@@ -843,6 +843,7 @@ export class RastergeistClient {
       else {
         const error = new Error(m.message);
         if (m.superseded) error.superseded = true;
+        if (m.cancelled) error.cancelled = true;
         w.reject(error);
       }
       return;
@@ -1170,9 +1171,15 @@ export class RastergeistClient {
     }
     // An explicit force anywhere in the batch survives later unforced calls.
     pending.force ||= Boolean(o.force);
-    pending.task = () => {
+    pending.task = (styleOverride) => {
       const opts = typeof optsOrFactory === "function" ? optsOrFactory() : optsOrFactory;
       if (!opts) return { status: "skipped", renderId: this._renderSeq };
+      if (styleOverride) {
+        const next = { ...opts };
+        for (const k of STYLE_KEYS) delete next[k];
+        Object.assign(next, styleOverride);
+        return this._submit(next, pending.force);
+      }
       return this._submit(opts, pending.force);
     };
     const fire = () => { if (this._pending === pending) this._runPending(); };
@@ -1193,17 +1200,21 @@ export class RastergeistClient {
     return p;
   }
 
-  _runPending() {
+  _execPending(styleOverride) {
     const p = this._takePending();
-    if (!p) return false;
+    if (!p) return null;
     let result;
     try {
-      result = p.task();
+      result = p.task(styleOverride);
     } catch (error) {
       result = { status: "error", renderId: this._renderSeq, error };
     }
     p.resolve(result);
-    return true;
+    return result;
+  }
+
+  _runPending() {
+    return this._execPending() !== null;
   }
 
   /** Runs any pending scheduled render now; returns false if none was pending. */
@@ -1256,6 +1267,12 @@ export class RastergeistClient {
     // RGB stretch is applied on the CPU when strips are packed to RGBA8, so a changed
     // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
     const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
+    const rerender = () => {
+      const pending = this._execPending(stored);
+      if (!pending || pending.status === "skipped" || pending.status === "error") {
+        this.render(this.lastRenderOpts);
+      }
+    };
     if (this._mode === "native" && !restretch) {
       if (this.ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
@@ -1269,10 +1286,10 @@ export class RastergeistClient {
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the
         // first posted frame uses it instead of the pre-edit stretch.
-        this.render(this.lastRenderOpts);
+        rerender();
       }
     } else if (this.lastRenderOpts) {
-      this.render(this.lastRenderOpts);
+      rerender();
     }
     return merged;
   }

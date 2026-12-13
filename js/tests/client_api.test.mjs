@@ -959,8 +959,15 @@ describe("probe", () => {
     const p = client.probe("https://e.com/x.tif");
     client.render(BASE);
     worker.emit({ type: "probeError", seq: worker.last("probe").seq, superseded: true, message: "Probe superseded" });
-    await assert.rejects(p, (e) => e.superseded === true && /superseded/.test(e.message));
+    await assert.rejects(p, (e) => e.superseded === true && !e.cancelled && /superseded/.test(e.message));
     assert.equal(client.requestRender(BASE).status, "deduped");
+  });
+
+  test("a cancelled probe rejects with cancelled: true and not superseded", async () => {
+    const { client, worker } = await readyClient();
+    const p = client.probe("https://e.com/x.tif");
+    worker.emit({ type: "probeError", seq: worker.last("probe").seq, superseded: false, cancelled: true, message: "Probe cancelled" });
+    await assert.rejects(p, (e) => e.cancelled === true && !e.superseded && /cancel/i.test(e.message));
   });
 
   test("a probe timeout does not abort a newer render", async () => {
