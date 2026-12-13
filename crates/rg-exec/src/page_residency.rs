@@ -337,6 +337,15 @@ pub(crate) struct PageState {
     pending_witnesses: BTreeMap<PageKey, PageWitness>,
 }
 
+// Keep funding order intact, including roots interleaved across groups.
+fn candidates_by_group(wanted: &[(PageKey, bool)]) -> BTreeMap<GroupId, Vec<PageKey>> {
+    let mut groups = BTreeMap::new();
+    for &(key, _) in wanted {
+        groups.entry(key.group).or_insert_with(Vec::new).push(key);
+    }
+    groups
+}
+
 impl PageState {
     /// Whether the host holds paged state (a pool) at all.
     pub fn holds_layer(&self) -> bool {
@@ -811,6 +820,7 @@ impl PageState {
             return BTreeSet::new();
         }
         let funded: BTreeSet<_> = wanted.iter().take(slots).map(|(key, _)| *key).collect();
+        let candidates = candidates_by_group(wanted);
         let mut hidden = BTreeSet::new();
         for (i, lower) in views.iter().enumerate().skip(1) {
             // A group shares its physical pages across every occurrence in the stack.
@@ -834,6 +844,9 @@ impl PageState {
             {
                 continue;
             }
+            let Some(keys) = candidates.get(&lower.group) else {
+                continue;
+            };
             let reach = lower.filter_reach.expect("checked by decide_occlusion");
             for upper in &views[..i] {
                 // The triangles must rasterize identically. A hash alone cannot prove this.
@@ -841,7 +854,7 @@ impl PageState {
                 let Some(shift) = rg_mosaic::registered_offset(mesh, top) else {
                     continue;
                 };
-                for &(key, _) in wanted.iter().filter(|(k, _)| k.group == lower.group) {
+                for &key in keys {
                     let level = mesh
                         .levels
                         .iter()
@@ -1574,6 +1587,39 @@ mod tests {
     use super::*;
     use crate::manifest_v4::PageCmd::{Evict, Map, Pool, Unmap, Win};
     use rg_plan::{MeshVertex, SceneLevel};
+
+    #[test]
+    fn indexed_candidates_match_full_scan_in_priority_order() {
+        let mut ledger = crate::residency::ResidencyLedger::default();
+        let groups = [1, 2, 3, 4]
+            .map(|id| ledger.group(&[rg_plan::InputBinding::fixed(rg_core::SourceId(id), 0, 0)]));
+        // Repeated group, interleaved roots/detail, and an empty scene.
+        let wanted: Vec<_> = [2, 0, 1, 0, 2, 1, 0, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let root = i < 3;
+                (
+                    PageKey {
+                        group: groups[g],
+                        ifd: u16::from(root),
+                        px: 8 - i as u32,
+                        py: 0,
+                    },
+                    root,
+                )
+            })
+            .collect();
+        let indexed = candidates_by_group(&wanted);
+        for group in groups {
+            let scan: Vec<_> = wanted
+                .iter()
+                .filter(|(key, _)| key.group == group)
+                .map(|&(key, _)| key)
+                .collect();
+            assert_eq!(indexed.get(&group).map_or(&[][..], Vec::as_slice), scan);
+        }
+    }
 
     const G: GroupId = GroupId::ZERO;
     const MIB: u64 = 1 << 20;
