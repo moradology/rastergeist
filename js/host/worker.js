@@ -529,7 +529,8 @@ function sizeNative(maxDrawable = Infinity, { defer = false } = {}) {
     return;
   }
   const coldCanvas = !native || canvas.width === 0 || canvas.height === 0;
-  if ((defer && !coldCanvas) || native?.installing) {
+  const capShrink = shrink && native && byteCap < native.byteCap && bufferBytes > byteCap / 2;
+  if ((defer && !coldCanvas && !capShrink) || native?.installing) {
     // Defer the drawing-buffer reallocation to drawFrame() so an off-frame
     // resize never clears a live or mid-install frame to black; still report
     // the target drawable bytes so Rust's residency budget stays exact.

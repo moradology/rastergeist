@@ -560,13 +560,14 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
         frames[name][key] = frame.pixels;
         record.views[key] = { ...check(frame, view, Boolean(resample), resample && view.texel > 1 ? 1 : 0),
           maxFrameDraws, draws: c.draws, instances: c.instances, scenesDrawn: c.scenesDrawn, resident: c.resident, gpuBytes: c.gpuBytes,
-          ledgerGpuBytes: c.pagedLedger?.gpuBytes ?? null, ledger: c.pagedLedger, paged: c.paged, strips: done.proof?.strips };
+          ledgerGpuBytes: c.pagedLedger?.gpuBytes ?? null, panCacheBytes: c.panCacheBytes ?? 0, ledger: c.pagedLedger, paged: c.paged, strips: done.proof?.strips };
       }
     }
     // A warm pan by a quarter texel: nothing is fetched or uploaded again.
     const pan = await s.render({ bounds: [1016.25, 1952, 1048.25, 1984], width: 256, height: 256, resample: 1 });
     record.pan = { httpGets: pan.done.httpGets, rows: pan.done.proof?.rows, frags: pan.done.fragsEmitted, draws: pan.frame.counters.draws,
       gpuBytes: pan.frame.counters.gpuBytes, ledgerGpuBytes: pan.frame.counters.pagedLedger?.gpuBytes ?? null,
+      panCacheBytes: pan.frame.counters.panCacheBytes ?? 0,
       divergences: pan.frame.counters.paged?.divergences ?? null, ...check(pan.frame, VIEWS.x8, true, 1) };
     out.configs[name] = record;
     s.close();
@@ -798,7 +799,7 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
         assert.ok(v.draws <= 1 && v.scenesDrawn === v.draws, `${where}: at most one data-pass draw per frame (${v.draws})`);
         assert.equal(v.resident, 0, `${where}: no per-tile texture`);
         assert.equal(v.paged.divergences, 0, `${where}: host and ledger never diverged`);
-        assert.equal(v.gpuBytes, v.ledgerGpuBytes, `${where}: the ledger's bytes equal the GL ledger's, to the byte`);
+        assert.equal(v.gpuBytes - v.panCacheBytes, v.ledgerGpuBytes, `${where}: the ledger's bytes equal the GL ledger's (excluding evictable pan cache), to the byte`);
         assert.equal(v.ledger.streaming, 0, `${where}: a finished view leaves nothing streaming`);
         assert.equal(v.ledger.overflows, 0, where);
         assert.equal(v.paged.pool.used, v.ledger.resident, `${where}: both sides count the same resident pages`);
@@ -809,7 +810,7 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
       assert.deepEqual([config.pan.httpGets, config.pan.frags, config.pan.rows], [0, 0, 0], name + ": a warm pan streams nothing");
       assert.deepEqual([config.pan.bad, config.pan.divergences], [0, 0], name + ": the panned frame");
       assert.ok(config.pan.draws <= 1, name + ": the panned frame draws at most once");
-      assert.equal(config.pan.gpuBytes, config.pan.ledgerGpuBytes, name + ": bytes agree after the pan");
+      assert.equal(config.pan.gpuBytes - config.pan.panCacheBytes, config.pan.ledgerGpuBytes, name + ": bytes agree after the pan");
     }
     // The forced page size and the caps override reach the ledger: different atlas, same pixels.
     assert.equal(a0.views["x8.bilinear"].paged.pool.pageSize, 16);
