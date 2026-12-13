@@ -1681,6 +1681,7 @@ function relaySink(epoch, window) {
   const sink = {
     epoch, window, inflight: 0, ops: [], transfer: [], bytes: 0, queued: false, suspended: false,
     op(op, transfer = [], bytes = 0) {
+      if (this.suspended) return;
       // Count before flushing so a long synchronous pump gates mid-batch.
       this.ops.push(op);
       this.transfer.push(...transfer);
@@ -1692,7 +1693,12 @@ function relaySink(epoch, window) {
     },
     flush() {
       this.queued = false;
-      if (!this.ops.length) return;
+      if (this.suspended || !this.ops.length) {
+        this.ops = [];
+        this.transfer = [];
+        this.bytes = 0;
+        return;
+      }
       const ops = this.ops, transfer = this.transfer, bytes = this.bytes;
       this.ops = [];
       this.transfer = [];
@@ -1803,6 +1809,10 @@ self.onmessage = async (ev) => {
     // The host has no context to replay into (and will send no acks). Stop streaming until
     // `relayResync`. Only a render run has a pace gate; a header probe may finish.
     relay.suspended = true;
+    relay.inflight = Math.max(0, relay.inflight - relay.bytes);
+    relay.ops = [];
+    relay.transfer = [];
+    relay.bytes = 0;
     if (current.live && current.kind === "render") retire("abort");
     return;
   }
@@ -1999,7 +2009,7 @@ self.onmessage = async (ev) => {
       clearReplanTimer();
       replanTimer = setTimeout(() => {
         replanTimer = null;
-        if (replayToken?.epoch !== epoch || surface.name !== "active") return;
+        if (replayToken?.epoch !== epoch || surface.name !== "active" || relay?.suspended) return;
         const latest = replayToken.msg;
         let desired;
         try { desired = resolveStyle(latest); } catch { return; }
@@ -2044,6 +2054,7 @@ self.onmessage = async (ev) => {
         resample: replayToken.msg.resample ?? null,
       } : null,
       filter: current.filter, live: current.live, retiring: current.retiring,
+      relayInflight: relay?.inflight ?? null, relaySuspended: relay?.suspended ?? null,
       installedRevision: display.installedRevision, presentedRevision: display.presentedRevision,
       inspectable: display.inspectable });
     return;
