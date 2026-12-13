@@ -20,7 +20,7 @@ pub struct NativeRowPlanner<'a> {
     arena_budget: usize,
     grids: BTreeMap<SourceId, SourceGrids<'a>>,
     levels: BTreeMap<(&'a [InputBinding], u16), NativeLevel>,
-    plan: PlanBuilder,
+    pub(super) plan: PlanBuilder,
 }
 
 impl<'a> NativeRowPlanner<'a> {

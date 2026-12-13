@@ -57,7 +57,7 @@ fn warp_scratch_bytes(rect: Rect, slots: usize) -> usize {
 }
 
 /// Internal mask cache entries share the parent source and IFD but never its data block ID.
-const MASK_INDEX: u32 = 1 << 31;
+pub(super) const MASK_INDEX: u32 = 1 << 31;
 
 pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
     BlockKey {
@@ -96,6 +96,26 @@ pub fn internal_mask_block(
         .checked_mul(ifd.tiles_down)
         .filter(|&n| n > 0 && n <= MASK_INDEX)?;
     Some((mask_block_key(data, data.block_idx % tiles), mask))
+}
+
+pub(super) fn mask_spec(mask: &cogzilla_tiff::MaskIfdMeta, idx: u32, data: BlockSpec) -> BlockSpec {
+    BlockSpec {
+        width: mask.tile_width,
+        height: mask.block_height(idx as usize),
+        sample_type: if mask.bits_per_sample == 1 {
+            rg_core::SampleType::Uint1
+        } else {
+            rg_core::SampleType::Uint8
+        },
+        layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+        samples_per_pixel: 1,
+        compression: mask.compression,
+        predictor: mask.predictor,
+        planar_config: PlanarConfig::Chunky,
+        photometric: 4,
+        nodata: Some(0.),
+        ..data
+    }
 }
 
 /// Eligible physical mask entry for a Count whose expression preserves input validity.
@@ -533,6 +553,8 @@ impl Plan {
                     );
                     let mut builder =
                         NativeRowPlanner::new(sources, rows, PixelFormat::R32ui, usize::MAX);
+                    // Composite plans attach masks after the Count substitution.
+                    builder.plan.composite = true;
                     for &tile in tiles {
                         let bindings = &native_levels[&tile.primary_ifd][scene];
                         let physical = NativeTileSpec {
@@ -1122,23 +1144,7 @@ impl Plan {
             if let Some((offset, len)) = byte_range {
                 physical.offset = offset;
                 physical.compressed_len = len;
-                physical.spec = BlockSpec {
-                    width: mask.tile_width,
-                    height: mask.block_height(idx as usize),
-                    sample_type: if mask.bits_per_sample == 1 {
-                        rg_core::SampleType::Uint1
-                    } else {
-                        rg_core::SampleType::Uint8
-                    },
-                    layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-                    samples_per_pixel: 1,
-                    compression: mask.compression,
-                    predictor: mask.predictor,
-                    planar_config: PlanarConfig::Chunky,
-                    photometric: 4,
-                    nodata: Some(0.),
-                    ..block.spec
-                };
+                physical.spec = mask_spec(mask, idx, block.spec);
                 replacements.insert(block.key, Some(physical));
             } else {
                 replacements.insert(block.key, None);
@@ -1182,23 +1188,7 @@ impl Plan {
                 physical.key = key;
                 physical.offset = offset;
                 physical.compressed_len = len;
-                physical.spec = BlockSpec {
-                    width: mask.tile_width,
-                    height: mask.block_height(idx as usize),
-                    sample_type: if mask.bits_per_sample == 1 {
-                        rg_core::SampleType::Uint1
-                    } else {
-                        rg_core::SampleType::Uint8
-                    },
-                    layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-                    samples_per_pixel: 1,
-                    compression: mask.compression,
-                    predictor: mask.predictor,
-                    planar_config: PlanarConfig::Chunky,
-                    photometric: 4,
-                    nodata: Some(0.),
-                    ..block.spec
-                };
+                physical.spec = mask_spec(mask, idx, block.spec);
                 masks.insert(block.key, Some(physical));
             } else {
                 masks.insert(block.key, None);

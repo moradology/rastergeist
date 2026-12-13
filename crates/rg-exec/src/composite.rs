@@ -419,6 +419,7 @@ fn contribute(
                     match dep.role {
                         rg_plan::DepRole::Value => value_deps[slot] = Some(dep),
                         rg_plan::DepRole::ValidityMask => mask_deps[slot] = Some(dep),
+                        rg_plan::DepRole::Alpha { .. } => unreachable!("render-only alpha"),
                     }
                 }
                 let mut masked_values = vec![0.0f32; slots * w];

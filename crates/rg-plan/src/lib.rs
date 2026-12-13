@@ -61,6 +61,8 @@ pub enum DepRole {
     Value,
     /// Per-pixel validity mask paired with the `Value` deps of the same `input_idx`.
     ValidityMask,
+    /// TIFF ExtraSamples 1 (associated) or 2 (straight), paired with a color input.
+    Alpha { associated: bool },
 }
 
 /// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a source block.
@@ -69,7 +71,7 @@ pub enum DepRole {
 ///
 /// - **Aligned** ([`UnitKind::Aligned`] and [`UnitKind::Native`]): source pixels map 1:1 onto
 ///   output pixels. There is at most one `Value` dep (and at most one `ValidityMask` dep) per
-///   input slot (none for a sparse block).
+///   input slot and an optional alpha dependency (none for a sparse block).
 /// - **Warped** ([`UnitKind::Warped`]): the block is one of possibly several that cover an
 ///   input's [`UnitInputWarp::src_rect`], which execution copies into a window and resamples.
 ///
@@ -279,6 +281,18 @@ pub struct PlannedBlock {
     /// validated blocks. `HistogramOnly` units of already-resident tiles read their valid
     /// rows only.
     pub needed_rows: u32,
+}
+
+/// Only color samples inherit opacity. Explicit reads of extra bands retain their raw values.
+pub fn source_alpha(ifd: &cogzilla_tiff::IfdMeta, band: u16) -> Option<(u16, bool)> {
+    let first = usize::from(ifd.samples_per_pixel).checked_sub(ifd.extra_samples.len())?;
+    if usize::from(band) >= first {
+        return None;
+    }
+    ifd.extra_samples
+        .iter()
+        .enumerate()
+        .find_map(|(i, &kind)| matches!(kind, 1 | 2).then_some(((first + i) as u16, kind == 1)))
 }
 
 /// Resolve a physical source tile through the same sparse/planar/chunky lookup
@@ -604,6 +618,7 @@ impl Plan {
 /// [`Self::register`] calls closed by [`Self::finish_unit`].
 #[derive(Default)]
 struct PlanBuilder {
+    composite: bool,
     units: Vec<PlannedUnit>,
     blocks: BTreeMap<BlockKey, PlannedBlock>,
     block_to_units: BTreeMap<BlockKey, Vec<UnitId>>,
@@ -655,6 +670,88 @@ impl PlanBuilder {
                 }
             }
         }
+    }
+
+    /// Register a value followed by its companions, in evaluation order. A sparse
+    /// companion makes the whole tile invalid, so skip the data read as well.
+    fn register_input(
+        &mut self,
+        cog: &CogIndex,
+        binding: ResolvedBinding,
+        dep: BlockDep,
+        (offset, len, spec): (u64, u32, BlockSpec),
+        whole: bool,
+    ) -> Result<(), PlanError> {
+        let ifd = &cog.ifds[binding.ifd as usize];
+        if self.composite || (ifd.mask_ifd.is_none() && ifd.extra_samples.is_empty()) {
+            self.register(dep, offset, len, spec, whole);
+            return Ok(());
+        }
+        let mask = if ifd.mask_ifd.is_some() {
+            let (key, meta) =
+                internal_mask_block(cog, dep.block).ok_or(PlanError::GridMismatch {
+                    source_id: binding.source,
+                    primary_ifd: binding.ifd,
+                    reason: "unsupported internal mask layout or codec",
+                })?;
+            let idx = key.block_idx & !composite::MASK_INDEX;
+            let Some((off, n)) = meta
+                .tile_byte_range(idx as usize)
+                .filter(|&(off, _)| off != 0)
+            else {
+                return Ok(());
+            };
+            Some((key, off, n, composite::mask_spec(meta, idx, spec)))
+        } else {
+            None
+        };
+        let alpha = if let Some((band, associated)) = source_alpha(ifd, binding.band) {
+            let Some((key, off, n, alpha_spec)) = resolve_tile_blocks(
+                cog,
+                ResolvedBinding { band, ..binding },
+                dep.block_origin_x / ifd.tile_width,
+                dep.block_origin_y / ifd.tile_height,
+            ) else {
+                return Ok(());
+            };
+            let band_offset = if ifd.planar_config == PlanarConfig::Chunky {
+                band
+            } else {
+                0
+            };
+            Some((
+                BlockDep {
+                    role: DepRole::Alpha { associated },
+                    block: key,
+                    band_offset,
+                    ..dep
+                },
+                off,
+                n,
+                alpha_spec,
+            ))
+        } else {
+            None
+        };
+        self.register(dep, offset, len, spec, whole);
+        if let Some((block, off, n, spec)) = mask {
+            self.register(
+                BlockDep {
+                    role: DepRole::ValidityMask,
+                    block,
+                    band_offset: 0,
+                    ..dep
+                },
+                off,
+                n,
+                spec,
+                whole,
+            );
+        }
+        if let Some((alpha, off, n, spec)) = alpha {
+            self.register(alpha, off, n, spec, whole);
+        }
+        Ok(())
     }
 
     /// Add `dep` to the open unit. Liveness and footprint count each physical block once
@@ -833,7 +930,7 @@ impl PlanBuilder {
                         ..
                     }
                 );
-                self.register(dep, offset, len, spec, whole_block);
+                self.register_input(cog, *binding, dep, (offset, len, spec), whole_block)?;
             }
 
             self.finish_unit(out_rect, kind.clone(), format, arena_budget)?;
@@ -1001,7 +1098,10 @@ impl Plan {
                 .collect::<Result<_, _>>()?,
             resolved_ifds: resolved_ifds.to_vec(),
         };
-        let mut plan = PlanBuilder::default();
+        let mut plan = PlanBuilder {
+            composite,
+            ..Default::default()
+        };
 
         // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
         let largest = Rect::new(
@@ -1124,7 +1224,13 @@ impl Plan {
                                     block_origin_x: tx * tw,
                                     block_origin_y: block_y0,
                                 };
-                                plan.register(dep, offset, len, spec, false);
+                                plan.register_input(
+                                    cog,
+                                    physical,
+                                    dep,
+                                    (offset, len, spec),
+                                    false,
+                                )?;
                             }
                         }
                     }
