@@ -1676,4 +1676,67 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.equal(after.footprintCoverage, 1);
     assert.equal(after.scenes.length, 88);
   });
+
+  test("coverage-first retry with a bbox fallback never regresses viewport coverage", () => {
+    const view = bboxTo3857([0, 0, 1, 1]);
+    const catalog = new LazyStacCatalog();
+    // Quality mode picks A (0.4, cloud 0); coverage retry picks B (0.9, cloud 30).
+    // Bbox-only fallback D (0.9..1.0, cloud 5) outranks B by cloud but must not evict B under cap: 1.
+    catalog.addItems([
+      shaped("A", [0, 0, 0.4, 1], { cloud: 0 }),
+      shaped("B", [0, 0, 0.9, 1], { cloud: 30 }),
+      makeItem("D", [0.9, 0, 1, 1], { cloud: 5 }),
+    ]);
+    const res = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 1, fillViewport: true } });
+    assert.deepEqual(res.scenes.map((s) => s.id), ["B"]);
+    assert.ok(res.footprintCoverage >= 0.89, `expected >= 0.89 coverage, got ${res.footprintCoverage}`);
+  });
+
+  test("coverage-first retry across an antimeridian-wrapped viewport never regresses coverage", () => {
+    const [x178, y0] = lonLatTo3857(178, 0);
+    const [, y1] = lonLatTo3857(0, 1);
+    const wrapped = [x178, y0, x178 + 2 * (20037508.342789244 - x178), y1];
+    const catalog = new LazyStacCatalog();
+    // Quality picks west-small (25% of viewport, cloud 0) and east-sliver (12.5%, cloud 5) -> cap: 1 keeps west-small.
+    // Coverage retry finds west-full (50%, cloud 30) and must not let east-sliver (cloud 5) evict it under cap: 1.
+    catalog.addItems([
+      shaped("west-small", [178, 0, 179, 1], { cloud: 0 }),
+      shaped("west-full", [178, 0, 180, 1], { cloud: 30 }),
+      shaped("east-sliver", [-180, 0, -179.5, 1], { cloud: 5 }),
+    ]);
+    const res = catalog.buildVisibleMosaic(wrapped, { filter: { maxScenes: 1, fillViewport: true } });
+    assert.deepEqual(res.scenes.map((s) => s.id), ["west-full"]);
+    assert.ok(res.footprintCoverage >= 0.49, `expected >= 0.49 coverage, got ${res.footprintCoverage}`);
+  });
+
+  test("post-prune refill with a bbox fallback never drops an exact pick to regress coverage", () => {
+    const view = bboxTo3857([0, 0, 1, 1]);
+    const catalog = new LazyStacCatalog();
+    // Greedy picks A (0..0.5, 0%) + B (0..0.8, 8%), prunes A, refills with C (0.8..0.9, 3%).
+    // Bbox-only fallback D (0.9..1, 5%) outranks B by cloud but must not displace B under cap: 2.
+    catalog.addItems([
+      shaped("A", [0, 0, 0.5, 1], { cloud: 0 }),
+      shaped("B", [0, 0, 0.8, 1], { cloud: 8 }),
+      shaped("C", [0.8, 0, 0.9, 1], { cloud: 3 }),
+      makeItem("D", [0.9, 0, 1, 1], { cloud: 5 }),
+    ]);
+    const filled = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 2, fillViewport: true } });
+    assert.deepEqual(filled.scenes.map((s) => s.id), ["B", "C"]);
+    assert.ok(filled.footprintCoverage >= 0.8929, `expected >= 0.8929 coverage, got ${filled.footprintCoverage}`);
+
+    const plain = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 2 } });
+    assert.deepEqual(plain.scenes.map((s) => s.id), ["B", "C"]);
+  });
+
+  test("coverage-first retry breaks only exact gain ties by priority so 96% cannot displace 100%", () => {
+    const view = bboxTo3857([0, 0, 1, 1]);
+    const catalog = new LazyStacCatalog();
+    catalog.addItems([
+      shaped("near-full", [0, 0, 0.96, 1], { cloud: 0 }),
+      shaped("full", [0, 0, 1, 1], { cloud: 25 }),
+    ]);
+    const res = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 1, fillViewport: true } });
+    assert.deepEqual(res.scenes.map((s) => s.id), ["full"]);
+    assert.equal(res.footprintCoverage, 1);
+  });
 });
