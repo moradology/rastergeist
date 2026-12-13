@@ -143,17 +143,17 @@ export function createByteCache(options = {}, env = globalThis) {
     let id, reservation;
     try {
       id = crypto.randomUUID();
-      reservation = await db.reserveSegment(id, bytes, 60000, await capacity());
+      const records = batch.map(({ record }) => record);
+      reservation = await db.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records);
       if (!reservation) throw new Error("cache full");
       await remove(reservation.retired);
       const payload = new Uint8Array(bytes);
       let position = 0;
-      const records = batch.map(({ record, data }) => {
+      for (const { record, data } of batch) {
         record.position = position;
         payload.set(data, position);
         position += data.length;
-        return record;
-      });
+      }
       if (files) await files.write(id, payload);
       if (await db.publishSegment(id, reservation.token, records, counters.backend, payload)) return;
     } catch {}
@@ -164,9 +164,10 @@ export function createByteCache(options = {}, env = globalThis) {
     }
   }
 
-  function enqueue(work) {
-    tail = tail.then(work).catch(() => { counters.l2WriteDrops++; });
-    return tail;
+  function enqueue(work, propagate = false) {
+    const next = tail.then(work);
+    tail = next.catch(() => { if (!propagate) counters.l2WriteDrops++; });
+    return propagate ? next : tail;
   }
 
   async function beginImpl(q) {
@@ -313,19 +314,25 @@ export function createByteCache(options = {}, env = globalThis) {
       return enqueue(async () => {
         pending = [];
         size = 0;
-        if (mode === "off") {
-          let tmpDb;
-          try {
-            tmpDb = await openByteCacheDB(env, opTimeoutMs);
-            const ids = await withTimeout(tmpDb.clearAll(), opTimeoutMs);
-            if (ids?.length) await remove(ids, tmpDb);
-          } catch {} finally {
-            try { tmpDb?.close?.(); } catch {}
+        if (!env?.indexedDB) return;
+        const runClear = async () => {
+          let targetDb = db;
+          let temporary = false;
+          if (!targetDb) {
+            targetDb = await openByteCacheDB(env, opTimeoutMs);
+            temporary = true;
           }
-          return;
-        }
-        if (await (ready ??= init())) await remove(await db.clearAll());
-      });
+          try {
+            const ids = await targetDb.clearAll();
+            if (ids?.length) await remove(ids, targetDb);
+          } finally {
+            if (temporary) {
+              try { targetDb.close?.(); } catch {}
+            }
+          }
+        };
+        await withTimeout(runClear(), opTimeoutMs);
+      }, true);
     },
   };
 }

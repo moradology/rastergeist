@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { crc32, update } from "../host/byte_cache_crc32.js";
 import { createByteCache } from "../host/byte_cache.js";
 import { hex64, openByteCacheDB } from "../host/byte_cache_idb.js";
+import { DecodePool } from "../host/decode_pool.js";
 import { responseHeaders } from "../host/fetch_timing.mjs";
 
 function compare(a, b) {
@@ -471,7 +472,7 @@ test("unavailable IDB disables persistence and absorbs asynchronous errors", asy
   assert.equal(await c.begin(input(0, 4)), null);
   assert.equal(await c.lookup(range(0, 4)), null);
   await c.flush();
-  await c.clear();
+  await assert.rejects(c.clear(), /denied/);
   assert.equal(c.stats().backend, "off");
   assert.equal(env.reads.length, 0);
 });
@@ -650,4 +651,480 @@ test("IDB fallback reuses segment blob reads within a single reconstructed looku
   const reader = createByteCache({ mode: "idb" }, env);
   await hit(reader, 0, 8, "reconstructed");
   assert.equal(blobTxCount, 1);
+});
+
+test("stale writer under tight cap does not evict post-clear or newer-version entries", async () => {
+  // 1. Stale epoch after clear() under a 6-byte cap
+  {
+    const env = environment();
+    const a = createByteCache({ maxBytes: 6 }, env);
+    const b = createByteCache({ maxBytes: 6 }, env);
+    // Old 4-byte writer buffers in epoch 1 (not flushed yet)
+    await put(a, 0, 4);
+    // Clear bumps persistent epoch to 2
+    await b.clear();
+    // New 4-byte entry published in epoch 2 (4/6 bytes committed)
+    await put(b, 4, 8);
+    await b.flush();
+    assert.equal(env.rows("meta")[0].committedBytes, 4);
+    assert.equal(env.rows("segments").length, 1);
+    // Stale writer flushes: must be rejected in reserveSegment BEFORE evicting b's entry
+    await a.flush();
+    assert.equal(a.stats().l2WriteDrops, 1);
+    assert.equal(env.rows("meta")[0].committedBytes, 4);
+    assert.equal(env.rows("segments").length, 1);
+    await hit(b, 4, 8, "exact");
+    assert.equal(await b.lookup(range(0, 4)), null);
+  }
+
+  // 2. Stale object generation under a 6-byte cap (without clear())
+  {
+    const env = environment();
+    const a = createByteCache({ maxBytes: 6 }, env);
+    const b = createByteCache({ maxBytes: 6 }, env);
+    // Old 4-byte writer buffers with ETag "v1" (generation 1)
+    await put(a, 0, 4, '"v1"');
+    // Newer 4-byte entry with ETag "v2" bumps object generation to 2 and commits 4/6 bytes
+    await put(b, 4, 8, '"v2"');
+    await b.flush();
+    assert.equal(env.rows("meta")[0].committedBytes, 4);
+    // Stale generation-1 writer flushes: must NOT evict the generation-2 segment
+    await a.flush();
+    assert.equal(a.stats().l2WriteDrops, 1);
+    assert.equal(env.rows("meta")[0].committedBytes, 4);
+    await hit(b, 4, 8, "exact", '"v2"');
+    assert.equal(await b.lookup(range(0, 4, '"v1"')), null);
+  }
+});
+
+test("clear() propagates IDB clearAll failures honestly and keeps queue self-recovering", async () => {
+  // Active mode ("idb")
+  const env = environment();
+  const c = createByteCache({ mode: "idb" }, env);
+  await put(c, 0, 4);
+  await c.flush();
+  env.faults.fullStore = "meta";
+  await assert.rejects(c.clear(), (e) => e?.name === "QuotaExceededError" || /full/.test(String(e?.message)));
+  // Queue tail must self-recover after a rejected clear()
+  env.faults.fullStore = null;
+  await c.clear();
+  assert.deepEqual(env.rows("spans"), []);
+  await put(c, 8, 12);
+  await c.flush();
+  await hit(c, 8, 12, "exact");
+
+  // mode: "off" must also propagate clearAll() failures instead of swallowing them
+  const off = createByteCache({ mode: "off" }, env);
+  env.faults.fullStore = "meta";
+  await assert.rejects(off.clear(), (e) => e?.name === "QuotaExceededError" || /full/.test(String(e?.message)));
+  env.faults.fullStore = null;
+  await off.clear();
+  assert.deepEqual(env.rows("spans"), []);
+});
+
+test("enabled-mode clear() rejects on first and second calls when indexedDB.open() fails", async () => {
+  for (const mode of ["auto", "idb"]) {
+    const env = environment();
+    env.indexedDB.open = () => {
+      throw new Error(`open boom (${mode})`);
+    };
+    const c = createByteCache({ mode }, env);
+    // Trigger init() failure first so ready is memoized as false
+    assert.equal(await c.lookup(range(0, 4)), null);
+    assert.equal(await c.begin(input(0, 4)), null);
+    // Explicit clear() must still reject honestly on BOTH first and second calls
+    await assert.rejects(c.clear(), new RegExp(`open boom \\(${mode}\\)`));
+    await assert.rejects(c.clear(), new RegExp(`open boom \\(${mode}\\)`));
+  }
+});
+
+test("clear() rejects promptly within opTimeoutMs when an IDB transaction stalls", async () => {
+  const env = environment();
+  const c = createByteCache({ mode: "idb", opTimeoutMs: 10 }, env);
+  await put(c, 0, 4);
+  await c.flush();
+  // Stall the next IDB transaction so clearAll() never completes
+  const origOpen = env.indexedDB.open.bind(env.indexedDB);
+  const req = origOpen("rastergeist-byte-cache", 1);
+  await new Promise((r) => { req.onsuccess = r; });
+  const dbInst = req.result;
+  dbInst.transaction = () => ({
+    oncomplete: null,
+    onabort: null,
+    abort() {},
+    objectStore: () => ({
+      get: () => ({}),
+      getAll: () => ({}),
+      put: () => ({}),
+      clear: () => ({}),
+      delete: () => ({}),
+    }),
+  });
+  const t0 = performance.now();
+  await assert.rejects(c.clear(), /byte cache timeout/);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `expected prompt timeout, took ${elapsed.toFixed(1)}ms`);
+});
+
+test("DecodePool.clearDiskCache propagates worker errors, lane drops, and timeouts", async (t) => {
+  function makePool(onClear) {
+    return new DecodePool({
+      module: {},
+      cap: 1,
+      epoch: 1,
+      spawn: () => {
+        const port = {
+          onmessage: null,
+          onerror: null,
+          onmessageerror: null,
+          postMessage(msg) {
+            if (msg.type === "hello") {
+              queueMicrotask(() => port.onmessage?.({ data: { type: "ready", caps: {}, memBytes: 1024 } }));
+            } else if (msg.type === "clearDiskCache") {
+              onClear(port, msg);
+            }
+          },
+          close() {},
+          terminate() {},
+        };
+        return port;
+      },
+      activate: () => true,
+      lost: () => {},
+      consume: async () => {},
+    });
+  }
+
+  // 1. Worker error reply rejects clearDiskCache()
+  const errPool = makePool((port, msg) => {
+    queueMicrotask(() => port.onmessage?.({ data: { type: "diskCacheCleared", seq: msg.seq, error: "IDB meta write failed" } }));
+  });
+  t.after(() => errPool.shrink());
+  await errPool.prime(1, 1000);
+  await assert.rejects(errPool.clearDiskCache(1000), /IDB meta write failed/);
+
+  // 2. Lane dropped mid-clear rejects clearDiskCache()
+  const dropPool = makePool((port) => {
+    queueMicrotask(() => port.onerror?.());
+  });
+  t.after(() => dropPool.shrink());
+  await dropPool.prime(1, 1000);
+  await assert.rejects(dropPool.clearDiskCache(1000), /lost during disk cache clear/);
+
+  // 3. Unresponsive lane rejects with timeout instead of resolving silently
+  const hangPool = makePool(() => {});
+  t.after(() => hangPool.shrink());
+  await hangPool.prime(1, 1000);
+  await assert.rejects(hangPool.clearDiskCache(25), /timed out/);
+});
+
+test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/writes in background speculative fetches", async (t) => {
+  const env = environment();
+  let idbOpenCount = 0;
+  let idbTxCount = 0;
+  const origOpen = env.indexedDB.open.bind(env.indexedDB);
+  env.indexedDB.open = (...args) => {
+    idbOpenCount++;
+    const req = origOpen(...args);
+    queueMicrotask(() => {
+      if (req.result && !req.result._wrappedForCount) {
+        req.result._wrappedForCount = true;
+        const origTx = req.result.transaction.bind(req.result);
+        req.result.transaction = (names, ...rest) => {
+          idbTxCount++;
+          return origTx(names, ...rest);
+        };
+      }
+    });
+    return req;
+  };
+
+  // Minimal fake WASM engine implementing the Abi wire protocol for init, render, and pumpBackground speculative fetch
+  const mem = new WebAssembly.Memory({ initial: 16 });
+  let allocPtr = 64;
+  const sourcesByKey = new Map();
+  const urlById = new Map();
+  let nextSourceId = 1;
+  let nextQid = 1;
+  const pollQueue = [];
+  const endedFetches = [];
+
+  function writeEvent(outPtr, tag, payloadBytes) {
+    const dv = new DataView(mem.buffer, outPtr);
+    dv.setUint32(0, tag, true);
+    dv.setUint32(4, payloadBytes.length, true);
+    new Uint8Array(mem.buffer, outPtr + 8, payloadBytes.length).set(payloadBytes);
+    return 8 + payloadBytes.length;
+  }
+
+  const fakeWasm = {
+    memory: mem,
+    rg_abi_version: () => 5,
+    rg_alloc: (n) => { const p = allocPtr; allocPtr = (allocPtr + n + 7) & ~7; return p; },
+    rg_free: () => {},
+    rg_engine_new: () => 1,
+    rg_engine_free: () => {},
+    rg_decode_epoch: () => 1,
+    rg_planner_budget: () => 0,
+    rg_set_external_jpeg: () => {},
+    rg_fetch_validator: () => 0,
+    rg_fetch_class: () => 1,
+    rg_ingest_bytes: () => 0,
+    rg_observe_decode_us: () => {},
+    rg_decode_backlog: () => 0,
+    rg_command(_handle, inPtr, inLen, outPtr) {
+      const dv = new DataView(mem.buffer, inPtr, inLen);
+      const op = dv.getUint32(0, true);
+      const dec = new TextDecoder();
+      const enc = new TextEncoder();
+      const readStr = (off) => {
+        const len = dv.getUint32(off, true);
+        return [dec.decode(new Uint8Array(mem.buffer, inPtr + off + 4, len)), off + 4 + len];
+      };
+      if (op === 12) { // limits -> EV.limits (19)
+        const b = new Uint8Array(24);
+        const bv = new DataView(b.buffer);
+        [256, 256, 4096, 256, 256, 8].forEach((v, i) => bv.setUint32(i * 4, v, true));
+        return writeEvent(outPtr, 19, b);
+      }
+      if (op === 9) { // resolveSource -> EV.source (16)
+        const [url, o1] = readStr(4);
+        const [rev] = readStr(o1);
+        const key = `${url}\0${rev}`;
+        let id = sourcesByKey.get(key);
+        if (!id) { id = nextSourceId++; sourcesByKey.set(key, id); urlById.set(id, url); }
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, id, true);
+        return writeEvent(outPtr, 16, b);
+      }
+      if (op === 10) { // resolveOrigin -> EV.origin (17)
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, 1, true);
+        return writeEvent(outPtr, 17, b);
+      }
+      if (op === 11) { // sourceUrl -> EV.url (18)
+        const id = dv.getUint32(4, true);
+        const url = urlById.get(id);
+        if (!url) return writeEvent(outPtr, 18, new Uint8Array(0));
+        const u = enc.encode(url);
+        const b = new Uint8Array(4 + u.length);
+        new DataView(b.buffer).setUint32(0, u.length, true);
+        b.set(u, 4);
+        return writeEvent(outPtr, 18, b);
+      }
+      if (op === 16) { // submit -> EV.submitted (1)
+        const qid = nextQid++;
+        pollQueue.push({ code: 3, query: qid }); // immediately Done
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, qid, true);
+        return writeEvent(outPtr, 1, b);
+      }
+      if (op === 34) { // fetchEnd
+        const fetchId = dv.getBigUint64(4, true);
+        endedFetches.push(fetchId);
+        return 0;
+      }
+      if (op === 69) { // readCredit -> EV.readCredit (35)
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, 0xffffffff, true);
+        return writeEvent(outPtr, 35, b);
+      }
+      if (op === 28) { // foregroundBytes -> EV.foregroundBytes (27)
+        const b = new Uint8Array(8);
+        new DataView(b.buffer).setBigUint64(0, 0n, true);
+        return writeEvent(outPtr, 27, b);
+      }
+      if (op === 25) { // sketchSummary -> EV.sketchSummary (24) empty
+        return writeEvent(outPtr, 24, new Uint8Array(0));
+      }
+      if (op === 26) { // sketchRebin -> EV.sketchRebin (25)
+        const b = new Uint8Array(4);
+        return writeEvent(outPtr, 25, b);
+      }
+      if (op === 22) return writeEvent(outPtr, 21, new Uint8Array(0)); // nativeStats -> EV.nativeStats (21)
+      if (op === 23) return writeEvent(outPtr, 22, new Uint8Array(64)); // arena -> EV.arena (22)
+      if (op === 41) return writeEvent(outPtr, 30, new Uint8Array(0)); // residentStats -> EV.residentStats (30)
+      if (op === 49) return writeEvent(outPtr, 34, new Uint8Array(256)); // pagePoolStats -> EV.pagePoolStats (34)
+      if (op === 62) return writeEvent(outPtr, 4, new Uint8Array(8)); // inspectSeries -> count=0
+      if (op === 73) return writeEvent(outPtr, 37, new Uint8Array(256)); // prefetchStats -> EV.prefetchStats (37)
+      return 0;
+    },
+    rg_poll(_handle, _now, _budget, outPtr) {
+      const next = pollQueue.shift() ?? { code: 0, query: 0 };
+      const dv = new DataView(mem.buffer, outPtr);
+      dv.setInt32(0, next.code, true);
+      dv.setUint32(4, next.query ?? 0, true);
+      if (next.code === 1) { // POLL.fetch
+        dv.setUint32(8, 32, true);
+        dv.setUint32(12, 0, true);
+        dv.setBigUint64(16, BigInt(next.fetchId), true);
+        dv.setBigUint64(24, BigInt(next.offset), true);
+        dv.setBigUint64(32, BigInt(next.len), true);
+        dv.setUint32(40, next.source, true);
+        dv.setUint32(44, next.speculative ? 1 : 0, true);
+        return 48;
+      }
+      if (next.code === 3) { // POLL.done (84 bytes payload, n=0)
+        dv.setUint32(8, 84, true);
+        dv.setUint32(12, 0, true);
+        new Uint8Array(mem.buffer, outPtr + 16, 84).fill(0);
+        return 100;
+      }
+      dv.setUint32(8, 0, true);
+      dv.setUint32(12, 0, true);
+      return 16;
+    },
+  };
+
+  const prevSelf = globalThis.self;
+  const prevIDB = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  const prevFetch = globalThis.fetch;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevInstantiate = WebAssembly.instantiateStreaming;
+
+  const events = [];
+  const fetched = [];
+  const scope = {
+    location: { href: "https://app.example.test/worker.js", origin: "https://app.example.test" },
+    postMessage: (m) => events.push(m),
+  };
+  globalThis.self = scope;
+  globalThis.indexedDB = env.indexedDB;
+  globalThis.IDBKeyRange = env.IDBKeyRange;
+  globalThis.requestAnimationFrame = () => {};
+  WebAssembly.instantiateStreaming = async () => ({ module: {}, instance: { exports: fakeWasm } });
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.endsWith(".wasm")) return new Response(new Uint8Array(0), { status: 200 });
+    fetched.push(href);
+    const body = data(0, 4);
+    return new Response(body, {
+      status: 206,
+      headers: {
+        ETag: '"spec-v1"',
+        "Content-Range": "bytes 0-3/100",
+        "Content-Length": "4",
+      },
+    });
+  };
+  t.after(() => {
+    globalThis.self = prevSelf;
+    globalThis.indexedDB = prevIDB;
+    globalThis.IDBKeyRange = prevRange;
+    globalThis.fetch = prevFetch;
+    globalThis.requestAnimationFrame = prevRAF;
+    WebAssembly.instantiateStreaming = prevInstantiate;
+  });
+
+  const workerUrl = new URL("../host/worker.js", import.meta.url);
+  await import(`${workerUrl}?cache-optout=${Math.random()}`);
+  const send = (msg) => scope.onmessage({ data: msg });
+
+  // Init worker in 2D patches mode with diskCache: "idb"
+  await send({
+    type: "init",
+    canvas: {
+      width: 4,
+      height: 4,
+      getContext: (kind) => (kind === "2d" ? {
+        clearRect() {},
+        drawImage() {},
+        putImageData() {},
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      } : null),
+      addEventListener() {},
+    },
+    diskCache: "idb",
+    diskCacheBytes: 64 << 20,
+  });
+  assert.ok(events.some((e) => e.type === "ready"), `expected ready, got: ${JSON.stringify(events)}`);
+
+  // Render with duplicate bindings to the same physical source where binding 0 sets cache: "off"
+  // and binding 1 leaves cache unspecified (conservative combination must keep source opted out).
+  await send({
+    type: "viewport3857",
+    sources: ["https://tiles.example.test/optout.tif", "https://tiles.example.test/optout.tif"],
+    inputs: [
+      { url: "https://tiles.example.test/optout.tif", band: 0, cache: "off" },
+      { url: "https://tiles.example.test/optout.tif", band: 1 },
+    ],
+    irBytes: new Uint8Array([0]),
+    bounds: [0, 0, 4, 4],
+    width: 4,
+    height: 4,
+    arenaBytes: 1 << 20,
+    bandRows: 4,
+    vmin: 0,
+    vmax: 1,
+    rampKind: 0,
+    slowMo: "off",
+    sliceMs: 5000,
+  });
+  assert.ok(events.some((e) => e.type === "done"), `expected done, got: ${JSON.stringify(events)}`);
+
+  const optOutId = sourcesByKey.get("https://tiles.example.test/optout.tif\0null");
+  assert.ok(optOutId > 0);
+
+  // Cache-only inspectSeries({ fetch: false }) on the same URL with cache unspecified must NOT
+  // overwrite sourceMeta.cacheOff for the active render or subsequent background speculative fetches.
+  await send({
+    type: "inspectSeries",
+    seq: 55,
+    x: 1,
+    y: 1,
+    level: 0,
+    fetch: false,
+    scenes: [{ url: "https://tiles.example.test/optout.tif" }],
+    irBytes: new Uint8Array([0]),
+  });
+  assert.ok(events.some((e) => e.type === "inspectedSeries" && e.seq === 55),
+    `expected inspectedSeries, got: ${JSON.stringify(events)}`);
+
+  // Enqueue a speculative background fetch for the opted-out source and trigger pumpBackground()
+  idbTxCount = 0;
+  pollQueue.push({ code: 1, fetchId: 101n, source: optOutId, offset: 0n, len: 4n, speculative: true });
+  await send({ type: "prefetchPolicy", enabled: true });
+
+  // Wait for the background speculative fetch to complete
+  for (let i = 0; i < 50 && !endedFetches.includes(101n); i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(endedFetches.includes(101n), "speculative fetch should have completed");
+  assert.equal(fetched.length, 1);
+  assert.equal(idbOpenCount, 0, "opted-out source must never even open L2 IDB during background speculative fetch");
+  assert.equal(idbTxCount, 0, "opted-out source must perform zero L2 IDB reads/writes during background speculative fetch");
+
+  // Control: render a cache-enabled source, trigger background speculative fetch, and verify L2 IS used
+  await send({
+    type: "viewport3857",
+    sources: ["https://tiles.example.test/cached.tif"],
+    inputs: [{ url: "https://tiles.example.test/cached.tif", band: 0 }],
+    irBytes: new Uint8Array([0]),
+    bounds: [0, 0, 4, 4],
+    width: 4,
+    height: 4,
+    arenaBytes: 1 << 20,
+    bandRows: 4,
+    vmin: 0,
+    vmax: 1,
+    rampKind: 0,
+    slowMo: "off",
+    sliceMs: 5000,
+  });
+  const cachedId = sourcesByKey.get("https://tiles.example.test/cached.tif\0null");
+  pollQueue.push({ code: 1, fetchId: 102n, source: cachedId, offset: 0n, len: 4n, speculative: true });
+  await send({ type: "prefetchPolicy", enabled: true });
+  for (let i = 0; i < 50 && !endedFetches.includes(102n); i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(endedFetches.includes(102n));
+  assert.ok(idbTxCount > 0, "control cache-enabled source should consult L2 during background speculative fetch");
+
+  // Also verify worker clearDiskCache propagates IDB meta failure back as an error message
+  env.faults.fullStore = "meta";
+  await send({ type: "clearDiskCache", seq: 77 });
+  const clearReply = events.find((e) => e.type === "diskCacheCleared" && e.seq === 77);
+  assert.ok(clearReply?.error, "worker must report error on diskCacheCleared when persistent clear fails");
+  env.faults.fullStore = null;
 });

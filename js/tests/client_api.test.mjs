@@ -1316,6 +1316,11 @@ test("diskCache options validate, forward in init, and clearDiskCache awaits wor
   worker.emit({ type: "diskCacheCleared", seq: clearMsg.seq });
   await clearing;
 
+  const failingClear = client.clearDiskCache();
+  const failClearMsg = worker.last("clearDiskCache");
+  worker.emit({ type: "diskCacheCleared", seq: failClearMsg.seq, error: "IDB clearAll failed" });
+  await assert.rejects(failingClear, /IDB clearAll failed/);
+
   // Per-source cache: "off" is preserved through normalizeMosaic.
   client.render({
     mosaic: [{ url: "https://t/a.tif", cache: "off" }, { inputs: [{ url: "https://t/b.tif" }], cache: "off" }],

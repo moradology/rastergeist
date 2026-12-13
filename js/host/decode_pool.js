@@ -215,7 +215,8 @@ export class DecodePool {
         const waiter = lane.clearWaiters?.get(m.seq);
         if (waiter) {
           lane.clearWaiters.delete(m.seq);
-          waiter();
+          if (m.error) waiter.reject(new Error(m.error));
+          else waiter.resolve();
         }
         return;
       }
@@ -302,28 +303,34 @@ export class DecodePool {
     for (const lane of this.lanes.values()) {
       lane.l2 = null;
       if (!lane.port) continue;
-      const p = new Promise((resolve) => {
-        lane.clearWaiters.set(seq, resolve);
+      let resolve, reject;
+      const p = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
       });
+      lane.clearWaiters.set(seq, { resolve, reject });
       tracked.push(lane);
       waits.push(p);
       try {
         lane.port.postMessage({ type: "clearDiskCache", seq, epoch: this.epoch });
-      } catch {
+      } catch (e) {
         lane.clearWaiters.delete(seq);
+        reject(e instanceof Error ? e : new Error(String(e)));
       }
     }
     if (!waits.length) return;
     let timer;
     try {
+      const all = Promise.all(waits);
       if (timeoutMs > 0) {
-        const timeout = new Promise((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
+        all.catch(() => {});
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("decode worker disk cache clear timed out")), timeoutMs);
           timer.unref?.();
         });
-        await Promise.race([Promise.all(waits), timeout]);
+        await Promise.race([all, timeout]);
       } else {
-        await Promise.all(waits);
+        await all;
       }
     } finally {
       clearTimeout(timer);
@@ -406,7 +413,9 @@ export class DecodePool {
     }
     this.lanes.delete(lane.worker);
     if (lane.clearWaiters) {
-      for (const resolve of lane.clearWaiters.values()) resolve();
+      for (const waiter of lane.clearWaiters.values()) {
+        waiter.reject(new Error("decode worker lost during disk cache clear"));
+      }
       lane.clearWaiters.clear();
     }
     const onReady = lane.onReady;
