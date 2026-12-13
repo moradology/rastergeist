@@ -403,11 +403,11 @@ impl PageState {
         self.drop_all_pages();
     }
 
-    /// `CLEAR_LAYER`: the layer identity changed. The scene mesh goes too.
+    /// Queueing `CLEAR_LAYER` invalidates page evidence immediately. Keep
+    /// charging the installed mesh until begin_views replaces it on delivery.
     pub fn clear_layer(&mut self) {
         self.drop_all_pages();
         self.levels.clear();
-        self.mesh_bytes = 0;
     }
 
     /// The host holds no pool any more (it dropped everything, or the layer
