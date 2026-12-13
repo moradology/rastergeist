@@ -174,6 +174,9 @@ export class RastergeistLayer {
     this._planRev = 0; // source revision the latest plan (`_viewportId`) was built for
     this._sketchStamp = null; // { rev, viewportId } of `_t.sketch`
     this._recovery = null; // { epoch, attempt } while replaying after a failed batch
+    this._analyticsFails = 0; // consecutive null readAnalytics() failures; not cleared by _noteHealthy()
+    this._interruptedBySeries = null; // { seq, viewportId, sourceRev } when a fetching series supersedes the current plan
+    this._pendingFetchingSeries = 0; // outstanding fetching inspectSeries() calls
     this._waiters = new Map();
     this._mapHandlers = [];
     this._lastEmit = -Infinity;
@@ -365,6 +368,7 @@ export class RastergeistLayer {
       JSON.stringify(old.scenes ?? old.urls) === JSON.stringify(next.scenes ?? next.urls);
     this._composite = spec;
     this._source = next;
+    this._analyticsFails = 0;
     this._claimBudgetExceeded = false;
     this._sourceRev++;
     if (colormap) Object.assign(this._style, colormap);
@@ -509,7 +513,21 @@ export class RastergeistLayer {
     const [x,y] = lonLatTo3857(...point);
     const msg = seriesRequest(x, y, { ...opts, scenes }, this._source?.rgbIrBytes?.[0] ?? this._source?.irBytes);
     if (msg.scenes) resolveSceneUrls(msg.scenes);
-    const reply = await this._request(msg,opts.timeoutMs ?? 20000,opts.onSample);
+    const fetching = msg.fetch !== false;
+    if (fetching) this._pendingFetchingSeries++;
+    let reply;
+    try {
+      reply = await this._request(msg, opts.timeoutMs ?? 20000, opts.onSample);
+    } finally {
+      if (fetching) this._pendingFetchingSeries = Math.max(0, this._pendingFetchingSeries - 1);
+      const interrupted = this._interruptedBySeries;
+      if (this._pendingFetchingSeries === 0 && interrupted &&
+          interrupted.viewportId === this._viewportId && interrupted.sourceRev === this._sourceRev) {
+        this._interruptedBySeries = null;
+        this._lastPlan = null;
+        if (!this._plan(true)) this._requestRepaint();
+      }
+    }
     if (!reply?.result) throw new Error(reply?.message ?? "Series request did not complete");
     return reply.result;
   }
@@ -745,6 +763,7 @@ export class RastergeistLayer {
       return;
     }
     this._t.contextRestores++;
+    this._analyticsFails = 0;
     // A plan refused while lost means the worker's last query is stale: send a new one instead.
     const replan = this._replanOnRestore;
     this._replanOnRestore = false;
@@ -766,6 +785,7 @@ export class RastergeistLayer {
         try {
           map.addLayer(this, beforeId && map.getLayer?.(beforeId) ? beforeId : undefined);
           this._t.contextRestores++;
+    this._analyticsFails = 0;
         } catch (error) {
           this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error });
         }
@@ -810,7 +830,10 @@ export class RastergeistLayer {
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error });
     // A replayed manifest alone cannot reset the attempt count (see `_noteHealthy`).
-    const attempt = (this._recovery?.attempt ?? 0) + 1;
+    // Consecutive null analytics readbacks are tracked separately so drawing composite pixels
+    // between failures cannot reset the retry counter indefinitely.
+    if (error?.analyticsReadback) this._analyticsFails++;
+    const attempt = Math.max((this._recovery?.attempt ?? 0) + 1, this._analyticsFails);
     if (attempt > 3) {
       this._fail(new Error(`Tile cache could not be resynchronized: ${error.message}`));
       return;
@@ -829,6 +852,7 @@ export class RastergeistLayer {
    */
   _resync(reason, resubmit = true) {
     this._recovery = null; // a deliberate resync (source change, context restore) is not a retry
+    this._interruptedBySeries = null;
     this._epoch++;
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
@@ -838,9 +862,9 @@ export class RastergeistLayer {
     const r = this._renderer, gl = this._gl;
     if (r && r.holdsResidency && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
     // The capabilities ride along: a restored context may have come back with other limits,
-    // and the engine sizes the page pool for them before it plans again.
+    // and the engine sizes its GPU budget/tier (and page pool when paged) before it plans again.
     const resync = { type: "relayResync", epoch: this._epoch, resubmit };
-    if (this._pagedNative && this._caps) resync.capabilities = this._relayCapabilities();
+    if (this._caps) resync.capabilities = this._relayCapabilities();
     this._post(resync);
   }
 
@@ -863,10 +887,16 @@ export class RastergeistLayer {
       if (item.op.op === "stackAnalytics") {
         const {query, request, address} = item.op;
         const [tile, first, rows, width] = request;
+        let words;
         this._guard.prepareReadback();
-        const words = renderer.readAnalytics(address, first, width, rows);
-        this._guard.prepareUploads();
-        if (words) this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
+        try {
+          words = renderer.readAnalytics(address, first, width, rows);
+        } finally {
+          this._guard.prepareUploads();
+        }
+        if (!words) throw Object.assign(new Error("Analytics readback failed"), { analyticsReadback: true });
+        this._analyticsFails = 0;
+        this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
       } else renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip" || item.op.op === "compositePatch") sawPixels = true;
@@ -999,6 +1029,8 @@ export class RastergeistLayer {
       delete msg.irBytes;
       delete msg.paletteBytes;
     }
+    this._interruptedBySeries = null;
+    this._analyticsFails = 0;
     this._foldRun();
     this._t.plans++;
     this._t.inFlight = true;
@@ -1093,6 +1125,8 @@ export class RastergeistLayer {
   _request(msg, timeoutMs, onSample) {
     if (!this._worker) return Promise.resolve(null);
     const seq = ++this._seq;
+    const viewportId = this._viewportId;
+    const sourceRev = this._sourceRev;
     return new Promise((resolve) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         if (!this._waiters.delete(seq)) return;
@@ -1100,7 +1134,7 @@ export class RastergeistLayer {
         if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
         resolve(null);
       }, timeoutMs) : 0;
-      this._waiters.set(seq, { resolve, timer, onSample });
+      this._waiters.set(seq, { resolve, timer, onSample, viewportId, sourceRev });
       this._post({ ...msg, seq });
     });
   }
@@ -1177,6 +1211,7 @@ export class RastergeistLayer {
         t.done++;
         t.inFlight = false;
         this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
+        this._interruptedBySeries = null;
         this._foldRun();
         t.lastDone = { elapsedMs: m.elapsedMs, firstEmitMs: m.firstEmitMs, httpGets: m.httpGets, bytes: m.totalBytesIn,
           ifd: m.stats?.resolvedIfd ?? null };
@@ -1199,6 +1234,15 @@ export class RastergeistLayer {
         if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
         this._emit("styled", m);
         break;
+      case "seriesStarted": {
+        const waiter = this._waiters.get(m.seq);
+        if (!waiter) break;
+        if (waiter.viewportId === this._viewportId && waiter.sourceRev === this._sourceRev) {
+          t.inFlight = false;
+          this._interruptedBySeries = { seq: m.seq, viewportId: waiter.viewportId, sourceRev: waiter.sourceRev };
+        }
+        break;
+      }
       case "seriesSample": {
         const waiter = this._waiters.get(m.seq);
         try { waiter?.onSample?.(m.sample); }
