@@ -329,3 +329,504 @@ fn remote_tee_requires_validated_generation_and_discards_unsettled_bytes_on_loss
     );
     assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
 }
+
+#[test]
+fn activate_decoder_succeeds_during_discovery_and_evicts_warm_blocks_when_running() {
+    let ifd = IfdMetaBuilder::new(32, 16)
+        .tile_size(16, 16)
+        .bbox([0., 0., 32., 16.])
+        .offsets_and_counts(vec![0, 256], vec![256, 256])
+        .compression(Compression::None)
+        .build();
+    let index = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+
+    // 1. Activation during Discovery (before headers arrive / before planning).
+    let mut e = Engine::new(Config {
+        arena_bytes: 8 << 20,
+        ..Default::default()
+    });
+    e.submit(QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+        window: Rect::new(0, 0, 32, 16),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    });
+    assert!(
+        e.query.as_ref().unwrap().phase.is_planning(),
+        "query should be in Discovering before source metadata arrives"
+    );
+    assert!(e.activate_decoder(0, 2 << 20, 64, 1, 2));
+    assert!(e.activate_decoder(1, 2 << 20, 64, 1, 2));
+    assert_eq!(e.decode_pool().live_lanes(), 2);
+    assert_eq!(e.planner_budget(), 4 << 20);
+
+    // 2. Lazy activation during Running when warm cached blocks fill the arena.
+    let mut e2 = Engine::new(Config {
+        arena_bytes: 6 << 20,
+        ..Default::default()
+    });
+    e2.register_source_index(SourceId(0), index.clone());
+    // Fill warm cache with a settled block from a completed query (simulated by a large tile).
+    let big_ifd = IfdMetaBuilder::new(1024, 1024)
+        .tile_size(1024, 1024)
+        .bbox([0., 0., 1024., 1024.])
+        .offsets_and_counts(vec![0], vec![1024 * 1024])
+        .compression(Compression::None)
+        .build();
+    let big_index = CogIndexBuilder::from_ifd(big_ifd).epsg(3857).build();
+    e2.register_source_index(SourceId(1), big_index);
+    // Warm up SourceId(1) so 1 MiB of warm block sits in arena.
+    e2.submit(QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(1), 0, 0)],
+        window: Rect::new(0, 0, 1024, 1024),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    });
+    let payload = vec![7u8; 1024 * 1024];
+    loop {
+        match next(&mut e2) {
+            Action::Fetch { id, .. } => {
+                e2.response_begin(id, &meta(0, payload.len() as u64)).unwrap();
+                e2.ingest_bytes(id, &payload).unwrap();
+                e2.fetch_end(id, Ok(()));
+            }
+            Action::Emit { token, .. } => e2.release(token),
+            Action::Done { .. } => break,
+            a => panic!("unexpected action {a:?}"),
+        }
+    }
+    assert!(e2.arena.used() >= 1024 * 1024);
+    // Now start a second query on SourceId(0) and transition it to Running.
+    e2.submit(QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+        window: Rect::new(0, 0, 32, 16),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    });
+    // Advance into Running (emits first Fetch).
+    let Action::Fetch { .. } = next(&mut e2) else {
+        panic!("expected Fetch");
+    };
+    // Shrink arena via activate_decoder by 5.5 MiB (leaving 512 KiB < 1 MiB warm block).
+    // Without eviction this fails; with eviction of the cold warm block it succeeds!
+    assert!(e2.activate_decoder(0, (5 << 20) + (512 << 10), 64, 1, 2));
+    assert_eq!(e2.decode_pool().live_lanes(), 1);
+    assert!(e2.arena.used() <= e2.planner_budget());
+    e2.assert_arena_accounting();
+}
+
+#[test]
+fn mosaic_http_ranges_are_identical_with_decode_workers_enabled_vs_disabled() {
+    // 6-scene mosaic on a single Multiplexed (HTTP/2) origin with adaptive coalescing
+    // and a tight worker_decode_bytes_per_sec prior that would shatter single-source
+    // spans if decode_lanes were coupled to range coalescing.
+    let tile = 16u32;
+    let width = tile * 4;
+    let block_len = (tile * tile) as u32;
+    let offsets = vec![0, u64::from(block_len), u64::from(block_len * 2), u64::from(block_len * 3)];
+    let lengths = vec![block_len; 4];
+
+    let run = |workers: u8, activate_during_discovery: bool| -> (Vec<(SourceId, u64, u64)>, BTreeSet<u8>) {
+        let mut e = Engine::new(Config {
+            arena_bytes: 32 << 20,
+            worker_decode_bytes_per_sec: 18_000,
+            paged_native: false,
+            ..Default::default()
+        });
+        e.use_adaptive_coalescing();
+        let mut scenes = Vec::new();
+        let mut indices = Vec::new();
+        for s in 0..6u32 {
+            let source = SourceId(s);
+            let x0 = f64::from(s * width);
+            let ifd = IfdMetaBuilder::new(width, tile)
+                .tile_size(tile, tile)
+                .bbox([x0, 0., x0 + f64::from(width), f64::from(tile)])
+                .offsets_and_counts(offsets.clone(), lengths.clone())
+                .compression(Compression::None)
+                .build();
+            let index = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+            e.set_transport(source, 0, Transport::Multiplexed);
+            if !activate_during_discovery {
+                e.register_source_index(source, index.clone());
+            }
+            indices.push((source, index));
+            scenes.push(MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: Some([x0, 0., x0 + f64::from(width), f64::from(tile)]),
+            });
+        }
+        if workers > 0 && !activate_during_discovery {
+            for w in 0..workers {
+                assert!(e.activate_decoder(w, 2 << 20, 4096, 2, 16));
+            }
+        }
+        let camera = Camera3857 {
+            bounds: [0., 0., f64::from(6 * width), f64::from(tile)],
+            width: 6 * width,
+            height: tile,
+        };
+        e.submit_native_mosaic(
+            scenes,
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            BTreeMap::new(),
+        );
+        if activate_during_discovery {
+            for w in 0..workers {
+                assert!(e.activate_decoder(w, 2 << 20, 4096, 2, 16));
+            }
+            for (source, index) in indices {
+                e.register_source_index(source, index);
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut used_workers = BTreeSet::new();
+        let mut actors: BTreeMap<u8, DecodeWorker> = BTreeMap::new();
+        let mut pending_local = Vec::new();
+        let mut pending_remote = Vec::new();
+        loop {
+            match next(&mut e) {
+                Action::PlannedGeometry(_) | Action::NativeView(_) | Action::GpuLayer(_) => {}
+                Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                    ..
+                } => {
+                    ranges.push((source, offset, len));
+                    pending_local.push((id, offset, len));
+                }
+                Action::DecodeFetch {
+                    id,
+                    worker,
+                    epoch,
+                    desc,
+                    ..
+                } => {
+                    let d = FetchDescriptor::decode(&desc).unwrap();
+                    let len = d.end - d.start;
+                    ranges.push((d.source, d.start, len));
+                    used_workers.insert(worker);
+                    pending_remote.push((id, worker, epoch, d.start, d.end, desc));
+                }
+                Action::Emit { token, .. } | Action::NativeStrip { token, .. } => e.release(token),
+                Action::Idle => {
+                    for (id, offset, len) in pending_local.drain(..) {
+                        let body = vec![42u8; len as usize];
+                        e.response_begin(id, &meta(offset, offset + len)).unwrap();
+                        e.ingest_bytes(id, &body).unwrap();
+                        e.fetch_end(id, Ok(()));
+                    }
+                    for (id, worker, epoch, start, end, desc) in pending_remote.drain(..) {
+                        let len = end - start;
+                        let actor = actors.entry(worker).or_default();
+                        actor.begin_fetch(&desc).unwrap();
+                        let body = vec![42u8; len as usize];
+                        e.remote_response(id, &meta(start, end)).unwrap();
+                        actor.response_begin(id, &meta(start, end)).unwrap();
+                        actor.ingest(id, &body).unwrap();
+                        actor.fetch_end(id, true).unwrap();
+                        while let Some(ev) = actor.next_event(4096) {
+                            match ev {
+                                Event::Progress { cursor, .. } => {
+                                    e.remote_progress(id, cursor).unwrap();
+                                }
+                                Event::Strip {
+                                    key,
+                                    generation,
+                                    rows,
+                                    bytes,
+                                    ..
+                                } => {
+                                    assert!(
+                                        e.ingest_rows(worker, epoch, key, generation, rows.start, bytes)
+                                            .unwrap()
+                                    );
+                                    actor.ack_rows(key, generation, rows.end);
+                                }
+                                Event::Block {
+                                    key,
+                                    generation,
+                                    kind,
+                                    ..
+                                } => {
+                                    assert!(
+                                        e.remote_block_event(worker, epoch, key, generation, kind)
+                                            .unwrap()
+                                    );
+                                }
+                                Event::External { .. } => panic!("unexpected external decode"),
+                            }
+                        }
+                        e.fetch_end(id, Ok(()));
+                    }
+                }
+                Action::Done { .. } => break,
+                a => panic!("unexpected action {a:?}"),
+            }
+        }
+        ranges.sort();
+        (ranges, used_workers)
+    };
+
+    let (ranges_0, workers_0) = run(0, false);
+    let (ranges_2_early, workers_2_early) = run(2, false);
+    let (ranges_2_disc, workers_2_disc) = run(2, true);
+
+    assert!(workers_0.is_empty());
+    assert_eq!(workers_2_early, BTreeSet::from([0, 1]), "both decode workers must share mosaic decode work");
+    assert_eq!(workers_2_disc, BTreeSet::from([0, 1]), "discovery-activated workers must share mosaic decode work");
+    assert_eq!(
+        ranges_2_early, ranges_0,
+        "early decode workers must emit identical HTTP ranges (GETs and bytes) to 0 workers"
+    );
+    assert_eq!(
+        ranges_2_disc, ranges_0,
+        "discovery-activated decode workers must emit identical HTTP ranges (GETs and bytes) to 0 workers"
+    );
+}
+
+#[test]
+fn activate_decoder_never_evicts_live_blocks_or_mutates_on_infeasible_activation() {
+    // 1x2 grid of 1024x1024 tiles (1 MiB each) on SourceId(0), plus a disposable
+    // 1 MiB Warm tile on SourceId(1).
+    // With arena_bytes = 4 MiB and band_rows = 16:
+    //   - min_sim.peak_decoded_bytes = 1 MiB, max unit output = 1024 * 16 * 4 = 64 KiB
+    //   - So min_sim passes for limit = 1.5 MiB (2.5 MiB worker), forcing
+    //     reclaim_warm_for() to execute directly!
+    //   - Live arena has: 1 MiB Warm (SourceId(1)) + 1 MiB Live (SourceId(0) tile 0)
+    //     + 1 MiB Pinned/Decoding (SourceId(0) tile 1) = 3 MiB.
+    //   - To reach limit = 1.5 MiB (target = 1.5 MiB - 64 KiB), deficit is ~1.56 MiB,
+    //     which exceeds the 1 MiB disposable Warm tile. reclaim_warm_for() MUST
+    //     return false with ZERO mutation (Warm tile still present, blocks_evicted == 0).
+    //   - Then for a 1.5 MiB worker (limit = 2.5 MiB, deficit ~576 KiB <= 1 MiB Warm),
+    //     reclaim_warm_for() evicts ONLY the Warm tile and keeps the Live tile intact.
+    let ifd0 = IfdMetaBuilder::new(2048, 1024)
+        .tile_size(1024, 1024)
+        .bbox([0., 0., 2048., 1024.])
+        .offsets_and_counts(vec![0, 1024 * 1024], vec![1024 * 1024, 1024 * 1024])
+        .compression(Compression::None)
+        .build();
+    let ifd1 = IfdMetaBuilder::new(1024, 1024)
+        .tile_size(1024, 1024)
+        .bbox([0., 0., 1024., 1024.])
+        .offsets_and_counts(vec![0], vec![1024 * 1024])
+        .compression(Compression::None)
+        .build();
+    let mut e = Engine::new(Config {
+        arena_bytes: 4 << 20,
+        streaming_band_rows: 16,
+        ..Default::default()
+    });
+    e.register_source_index(SourceId(0), CogIndexBuilder::from_ifd(ifd0).epsg(3857).build());
+    e.register_source_index(SourceId(1), CogIndexBuilder::from_ifd(ifd1).epsg(3857).build());
+    let payload = vec![3u8; 1024 * 1024];
+
+    // Warm up disposable SourceId(1) tile 0 (1 MiB) and SourceId(0) tile 0 (1 MiB).
+    for src in [SourceId(1), SourceId(0)] {
+        e.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(src, 0, 0)],
+            window: Rect::new(0, 0, 1024, 1024),
+            reproj: None,
+            resample: ResampleMode::Nearest,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+        loop {
+            match next(&mut e) {
+                Action::Fetch { id, .. } => {
+                    e.response_begin(id, &meta(0, payload.len() as u64)).unwrap();
+                    e.ingest_bytes(id, &payload).unwrap();
+                    e.fetch_end(id, Ok(()));
+                }
+                Action::Emit { token, .. } => e.release(token),
+                Action::Done { .. } => break,
+                a => panic!("unexpected action {a:?}"),
+            }
+        }
+    }
+    let warm_key = BlockKey {
+        source: SourceId(1),
+        ifd: 0,
+        block_idx: 0,
+    };
+    let live_key = BlockKey {
+        source: SourceId(0),
+        ifd: 0,
+        block_idx: 0,
+    };
+    assert!(e.blocks.contains_key(&warm_key));
+    assert!(e.blocks.contains_key(&live_key));
+
+    // Submit a 2-tile query on SourceId(0) so live_key has remaining uses (Residency::Live)
+    // and tile 1 is admitted/decoding (1 MiB pinned). warm_key is Residency::Warm (1 MiB).
+    e.submit(QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+        window: Rect::new(0, 0, 2048, 1024),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    });
+    let Action::Fetch { .. } = next(&mut e) else {
+        panic!("expected Fetch for tile 1");
+    };
+    // Verify min_sim passes for limit = 1.5 MiB so reclaim_warm_for() is exercised directly.
+    let min_sim = e.query.as_ref().unwrap().stats.min_sim.unwrap();
+    let max_out = e
+        .query
+        .as_ref()
+        .unwrap()
+        .plan()
+        .unwrap()
+        .units
+        .iter()
+        .map(|u| u.output_bytes(PixelFormat::F32))
+        .max()
+        .unwrap();
+    let infeasible_worker = (2 << 20) + (512 << 10); // limit = 1.5 MiB
+    assert!(
+        min_sim.peak_decoded_bytes + max_out <= (4 << 20) - infeasible_worker,
+        "min_sim must pass so reclaim_warm_for() runs directly"
+    );
+
+    // Snapshot before failed activation.
+    let used_before = e.arena.used();
+    let blocks_before = e.blocks.len();
+    let evicted_before = e.query.as_ref().unwrap().stats.blocks_evicted;
+    assert!(!e.activate_decoder(0, infeasible_worker, 64, 1, 2));
+    assert_eq!(e.decode_pool().live_lanes(), 0);
+    assert_eq!(e.arena.used(), used_before, "infeasible reclaim_warm_for must not mutate arena");
+    assert_eq!(e.blocks.len(), blocks_before, "infeasible reclaim_warm_for must not drop warm blocks");
+    assert_eq!(e.query.as_ref().unwrap().stats.blocks_evicted, evicted_before);
+    assert!(e.blocks.contains_key(&warm_key));
+    assert!(e.blocks.contains_key(&live_key));
+
+    // Now request a 1.5 MiB worker (limit = 2.5 MiB): evicting ONLY warm_key suffices.
+    assert!(e.activate_decoder(0, (1 << 20) + (512 << 10), 64, 1, 2));
+    assert_eq!(e.decode_pool().live_lanes(), 1);
+    assert!(!e.blocks.contains_key(&warm_key), "disposable warm block should be evicted");
+    assert!(e.blocks.contains_key(&live_key), "Residency::Live block must be preserved");
+    assert!(e.arena.used() <= e.planner_budget());
+    e.assert_arena_accounting();
+}
+
+#[test]
+fn mosaic_credit_exhaustion_falls_back_to_local_fetch_without_stalling() {
+    // 2-scene mosaic with 1 decode worker whose budget fits exactly 1 scene fetch.
+    // The first scene dispatches remotely (Action::DecodeFetch); while it holds the
+    // worker's credit, the second scene hits WaitForCredit and falls back to local
+    // Action::Fetch instead of stalling.
+    let tile = 64u32;
+    let block_len = tile * tile;
+    let mut e = Engine::new(Config {
+        arena_bytes: 16 << 20,
+        paged_native: false,
+        ..Default::default()
+    });
+    let mut scenes = Vec::new();
+    for s in 0..2u32 {
+        let source = SourceId(s);
+        let x0 = f64::from(s * tile);
+        let ifd = IfdMetaBuilder::new(tile, tile)
+            .tile_size(tile, tile)
+            .bbox([x0, 0., x0 + f64::from(tile), f64::from(tile)])
+            .offsets_and_counts(vec![0], vec![block_len])
+            .compression(Compression::None)
+            .build();
+        e.register_source_index(source, CogIndexBuilder::from_ifd(ifd).epsg(3857).build());
+        scenes.push(MosaicScene {
+            inputs: vec![InputBinding::auto(source, 0)],
+            bounds: Some([x0, 0., x0 + f64::from(tile), f64::from(tile)]),
+        });
+    }
+    // Size 1 worker so it fits exactly 1 fetch, causing the 2nd fetch to hit WaitForCredit.
+    let fixed = rg_decode::STAGING_BYTES + 4096;
+    let exact_one_fetch = rg_decode::fetch_overhead(1).unwrap()
+        + rg_decode::BlockDescriptor {
+            key: BlockKey {
+                source: SourceId(0),
+                ifd: 0,
+                block_idx: 0,
+            },
+            generation: 1,
+            offset: 0,
+            len: block_len,
+            stop_row: None,
+            spec: rg_format::BlockSpec {
+                width: tile,
+                height: tile,
+                sample_type: rg_core::SampleType::Uint8,
+                layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                zarr_codec: None,
+                samples_per_pixel: 1,
+                planar_config: cogzilla_codec::PlanarConfig::Chunky,
+                compression: Compression::None,
+                predictor: cogzilla_codec::Predictor::None,
+                byte_order: rg_core::ByteOrder::Little,
+                photometric: 1,
+                nodata: None,
+            },
+            sink_mode: rg_format::SinkMode::Window { rows: 16 },
+            tee: false,
+            jpeg_path: rg_decode::JpegPath::Zune,
+        }
+        .footprint()
+        .unwrap();
+    assert!(e.activate_decoder(0, fixed + exact_one_fetch, 4096, 1, 16));
+    let camera = Camera3857 {
+        bounds: [0., 0., f64::from(2 * tile), f64::from(tile)],
+        width: 2 * tile,
+        height: tile,
+    };
+    e.submit_native_mosaic(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+    );
+    let mut remote_count = 0usize;
+    let mut local_count = 0usize;
+    loop {
+        match next(&mut e) {
+            Action::PlannedGeometry(_) | Action::NativeView(_) | Action::GpuLayer(_) => {}
+            Action::DecodeFetch { .. } => remote_count += 1,
+            Action::Fetch { .. } => local_count += 1,
+            Action::Idle => break,
+            a => panic!("unexpected action {a:?}"),
+        }
+    }
+    assert_eq!(remote_count, 1, "first scene should use the decode worker");
+    assert_eq!(
+        local_count, 1,
+        "second scene should fall back to local fetch instead of stalling on WaitForCredit"
+    );
+}

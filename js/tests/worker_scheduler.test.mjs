@@ -10,6 +10,7 @@ import {
   FetchTimeoutError, FrameSlice, PaceGate, deadline, macrotask,
 } from "../host/scheduler.js";
 import { compileFormula } from "../../dist/host/expr.js";
+import { serveDecoder } from "../host/decode_worker.js";
 import { gpu } from "./gl_mock.mjs";
 
 // ---------------------------------------------------------------------------
@@ -125,8 +126,8 @@ const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.ti
  * work budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
  * `serve(start, end, signal)` may replace the default 206 response.
  */
-async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
-  const g = gpu(), events = [], frames = new Map();
+async function worker(t, { heavyMs = 0, serve, singleViewport = false, deviceProfile = { deviceMemory: 8 }, gpuOptions, decodeWorkers } = {}) {
+  const g = gpu(gpuOptions), events = [], frames = new Map();
   let serial = 0;
   const scope = { location: base, postMessage: (e) => events.push(structuredClone(e)) };
   const canvas = new EventTarget();
@@ -175,7 +176,7 @@ async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
     if (!options?.headers?.Range) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
     const [, a, b] = options.headers.Range.match(/bytes=(\d+)-(\d+)/);
     const start = +a, end = Math.min(+b + 1, tiff.length);
-    const custom = serve?.(start, end, options.signal);
+    const custom = serve?.(start, end, options.signal, url, options.headers.Range);
     if (custom) return custom;
     return new Response(tiff.subarray(start, end), {
       status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
@@ -190,7 +191,7 @@ async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
     for (const fn of copy) fn(g.now);
   };
   const count = (type) => events.filter((e) => e.type === type).length;
-  await send({ type: "init", canvas, singleViewport, deviceProfile: { deviceMemory: 8 }, testHooks: true });
+  await send({ type: "init", canvas, singleViewport, deviceProfile, decodeWorkers, testHooks: true });
   return { g, events, frames, send, frame, count };
 }
 
@@ -416,5 +417,139 @@ test("single viewport batches streaming paints, skips pan cache, and reports pai
     await h.send({ type: "camera", bounds: next });
     h.frame(8);
     assert.deepEqual(h.events.findLast(m => m.type === "manifestLabels").bounds, next);
+  }
+});
+
+test("multi-scene desktop mosaics prime decode workers while 1-4 scene views skip startup", async (t) => {
+  const h = await worker(t, {
+    deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+    gpuOptions: { size: 16384 },
+  });
+  const makeScenes = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://test.invalid/seam-${i}.tif`,
+      bounds3857: bounds,
+    }));
+  const baseMosaic = {
+    type: "nativeMosaic3857",
+    irBytes: compileFormula("b0", { b0: 0 }),
+    bounds,
+    width: 192,
+    height: 192,
+    arenaBytes: 16 << 20,
+    bandRows: 4,
+    vmin: 0,
+    vmax: 255,
+    rampKind: 0,
+    resample: 1,
+    mesh: false,
+  };
+
+  // Small 4-scene mosaic must NOT spawn decode workers.
+  await h.send({ ...baseMosaic, viewportId: 1, scenes: makeScenes(4) });
+  for (let i = 0; i < 200 && h.count("done") < 1; i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 1);
+  assert.equal(h.count("requestDecodePort"), 0, "4-scene mosaic must not start decode workers");
+
+  // Multi-scene (>4) desktop mosaic primes decode workers early and never blocks if none answer.
+  await h.send({ ...baseMosaic, viewportId: 2, scenes: makeScenes(6), coldReload: true });
+  for (let i = 0; i < 300 && h.count("done") < 2; i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 2);
+  assert.equal(h.count("requestDecodePort"), 1, "6-scene desktop mosaic must prime decode workers");
+});
+
+test("cold desktop mosaic offloads decode across 2 workers with identical HTTP ranges", async (t) => {
+  let baseline;
+  for (const decodeWorkers of [0, undefined]) {
+    await t.test(decodeWorkers === 0 ? "0-workers" : "auto-workers", async (t) => {
+      const ranges = [], strips = [];
+      let release;
+      const headers = new Promise((resolve) => { release = resolve; });
+      if (decodeWorkers === 0) release();
+      let ready = 0;
+      const h = await worker(t, {
+        deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+        gpuOptions: { size: 16384 },
+        decodeWorkers,
+        serve(start, end, _signal, url, range) {
+          ranges.push([String(url), range, end - start]);
+          return headers.then(() => new Response(tiff.subarray(start, end), {
+            status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
+          }));
+        },
+      });
+      const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      let ports = 0;
+      for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
+        for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
+          const { port1, port2 } = new MessageChannel();
+          t.after(() => { port1.close(); port2.close(); });
+          port1.on("message", (m) => {
+            if (m.type === "ready" && ++ready === 2) release();
+            if (m.type === "strip") strips.push(m.worker);
+          });
+          serveDecoder(port2);
+          await h.send({ type: "decodePorts", token, ports: [port1] });
+          ports++;
+        }
+        await flush();
+        h.frame();
+      }
+      assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+      const done = h.events.find((e) => e.type === "done");
+      release();
+      assert.ok(done);
+      assert.equal(done.proof.decodePool.K, decodeWorkers === 0 ? 0 : 2);
+      assert.equal(ports, decodeWorkers === 0 ? 0 : 2);
+      assert.ok(ranges.length > scenes.length);
+      if (decodeWorkers !== 0) {
+        assert.equal(new Set(strips).size, 2, "both decode workers must emit remote strips");
+        assert.deepEqual(ranges.sort(), baseline, "HTTP ranges must match 0-worker baseline");
+      } else {
+        baseline = ranges.sort();
+      }
+    });
+  }
+});
+
+test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode workers", async (t) => {
+  let baseline;
+  for (const decodeWorkers of [0, undefined]) {
+    await t.test(decodeWorkers === 0 ? "ungated-0-workers" : "ungated-auto-workers", async (t) => {
+      const ranges = [];
+      const h = await worker(t, {
+        deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+        gpuOptions: { size: 16384 },
+        decodeWorkers,
+        serve(start, end, _signal, url, range) {
+          ranges.push([String(url), range, end - start]);
+          return null;
+        },
+      });
+      const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      let ports = 0;
+      for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
+        for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
+          const { port1, port2 } = new MessageChannel();
+          t.after(() => { port1.close(); port2.close(); });
+          serveDecoder(port2);
+          await h.send({ type: "decodePorts", token, ports: [port1] });
+          ports++;
+        }
+        await flush();
+        h.frame();
+      }
+      assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+      const done = h.events.find((e) => e.type === "done");
+      assert.ok(done);
+      assert.ok(ranges.length > scenes.length);
+      if (decodeWorkers !== 0) {
+        assert.deepEqual(ranges.sort(), baseline, "ungated HTTP ranges must match 0-worker baseline");
+      } else {
+        baseline = ranges.sort();
+      }
+    });
   }
 });

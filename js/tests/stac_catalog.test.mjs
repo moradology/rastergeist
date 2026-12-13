@@ -1505,6 +1505,79 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.deepEqual(after.scenes.map((s) => s.id), ["clear"]);
   });
 
+  test("approximate pan-back preserves original scene identity and painter order despite clearer newcomers", () => {
+    const catalog = new LazyStacCatalog();
+    const westView = bboxTo3857([0, 0, 2, 1]);
+    const eastView = bboxTo3857([1.2, 0, 3.2, 1]);
+    // Approximate return: shifted by 0.08 deg so exact viewport-bounds matching would miss.
+    const approxWest = bboxTo3857([0.08, 0.02, 2.08, 1.02]);
+    const opts = { sticky: true, filter: { maxScenes: 2 } };
+    catalog.addItems([
+      shaped("west-top", [0, 0, 1.1, 1.1], { cloud: 15 }),
+      shaped("mid", [1.0, 0, 2.2, 1.1], { cloud: 20 }),
+      shaped("east", [2.1, 0, 3.3, 1.1], { cloud: 10 }),
+    ]);
+    let { scenes: initial, painterStack } = catalog.buildVisibleMosaic(westView, { ...opts, painterStack: null });
+    assert.deepEqual(initial.map((s) => s.id), ["mid", "west-top"]);
+
+    // Pan east: west-top leaves the viewport; a clearer newcomer covering west is discovered.
+    ({ painterStack } = catalog.buildVisibleMosaic(eastView, { ...opts, painterStack }));
+    catalog.addItems([shaped("newcomer-clear", [0, 0, 1.2, 1.1], { cloud: 1 })]);
+
+    // Approximate pan-back must keep west-top above mid and refuse displacement by newcomer-clear.
+    const back = catalog.buildVisibleMosaic(approxWest, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["mid", "west-top"]);
+  });
+
+  test("side-trip pins do not block full coverage when zooming back out to a wide viewport", () => {
+    const catalog = new LazyStacCatalog();
+    const wide = bboxTo3857([0, 0, 3, 1]);
+    const eastView = bboxTo3857([1, 0, 2, 1]);
+    const westView = bboxTo3857([0, 0, 1, 1]);
+    const opts = { sticky: true, filter: { maxScenes: 2, fillViewport: true } };
+    catalog.addItems([shaped("west", [0, 0, 1, 1], { cloud: 2 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(wide, { ...opts, painterStack: null });
+    catalog.addItems([shaped("east", [1, 0, 2, 1], { cloud: 35 })]);
+    ({ painterStack } = catalog.buildVisibleMosaic(eastView, { ...opts, painterStack }));
+    ({ painterStack } = catalog.buildVisibleMosaic(westView, { ...opts, painterStack }));
+    catalog.addItems([shaped("clear", [1, 0, 3, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(wide, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["clear", "west"]);
+    assert.equal(back.footprintCoverage, 1);
+  });
+
+  test("approximate IoU match never sacrifices fillViewport coverage vs. prev.pins", () => {
+    const catalog = new LazyStacCatalog();
+    const opts = { sticky: true, filter: { maxScenes: 2, fillViewport: true } };
+    catalog.addItems([shaped("west", [0, 0, 1, 1], { cloud: 2 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 3, 1]), { ...opts, painterStack: null });
+    catalog.addItems([shaped("east", [1, 0, 2, 1], { cloud: 35 })]);
+    ({ painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 2.5, 1]), { ...opts, painterStack }));
+    ({ painterStack } = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 1, 1]), { ...opts, painterStack }));
+    catalog.addItems([shaped("clear", [1, 0, 3.1, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(bboxTo3857([0, 0, 2.6, 1]), { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["clear", "west"]);
+    assert.equal(back.footprintCoverage, 1);
+  });
+
+  test("approximate IoU match recognizes equivalent wrapped world copies across the antimeridian", () => {
+    const catalog = new LazyStacCatalog();
+    const world = 2 * 20037508.342789244;
+    const [x178, y0] = lonLatTo3857(178, 0);
+    const [x180, y1] = lonLatTo3857(180, 1);
+    const span = 2 * (x180 - x178);
+    const initialView = [x178, y0, x178 + span, y1];
+    const distantView = bboxTo3857([0, 0, 2, 1]);
+    const wrappedApprox = [x178 - world + (x180 - x178) * 0.05, y0, x178 + span - world + (x180 - x178) * 0.05, y1];
+    const opts = { sticky: true, filter: { maxScenes: 1 } };
+    catalog.addItems([shaped("orig", [178, 0, 180, 1], { cloud: 20 }), shaped("far", [0, 0, 2, 1], { cloud: 10 })]);
+    let { painterStack } = catalog.buildVisibleMosaic(initialView, { ...opts, painterStack: null });
+    ({ painterStack } = catalog.buildVisibleMosaic(distantView, { ...opts, painterStack }));
+    catalog.addItems([shaped("clearer", [178, 0, 180, 1], { cloud: 1 })]);
+    const back = catalog.buildVisibleMosaic(wrappedApprox, { ...opts, painterStack });
+    assert.deepEqual(back.scenes.map((s) => s.id), ["orig"]);
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);
