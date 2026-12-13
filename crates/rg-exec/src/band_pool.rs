@@ -449,15 +449,27 @@ impl BandPools {
         // retain normal regrowth on cap increases.
         let total_pool_cap = limits.cap.saturating_sub(fixed + self.mesh_bytes);
         let pin_existing = mosaic && views.len() > 1;
+        const ZOOM_RESERVE_SLOTS: u64 = 32;
+        const SPARE_SLOTS: u64 = 4;
         struct ActiveBand {
+            desired_bytes: u64,
+            regrow_bytes: Option<u64>,
             weight: u64,
             min_bytes: u64,
             existing_bytes: Option<u64>,
         }
         let mut active: BTreeMap<(GroupId, BandKey), ActiveBand> = BTreeMap::new();
+        let mut footprints = Vec::with_capacity(views.len());
         for v in &views {
             let log2 = limits.page_log2(&v.levels);
             let table = limits.table_geometry(&v.levels);
+            // Measure once before fitting to any existing pool. A fitted
+            // footprint can never tell us that the array needs to grow.
+            let desired = v
+                .mesh
+                .map(|m| rg_plan::wanted_pages(m, camera, 1 << log2, table.side(), 0));
+            let demand = desired.as_ref().map_or(0, |pages| pages.len() as u64);
+            footprints.push(desired);
             let root_pages = v.levels.last().map_or(1, |l| {
                 let [x, y] = l.dims.map(|d| d.div_ceil(1 << log2));
                 (u64::from(x) * u64::from(y)).max(1)
@@ -470,28 +482,37 @@ impl BandPools {
             };
             for b in &v.expr.inputs {
                 active.entry((v.group, b.key)).or_insert_with(|| {
-                    let min_pool = min_pool_bytes(
-                        root_pages,
-                        log2,
-                        b.format,
-                        limits.max_texture,
-                        limits.max_layers,
-                    );
-                    // Reserve table + atlas-rounded root pages (with 1/16 POOL_SLACK_SHIFT
-                    // headroom) so PoolGeometry::choose always fits at least the root level.
-                    let min_bytes = table.bytes() + min_pool.saturating_mul(16).div_ceil(15);
+                    // Include atlas rounding, table storage and the 1/16 pool slack.
+                    let cap_for = |slots| {
+                        let bytes = min_pool_bytes(
+                            slots,
+                            log2,
+                            b.format,
+                            limits.max_texture,
+                            limits.max_layers,
+                        );
+                        table.bytes() + bytes.saturating_mul(16).div_ceil(15)
+                    };
+                    let min_bytes = cap_for(root_pages);
                     // Do not pin an existing pool that cannot hold the current root_pages,
                     // so a pool created under a tighter cap can regrow instead of overflowing.
-                    let existing_bytes = self
+                    let existing = self
                         .pools
                         .get(&(v.group, b.key))
                         .and_then(|p| p.pages.compatible_pool_info(probe, &v.levels, b.format))
-                        .filter(|&(_, slots)| slots >= root_pages)
-                        .map(|(bytes, _)| bytes);
+                        .filter(|&(_, slots)| slots >= root_pages);
+                    // Match PageState::keeps: a starved array needs at least
+                    // 1.5x its slots before a destructive replacement pays off.
+                    let regrow_bytes = existing
+                        .filter(|&(_, slots)| demand > slots)
+                        .map(|(_, slots)| cap_for((slots * 3).div_ceil(2)));
+                    let target = root_pages.max(demand + SPARE_SLOTS).max(ZOOM_RESERVE_SLOTS);
                     ActiveBand {
+                        desired_bytes: cap_for(target).max(regrow_bytes.unwrap_or(0)),
+                        regrow_bytes,
                         weight: b.format.bytes_per_texel(),
                         min_bytes,
-                        existing_bytes,
+                        existing_bytes: existing.map(|(bytes, _)| bytes),
                     }
                 });
             }
@@ -514,15 +535,13 @@ impl BandPools {
         let mut kept: BTreeSet<(GroupId, BandKey)> = if pin_existing {
             active
                 .iter()
+                .filter(|(_, a)| a.regrow_bytes.is_none_or(|bytes| bytes > fair_share(a)))
                 .filter_map(|(&k, a)| a.existing_bytes.map(|_| k))
                 .collect()
         } else {
             BTreeSet::new()
         };
-        let mut kept_bytes: u64 = kept
-            .iter()
-            .filter_map(|k| active[k].existing_bytes)
-            .sum();
+        let mut kept_bytes: u64 = kept.iter().filter_map(|k| active[k].existing_bytes).sum();
         let mut new_min_bytes: u64 = active
             .iter()
             .filter(|(k, _)| !kept.contains(*k))
@@ -558,7 +577,7 @@ impl BandPools {
                     .min_bytes
                     .saturating_add(rem_surplus.saturating_mul(a.weight) / rem_weight);
                 if pin_existing {
-                    rem_share.min(fair_share(a))
+                    rem_share.min(fair_share(a)).min(a.desired_bytes)
                 } else {
                     rem_share
                 }
@@ -566,15 +585,15 @@ impl BandPools {
                 rem_cap.saturating_mul(a.weight) / rem_weight
             }
         };
-        for BandScene {
-            index,
-            group,
-            expr,
-            mesh,
-            tiles,
-            levels,
-        } in views
-        {
+        for (view, desired) in views.into_iter().zip(footprints) {
+            let BandScene {
+                index,
+                group,
+                expr,
+                mesh,
+                tiles,
+                levels,
+            } = view;
             let unique: BTreeMap<_, _> = expr.inputs.iter().map(|b| (b.key, b.format)).collect();
             let weight: u64 = unique.values().map(|f| f.bytes_per_texel()).sum();
             let layer = &levels;
@@ -610,14 +629,16 @@ impl BandPools {
                 shares.insert(key, share);
             }
             let mut footprint = mesh
-                .map(|m| {
-                    PageState::default().fit_camera_pages(
+                .zip(desired)
+                .map(|(m, desired)| {
+                    PageState::default().fit_desired_pages(
                         m,
                         camera,
                         GroupId::ZERO,
                         log2,
                         table.side(),
                         common_budget,
+                        desired,
                     )
                 })
                 .transpose()?;
@@ -936,10 +957,10 @@ fn page_runs(
     })
 }
 
-/// Minimum pool storage bytes required to hold `root_pages` under WebGL2
+/// Minimum pool storage bytes required to hold `slots` under WebGL2
 /// atlas/layer rounding (matching `PoolGeometry::choose`).
 fn min_pool_bytes(
-    root_pages: u64,
+    slots: u64,
     page_log2: u8,
     format: crate::page_pool::PoolFormat,
     max_texture: u32,
@@ -953,12 +974,12 @@ fn min_pool_bytes(
             break;
         }
         let shift = 2 * u32::from(atlas_log2);
-        let layers = root_pages.div_ceil(1u64 << shift);
+        let layers = slots.div_ceil(1u64 << shift);
         if layers <= max_layers {
             return slot_bytes.saturating_mul(layers << shift);
         }
     }
-    slot_bytes.saturating_mul(root_pages)
+    slot_bytes.saturating_mul(slots)
 }
 
 pub(crate) fn free_pool(id: u32) -> [u32; 5] {

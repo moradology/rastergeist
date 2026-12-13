@@ -771,9 +771,21 @@ impl PageState {
         window_side: u32,
         budget: u64,
     ) -> Result<BTreeMap<rg_plan::WantedPage, f64>, Overflow> {
-        let demand =
-            |finest| rg_plan::wanted_pages(mesh, camera, 1 << page_log2, window_side, finest);
-        let desired = demand(0);
+        let desired = rg_plan::wanted_pages(mesh, camera, 1 << page_log2, window_side, 0);
+        self.fit_desired_pages(mesh, camera, group, page_log2, window_side, budget, desired)
+    }
+
+    /// Band pools also use the unconstrained footprint to size their arrays.
+    pub(crate) fn fit_desired_pages(
+        &self,
+        mesh: &SceneMesh,
+        camera: rg_plan::PageCamera,
+        group: GroupId,
+        page_log2: u8,
+        window_side: u32,
+        budget: u64,
+        desired: BTreeMap<rg_plan::WantedPage, f64>,
+    ) -> Result<BTreeMap<rg_plan::WantedPage, f64>, Overflow> {
         let bytes = PoolGeometry::page_bytes(page_log2);
         let limit = budget / bytes;
         if camera.is_pitched() || desired.len() as u64 <= limit {
@@ -781,7 +793,8 @@ impl PageState {
         }
         let mut needed = desired.len() as u64;
         for finest in 1..mesh.levels.len() {
-            let mut fitted = demand(finest);
+            let mut fitted =
+                rg_plan::wanted_pages(mesh, camera, 1 << page_log2, window_side, finest);
             needed = fitted.len() as u64;
             if needed > limit {
                 continue;
