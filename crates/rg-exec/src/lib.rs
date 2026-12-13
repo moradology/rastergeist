@@ -1760,6 +1760,7 @@ impl Engine {
                 }
             }
         }
+        let mosaic = q.mosaic_slots.is_some();
         self.preempt_background_for(span.source);
         let drain_policy = self.initial_drain_policy(span.source);
         let id = FetchId(self.next_fetch_id);
@@ -1773,6 +1774,9 @@ impl Engine {
         )
         .with_generations(|key| blocks.get(key).map_or(0, |cb| cb.generation));
         let remote = match self.remote_action(id, &fetch) {
+            // Keep the fair scene slot and its exact GET when all workers
+            // are full. The local destination was already charged at admission.
+            Some(Err(_)) if mosaic => None,
             Some(Err(_)) => {
                 self.planned_ranges.insert(
                     index,
@@ -1873,11 +1877,8 @@ impl Engine {
                     })
                 });
         let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;
-        if contiguous_only
-            && (!self.link.is_adaptive()
-                || self.decode_pool.live_lanes() <= 1
-                || self.cfg.worker_decode_bytes_per_sec == 0)
-        {
+        let split_for_decode = !contiguous_only && self.allow_decode_range_split(&blocks);
+        if contiguous_only {
             return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
@@ -1919,12 +1920,11 @@ impl Engine {
             spans.extend(if let Some(origin) = origin {
                 let (count, bytes) = self.foreground_pending(origin);
                 let mut cost = self.network.estimate(origin);
-                cost.decode_lanes = self.decode_pool.live_lanes().max(1);
-                if cost.decode_lanes > 1
-                    && self.cfg.worker_decode_bytes_per_sec != 0
+                if split_for_decode
                     && cost.transport == Transport::Multiplexed
                     && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
                 {
+                    cost.decode_lanes = self.decode_pool.live_lanes().max(1);
                     cost.decode_bps = self.batch_decode_bps(plan, &blocks);
                 }
                 optimize_block_ranges(blocks, cost, count, bytes, cap, |source, start, end| {
@@ -1952,6 +1952,31 @@ impl Engine {
             });
         }
         spans
+    }
+
+    fn allow_decode_range_split(&self, blocks: &[CoalescedBlock]) -> bool {
+        if self.decode_pool.live_lanes() <= 1 || self.cfg.worker_decode_bytes_per_sec == 0 {
+            return false;
+        }
+        let Some(q) = self.query.as_ref() else {
+            return false;
+        };
+        // Multi-scene mosaics and composite stacks already schedule across
+        // independent scenes/sources; keep their coalescing invariant to pool size.
+        if q.mosaic_slots.is_some() {
+            return false;
+        }
+        if let Some(first) = q.inputs.first()
+            && q.inputs.iter().any(|i| i.source != first.source)
+        {
+            return false;
+        }
+        if let Some(first) = blocks.first()
+            && blocks.iter().any(|b| b.key.source != first.key.source)
+        {
+            return false;
+        }
+        true
     }
 
     fn batch_decode_bps(&self, plan: &rg_plan::Plan, blocks: &[CoalescedBlock]) -> u64 {

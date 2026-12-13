@@ -2312,6 +2312,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   abi.setBudget(arenaBytes, bandRows);
+  // Start bounded parallel decode workers early on multi-scene desktop mosaics
+  // (overlapping startup with header discovery and planning) without penalizing
+  // small 1-4 scene views.
+  if (
+    mosaic &&
+    !msg.composite &&
+    mosaic.counts.length > 4 &&
+    capabilities?.tier === "desktop" &&
+    decodePool?.cap > 0 &&
+    arenaBytes >= decodePool.budget * 4
+  ) {
+    void decodePool.prime(2, 5000);
+  }
   sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
 

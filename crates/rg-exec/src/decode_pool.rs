@@ -346,18 +346,9 @@ impl Engine {
         else {
             return false;
         };
-        if self
-            .arena
-            .used()
-            .saturating_add(self.query.as_ref().map_or(0, |q| q.largest_admitted_output))
-            > limit
+        if let Some(q) = &self.query
+            && let Some(run) = q.phase.run()
         {
-            return false;
-        }
-        if let Some(q) = &self.query {
-            let Some(run) = q.phase.run() else {
-                return false;
-            };
             let output = run
                 .plan
                 .units
@@ -368,9 +359,14 @@ impl Engine {
             if q.stats
                 .min_sim
                 .is_none_or(|m| m.peak_decoded_bytes.saturating_add(output) > limit)
+                || (!run.plan.accumulators.is_empty() && run.plan.simulate_min(limit).is_err())
             {
                 return false;
             }
+        }
+        let headroom = self.query.as_ref().map_or(0, |q| q.largest_admitted_output);
+        if !self.reclaim_warm_for(limit, headroom) {
+            return false;
         }
         self.arena.set_budget(limit);
         self.next_fetch_id = self.next_fetch_id.max(u64::from(self.epoch) << 32);

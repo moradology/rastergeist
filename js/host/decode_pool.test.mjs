@@ -227,3 +227,115 @@ test("jumbo strips bypass credit return and preserve slab conservation", async (
   assert.equal(credits[0].slabs[0].byteLength, 32);
   assert.equal(pool.lanes.get(0).held, 0);
 });
+
+test("priming respects capacity, sequential admission, rejection, timeout and re-entrancy", async () => {
+  for (const mode of ["ready", "reject", "silent", "disabled"]) {
+    const admitted = [];
+    let spawned = 0;
+    const pool = new DecodePool({
+      cap: mode === "disabled" ? 0 : 2,
+      activate(i) {
+        admitted.push(i);
+        return mode !== "reject";
+      },
+      lost() {},
+      spawn() {
+        assert.equal(admitted.length, spawned++);
+        return {
+          postMessage(msg) {
+            if (msg.type === "hello" && mode !== "silent") this.onmessage({ data: { type: "ready" } });
+          },
+        };
+      },
+    });
+    await Promise.all([pool.prime(3, 10), pool.prime(3, 10)]);
+    assert.equal(spawned, { ready: 2, reject: 1, silent: 1, disabled: 0 }[mode]);
+    assert.deepEqual(admitted, mode === "ready" ? [0, 1] : mode === "reject" ? [0] : []);
+    pool.shrink();
+  }
+});
+
+test("prime grows a 1-lane pool to 2, serializes against charge, and fences late ready after reset", async (t) => {
+  const ports = [],
+    admitted = [];
+  const pool = new DecodePool({
+    cap: 4,
+    epoch: 1,
+    spawn() {
+      const port = { postMessage() {} };
+      ports.push(port);
+      return port;
+    },
+    activate(w) {
+      admitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+
+  // Start lane 0 lazily, then verify prime(2) brings the pool up to 2 lanes
+  // while charge() cannot race to spawn a 3rd lane during priming.
+  await pool.start();
+  assert.equal(ports.length, 1);
+  ports[0].onmessage({ data: { type: "ready", epoch: 1 } });
+  await turn();
+  assert.deepEqual(admitted, [0]);
+
+  const p = pool.prime(2, 5000);
+  await turn();
+  assert.equal(ports.length, 2);
+  // Heavy CPU charge while lane 1 is still booting must NOT spawn lane 2.
+  pool.charge(200, () => true);
+  await turn();
+  assert.equal(ports.length, 2);
+  ports[1].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p;
+  assert.deepEqual(admitted, [0, 1]);
+  assert.equal(ports.length, 2);
+
+  // Reset fencing: if reset() fires while prime() is waiting on lane 0, a late
+  // ready message must NOT call activate() or spawn lane 1.
+  pool.shrink();
+  ports.length = 0;
+  admitted.length = 0;
+  const p2 = pool.prime(2, 5000);
+  await turn();
+  assert.equal(ports.length, 1);
+  const stalePort = ports[0];
+  pool.reset(2);
+  stalePort.onmessage({ data: { type: "ready", epoch: 1 } });
+  await p2;
+  assert.deepEqual(admitted, [], "stale ready after reset must not call activate()");
+  assert.equal(ports.length, 1, "late ready after reset must not spawn another worker");
+  assert.equal(pool.lanes.size, 0, "unready lane must be dropped on reset");
+
+  // Timeout drops the silent unready lane so subsequent prime/charge retries succeed.
+  let silent = true;
+  let closed = 0;
+  const retryAdmitted = [];
+  const retryPool = new DecodePool({
+    cap: 2,
+    epoch: 1,
+    spawn() {
+      return {
+        close() { closed++; },
+        postMessage(msg) {
+          if (msg.type === "hello" && !silent) this.onmessage({ data: { type: "ready", epoch: 1 } });
+        },
+      };
+    },
+    activate(w) {
+      retryAdmitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => retryPool.shrink());
+  await retryPool.prime(2, 10);
+  assert.equal(retryPool.lanes.size, 0, "timed-out unready lane must be dropped");
+  assert.equal(closed, 1, "timed-out worker port must be closed");
+  silent = false;
+  await retryPool.prime(2, 5000);
+  assert.deepEqual(retryAdmitted, [0, 1], "subsequent prime retry must succeed after timeout");
+});

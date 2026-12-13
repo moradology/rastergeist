@@ -197,6 +197,8 @@ enum Step {
 
 #[derive(Default, Debug)]
 pub struct PoolStats {
+    #[cfg(test)]
+    pub ranges: Vec<(SourceId, u64, u64)>,
     pub steps: usize,
     pub remote_fetches: usize,
     pub local_fetches: usize,
@@ -416,6 +418,8 @@ impl SimPool {
                         len,
                         ..
                     } => {
+                        #[cfg(test)]
+                        self.stats.ranges.push((source, offset, offset + len));
                         self.stats.local_fetches += 1;
                         self.net
                             .inflight
@@ -606,6 +610,8 @@ impl SimPool {
                         .map_err(|e| e.to_string())?;
                 }
                 let id = p.actor.begin_fetch(&blob).map_err(|e| e.to_string())?;
+                #[cfg(test)]
+                self.stats.ranges.push((d.source, d.start, d.end));
                 p.net.insert(
                     id,
                     InflightStream {

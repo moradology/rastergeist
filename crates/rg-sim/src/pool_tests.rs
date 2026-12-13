@@ -644,3 +644,49 @@ fn decode_cap_dispatches_parallel_multiplexed_ranges_only() {
         }
     }
 }
+
+#[test]
+fn mosaic_workers_preserve_network_ranges() {
+    let f = Fixture::new(
+        "raw",
+        cog_file(128, 16, 16, Compression::None, Predictor::None),
+    );
+    let cam = Camera3857 {
+        bounds: [0., 0., 128., 16.],
+        width: 128,
+        height: 16,
+    };
+    let run = |workers| {
+        let mut engine = Engine::new(Config {
+            arena_bytes: 24 << 20,
+            worker_decode_bytes_per_sec: 1,
+            ..Default::default()
+        });
+        let mut net = SimNet::new(701, 31, 211);
+        for id in [SourceId(0), SourceId(1)] {
+            engine.register_source_index(id, f.index.clone());
+            engine.set_transport(id, 0, rg_exec::Transport::Multiplexed);
+            net.add_source(id, f.bytes.clone(), "v1");
+        }
+        engine.use_adaptive_coalescing();
+        let mut pool = SimPool::new(
+            &mut engine,
+            net,
+            701,
+            PoolConfig {
+                workers,
+                ..Default::default()
+            },
+            Fault::None,
+        )
+        .unwrap();
+        let result = native(&mut engine, &mut pool, cam, true, None);
+        pool.stats.ranges.sort_unstable();
+        (result, pool.stats)
+    };
+    let (local, baseline) = run(0);
+    let (remote, parallel) = run(2);
+    assert_identical(&local, &remote);
+    assert!(parallel.remote_fetches > 0 && parallel.strips > 0);
+    assert_eq!(parallel.ranges, baseline.ranges);
+}
