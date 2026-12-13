@@ -576,15 +576,8 @@ impl MosaicFrontier {
     ) -> Vec<Range<usize>> {
         let complete = self.strips_left(t, table) == 0;
         if self.witnessed.contains(&t) {
-            let tile = &self.dag.tiles()[t];
-            if complete
-                && tile.level == MeshLevel::Underlay
-                && let Some(o) = self.overviews.get_mut(&tile.scene)
-            {
-                o.left -= 1;
-                if o.left == 0 {
-                    self.release_predicted_failures(plan);
-                }
+            if complete && self.finish_overview_tile(t) {
+                self.release_predicted_failures(plan);
             }
             return Vec::new();
         }
@@ -631,23 +624,15 @@ impl MosaicFrontier {
             let interior = self.dag.interior(tile.scene, tile.level).unwrap();
             layer.arrive(interior, &tile.invalid_cells(r), &bad);
         }
-        let mut overview_done = false;
-        if let Some(o) = self
-            .overviews
-            .get_mut(&tile.scene)
-            .filter(|_| tile.level == MeshLevel::Underlay)
+        if let Some(rect) = invalid
+            && tile.level == MeshLevel::Underlay
+            && let Some(o) = self.overviews.get_mut(&tile.scene)
         {
-            if let Some(rect) = invalid {
-                for (row, mask) in o.nodata.0.iter_mut().zip(tile.invalid_cells(rect).0) {
-                    *row |= mask;
-                }
-            }
-            if complete {
-                o.left -= 1;
-                overview_done = o.left == 0;
+            for (row, mask) in o.nodata.0.iter_mut().zip(tile.invalid_cells(rect).0) {
+                *row |= mask;
             }
         }
-        if overview_done {
+        if complete && self.finish_overview_tile(t) {
             self.release_predicted_failures(plan);
         }
         self.propagate(
@@ -697,15 +682,7 @@ impl MosaicFrontier {
                     events.push((l, true, true));
                     // Higher coarse data hides a cancelled coarse tile, so it
                     // adds no nodata to its scene's overview.
-                    let tile = &dag.tiles()[l];
-                    if let Some(o) = self
-                        .overviews
-                        .get_mut(&tile.scene)
-                        .filter(|_| tile.level == MeshLevel::Underlay)
-                    {
-                        o.left -= 1;
-                        overview_done |= o.left == 0;
-                    }
+                    overview_done |= self.finish_overview_tile(l);
                 } else if !self.counts.waiting(l) {
                     self.release(l, plan);
                 }
@@ -715,6 +692,24 @@ impl MosaicFrontier {
             self.release_predicted_failures(plan);
         }
         skipped
+    }
+
+    /// Record that coarse tile `t` has finished (observed, witnessed, or
+    /// cancelled) in its scene's overview, returning `true` when that scene's
+    /// overview has no remaining coarse tiles.
+    fn finish_overview_tile(&mut self, t: usize) -> bool {
+        let tile = &self.dag.tiles()[t];
+        if tile.level != MeshLevel::Underlay {
+            return false;
+        }
+        let Some(o) = self.overviews.get_mut(&tile.scene) else {
+            return false;
+        };
+        o.left = o
+            .left
+            .checked_sub(1)
+            .expect("overview tile finished with zero remaining tiles");
+        o.left == 0
     }
 
     /// Admit every unit of a tile that no longer waits on coverage evidence.
@@ -778,5 +773,482 @@ impl MosaicFrontier {
             .blocked
             .range((source, earliest)..(source, end))
             .any(|(_, ends)| ends.values().any(|&e| e > start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_core::UnitId;
+    use rg_plan::{
+        Camera3857, MeshVertex, NativeOutput, PlanKind, PlannedUnit, TileMesh, UnitKind,
+    };
+
+    const VALID: [u8; 4] = r32ui::encode(0.0).to_le_bytes();
+
+    struct StubProgress(Vec<u32>);
+
+    impl StubProgress {
+        fn complete_strip(&mut self, tile_id: usize) {
+            self.0[tile_id] = self.0[tile_id].checked_sub(1).expect("strip underflow");
+        }
+    }
+
+    impl StripProgress for StubProgress {
+        fn strips_left(&self, tile_id: u32) -> u32 {
+            self.0[tile_id as usize]
+        }
+    }
+
+    struct TileDef {
+        level: MeshLevel,
+        scene: usize,
+        world: [f64; 4],
+        size: u32,
+        strips: u32,
+    }
+
+    fn build_plan(tiles: &[TileDef], order: &[usize]) -> (OverlapDag, Plan, StubProgress) {
+        let camera = Camera3857 {
+            bounds: [0.0, 0.0, 100.0, 100.0],
+            width: 100,
+            height: 100,
+        };
+        let mut meshes = Vec::with_capacity(tiles.len());
+        let mut strips_left = Vec::with_capacity(tiles.len());
+        for (id, def) in tiles.iter().enumerate() {
+            let [x, y, r, t] = def.world;
+            let n = def.size as f64;
+            let spec = NativeTileSpec {
+                tile_id: id as u32,
+                primary_ifd: u16::from(def.level == MeshLevel::Underlay),
+                tx: 0,
+                ty: 0,
+                valid_rect: Rect::new(0, 0, def.size, def.size),
+            };
+            let vertex = |p: [f64; 2], px: [f64; 2]| MeshVertex {
+                off_hi: p.map(|v| v as f32),
+                off_lo: [0.0; 2],
+                px: px.map(|v| v as f32),
+            };
+            meshes.push(TileMesh::from_parts(
+                spec,
+                def.level,
+                [0.0; 2],
+                vec![
+                    vertex([x, y], [0.0, 0.0]),
+                    vertex([r, y], [n, 0.0]),
+                    vertex([r, t], [n, n]),
+                    vertex([x, t], [0.0, n]),
+                ],
+                vec![0, 1, 2, 0, 2, 3],
+            ));
+            strips_left.push(def.strips);
+        }
+
+        let mut plan = Plan {
+            order: Default::default(),
+            accumulators: vec![],
+            window: Rect::new(0, 0, 100, 100),
+            units: vec![],
+            blocks: BTreeMap::new(),
+            block_to_units: BTreeMap::new(),
+            kind: PlanKind::Native,
+        };
+        for &tile_id in order {
+            let def = &tiles[tile_id];
+            let spec = meshes[tile_id].tile;
+            assert_eq!(def.size % def.strips, 0);
+            let strip_h = def.size / def.strips;
+            for s in 0..def.strips {
+                let idx = plan.units.len();
+                let y0 = s * strip_h;
+                plan.units.push(PlannedUnit {
+                    scene: Default::default(),
+                    id: UnitId(idx as u32),
+                    order_idx: idx,
+                    output_rect: Rect::new(0, y0, def.size, y0 + strip_h),
+                    deps: vec![],
+                    kind: UnitKind::Native {
+                        tile: spec,
+                        output: NativeOutput::Display,
+                    },
+                });
+            }
+        }
+        let scenes: Vec<usize> = tiles.iter().map(|t| t.scene).collect();
+        let dag = OverlapDag::build(&meshes, &scenes, camera).expect("expected overlap dag");
+        (dag, plan, StubProgress(strips_left))
+    }
+
+    fn strip_data_with_hole(rect: Rect, hole: Option<Rect>) -> Vec<u8> {
+        let mut data = VALID.repeat(rect.area() as usize);
+        if let Some(h) = hole.and_then(|h| h.intersect(rect)) {
+            let w = rect.width() as usize;
+            for y in h.y0..h.y1 {
+                for x in h.x0..h.x1 {
+                    let i = ((y - rect.y0) as usize * w + (x - rect.x0) as usize) * 4;
+                    data[i..i + 4].fill(0);
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn resumed_overview_completion_excludes_scene_and_skips_prediction() {
+        let tiles = [
+            // 0: lower fine tile waiting on scene 1 fine
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 0,
+                world: [28.0, 28.0, 38.0, 38.0],
+                size: 10,
+                strips: 1,
+            },
+            // 1: resumed scene 1 underlay (2 strips)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [20.0, 20.0, 52.0, 84.0],
+                size: 32,
+                strips: 2,
+            },
+            // 2: non-resumed scene 1 underlay
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [52.0, 20.0, 84.0, 84.0],
+                size: 32,
+                strips: 1,
+            },
+            // 3: scene 1 fine tile covering tile 0
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 64,
+                strips: 1,
+            },
+        ];
+        // Coarse prefix: tile 1 (2 units), tile 2 (1 unit); then fine tiles 0, 3.
+        let (dag, plan, mut progress) = build_plan(&tiles, &[1, 2, 0, 3]);
+        let (mut f, initial_skips) = UnprimedFrontier::new_with_resumed(
+            dag,
+            &plan,
+            |_| false,
+            |_| None,
+            |t| t == 1,
+            Host::default(),
+            3,
+        )
+        .expect("frontier")
+        .preload(&plan, &progress);
+        assert!(initial_skips.is_empty());
+        // Scene 1 has a resumed coarse tile, so its overview is partial and excluded.
+        assert!(!f.overviews.contains_key(&1));
+        let lower_unit = f.units[0].start;
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // Complete both strips of the resumed coarse tile and the sibling coarse tile.
+        for unit_idx in f.units[1].clone() {
+            progress.complete_strip(1);
+            let rect = plan.units[unit_idx].output_rect;
+            let data = strip_data_with_hole(rect, Some(Rect::new(0, 0, 32, 32)));
+            assert!(f.observe(1, rect, &data, &plan, &progress).is_empty());
+        }
+        progress.complete_strip(2);
+        let rect = plan.units[f.units[2].start].output_rect;
+        let data = strip_data_with_hole(rect, Some(Rect::new(0, 0, 32, 32)));
+        assert!(f.observe(2, rect, &data, &plan, &progress).is_empty());
+
+        // Without a complete overview for scene 1, tile 0 stays waiting for fine evidence.
+        assert!(!f.ready_set().contains(&lower_unit));
+    }
+
+    #[test]
+    fn witnessed_overview_completion_decrements_once_on_final_strip_and_releases() {
+        let tiles = [
+            // 0: lower fine tile waiting on scene 1 fine
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 0,
+                world: [28.0, 28.0, 38.0, 38.0],
+                size: 10,
+                strips: 1,
+            },
+            // 1: scene 1 underlay covering tile 0 (will have nodata hole)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 32,
+                strips: 1,
+            },
+            // 2: scene 1 fine covering tile 0
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 64,
+                strips: 1,
+            },
+            // 3: scene 2 witnessed underlay disjoint from tile 0 (2 strips)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 2,
+                world: [56.0, 56.0, 92.0, 92.0],
+                size: 32,
+                strips: 2,
+            },
+        ];
+        // Coarse prefix: tile 1 (1 unit), tile 3 (2 units); then fine tiles 0, 2.
+        let (dag, plan, mut progress) = build_plan(&tiles, &[1, 3, 0, 2]);
+        let mut unprimed =
+            UnprimedFrontier::new(dag, &plan, |_| false, |_| None, 3).expect("frontier");
+        unprimed.seed_all_valid(&BTreeSet::from([3]));
+        let (mut f, initial_skips) = unprimed.preload(&plan, &progress);
+        assert!(initial_skips.is_empty());
+        assert_eq!(f.overviews[&1].left, 1);
+        assert_eq!(f.overviews[&2].left, 1);
+
+        let lower_unit = f.units[0].start;
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // Finish scene 1's underlay with a nodata hole over tile 0 (world 26..40 -> texels 3..10).
+        progress.complete_strip(1);
+        let r1 = plan.units[f.units[1].start].output_rect;
+        let data1 = strip_data_with_hole(r1, Some(Rect::new(3, 3, 10, 10)));
+        assert!(f.observe(1, r1, &data1, &plan, &progress).is_empty());
+        assert_eq!(f.overviews[&1].left, 0);
+        // Scene 2's witnessed overview is still unfinished, so tile 0 cannot release yet.
+        assert_eq!(f.overviews[&2].left, 1);
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // First strip of witnessed tile 3 must not decrement `left` or release tile 0.
+        let u3_first = f.units[3].start;
+        let u3_second = u3_first + 1;
+        progress.complete_strip(3);
+        let r3_0 = plan.units[u3_first].output_rect;
+        let data3_0 = strip_data_with_hole(r3_0, None);
+        assert!(f.observe(3, r3_0, &data3_0, &plan, &progress).is_empty());
+        assert_eq!(f.overviews[&2].left, 1);
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // Final strip of witnessed tile 3 finishes scene 2's overview and releases tile 0.
+        progress.complete_strip(3);
+        let r3_1 = plan.units[u3_second].output_rect;
+        let data3_1 = strip_data_with_hole(r3_1, None);
+        assert!(f.observe(3, r3_1, &data3_1, &plan, &progress).is_empty());
+        assert_eq!(f.overviews[&2].left, 0);
+        assert!(f.ready_set().contains(&lower_unit));
+    }
+
+    #[test]
+    fn cancelled_overview_completion_finishes_scene_and_releases_predicted_failures() {
+        let tiles = [
+            // 0: lower fine tile waiting on scene 1 fine
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 0,
+                world: [28.0, 28.0, 38.0, 38.0],
+                size: 10,
+                strips: 1,
+            },
+            // 1: scene 1 underlay covering tile 0 (will have nodata hole)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [20.0, 20.0, 52.0, 84.0],
+                size: 32,
+                strips: 1,
+            },
+            // 2: scene 1 underlay inside scene 2 underlay (will be cancelled)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [62.0, 62.0, 74.0, 74.0],
+                size: 16,
+                strips: 1,
+            },
+            // 3: scene 1 fine covering tile 0
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 64,
+                strips: 1,
+            },
+            // 4: scene 2 underlay covering tile 2, disjoint from tile 0
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 2,
+                world: [52.0, 52.0, 88.0, 88.0],
+                size: 32,
+                strips: 1,
+            },
+        ];
+        // Coarse prefix: tiles 4, 1, 2 (3 units); then fine tiles 0, 3.
+        let (dag, plan, mut progress) = build_plan(&tiles, &[4, 1, 2, 0, 3]);
+        let (mut f, initial_skips) = UnprimedFrontier::new(dag, &plan, |_| false, |_| None, 3)
+            .expect("frontier")
+            .preload(&plan, &progress);
+        assert!(initial_skips.is_empty());
+        assert_eq!(f.overviews[&1].left, 2);
+        assert_eq!(f.overviews[&2].left, 1);
+
+        let lower_unit = f.units[0].start;
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // Tile 1 finishes with nodata over tile 0; scene 1 still waits on tile 2.
+        progress.complete_strip(1);
+        let r1 = plan.units[f.units[1].start].output_rect;
+        let data1 = strip_data_with_hole(r1, Some(Rect::new(0, 0, 32, 32)));
+        assert!(f.observe(1, r1, &data1, &plan, &progress).is_empty());
+        assert_eq!(f.overviews[&1].left, 1);
+        assert!(!f.ready_set().contains(&lower_unit));
+
+        // Tile 4 finishes all-valid: scene 2 overview completes, and propagation cancels
+        // tile 2, which finishes scene 1 overview and releases tile 0.
+        progress.complete_strip(4);
+        let r4 = plan.units[f.units[4].start].output_rect;
+        let data4 = strip_data_with_hole(r4, None);
+        let skipped = f.observe(4, r4, &data4, &plan, &progress);
+        assert_eq!(skipped, vec![f.units[2].clone()]);
+        assert!(f.cancelled_tiles().contains(&2));
+        assert_eq!(f.overviews[&1].left, 0);
+        assert_eq!(f.overviews[&2].left, 0);
+        assert!(f.ready_set().contains(&lower_unit));
+    }
+
+    #[test]
+    fn propagate_preserves_release_ordering_and_cancellations_when_overview_finishes() {
+        let tiles = [
+            // 0: scene 0 fine tile waiting on scene 1 fine; released by predicted failure
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 0,
+                world: [28.0, 28.0, 38.0, 38.0],
+                size: 10,
+                strips: 1,
+            },
+            // 1: scene 0 underlay inside scene 2's valid region; must be cancelled, not released
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 0,
+                world: [64.0, 64.0, 72.0, 72.0],
+                size: 8,
+                strips: 1,
+            },
+            // 2: scene 0 underlay under scene 2's nodata corner; released by DAG propagation
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 0,
+                world: [78.0, 78.0, 84.0, 84.0],
+                size: 8,
+                strips: 1,
+            },
+            // 3: scene 1 underlay covering tile 0 (will have nodata hole)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [20.0, 20.0, 52.0, 84.0],
+                size: 32,
+                strips: 1,
+            },
+            // 4: scene 1 underlay inside scene 2's valid region (cancelled by tile 6)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [62.0, 62.0, 74.0, 74.0],
+                size: 16,
+                strips: 1,
+            },
+            // 5: scene 1 fine covering tile 0
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 64,
+                strips: 1,
+            },
+            // 6: scene 2 underlay covering tiles 1, 2, 4 (with nodata in top-right corner over tile 2)
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 2,
+                world: [52.0, 52.0, 88.0, 88.0],
+                size: 36,
+                strips: 1,
+            },
+        ];
+        // Coarse prefix: tiles 6, 3, 4, 1, 2 (5 units); then fine tiles 0, 5.
+        let (dag, plan, mut progress) = build_plan(&tiles, &[6, 3, 4, 1, 2, 0, 5]);
+        let (mut f, initial_skips) = UnprimedFrontier::new(dag, &plan, |_| false, |_| None, 5)
+            .expect("frontier")
+            .preload(&plan, &progress);
+        assert!(initial_skips.is_empty());
+        // Drain initial ready units so we observe exact release order for tile 6's wave.
+        let _ = f.take_released();
+
+        // Finish tile 3 with nodata over tile 0.
+        progress.complete_strip(3);
+        let r3 = plan.units[f.units[3].start].output_rect;
+        let data3 = strip_data_with_hole(r3, Some(Rect::new(0, 0, 32, 32)));
+        assert!(f.observe(3, r3, &data3, &plan, &progress).is_empty());
+        assert!(f.take_released().is_empty());
+
+        // Finish tile 6 with nodata only in texels 26..36 x 26..36 (world 78..88, over tile 2).
+        // Tiles 1 and 4 lie in world 62..74 (texels 10..22), which remain valid.
+        progress.complete_strip(6);
+        let r6 = plan.units[f.units[6].start].output_rect;
+        let data6 = strip_data_with_hole(r6, Some(Rect::new(26, 26, 36, 36)));
+        let skipped = f.observe(6, r6, &data6, &plan, &progress);
+
+        // Both tile 4 (scene 1 underlay) and tile 1 (scene 0 underlay) are cancelled.
+        let cancelled = f.cancelled_tiles();
+        assert!(cancelled.contains(&4));
+        assert!(cancelled.contains(&1));
+        assert!(!cancelled.contains(&2));
+        assert!(!cancelled.contains(&0));
+        assert_eq!(skipped.len(), 2);
+
+        // Exact release order: DAG-released tile 2 first, then overview-predicted tile 0.
+        assert_eq!(f.take_released(), vec![f.units[2].start, f.units[0].start]);
+        assert_eq!(f.overviews[&1].left, 0);
+        assert_eq!(f.overviews[&2].left, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "overview tile finished with zero remaining tiles")]
+    fn finish_overview_tile_panics_on_double_decrement() {
+        let tiles = [
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 0,
+                world: [28.0, 28.0, 38.0, 38.0],
+                size: 10,
+                strips: 1,
+            },
+            TileDef {
+                level: MeshLevel::Underlay,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 32,
+                strips: 1,
+            },
+            TileDef {
+                level: MeshLevel::Fine,
+                scene: 1,
+                world: [20.0, 20.0, 84.0, 84.0],
+                size: 64,
+                strips: 1,
+            },
+        ];
+        let (dag, plan, progress) = build_plan(&tiles, &[1, 0, 2]);
+        let (mut f, _) = UnprimedFrontier::new(dag, &plan, |_| false, |_| None, 1)
+            .expect("frontier")
+            .preload(&plan, &progress);
+        assert!(f.finish_overview_tile(1));
+        let _ = f.finish_overview_tile(1);
     }
 }
