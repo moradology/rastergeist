@@ -539,7 +539,8 @@ test("clipped mosaic analytics use resident expression words after decoded COG e
   };
   const result = () => h.events.findLast(e => e.type === "done");
   await h.run(mosaic);
-  assert.ok(result().stats.bytesBlocks >= 8192);
+  assert.ok(result().stats.bytesMeta + result().stats.bytesBlocks >= 8192);
+  assert.ok(result().proof.strips > 0);
   assert.ok(result().stats.peakArenaBytes <= mosaic.arenaBytes);
   const inner = { ...mosaic, arenaBytes: 1, bounds: [1008, 1944, 1056, 1992] };
   await h.run(inner);
@@ -552,7 +553,8 @@ test("clipped mosaic analytics use resident expression words after decoded COG e
   assert.equal(warm.sketch.invalid, 1);
   await h.run({ ...inner, arenaBytes: mosaic.arenaBytes, coldReload: true });
   const cold = result();
-  assert.ok(cold.stats.bytesBlocks >= 8192);
+  assert.ok(cold.stats.bytesMeta + cold.stats.bytesBlocks >= 8192);
+  assert.ok(cold.proof.strips > 0);
   assert.deepEqual(warm.sketch, cold.sketch);
   assert.deepEqual(warm.histogram, cold.histogram);
 });

@@ -1321,7 +1321,8 @@ impl Engine {
                             self.retry_stale_pack(source);
                             return Action::Yield;
                         }
-                        if !self.sources.packed(source)
+                        if self.draining_enabled
+                            && !self.sources.packed(source)
                             && let Some(bytes) = prefix
                         {
                             self.seed_probe(source, &index, &bytes);
