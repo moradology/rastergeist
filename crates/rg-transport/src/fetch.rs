@@ -914,11 +914,13 @@ impl FetchTable {
         let Some(f) = self.fetches.get_mut(&id) else {
             return Ok(Ingest::default());
         };
-        f.phase = FetchPhase::Streaming;
         let chunk_start = f.cursor;
-        let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+        let chunk_end = chunk_start
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| RangeContract("body exceeds requested range".into()))?;
         match &mut f.body {
             FetchBody::Metadata { buf } => {
+                f.phase = FetchPhase::Streaming;
                 buf.extend_from_slice(chunk);
                 f.cursor = chunk_end;
                 Ok(Ingest {
@@ -1090,9 +1092,26 @@ mod tests {
     #[test]
     fn ingest_rejects_overrun_without_advancing() {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
-        let err = t.ingest(FetchId(1), &[0; 31], true, |_| None).unwrap_err();
+        let id = FetchId(1);
+        let err = t.ingest(id, &[0; 31], true, |_| Some(1)).unwrap_err();
         assert_eq!(err.0, "body exceeds requested range");
-        assert_eq!(t[&FetchId(1)].cursor, 100);
+        assert_eq!(t[&id].cursor, 100);
+        assert_eq!(t[&id].phase, FetchPhase::Unissued);
+        assert_eq!(t[&id].pending_shares().count(), 2);
+
+        let start = u64::MAX - 1;
+        let f = Fetch::blocks(
+            S,
+            start..u64::MAX,
+            vec![blk(0, start, 1)],
+            FetchOwner::Foreground,
+            DrainPolicy::default(),
+        );
+        let mut t = table_with(1, f);
+        assert!(t.ingest(id, &[0; 2], true, |_| Some(1)).is_err());
+        assert_eq!(t[&id].cursor, start);
+        assert_eq!(t[&id].phase, FetchPhase::Unissued);
+        assert_eq!(t[&id].pending_shares().count(), 1);
     }
 
     #[test]
