@@ -17,8 +17,9 @@
 // * Honest coverage: `isCovered`/`ensureCoverage` get the same search parameters
 //   (`stacQuery()`), so a viewport searched with a stricter filter is never treated as covered.
 // * Discovery is always reported: `onDiscovery` fires "searching" when the latest refresh starts
-//   a search and "settled" (with `error` on failure) when it ends, and the post-search render is
-//   flagged `searched: true`, so a UI can update even when that render is deduplicated.
+//   a search and "settled" (with `error` on failure, `aborted: true` on `abort()`) when it ends
+//   or is replaced by a cache-only refresh, and the post-search render is flagged `searched: true`,
+//   so a UI can update even when that render is deduplicated.
 
 /** True when `style.vmin`/`style.vmax` are finite and ordered. */
 export function isValidStyle(style) {
@@ -111,8 +112,9 @@ export class StacViewportController {
    * @param {{ disabled: boolean } | null} [deps.queryButton]
    * @param {(text: string) => void} [deps.setStatus]
    * @param {(event: { state: "searching", seq: number, cached: number }
-   *   | { state: "settled", seq: number, error?: unknown }) => void} [deps.onDiscovery]
-   *   latest-refresh search lifecycle (superseded refreshes report nothing).
+   *   | { state: "settled", seq: number, error?: unknown, aborted?: boolean, covered?: boolean, partial?: boolean }) => void} [deps.onDiscovery]
+   *   latest-refresh search lifecycle (superseded searches stay searching when replaced by another
+   *   search, and settle when aborted or replaced by a cache-only refresh).
    * @param {string[]} [deps.assets]  default `["red", "nir"]`.
    * @param {number} [deps.stacCloudFloor]  minimum cloud cap pushed to STAC (default 50) so the
    *   local cloud slider filters the cache without re-querying.
@@ -229,15 +231,18 @@ export class StacViewportController {
 
     // Record the covered-cell delta before notifying a cache-only render.
     const hit = !shouldFetch && covered ? this.catalog.ensureCoverage(bounds, query) : null;
-    if (!shouldFetch || preview.scenes.length) {
-      if (!shouldFetch) this._rerankPending = false;
-      this._commit(preview);
-      this.renderMosaic(preview, { phase: shouldFetch ? "preview" : "final", seq, searched: false });
-    }
     if (!shouldFetch) {
       previous?.abort();
+      if (previous && seq === this._seq) this._notifySettled({ state: "settled", seq });
+      this._rerankPending = false;
+      this._commit(preview);
+      this.renderMosaic(preview, { phase: "final", seq, searched: false });
       await hit?.catch(() => undefined);
       return { fetched: false };
+    }
+    if (preview.scenes.length) {
+      this._commit(preview);
+      this.renderMosaic(preview, { phase: "preview", seq, searched: false });
     }
 
     const key = this._discoveryKey(bounds, query);
@@ -314,11 +319,25 @@ export class StacViewportController {
     }
   }
 
-  /** Abandon the current refresh's search wait (the search itself follows catalog semantics). */
+  /**
+   * Abandon the current refresh's search wait (the search itself follows catalog semantics).
+   * When a search was active, notifies discovery listeners that it settled as aborted.
+   */
   abort() {
-    this._seq++;
-    this._wait?.abort();
+    const seq = ++this._seq;
+    const previous = this._wait;
     this._wait = null;
+    if (!previous) return;
+    previous.abort();
+    this._notifySettled({ state: "settled", seq, aborted: true, error: previous.signal.reason });
+  }
+
+  _notifySettled(event) {
+    try {
+      this.onDiscovery(event);
+    } catch {
+      // Discovery listener errors must never break abort() or refresh()'s never-reject contract.
+    }
   }
 
   _syncButton() {
