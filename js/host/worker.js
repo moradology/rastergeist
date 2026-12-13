@@ -149,6 +149,8 @@ class Run {
     this.turn = null;      // a pending next-turn pump
     this.onEnd = null;     // called once with the terminal state
     this.filter = null;
+    this.viewportId = undefined;
+    this.abort = new AbortController();
   }
   get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
   /** Live and not being retired: the only state in which a pump or slice wait may proceed. */
@@ -169,6 +171,7 @@ class Run {
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
+      this.abort.abort(`run ${state}`);
       decodePool?.armIdle();
       if (diskCacheOptions.diskCache !== "off") void byteCache.flush().catch(() => {});
       this.gate?.open("retire");
@@ -1078,9 +1081,9 @@ function configureDecoders() {
 
 async function externalDecode(rec) {
   const owner = abi.handle, {spec} = rec;
+  const run = current;
   const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
   try {
-    const run = current;
     const canUpload = () => fresh() && run === current && run.active && run.state === "streaming" &&
       !run.gated && isLocal() && native?.isRgba && !native.installing;
     const uploadBitmap = decodeOptions.decoders?.jpegBitmap && canUpload() && abi.bitmapTile(run.qid, rec)
@@ -1099,7 +1102,7 @@ async function externalDecode(rec) {
         }
         return true;
       } : undefined;
-    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap});
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap, signal: run.abort.signal});
     if (pixels === null || !fresh()) return;
     const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
     for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
@@ -1108,7 +1111,7 @@ async function externalDecode(rec) {
     }
     if (fresh()) abi.remoteBlock({...rec, worker:255, end:0, rows:spec.height});
   } catch {
-    if (fresh()) abi.externalFailed(rec);
+    if (!run.abort.signal.aborted && fresh()) abi.externalFailed(rec);
   } finally { current.pump?.(); }
 }
 
@@ -1151,9 +1154,29 @@ function ensureWasm() {
 // finishes an interrupted manifest installation so the renderer's tile set and draw list stay
 // consistent for the next query (rare: a retire mid-install), settles streaming tiles and opens
 // the pace gate. The run itself ends only on the session's terminal event.
+function finishManifestInstall(run) {
+  if (relay && native && abi?.handle) {
+    abi.setNativeResidencyCap(native.byteCap);
+    syncFixedGpuBytes();
+  }
+  clock.expireLabels();
+  requestDraw();
+  if (native && abi?.handle) {
+    self.postMessage({
+      type: "nativeView",
+      ...(relay && { epoch: relay.epoch }),
+      qid: run.view,
+      viewportId: run.viewportId,
+      rowStreaming: native.rowStreaming,
+      proof: liveCounters(),
+    });
+  }
+}
+
 function retire(kind) {
   const run = current;
   if (run.live) run.retiring = true;
+  run.abort.abort("retire");
   const job = run.job;
   run.job = null;
   if (job) {
@@ -1161,6 +1184,7 @@ function retire(kind) {
       for (const _ of job) display.touch();
       display.touch();
       // The finished tiles are drawable: they bring their plan's floor.
+      finishManifestInstall(run);
     } catch {
       dropAllTiles("retire: interrupted install failed");
     }
@@ -1284,10 +1308,11 @@ function needsReplan(planned, desired) {
     return { replan: false, filterUpgrade: false };
   }
   const mosaic = planned.kind === "mosaic";
-  const filterUpgrade = mosaic && current.filter === "nearestPending" && desired.bilinear;
+  const upgradingBilinear = current.live && current.filter === "upgrading" && desired.bilinear;
+  const filterUpgrade = mosaic && !planned.bilinear && desired.bilinear && !upgradingBilinear;
   const needsPages = !mosaic || !isLocal() || (native?.pagedScenes?.some(scene => scene.levels.length > 1) ?? false);
   const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
-  const filterChanged = desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
+  const filterChanged = !upgradingBilinear && desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
   return { replan: filterChanged || lutExposed, filterUpgrade };
 }
 
@@ -1495,6 +1520,9 @@ async function probe(msg) {
         self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets });
       } else if (state === "failed" || run.error) {
         fail(run.error ?? run.message);
+      } else if (state === "cancelled") {
+        const message = "Probe cancelled";
+        self.postMessage({ type: "probeError", seq: msg.seq, superseded: false, cancelled: true, message, error: message });
       } else {
         const message = "Probe superseded by a newer request";
         self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
@@ -2272,6 +2300,16 @@ function configureTransport(url, sourceId, fetchId) {
 // A replay (filter refresh, visibility, restore) plans the submitted view, but keeps the
 // display state (`camera`) that camera messages have moved since.
 function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
+  // Consume one-shot reload/force flags once execution actually begins so deferred submits
+  // (while hidden, restoring context, relay-suspended, or falling back) still execute cold once,
+  // while subsequent replays (tab hide/show, context restore, fallback, relay resync) stay warm.
+  if (replayToken && (replayToken.msg.coldReload || replayToken.msg.forceReplay || replayToken.msg.force)) {
+    const cleaned = { ...replayToken.msg };
+    delete cleaned.coldReload;
+    delete cleaned.forceReplay;
+    delete cleaned.force;
+    replayToken = Object.freeze({ ...replayToken, msg: cleaned });
+  }
   // The host's current style for this submit: restyles replace `replay`, not `msg`.
   const style = () => replayToken?.msg ?? msg;
   const slowMo = msg.slowMo ?? "off";
@@ -2520,6 +2558,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       : abi.submit("viewportRgb", {
         bindings, bounds, width, height, resample, ir: rgbIrBytes, vmin, vmax, gamma,
       });
+    if (mosaic && filterUpgrade) updateStyle({ ...style(), resample: 0 });
   } else {
     let effectiveRampKind = rampKind;
     let palette = null;
@@ -2569,14 +2608,21 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   submittedQid = qid;
-  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned });
+  const upgrading = Boolean(filterUpgrade && mosaic && !msg.composite);
+  const tokenEpoch = replayToken?.epoch ?? null;
+  const initialPlanned = upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned;
+  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned: initialPlanned });
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
+  run.viewportId = msg.viewportId;
   if (mosaic && !msg.composite) {
-    run.filter = filterUpgrade ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
+    run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = state => {
-      if (filterUpgrade && state !== "superseded" && native && surface.name === "active") {
+      if (upgrading && state === "done" && replayToken?.epoch === tokenEpoch) {
+        replayToken = Object.freeze({ ...replayToken, planned });
+      }
+      if (upgrading && (state !== "superseded" || submittedQid === 0) && native && surface.name === "active") {
         updateStyle(style());
-        run.filter = "exact";
+        run.filter = state === "done" ? "exact" : "nearestPending";
       }
     };
   }
@@ -2685,13 +2731,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
       if (step.done) {
         if (run.live) run.to("streaming", { job: null }); else run.job = null;
-        if (relay) {
-          abi.setNativeResidencyCap(native.byteCap);
-          syncFixedGpuBytes();
-        }
-        clock.expireLabels();
-        requestDraw();
-        self.postMessage({ type: "nativeView", ...(relay && { epoch: relay.epoch }), qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        finishManifestInstall(run);
         // A restyle may have arrived before this nearest plan published its footprint.
         // Only now can the planner tell whether it omitted a bilinear donor.
 
