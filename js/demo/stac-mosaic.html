@@ -399,6 +399,7 @@
     let gpuMiB = 32;
     let labels = [];
     let currentMosaic = null;
+    let acceptedMosaic = null; // { renderId, mosaic } bound to the last render accepted by client.requestRender()
     // True after `client.cancel({ clear: true })` until the next render is posted: the worker
     // draws only the background, so late HUD events of the blanked render are ignored.
     let frameCleared = false;
@@ -646,6 +647,7 @@
 
     // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
     function clearFrame() {
+      acceptedMosaic = null;
       lastRenderedBounds = null;
       if (singleViewport) {
         paintedBounds = null;
@@ -715,6 +717,9 @@
     function onRenderResult(result, mosaic, info = null, bounds = null) {
       const n = mosaic?.scenes.length ?? 0;
       if (result.status === "submitted" || result.status === "queued") {
+        if (mosaic && (result.renderId === undefined || result.renderId === client.renderId)) {
+          acceptedMosaic = { renderId: result.renderId ?? client.renderId, mosaic };
+        }
         if (bounds) lastRenderedBounds = bounds;
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
@@ -765,7 +770,8 @@
         localPending = false;
         const isCurrent = localFactorySeq > 0 && localFactorySeq === localSeq &&
           (result.renderId === undefined || result.renderId === client.renderId);
-        onRenderResult(result, localBuilt, null, isCurrent ? localOpts?.bounds ?? null : null);
+        if (!isCurrent) return;
+        onRenderResult(result, localBuilt, null, localOpts?.bounds ?? null);
       });
     }
 
@@ -890,10 +896,11 @@
 
     let seriesGeneration = 0;
     async function inspectTimeline(clientX, clientY) {
-      const mosaic = currentMosaic;
-      if (!mosaic?.scenes.length || !client.ready || frameCleared) return;
+      const snapshot = acceptedMosaic;
+      const mosaic = snapshot?.mosaic;
+      if (!mosaic?.scenes.length || !client.ready || frameCleared || snapshot.renderId !== client.renderId) return;
       const generation = ++seriesGeneration;
-      const renderId = client.renderId;
+      const renderId = snapshot.renderId;
       const current = () => generation === seriesGeneration && renderId === client.renderId && !frameCleared;
       const x = cam.cx + (clientX - viewLeft - viewW / 2) * cam.res;
       const y = cam.cy - (clientY - viewTop - viewH / 2) * cam.res;
@@ -1133,7 +1140,7 @@
       showTiles(m.proof);
       const s = m.stats;
       const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
-      const scenes = currentMosaic?.scenes.length ?? 0;
+      const scenes = (acceptedMosaic?.renderId === client.renderId ? acceptedMosaic.mosaic : currentMosaic)?.scenes.length ?? 0;
       $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
       // Warm: decoded from the block cache (units emitted) or every tile already GPU-resident.

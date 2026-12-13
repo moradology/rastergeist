@@ -99,6 +99,8 @@ class FakeElement {
     this.style = {};
     this.classList = new ClassList(attrs.class);
     this.listeners = new Map();
+    this.children = [];
+    this.namespaceURI = "http://www.w3.org/2000/svg";
     this.ctx = null;
     this.width = 300;
     this.height = 150;
@@ -123,6 +125,8 @@ class FakeElement {
   }
   closest() { return null; }
   setPointerCapture() {}
+  replaceChildren(...nodes) { this.children = nodes; }
+  append(...nodes) { this.children.push(...nodes); }
   getContext(kind) { assert.equal(kind, "2d"); return (this.ctx ??= fakeContext()); }
   transferControlToOffscreen() { return { offscreen: this.id }; }
   getBoundingClientRect() { return this.rect; }
@@ -208,6 +212,7 @@ async function mount(search = "") {
     document: {
       hidden: false,
       getElementById: (id) => dom.get(id) ?? null,
+      createElementNS: (_ns, tag) => new FakeElement(tag, {}),
       addEventListener() {},
       removeEventListener() {},
     },
@@ -901,5 +906,66 @@ describe("stac-mosaic.html glue (real page script)", () => {
     await flush(6);
     const clearsAfterDisjoint = p.worker.of("cancel").filter((m) => m.clear).length;
     assert.ok(clearsAfterDisjoint > clearsBefore, "disjoint uncached search must blank the frame");
+  });
+
+  test("rejected formula leaves pixel-series mosaic snapshot bound to previously accepted render", async () => {
+    const p = await mount();
+    const datedItems = [
+      { ...item("S1", TAHOE_BOX, 5), properties: { ...item("S1", TAHOE_BOX, 5).properties, datetime: "2026-07-01T18:50:00Z" } },
+      { ...item("S2", TAHOE_BOX, 20), properties: { ...item("S2", TAHOE_BOX, 20).properties, datetime: "2026-07-15T18:50:00Z" } },
+      { ...item("S3", TAHOE_BOX, 40), properties: { ...item("S3", TAHOE_BOX, 40).properties, datetime: "2026-08-10T18:50:00Z" } },
+    ];
+    p.net.calls[0].respond(datedItems);
+    await flush(6);
+    assert.equal(p.worker.renders().length, 1, "initial 2-scene Tahoe render accepted (cloud <= 25%)");
+    const acceptedRender = p.worker.renders()[0];
+    assert.equal(acceptedRender.scenes.length, 2);
+
+    // Enter a broken formula and change maxCloud so a 3-scene mosaic is built on BOTH scheduled
+    // (slider) and direct (Enter) paths — both must fail formula validation without overwriting
+    // the accepted mosaic snapshot.
+    p.$("exprInput").value = "unknown_band + 1";
+    p.set("maxCloud", 50, "input");
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 1, "scheduled render with invalid formula did not post");
+    assert.match(p.status(), /Formula error/);
+
+    // Direct submit via Enter on the broken formula.
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    await flush();
+    assert.equal(p.worker.renders().length, 1, "direct render with invalid formula did not post");
+
+    // Click the map to trigger inspectTimeline: must use the previously accepted 2-scene mosaic's
+    // acquisition dates (2026-07-01 and 2026-07-15), NOT the rejected 3-scene mosaic (2026-08-10).
+    const wrap = p.$("mapWrap");
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    wrap.dispatch("pointerup", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    await flush();
+    const req = p.worker.of("inspectSeries").at(-1);
+    assert.ok(req, "inspectSeries posted for the retained render");
+    p.worker.emit({
+      type: "inspectedSeries",
+      seq: req.seq,
+      result: {
+        samples: [
+          { scene: 0, valid: true, value: 0.25 },
+          { scene: 1, valid: true, value: 0.75 },
+        ],
+        httpGets: 0,
+        bytesFetched: 0,
+        ms: 2,
+      },
+    });
+    await flush();
+    assert.match(p.$("seriesSummary").textContent, /2026-07-01 – 2026-07-15/,
+      "series summary uses accepted render's acquisition dates, not the rejected 3-scene mosaic");
+    const titles = p.$("seriesPlot").children
+      .filter((c) => c.tagName === "CIRCLE")
+      .map((c) => c.children[0]?.textContent ?? "");
+    assert.equal(titles.length, 2);
+    assert.ok(titles.some((t) => t.startsWith("2026-07-01T18:50:00Z")));
+    assert.ok(titles.some((t) => t.startsWith("2026-07-15T18:50:00Z")));
+    assert.ok(!titles.some((t) => t.includes("2026-08-10")), "rejected scene date must not leak into tooltips");
   });
 });

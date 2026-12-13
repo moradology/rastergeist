@@ -1776,18 +1776,15 @@ function relaySink(epoch, window) {
   return sink;
 }
 
-function initRelay(msg) {
-  const caps = msg.capabilities ?? {};
-  relay = relaySink(msg.epoch ?? 0, Math.max(1 << 20, msg.relayWindow ?? RELAY_WINDOW));
-  canvas = { width: 1, height: 1 };
-  gl = null; // The host owns the context; the worker holds no GL objects.
-  bufferBytes = 0;
-  capabilities = {
+function normalizeRelayCapabilities(caps = {}, prev = null) {
+  const maxTextureSize = Number(caps.maxTextureSize);
+  const gpuBudgetBytes = Number(caps.gpuBudgetBytes);
+  return {
     tested: true, reason: null, relay: true,
-    maxTextureSize: Number(caps.maxTextureSize) || 4096,
-    gpuBudgetBytes: Number(caps.gpuBudgetBytes) || 64 * 1024 * 1024,
-    tier: caps.tier ?? "relay",
-    df64Verified: caps.df64Verified ?? false,
+    maxTextureSize: Number.isFinite(maxTextureSize) && maxTextureSize > 0 ? maxTextureSize : (prev?.maxTextureSize ?? 4096),
+    gpuBudgetBytes: Number.isFinite(gpuBudgetBytes) && gpuBudgetBytes > 0 ? gpuBudgetBytes : (prev?.gpuBudgetBytes ?? 64 * 1024 * 1024),
+    tier: caps.tier ?? prev?.tier ?? "relay",
+    df64Verified: caps.df64Verified !== undefined ? Boolean(caps.df64Verified) : (prev?.df64Verified ?? false),
     // The host's probe decides whether its context can hold the page pool.
     stackLimit: caps.stackLimit ?? 0,
     gpuExpr: caps.gpuExpr === true,
@@ -1795,6 +1792,14 @@ function initRelay(msg) {
     pagedNative: caps.pagedNative === true,
     maxArrayTextureLayers: Number(caps.maxArrayTextureLayers) || 0,
   };
+}
+
+function initRelay(msg) {
+  relay = relaySink(msg.epoch ?? 0, Math.max(1 << 20, msg.relayWindow ?? RELAY_WINDOW));
+  canvas = { width: 1, height: 1 };
+  gl = null; // The host owns the context; the worker holds no GL objects.
+  bufferBytes = 0;
+  capabilities = normalizeRelayCapabilities(msg.capabilities);
   byteCap = capabilities.gpuBudgetBytes;
 }
 
@@ -1924,13 +1929,9 @@ self.onmessage = async (ev) => {
     relay.epoch = msg.epoch;
     // A restored context can come back on another adapter: the host re-probes its limits.
     if (msg.capabilities) {
-      const caps = msg.capabilities;
-      capabilities.maxTextureSize = Number(caps.maxTextureSize) || capabilities.maxTextureSize;
-      capabilities.maxArrayTextureLayers = Number(caps.maxArrayTextureLayers) || 0;
-      capabilities.gpuExpr = caps.gpuExpr === true;
-      capabilities.rawFixedBytes = caps.rawFixedBytes ?? 0;
-      capabilities.stackLimit = caps.stackLimit ?? 0;
-      capabilities.pagedNative = caps.pagedNative === true;
+      capabilities = normalizeRelayCapabilities(msg.capabilities, capabilities);
+      byteCap = Math.min(replayToken?.msg?.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
+      if (native) native.byteCap = byteCap;
     }
     relay.ops = [];
     relay.transfer = [];

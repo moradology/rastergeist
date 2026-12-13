@@ -782,7 +782,14 @@ export class RastergeistClient {
       this._pixelWaiters.shift()?.resolve(m);
       return;
     }
-    if (m.type === "seriesStarted") {this._lastKey = null;this._restyles = [];return;}
+    if (m.type === "seriesStarted") {
+      const w = this._inspectWaiters.get(m.seq);
+      if (w && w.renderSeq === this._renderSeq) {
+        this._lastKey = null;
+        this._restyles = [];
+      }
+      return;
+    }
     if (["seriesSample", "inspectedSeries", "seriesError"].includes(m.type)) {
       const w = this._inspectWaiters.get(m.seq);
       if (!w) return;
@@ -1094,13 +1101,29 @@ export class RastergeistClient {
     const viewportId = this._renderSeq + 1;
     msg.viewportId = viewportId;
     if (!this.ready) {
+      // A queued message has not crossed the structured-clone boundary yet: snapshot the
+      // complete payload (and copy any SharedArrayBuffer-backed views) so caller mutations
+      // cannot alter what posts on ready.
+      const detachShared = (v) => {
+        if (ArrayBuffer.isView(v)) {
+          return typeof SharedArrayBuffer !== "undefined" && v.buffer instanceof SharedArrayBuffer
+            ? new v.constructor(v)
+            : v;
+        }
+        if (Array.isArray(v)) {
+          for (let i = 0; i < v.length; i++) v[i] = detachShared(v[i]);
+        } else if (v && typeof v === "object") {
+          for (const k of Object.keys(v)) v[k] = detachShared(v[k]);
+        }
+        return v;
+      };
+      const queued = detachShared(structuredClone(msg));
+      if (queued.rgbIrBytes) queued.rgbIrBytes = queued.rgbIrBytes.map((ir) => Uint8Array.from(ir));
+      else queued.irBytes = Uint8Array.from(queued.irBytes);
+      this._queued = queued;
       this._lastKey = key;
       this._renderSeq = viewportId;
       this._sketch = null;
-      // A queued message has not crossed the structured-clone boundary yet.
-      if (msg.rgbIrBytes) msg.rgbIrBytes = msg.rgbIrBytes.map(ir => Uint8Array.from(ir));
-      else msg.irBytes = Uint8Array.from(msg.irBytes);
-      this._queued = msg;
       return { status: "queued", renderId: viewportId };
     }
     // A render posted from a `ready` listener supersedes the queued pre-ready one. The dedup key
@@ -1294,6 +1317,13 @@ export class RastergeistClient {
   async inspectSeries(x,y,opts = {}) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
     const msg = seriesRequest(x, y, opts, this._seriesIr);
+    const renderSeq = this._renderSeq;
+    // Synchronously fence dedup for fetching drills: the worker may supersede the active render
+    // before `seriesStarted` reaches the main thread. Warm/cache-only (`fetch: false`) stays non-disruptive.
+    if (msg.fetch) {
+      this._lastKey = null;
+      this._restyles = [];
+    }
     const seq = ++this._requestSeq, ms = opts.timeoutMs ?? 20000;
     return new Promise((resolve,reject) => {
       const timer = ms > 0 && Number.isFinite(ms) ? setTimeout(() => {
@@ -1302,7 +1332,7 @@ export class RastergeistClient {
           reject(new Error("inspectSeries() timed out"));
         }
       },ms) : null;
-      this._inspectWaiters.set(seq,{resolve,reject,timer,onSample:opts.onSample});
+      this._inspectWaiters.set(seq,{resolve,reject,timer,onSample:opts.onSample,renderSeq});
       this._post({...msg,seq});
     });
   }

@@ -3030,3 +3030,251 @@ test("MapLibre resolves every scene against the page and drills the first RGB ex
   assert.deepEqual(urls(req), expected);
   assert.deepEqual(req.irBytes, compileFormula("b0 + 1", { b0: 0 }));
 });
+
+test("MapLibre seriesStarted replans an interrupted render once on completion/failure, not on warm or superseded series", async (t) => {
+  const h = setup(t);
+  // Establish an active plan for the initial camera.
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._plan(true);
+  const plans = () => h.worker.posted.filter((m) => m.type === "nativeTiles3857").length;
+  assert.equal(plans(), 1);
+  assert.equal(h.layer.getTelemetry().state, "streaming");
+
+  // 1. Warm / cache-only series (no seriesStarted) must NOT replan.
+  const warmP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: false });
+  const warmReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "inspectedSeries", seq: warmReq.seq, result: { samples: [] } });
+  await warmP;
+  assert.equal(plans(), 1, "warm series must not trigger a replan");
+
+  // 2. Fetching series that interrupts the active render (seriesStarted) replans once on completion.
+  const fetchP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true });
+  const fetchReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesStarted", seq: fetchReq.seq });
+  assert.equal(h.layer.getTelemetry().state, "idle", "seriesStarted clears inFlight for the interrupted render");
+  h.worker.emit({ type: "inspectedSeries", seq: fetchReq.seq, result: { samples: [] } });
+  await fetchP;
+  assert.equal(plans(), 2, "interrupted render is replanned exactly once on series completion");
+
+  // 3. Interrupted render also replans once when the fetching series fails.
+  const errP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true });
+  const errReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesStarted", seq: errReq.seq });
+  h.worker.emit({ type: "seriesError", seq: errReq.seq, message: "HTTP 500" });
+  await assert.rejects(errP, /HTTP 500/);
+  assert.equal(plans(), 3, "interrupted render is replanned once on series error");
+
+  // 4. If a newer render supersedes the interrupted revision before completion, do NOT replan.
+  const supP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true });
+  const supReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesStarted", seq: supReq.seq });
+  h.layer._plan(true); // newer render supersedes the interrupted revision
+  assert.equal(plans(), 4);
+  h.worker.emit({ type: "inspectedSeries", seq: supReq.seq, result: { samples: [] } });
+  await supP;
+  assert.equal(plans(), 4, "superseded series must not trigger an extra replan");
+
+  // 5. Concurrent back-to-back fetching series A -> B: A's rejection arriving before B's
+  // seriesStarted must NOT trigger a replan that supersedes B; replan happens once after B ends.
+  const aP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true });
+  const aReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesStarted", seq: aReq.seq });
+  const bP = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/two"], { fetch: true });
+  const bReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesError", seq: aReq.seq, message: "Series superseded" });
+  await assert.rejects(aP, /superseded/i);
+  assert.equal(plans(), 4, "A's rejection must not replan while fetching series B is still pending");
+  h.worker.emit({ type: "seriesStarted", seq: bReq.seq });
+  h.worker.emit({ type: "inspectedSeries", seq: bReq.seq, result: { samples: [] } });
+  await bP;
+  assert.equal(plans(), 5, "replan triggers once after the last concurrent fetching series finishes");
+
+  // 6. Late seriesStarted for a missing/timed-out waiter must be ignored (no inFlight clear).
+  assert.equal(h.layer.getTelemetry().state, "streaming");
+  h.worker.emit({ type: "seriesStarted", seq: 99999 });
+  assert.equal(h.layer.getTelemetry().state, "streaming", "orphan seriesStarted does not clear inFlight");
+});
+
+test("MapLibre null readAnalytics() triggers bounded _onRenderError/_resync recovery without leaking GL state", (t) => {
+  const h = setup(t, { dirty: true, layer: { verifyState: "always" } });
+  const errors = [];
+  h.layer.on("error", (e) => errors.push(e));
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._renderer.readAnalytics = () => null;
+  const epochBefore = h.layer._epoch;
+
+  // Deliver a stackAnalytics relay op whose readback returns null.
+  h.worker.emit({
+    type: "relay",
+    epoch: epochBefore,
+    ops: [{ op: "stackAnalytics", query: 7, request: [0, 0, 16, 16], address: 0 }],
+  });
+  h.layer.render(h.gl, h.cam.matrix);
+
+  // Must not silently drop the reply; must trigger _onRenderError() -> relayResync with clean GL state.
+  assert.equal(h.worker.posted.filter((m) => m.type === "stackAnalytics").length, 0);
+  const resync = h.worker.last("relayResync");
+  assert.ok(resync, "null readAnalytics() triggers relayResync recovery");
+  assert.equal(resync.epoch, epochBefore + 1);
+  assert.equal(resync.resubmit, true);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /analytics readback/i);
+  assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
+});
+
+test("MapLibre repeated composite-draw + null readAnalytics() cycles hit the bounded failure cap", (t) => {
+  const h = setup(t);
+  const errors = [];
+  h.layer.on("error", (e) => errors.push(e));
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._renderer.readAnalytics = () => null;
+  // Stub apply/draw so each cycle draws composite pixels (resetting _recovery via _noteHealthy(true))
+  // before hitting the next null readAnalytics().
+  const origApply = h.layer._renderer.apply.bind(h.layer._renderer);
+  h.layer._renderer.apply = (op) => { if (op.op !== "compositePatch") return origApply(op); };
+  Object.defineProperty(h.layer._renderer, "drawsData", { get: () => true, configurable: true });
+  h.layer._draw = () => false;
+
+  for (let i = 0; i < 4; i++) {
+    const epoch = h.layer._epoch;
+    // Frame 1: composite pixels upload and draw -> _noteHealthy(true) clears _recovery.
+    h.worker.emit({ type: "relay", epoch, ops: [{ op: "compositePatch", values: new Uint32Array(4) }] });
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.layer._recovery, null, `cycle ${i}: composite draw cleared _recovery`);
+    // Frame 2: stackAnalytics readback returns null.
+    h.worker.emit({
+      type: "relay",
+      epoch,
+      ops: [{ op: "stackAnalytics", query: i + 1, request: [0, 0, 16, 16], address: 0 }],
+    });
+    h.layer.render(h.gl, h.cam.matrix);
+  }
+  assert.equal(h.layer._state, "failed", "4th consecutive null analytics readback terminates recovery loop");
+  assert.equal(errors.at(-1)?.fatal, true);
+  assert.match(errors.at(-1)?.message ?? "", /analytics readback/i);
+});
+
+test("MapLibre relayResync sends reprobed capabilities even when paging is disabled", (t) => {
+  const h = setup(t);
+  h.layer._pagedNative = false;
+  h.layer._caps = { ...h.layer._caps, gpuBudgetBytes: 12 * 1024 * 1024, tier: "mobile", maxTextureSize: 2048 };
+  h.layer._resync("context restored", true);
+  const resync = h.worker.last("relayResync");
+  assert.ok(resync?.capabilities, "relayResync carries capabilities even when pagedNative is false");
+  assert.equal(resync.capabilities.gpuBudgetBytes, 12 * 1024 * 1024);
+  assert.equal(resync.capabilities.tier, "mobile");
+  assert.equal(resync.capabilities.maxTextureSize, 2048);
+});
+
+test("worker relayResync updates GPU budget, tier, and effective native byte cap before replay", async (t) => {
+  const mem = new WebAssembly.Memory({ initial: 16 });
+  let nextAlloc = 1024;
+  const gpuBudgets = [];
+  const residencyCaps = [];
+  const submitSizes = [];
+  let qid = 0;
+  const fakeExports = new Proxy({
+    memory: mem,
+    rg_abi_version: () => 5,
+    rg_alloc: (n) => { const p = nextAlloc; nextAlloc = (nextAlloc + n + 7) & ~7; return p; },
+    rg_free: () => {},
+    rg_engine_new: () => 1,
+    rg_engine_free: () => {},
+    rg_poll: () => 0,
+    rg_command: (_h, inPtr, _inLen, outPtr) => {
+      const iv = new DataView(mem.buffer, inPtr);
+      const ov = new DataView(mem.buffer, outPtr);
+      const op = iv.getUint32(0, true);
+      if (op === 2) { gpuBudgets.push(Number(iv.getBigUint64(4, true))); return 0; }
+      if (op === 38) { residencyCaps.push(Number(iv.getBigUint64(4, true))); return 0; }
+      if (op === 12) {
+        // limits: EV.limits (tag 19) with 6 u32s
+        ov.setUint32(0, 19, true); ov.setUint32(4, 24, true);
+        ov.setUint32(8, 256, true); ov.setUint32(12, 16, true); ov.setUint32(16, 256, true);
+        ov.setUint32(20, 16, true); ov.setUint32(24, 16, true); ov.setUint32(28, 0, true);
+        return 32;
+      }
+      if (op === 9) {
+        // resolveSource: EV.source (tag 16)
+        ov.setUint32(0, 16, true); ov.setUint32(4, 4, true); ov.setUint32(8, 1, true);
+        return 12;
+      }
+      if (op === 10) {
+        // resolveOrigin: EV.origin (tag 17)
+        ov.setUint32(0, 17, true); ov.setUint32(4, 4, true); ov.setUint32(8, 1, true);
+        return 12;
+      }
+      if (op === 23) {
+        // arena: EV.arena (tag 22) + 2 u64s
+        ov.setUint32(0, 22, true); ov.setUint32(4, 16, true);
+        ov.setBigUint64(8, 0n, true); ov.setBigUint64(16, 0n, true);
+        return 24;
+      }
+      if (op === 27) {
+        // rampLut: EV.rampLut (tag 26) + 1024 bytes
+        ov.setUint32(0, 26, true); ov.setUint32(4, 1024, true);
+        return 1032;
+      }
+      if (op === 16) {
+        // submit: op(4) + bins(4) + min(4) + max(4) + paletteLen(4) + palette + flags(4) + kind(4) + pairCount(4) + pairs + bounds(32) + width(4) + height(4)
+        let off = 4 + 4 + 4 + 4;
+        const palLen = iv.getUint32(off, true); off += 4 + palLen;
+        off += 4; // flags (no projection, no sceneValues)
+        off += 4; // kind (6 = nativeCamera)
+        const nPairs = iv.getUint32(off, true); off += 4 + nPairs * 8;
+        off += 32; // bounds (4 * f64)
+        submitSizes.push([iv.getUint32(off, true), iv.getUint32(off + 4, true)]);
+        ov.setUint32(0, 1, true); ov.setUint32(4, 4, true); ov.setUint32(8, ++qid, true);
+        return 12;
+      }
+      return 0;
+    },
+  }, { get: (target, prop) => (prop in target ? target[prop] : () => 0) });
+  t.mock.method(globalThis, "fetch", async () => new Response(new Uint8Array(8), { headers: { "Content-Type": "application/wasm" } }));
+  t.mock.method(WebAssembly, "instantiateStreaming", async () => ({ module: {}, instance: { exports: fakeExports } }));
+  const emitted = [];
+  const scope = { location: new URL("../host/worker.js", import.meta.url), postMessage: (m) => emitted.push(m) };
+  globalThis.self = scope;
+  globalThis.requestAnimationFrame = () => 0;
+  t.after(() => { delete globalThis.self; delete globalThis.requestAnimationFrame; });
+
+  await import(new URL(`../host/worker.js?resync-caps=${Date.now()}`, import.meta.url).href);
+
+  // 1. Init relay as desktop with 64 MiB GPU budget.
+  await scope.onmessage({
+    data: {
+      type: "init", relay: true, epoch: 1, pagedNative: true, gpuExpr: false,
+      capabilities: { maxTextureSize: 8192, gpuBudgetBytes: 64 << 20, tier: "desktop", pagedNative: true, maxArrayTextureLayers: 256 },
+    },
+  });
+  const readyMsg = emitted.find((m) => m.type === "ready");
+  assert.ok(readyMsg, `worker emitted ready: ${JSON.stringify(emitted)}`);
+  assert.equal(readyMsg.gpuBudgetBytes, 64 << 20);
+  assert.equal(readyMsg.tier, "desktop");
+
+  // 2. Submit a render at 1000x800, dpr=2 (desktop plans at full pixels 1000x800).
+  await scope.onmessage({
+    data: {
+      type: "nativeTiles3857",
+      sources: ["https://tiles.test/a.tif"],
+      irBytes: compileFormula("b0", { b0: 0 }),
+      bounds: [0, 0, 1000, 800],
+      width: 1000, height: 800, dpr: 2,
+      rampKind: 0, vmin: 0, vmax: 1, resample: 0, discrete: false,
+      arenaBytes: 16 << 20, bandRows: 16, mesh: false, slowMo: "off", viewportId: 1,
+    },
+  });
+  assert.equal(residencyCaps.at(-1), 64 << 20, `initial residency cap reflects 64 MiB budget: ${JSON.stringify(emitted)}`);
+  assert.deepEqual(submitSizes.at(-1), [1000, 800], "desktop tier plans at full pixels");
+
+  // 3. Relay resync with restored mobile context and smaller 16 MiB GPU budget.
+  await scope.onmessage({
+    data: {
+      type: "relayResync", epoch: 2, resubmit: true,
+      capabilities: { maxTextureSize: 4096, gpuBudgetBytes: 16 << 20, tier: "mobile", pagedNative: true, maxArrayTextureLayers: 128 },
+    },
+  });
+  assert.equal(residencyCaps.at(-1), 16 << 20, "resynced residency cap reflects restored 16 MiB budget");
+  assert.ok(gpuBudgets.at(-1) < (16 << 20) && gpuBudgets.at(-1) > (15 << 20), "resynced native GPU budget recomputed from 16 MiB cap");
+  assert.deepEqual(submitSizes.at(-1), [500, 400], "mobile tier plans at CSS pixels (width/dpr, height/dpr)");
+});

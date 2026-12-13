@@ -245,6 +245,77 @@ describe("requestRender dedup", () => {
     client.dispose();
     assert.equal(client.requestRender(BASE).status, "disposed");
   });
+
+  test("inspectSeries({ fetch: true }) synchronously fences dedup; fetch: false stays deduped", async () => {
+    const { client, worker } = await readyClient();
+    assert.deepEqual(client.requestRender(BASE), { status: "submitted", renderId: 1 });
+    assert.equal(worker.renders(), 1);
+
+    // Warm / cache-only drill does not supersede the active render: requestRender(A) stays deduped.
+    const warm = client.inspectSeries(50, 50, { fetch: false });
+    const warmReq = worker.last("inspectSeries");
+    assert.equal(warmReq.fetch, false);
+    assert.deepEqual(client.requestRender(BASE), { status: "deduped", renderId: 1 });
+    assert.equal(worker.renders(), 1);
+    worker.emit({ type: "inspectedSeries", seq: warmReq.seq, result: { samples: [] } });
+    await warm;
+
+    // Fetching drill synchronously clears the dedup key before async seriesStarted arrives,
+    // so an immediate requestRender(A) is NOT falsely deduped.
+    const fetching = client.inspectSeries(50, 50, { fetch: true });
+    const fetchReq = worker.last("inspectSeries");
+    assert.equal(fetchReq.fetch, true);
+    assert.deepEqual(client.requestRender(BASE), { status: "submitted", renderId: 2 });
+    assert.equal(worker.renders(), 2);
+
+    // A late seriesStarted for the superseded series must not clobber render 2's dedup key.
+    worker.emit({ type: "seriesStarted", seq: fetchReq.seq });
+    assert.deepEqual(client.requestRender(BASE), { status: "deduped", renderId: 2 });
+    assert.equal(worker.renders(), 2);
+
+    worker.emit({ type: "seriesError", seq: fetchReq.seq, message: "Series superseded" });
+    await assert.rejects(fetching, /superseded/i);
+
+    // A late seriesStarted for a missing/timed-out waiter must NOT clear the active render's dedup key.
+    worker.emit({ type: "seriesStarted", seq: 9999 });
+    assert.deepEqual(client.requestRender(BASE), { status: "deduped", renderId: 2 });
+    assert.equal(worker.renders(), 2);
+  });
+
+  test("pre-ready requestRender snapshots mutable caller arrays/objects and SharedArrayBuffer views before queuing", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init({});
+    const sources = ["https://example.com/a.tif"];
+    const bounds = [0, 0, 100, 100];
+    const inputs = [{ url: "https://example.com/a.tif", band: 0 }];
+    const compiled = compileFormula("elev", { elev: 0 });
+    const sab = new SharedArrayBuffer(compiled.byteLength);
+    const sharedIr = new Uint8Array(sab);
+    sharedIr.set(compiled);
+    const { formula: _f, ...noFormula } = BASE;
+    assert.deepEqual(client.requestRender({ ...noFormula, irBytes: sharedIr, sources, bounds, inputs }), { status: "queued", renderId: 1 });
+
+    // Mutate caller-owned arrays/objects AND the SharedArrayBuffer backing irBytes before worker readiness.
+    sources[0] = "https://example.com/b.tif";
+    bounds[0] = 999;
+    inputs[0].url = "https://example.com/b.tif";
+    sharedIr.fill(0xff);
+
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(worker.renders(), 1);
+    const posted = worker.last("nativeTiles3857");
+    assert.deepEqual(posted.sources, ["https://example.com/a.tif"]);
+    assert.deepEqual(posted.bounds, [0, 0, 100, 100]);
+    assert.deepEqual(posted.inputs, [{ url: "https://example.com/a.tif", band: 0 }]);
+    assert.deepEqual(posted.irBytes, compiled, "SharedArrayBuffer mutation must not alter queued irBytes");
+    assert.equal(posted.irBytes.buffer instanceof SharedArrayBuffer, false);
+
+    // Dedup still matches A, while mutated B posts as a new render.
+    assert.equal(client.requestRender({ ...BASE, sources: ["https://example.com/a.tif"], bounds: [0, 0, 100, 100], inputs: [{ url: "https://example.com/a.tif", band: 0 }] }).status, "deduped");
+    assert.equal(client.requestRender({ ...BASE, sources, bounds, inputs }).status, "submitted");
+    assert.equal(worker.renders(), 2);
+  });
 });
 
 describe("scheduleRender coalescing", () => {
