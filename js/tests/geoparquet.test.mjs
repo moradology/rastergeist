@@ -97,7 +97,7 @@ test("partition, row group, indexed page and exact row pruning keep interval-val
   assert.deepEqual(pageReads,[3]); assert.deepEqual(api.calls[0].window,{rowStart:5,rowEnd:12});
   assert.deepEqual(api.calls[0].projected,["id","bbox","assets","datetime","collection","geometry","eo:cloud_cover","proj:code",
     "start_datetime","end_datetime","raster:bands","grid:code"]);
-  assert.deepEqual(store.reads,[[4088,4095],[4080,4087],[160,191],[4,47]]);
+  assert.deepEqual(store.reads,[[4,4095],[160,191],[4,47]]);
 });
 
 test("footer cache reuses a pinned revision and reparses when the manifest validator changes", async () => {
@@ -105,10 +105,10 @@ test("footer cache reuses a pinned revision and reparses when the manifest valid
   const backend = new GeoParquetBackend({...store,reader:api});
   await backend.search({bbox});
   await backend.search({bbox});
-  assert.equal(api.parses,1); assert.deepEqual(store.reads.slice(3),[[4,47]]);
+  assert.equal(api.parses,1); assert.deepEqual(store.reads.slice(2),[[4,47]]);
   store.manifest.partitions[0].validator = '"p2"'; store.change('"p2"');
   await backend.search({bbox});
-  assert.equal(api.parses,2); assert.deepEqual(store.reads.slice(4),[[4088,4095],[4080,4087],[4,47]]);
+  assert.equal(api.parses,2); assert.deepEqual(store.reads.slice(3),[[4,4095],[4,47]]);
 });
 
 test("without a manifest validator the trailer is rechecked before sharing the decoded footer", async () => {
@@ -116,7 +116,7 @@ test("without a manifest validator the trailer is rechecked before sharing the d
   delete store.manifest.partitions[0].validator;
   const backend = new GeoParquetBackend({...store,reader:api});
   await backend.search({}); await backend.search({});
-  assert.equal(api.parses,1); assert.deepEqual(store.reads.slice(3),[[4088,4095],[4,47]]);
+  assert.equal(api.parses,1); assert.deepEqual(store.reads.slice(2),[[4088,4095],[4,47]]);
   store.change('"p2"'); await backend.search({}); assert.equal(api.parses,2);
 });
 
@@ -142,7 +142,7 @@ test("embedded asset payload reaches the pack installer in the projected row GET
   assert.equal(new TextDecoder().decode(bytes.slice(strings,strings+urlLen)),"https://bucket.example/red.tif");
   const offset = 192+view.getUint32(192+56,true);
   assert.deepEqual(bytes.slice(offset),snapshot());
-  assert.deepEqual(store.reads,[[4088,4095],[4080,4087],[4,87]]);
+  assert.deepEqual(store.reads,[[4,4095],[4,87]]);
   assert.equal(embeddedHeaderPack(item("x"),"red",new Uint8Array([0])),undefined);
 });
 
@@ -335,4 +335,177 @@ test("sort keys retain INT64 precision, fractional seconds and UTC offsets", asy
     assert.deepEqual(result.features.map(f => f.id), ["earlier", "later"]);
     assert.doesNotThrow(() => JSON.stringify(result));
   }
+});
+
+test("footer tail-window hit completes in 1 RTT and large footer falls back to exact prefix range", async () => {
+  // 1. Small footer fits inside a 64-byte tail window -> 1 RTT for footer.
+  const smallBytes = new Uint8Array(1024);
+  smallBytes.set([80, 65, 82, 49]);
+  smallBytes.set([80, 65, 82, 49], smallBytes.length - 4);
+  new DataView(smallBytes.buffer).setUint32(smallBytes.length - 8, 24, true);
+  for (let i = 0; i < 24; i++) smallBytes[smallBytes.length - 8 - 24 + i] = i + 1;
+
+  const smallReads = [];
+  let parsedSmall;
+  const smallBackend = new GeoParquetBackend({
+    manifest: { partitions: [{ url, size: smallBytes.length, validator: '"s1"' }] },
+    footerTailBytes: 64,
+    fetchImpl: async (_, { headers }) => {
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+      const start = Number(a), end = Number(b);
+      smallReads.push([start, end]);
+      return new Response(smallBytes.slice(start, end + 1), {
+        status: 206,
+        headers: { ETag: '"s1"', "Content-Range": `bytes ${start}-${end}/${smallBytes.length}` },
+      });
+    },
+    reader: {
+      readFooter(b) {
+        parsedSmall = b;
+        return { columns: ["id", "collection"], rowGroups: [{ rowStart: 0, rowEnd: 1 }] };
+      },
+      async readRows() { return [item("small-hit")]; },
+    },
+  });
+  const r1 = await smallBackend.search({});
+  assert.deepEqual(r1.features.map(f => f.id), ["small-hit"]);
+  assert.deepEqual(smallReads, [[960, 1023]]);
+  assert.equal(parsedSmall.byteLength, 32);
+  assert.equal(parsedSmall[0], 1);
+  assert.equal(parsedSmall[23], 24);
+  assert.equal(new TextDecoder().decode(parsedSmall.slice(-4)), "PAR1");
+
+  // 2. Large footer (120 bytes + 8-byte trailer = 128 bytes > 64-byte tail) -> 2 RTTs, exact missing prefix only.
+  const largeBytes = new Uint8Array(1024);
+  largeBytes.set([80, 65, 82, 49]);
+  largeBytes.set([80, 65, 82, 49], largeBytes.length - 4);
+  new DataView(largeBytes.buffer).setUint32(largeBytes.length - 8, 120, true);
+  for (let i = 0; i < 120; i++) largeBytes[largeBytes.length - 8 - 120 + i] = (i * 3) & 255;
+
+  const largeReads = [];
+  let parsedLarge;
+  const largeBackend = new GeoParquetBackend({
+    manifest: { partitions: [{ url, size: largeBytes.length, validator: '"l1"' }] },
+    footerTailBytes: 64,
+    fetchImpl: async (_, { headers }) => {
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+      const start = Number(a), end = Number(b);
+      largeReads.push([start, end]);
+      return new Response(largeBytes.slice(start, end + 1), {
+        status: 206,
+        headers: { ETag: '"l1"', "Content-Range": `bytes ${start}-${end}/${largeBytes.length}` },
+      });
+    },
+    reader: {
+      readFooter(b) {
+        parsedLarge = b;
+        return { columns: ["id", "collection"], rowGroups: [{ rowStart: 0, rowEnd: 1 }] };
+      },
+      async readRows() { return [item("large-fallback")]; },
+    },
+  });
+  const r2 = await largeBackend.search({});
+  assert.deepEqual(r2.features.map(f => f.id), ["large-fallback"]);
+  // Tail read [960, 1023], then missing prefix [896, 959] (zero redundant overlap).
+  assert.deepEqual(largeReads, [[960, 1023], [896, 959]]);
+  assert.equal(parsedLarge.byteLength, 128);
+  assert.deepEqual(parsedLarge, largeBytes.slice(896, 1024));
+});
+
+test("bounded concurrent partition reads preserve manifest-order duplicate precedence and support cancellation", async () => {
+  const count = 6;
+  const partBytes = new Uint8Array(256);
+  partBytes.set([80, 65, 82, 49]);
+  partBytes.set([80, 65, 82, 49], partBytes.length - 4);
+  new DataView(partBytes.buffer).setUint32(partBytes.length - 8, 8, true);
+
+  const partitions = Array.from({ length: count }, (_, i) => ({
+    url: `https://catalog.example/p${i}.parquet`,
+    size: partBytes.length,
+    validator: `"v${i}"`,
+  }));
+
+  // Track concurrency and deliberately resolve later partitions BEFORE earlier ones.
+  let inFlight = 0, maxInFlight = 0;
+  const gates = Array.from({ length: count }, () => {
+    let release;
+    const promise = new Promise(r => { release = r; });
+    return { promise, release };
+  });
+  const started = [];
+
+  const fetchImpl = async (href, { headers, signal }) => {
+    signal?.throwIfAborted();
+    const idx = Number(/p(\d+)\.parquet$/.exec(href)[1]);
+    started.push(idx);
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await gates[idx].promise;
+      signal?.throwIfAborted();
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+      const start = Number(a), end = Number(b);
+      return new Response(partBytes.slice(start, end + 1), {
+        status: 206,
+        headers: { ETag: `"v${idx}"`, "Content-Range": `bytes ${start}-${end}/${partBytes.length}` },
+      });
+    } finally {
+      inFlight--;
+    }
+  };
+
+  const rowsByUrl = new Map(partitions.map((p, i) => [p.url, [
+    item("shared", { sourcePartition: i }),
+    item(`only-${i}`, { sourcePartition: i }),
+  ]]));
+  const customReader = {
+    readFooter() { return { columns: ["id", "collection", "sourcePartition"], rowGroups: [{ rowStart: 0, rowEnd: 2 }] }; },
+    async readRows(file) { return rowsByUrl.get(file.url); },
+  };
+
+  const backend = new GeoParquetBackend({ manifest: { partitions }, reader: customReader, fetchImpl, concurrency: 4 });
+  const searchPromise = backend.search({});
+  // Allow microtasks to schedule the first wave of 4 workers.
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(inFlight, 4);
+  assert.equal(maxInFlight, 4);
+  assert.deepEqual(started, [0, 1, 2, 3]);
+
+  // Complete partition 3 and 2 BEFORE partition 0 and 1!
+  gates[3].release();
+  gates[2].release();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(maxInFlight, 4);
+  // Release the rest.
+  gates[5].release();
+  gates[4].release();
+  gates[1].release();
+  gates[0].release();
+
+  const res = await searchPromise;
+  // Manifest-order commitment: "shared" must come from partition 0, and items appear in manifest order.
+  assert.deepEqual(res.features.map(f => f.id), ["shared", "only-0", "only-1", "only-2", "only-3", "only-4", "only-5"]);
+  assert.equal(res.features[0].properties.sourcePartition, 0);
+
+  // Cancellation mid-flight aborts in-flight partition signals and never invokes fallbackBackend.
+  const controller = new AbortController();
+  let abortedSignals = 0, fallbackCalls = 0;
+  const hangingBackend = new GeoParquetBackend({
+    manifest: { partitions },
+    reader: customReader,
+    concurrency: 4,
+    fallbackBackend: { search: async () => { fallbackCalls++; return { type: "FeatureCollection", features: [] }; } },
+    fetchImpl: (_href, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        abortedSignals++;
+        reject(signal.reason);
+      }, { once: true });
+    }),
+  });
+  const pending = hangingBackend.search({}, { signal: controller.signal });
+  await new Promise(r => setTimeout(r, 10));
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(abortedSignals, 4);
+  assert.equal(fallbackCalls, 0);
 });

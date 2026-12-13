@@ -48,6 +48,10 @@ export interface GeoParquetOptions {
   fallbackBackend?: StacSearchBackend;
   installHeaderPack?: PackInstaller;
   packTrust?: PackTrust;
+  /** Bounded tail read size (bytes) for 1-RTT small footer reads. Default 65536. */
+  footerTailBytes?: number;
+  /** Maximum number of partitions read concurrently. Default 4. */
+  concurrency?: number;
 }
 export declare class GeoParquetBackend implements StacSearchBackend {
   constructor(options: GeoParquetOptions);

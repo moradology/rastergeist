@@ -7,6 +7,7 @@ use rg_format::{BlockLocation, BlockSpec, ZarrIndex};
 use std::ops::Range;
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CHILD_METADATA: usize = 4;
 
 pub(super) type ShardPages = BTreeMap<(SourceId, ObjectId), Vec<BlockKey>>;
 
@@ -18,14 +19,17 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn next(&self) -> Option<ObjectId> {
+    fn next_pending(&self, mut is_in_flight: impl FnMut(ObjectId) -> bool) -> Option<ObjectId> {
         if self.group.is_empty() {
-            return Some(ObjectId::ROOT);
+            return (!is_in_flight(ObjectId::ROOT)).then_some(ObjectId::ROOT);
         }
-        self.paths
-            .iter()
-            .position(|p| !self.levels.contains_key(p))
-            .map(|i| ObjectId(i as u32 + 1))
+        self.paths.iter().enumerate().find_map(|(i, p)| {
+            let object = ObjectId(i as u32 + 1);
+            (!self.levels.contains_key(p) && !is_in_flight(object)).then_some(object)
+        })
+    }
+    fn is_complete(&self) -> bool {
+        !self.group.is_empty() && self.paths.iter().all(|p| self.levels.contains_key(p))
     }
     fn key(&self, object: ObjectId) -> Option<String> {
         if object == ObjectId::ROOT {
@@ -433,24 +437,35 @@ impl Engine {
                 continue;
             };
             awaiting = true;
-            if self.fetches.values().any(|f| f.source == source)
+            let in_flight = self.fetches.values().filter(|f| f.source == source).count();
+            let Some(object) = state.next_pending(|obj| {
+                self.fetches
+                    .values()
+                    .any(|f| f.source == source && f.object == obj)
+            }) else {
+                continue;
+            };
+            let key = (source, state.key(object)?);
+            if let Some(snapshot) = self.zarr.documents.get(&key) {
+                if snapshot.trust == PackTrust::Verified {
+                    if in_flight >= MAX_CONCURRENT_CHILD_METADATA
+                        || !self.budget().foreground_fits(self.network.origin(source))
+                    {
+                        continue;
+                    }
+                    return Some(self.issue_zarr_metadata(source, object, 0..0));
+                }
+                let doc = self.zarr.documents.remove(&key)?;
+                // A cache entry can be corrupt even when its outer RGPK CRC matches.
+                self.replay_document(source, object, doc);
+                return Some(Action::Yield);
+            }
+            if in_flight >= MAX_CONCURRENT_CHILD_METADATA
                 || !self.budget().foreground_fits(self.network.origin(source))
             {
                 continue;
             }
-            if let Some(object) = state.next() {
-                let key = (source, state.key(object)?);
-                if let Some(snapshot) = self.zarr.documents.get(&key) {
-                    if snapshot.trust == PackTrust::Verified {
-                        return Some(self.issue_zarr_metadata(source, object, 0..0));
-                    }
-                    let doc = self.zarr.documents.remove(&key)?;
-                    // A cache entry can be corrupt even when its outer RGPK CRC matches.
-                    self.replay_document(source, object, doc);
-                    return Some(Action::Yield);
-                }
-                return Some(self.issue_zarr_metadata(source, object, 0..JSON_LIMIT));
-            }
+            return Some(self.issue_zarr_metadata(source, object, 0..JSON_LIMIT));
         }
         awaiting.then_some(Action::Idle)
     }
@@ -704,11 +719,24 @@ impl Engine {
         Ok(())
     }
 
+    fn discard_zarr_fetches(&mut self, source: SourceId) {
+        let stale: Vec<_> = self
+            .fetches
+            .iter()
+            .filter(|(_, f)| f.source == source)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            self.discard_fetch(id, true);
+        }
+    }
+
     fn replay_document(&mut self, source: SourceId, object: ObjectId, doc: PackedObject) {
         if self
             .finish_zarr_metadata(source, object, 0..doc.size, doc.bytes)
             .is_err()
         {
+            self.discard_zarr_fetches(source);
             self.zarr.loading.insert(source, Discovery::default());
             self.zarr.documents.retain(|(id, _), _| *id != source);
         }
@@ -763,11 +791,12 @@ impl Engine {
                     .ok_or(FormatError::FailedBlock)?
                     .clone();
                 state.levels.insert(key, buf);
-                if state.next().is_none() {
+                if state.is_complete() {
                     match ZarrIndex::multiscale(&state.group, &state.levels) {
                         Ok(index) => self.finish_zarr_discovery(source, index),
                         Err(e) => {
                             *state = Discovery::default();
+                            self.discard_zarr_fetches(source);
                             return Err(e.into());
                         }
                     }
@@ -934,5 +963,200 @@ mod tests {
             assert_eq!(unit.deps[0].block, unit.deps[1].block);
             assert_eq!((unit.deps[0].band_offset, unit.deps[1].band_offset), (0, 1));
         }
+    }
+
+    fn multiscale_fixture(level_count: usize) -> (Vec<u8>, BTreeMap<String, Vec<u8>>) {
+        let datasets: Vec<String> = (0..level_count)
+            .map(|i| format!(r#"{{"path":"s{i}"}}"#))
+            .collect();
+        let group = format!(
+            r#"{{"zarr_format":3,"node_type":"group","attributes":{{"proj:epsg":3857,"bounds":[0,0,64,64],"multiscales":[{{"datasets":[{}]}}]}}}}"#,
+            datasets.join(",")
+        )
+        .into_bytes();
+        let mut levels = BTreeMap::new();
+        for i in 0..level_count {
+            let dim = 64usize >> i;
+            let arr = format!(
+                r#"{{"zarr_format":3,"node_type":"array","data_type":"uint16","shape":[{dim},{dim}],"dimension_names":["y","x"],"fill_value":0,"chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[{dim},{dim}]}}}},"chunk_key_encoding":{{"name":"v2"}},"codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}]}}"#
+            )
+            .into_bytes();
+            levels.insert(format!("s{i}"), arr);
+        }
+        (group, levels)
+    }
+
+    #[test]
+    fn concurrent_child_metadata_discovery_bounds_inflight_and_is_deterministic() {
+        let (group, levels) = multiscale_fixture(6);
+        let expected = ZarrIndex::multiscale(&group, &levels).unwrap();
+
+        let source = SourceId(1);
+        let mut cfg = Config::default();
+        cfg.max_inflight_fetches = 8;
+        let mut engine = Engine::new(cfg);
+        engine.declare_zarr(source);
+        engine.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, 1, 1),
+            reproj: None,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            resample: ResampleMode::Nearest,
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+
+        let deliver = |engine: &mut Engine, id: FetchId, body: &[u8]| {
+            let mut meta = ResponseMeta::partial(0..body.len() as u64, body.len() as u64);
+            meta.validator = Some(format!("\"v-{}\"", id.0));
+            engine.response_begin(id, &meta).unwrap();
+            engine.ingest_bytes(id, body).unwrap();
+            engine.fetch_end(id, Ok(()));
+        };
+
+        // 1. Root zarr.json must be fetched alone first.
+        let root_id = match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source: s,
+                object,
+                ..
+            } => {
+                assert_eq!(s, source);
+                assert_eq!(object, ObjectId::ROOT);
+                assert_eq!(engine.object_key(source, object).as_deref(), Some("zarr.json"));
+                id
+            }
+            other => panic!("expected root Fetch, got {other:?}"),
+        };
+        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+        deliver(&mut engine, root_id, &group);
+
+        // 2. Once root completes, up to MAX_CONCURRENT_CHILD_METADATA (4) child fetches launch concurrently.
+        let mut inflight: Vec<(FetchId, ObjectId, String)> = Vec::new();
+        loop {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id,
+                    source: s,
+                    object,
+                    ..
+                } => {
+                    assert_eq!(s, source);
+                    let key = engine.object_key(source, object).unwrap();
+                    inflight.push((id, object, key));
+                }
+                Action::Idle => break,
+                other => panic!("unexpected action while filling child wave: {other:?}"),
+            }
+        }
+        assert_eq!(inflight.len(), MAX_CONCURRENT_CHILD_METADATA);
+        assert_eq!(
+            inflight.iter().map(|(_, _, k)| k.as_str()).collect::<Vec<_>>(),
+            vec!["s0/zarr.json", "s1/zarr.json", "s2/zarr.json", "s3/zarr.json"]
+        );
+
+        // 3. Complete children out of order (s3 and s1 first), triggering s4 and s5 while s0 and s2 remain in flight.
+        let (_, _, k3) = inflight.remove(3);
+        let s3_id = FetchId(root_id.0 + 4);
+        assert_eq!(k3, "s3/zarr.json");
+        deliver(&mut engine, s3_id, &levels["s3"]);
+
+        let (s1_id, _, k1) = inflight.remove(1);
+        assert_eq!(k1, "s1/zarr.json");
+        deliver(&mut engine, s1_id, &levels["s1"]);
+
+        loop {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id,
+                    source: s,
+                    object,
+                    ..
+                } => {
+                    assert_eq!(s, source);
+                    let key = engine.object_key(source, object).unwrap();
+                    inflight.push((id, object, key));
+                }
+                Action::Idle => break,
+                other => panic!("unexpected action while refilling child wave: {other:?}"),
+            }
+        }
+        assert_eq!(inflight.len(), MAX_CONCURRENT_CHILD_METADATA);
+        assert_eq!(
+            inflight.iter().map(|(_, _, k)| k.as_str()).collect::<Vec<_>>(),
+            vec!["s0/zarr.json", "s2/zarr.json", "s4/zarr.json", "s5/zarr.json"]
+        );
+
+        // 4. Complete remaining children in reverse order (s5, s4, s2, s0).
+        while let Some((id, _, key)) = inflight.pop() {
+            let level_name = key.strip_suffix("/zarr.json").unwrap();
+            deliver(&mut engine, id, &levels[level_name]);
+        }
+
+        // 5. Discovery completes deterministically with the exact same multiscale geometry.
+        assert!(!engine.zarr.discovering(source));
+        let ready = engine.zarr.ready.get(&source).expect("zarr index ready");
+        assert_eq!(ready.geometry().ifds.len(), expected.geometry().ifds.len());
+        for (actual_ifd, expected_ifd) in ready
+            .geometry()
+            .ifds
+            .iter()
+            .zip(expected.geometry().ifds.iter())
+        {
+            assert_eq!(
+                (actual_ifd.width, actual_ifd.height),
+                (expected_ifd.width, expected_ifd.height)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_discovery_discards_inflight_fetches_on_external_replacement() {
+        let (group, levels) = multiscale_fixture(5);
+        let ready_index = ZarrIndex::multiscale(&group, &levels).unwrap();
+
+        let source = SourceId(1);
+        let mut cfg = Config::default();
+        cfg.max_inflight_fetches = 8;
+        let mut engine = Engine::new(cfg);
+        engine.declare_zarr(source);
+        engine.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, 1, 1),
+            reproj: None,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            resample: ResampleMode::Nearest,
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+
+        let root_id = match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch { id, .. } => id,
+            other => panic!("expected root Fetch, got {other:?}"),
+        };
+        let meta = ResponseMeta::partial(0..group.len() as u64, group.len() as u64);
+        engine.response_begin(root_id, &meta).unwrap();
+        engine.ingest_bytes(root_id, &group).unwrap();
+        engine.fetch_end(root_id, Ok(()));
+
+        let mut launched = 0;
+        while let Action::Fetch { .. } = engine.poll(WorkBudget::UNLIMITED) {
+            launched += 1;
+        }
+        assert_eq!(launched, MAX_CONCURRENT_CHILD_METADATA);
+        assert_eq!(engine.fetches.len(), MAX_CONCURRENT_CHILD_METADATA);
+
+        // External registration while 4 child fetches are in flight must discard all 4 cleanly.
+        engine.register_zarr_source(source, ready_index);
+        assert!(engine.fetches.is_empty());
+        assert!(!engine.zarr.discovering(source));
+        assert!(engine.zarr.ready.contains_key(&source));
     }
 }

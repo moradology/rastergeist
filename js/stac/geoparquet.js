@@ -230,14 +230,30 @@ function windows(group, pages, matches) {
   return keep;
 }
 
+const DEFAULT_FOOTER_TAIL_BYTES = 64 * 1024;
+const DEFAULT_CONCURRENCY = 4;
+
 export class GeoParquetBackend {
-  constructor({ manifest, reader, fetchImpl = fetch, fallbackBackend, installHeaderPack, packTrust = "verified" }) {
+  constructor({
+    manifest,
+    reader,
+    fetchImpl = fetch,
+    fallbackBackend,
+    installHeaderPack,
+    packTrust = "verified",
+    footerTailBytes = DEFAULT_FOOTER_TAIL_BYTES,
+    concurrency = DEFAULT_CONCURRENCY,
+  }) {
     this.manifest = manifest;
     this.reader = reader;
     this.fetchImpl = fetchImpl;
     this.fallbackBackend = fallbackBackend;
     this.install = installHeaderPack;
     this.trust = packTrust;
+    this.footerTailBytes = Number.isSafeInteger(footerTailBytes) && footerTailBytes >= 8
+      ? footerTailBytes : DEFAULT_FOOTER_TAIL_BYTES;
+    this.concurrency = Number.isSafeInteger(concurrency) && concurrency >= 1
+      ? concurrency : DEFAULT_CONCURRENCY;
     this.footers = new Map();
   }
 
@@ -254,20 +270,68 @@ export class GeoParquetBackend {
     const cached = this.footers.get(file.url);
     const hit = () => file.validator && cached?.validator === file.validator && cached.size === file.byteLength;
     if (hit()) return cached.footer;
-    const trailer = await file.slice(file.byteLength - 8, file.byteLength);
-    const view = new DataView(trailer);
+    // When a cached entry exists without a manifest validator, recheck only the 8-byte trailer
+    // to confirm the ETag/Last-Modified before downloading a larger tail window.
+    const revalidating = Boolean(cached && cached.size === file.byteLength && !file.validator);
+    const tailStart = revalidating
+      ? file.byteLength - 8
+      : Math.max(4, file.byteLength - this.footerTailBytes);
+    const tail = new Uint8Array(await file.slice(tailStart, file.byteLength));
+    const view = new DataView(tail.buffer, tail.byteOffset + tail.byteLength - 8, 8);
     const length = view.getUint32(0, true);
     if (view.getUint32(4, true) !== 0x31524150 || !length || length > file.byteLength - 12 || length > 64 * 1024 * 1024) {
       throw new Error("Invalid Parquet footer trailer");
     }
     if (hit()) return cached.footer;
-    const footerBytes = new Uint8Array(length + 8);
-    footerBytes.set(new Uint8Array(await file.slice(file.byteLength - length - 8, file.byteLength - 8)));
-    footerBytes.set(new Uint8Array(trailer), length);
+    const footerStart = file.byteLength - length - 8;
+    let footerBytes;
+    if (footerStart >= tailStart) {
+      footerBytes = tail.slice(footerStart - tailStart);
+    } else {
+      const prefix = new Uint8Array(await file.slice(footerStart, tailStart));
+      footerBytes = new Uint8Array(length + 8);
+      footerBytes.set(prefix, 0);
+      footerBytes.set(tail, prefix.byteLength);
+    }
     const footer = await reader.readFooter(footerBytes);
     checkFooter(footer);
     if (file.validator) this.footers.set(file.url, { validator: file.validator, size: file.byteLength, footer });
     return footer;
+  }
+
+  async readPartition(part, reader, req, time, cap, local, predicate, sort, wantHeaders, signal) {
+    signal?.throwIfAborted();
+    const file = new PartitionFile(part, this.fetchImpl, signal);
+    if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
+    const footer = await this.footer(file, reader);
+    signal?.throwIfAborted();
+    const columns = footer.columns.filter(name => baseColumns.has(name) || sort.columns.has(name) || name.startsWith("proj:") ||
+      Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && wantHeaders));
+    const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
+    const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
+      ...(time ? ["datetime"] : []), ...(finite(cap) ? ["eo:cloud_cover"] : [])];
+    const matched = [];
+    for (const group of footer.rowGroups) {
+      signal?.throwIfAborted();
+      if (!matches(group.stats)) continue;
+      const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
+      signal?.throwIfAborted();
+      for (const window of windows(group, pages, matches)) {
+        signal?.throwIfAborted();
+        const rows = await reader.readRows(file, footer, window, columns);
+        signal?.throwIfAborted();
+        if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
+          throw new Error("Incomplete Parquet row window");
+        }
+        for (const row of rows) {
+          const item = feature(row);
+          if (req.ids && !req.ids.includes(item.id) || req.collections?.length && !req.collections.includes(item.collection) ||
+              !local(item) || !predicate(item)) continue;
+          matched.push({ key: JSON.stringify([item.collection, item.id]), item, row });
+        }
+      }
+    }
+    return matched;
   }
 
   async search(req, opts = {}) {
@@ -286,35 +350,35 @@ export class GeoParquetBackend {
     const items = new Map(), headers = [];
     const install = opts.installHeaderPack ?? this.install;
     try {
-      for (const part of await this.partitions(signal)) {
-        if (!partitionMatches(part, req.bbox, time)) continue;
-        const file = new PartitionFile(part, this.fetchImpl, signal);
-        if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
+      const matchedPartitions = (await this.partitions(signal)).filter(part => partitionMatches(part, req.bbox, time));
+      if (matchedPartitions.length) {
         const reader = this.reader ??= await hyparquetReader();
-        const footer = await this.footer(file, reader);
-        const columns = footer.columns.filter(name => baseColumns.has(name) || sort.columns.has(name) || name.startsWith("proj:") ||
-          Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && install));
-        const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
-        const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
-          ...(time ? ["datetime"] : []), ...(finite(cap) ? ["eo:cloud_cover"] : [])];
-        for (const group of footer.rowGroups) {
-          if (!matches(group.stats)) continue;
-          const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
-          for (const window of windows(group, pages, matches)) {
-            const rows = await reader.readRows(file, footer, window, columns);
-            if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
-              throw new Error("Incomplete Parquet row window");
+        const results = new Array(matchedPartitions.length);
+        const searchAbort = new AbortController();
+        const workerSignal = signal ? AbortSignal.any([signal, searchAbort.signal]) : searchAbort.signal;
+        let nextIdx = 0;
+        const worker = async () => {
+          try {
+            while (nextIdx < matchedPartitions.length) {
+              workerSignal.throwIfAborted();
+              const idx = nextIdx++;
+              results[idx] = await this.readPartition(
+                matchedPartitions[idx], reader, req, time, cap, local, predicate, sort, Boolean(install), workerSignal,
+              );
             }
-            for (const row of rows) {
-              const item = feature(row);
-              if (req.ids && !req.ids.includes(item.id) || req.collections?.length && !req.collections.includes(item.collection) ||
-                  !local(item) || !predicate(item)) continue;
-              const key = JSON.stringify([item.collection, item.id]);
-              if (items.has(key)) continue;
-              if (sort.compare) sort.remember(item, row);
-              items.set(key, item);
-              if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
-            }
+          } catch (error) {
+            if (!searchAbort.signal.aborted) searchAbort.abort(error);
+            throw error;
+          }
+        };
+        const workerCount = Math.min(this.concurrency, matchedPartitions.length);
+        await Promise.all(Array.from({ length: workerCount }, worker));
+        for (const partMatches of results) {
+          for (const { key, item, row } of partMatches) {
+            if (items.has(key)) continue;
+            if (sort.compare) sort.remember(item, row);
+            items.set(key, item);
+            if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
           }
         }
       }
