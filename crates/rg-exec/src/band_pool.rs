@@ -17,7 +17,29 @@ struct BandPool {
     pages: PageState,
     // The CPU VM reads resident native rows for analytics. Sharing immutable
     // slot bytes keeps the pending manifest snapshot proportional to metadata.
-    mirror: BTreeMap<Slot, std::sync::Arc<[u8]>>,
+    mirror: BTreeMap<Slot, Mirror>,
+}
+
+#[derive(Clone, Debug)]
+struct Mirror {
+    bytes: std::sync::Arc<[u8]>,
+    written: u64,
+}
+
+#[derive(Clone)]
+struct PageProof {
+    page: u32,
+    dims: [u32; 2],
+    inputs: Vec<(Slot, u64)>,
+    opaque: bool,
+}
+
+#[derive(Clone, Default)]
+struct SceneProofs {
+    // Exact manifest words include binding order, physical levels, nodata bits,
+    // sampling, calibration and every program/parameter word.
+    words: Vec<u32>,
+    pages: BTreeMap<(usize, u32, u32), PageProof>,
 }
 
 impl BandPool {
@@ -32,6 +54,12 @@ pub(crate) struct BandPools {
     pools: BTreeMap<(GroupId, BandKey), BandPool>,
     installed: Option<(QueryId, bool, BTreeMap<u32, (GroupId, Expression)>)>,
     mesh_bytes: u64,
+    // Pool IDs and slots recycle. This clock survives both until free_all
+    // drops the proofs too, and rolls back with the mirrors on abort.
+    write_clock: u64,
+    proofs: BTreeMap<u32, SceneProofs>,
+    #[cfg(test)]
+    evaluations: usize,
 }
 
 pub(crate) struct BandWork {
@@ -117,6 +145,7 @@ impl BandPools {
         }
         if changed {
             self.installed = None;
+            self.proofs.clear();
         }
         changed
     }
@@ -142,6 +171,10 @@ impl BandPools {
             .values_mut()
             .find(|p| p.id == pool)
             .expect("installed band pool");
+        self.write_clock = self
+            .write_clock
+            .checked_add(1)
+            .expect("band write clock exhausted");
         let tile = p.pages.band_tile(id).expect("installed band tile");
         let bpp = data.len() / (tile.valid_rect.width() as usize * (y1 - y0) as usize);
         let size = 1u32 << p.pages.page_log2();
@@ -153,11 +186,13 @@ impl BandPools {
             let mut src = row;
             for (x, n, offset) in page_runs(tile.valid_rect, y, size, bpp) {
                 if let Some((slot, true)) = p.pages.band_slot(tile.primary_ifd, x, y) {
-                    let page = p
-                        .mirror
-                        .entry(slot)
-                        .or_insert_with(|| vec![0; size as usize * size as usize * bpp].into());
-                    std::sync::Arc::make_mut(page)[offset..offset + n].copy_from_slice(&src[..n]);
+                    let page = p.mirror.entry(slot).or_insert_with(|| Mirror {
+                        bytes: vec![0; size as usize * size as usize * bpp].into(),
+                        written: 0,
+                    });
+                    page.written = self.write_clock;
+                    std::sync::Arc::make_mut(&mut page.bytes)[offset..offset + n]
+                        .copy_from_slice(&src[..n]);
                 }
                 src = &src[n..];
             }
@@ -232,7 +267,7 @@ impl BandPools {
                     .pages
                     .band_slot(ifd, x, y)
                     .expect("retained analytics input");
-                row.extend_from_slice(&p.mirror[&slot][offset..offset + n]);
+                row.extend_from_slice(&p.mirror[&slot].bytes[offset..offset + n]);
             }
             rows.push((i, b.sample, b.nodata, row));
         }
@@ -243,7 +278,9 @@ impl BandPools {
     // ready pages. For nearest sampling the VM can recertify a whole page from mirrors.
     // Interpolated values require the continuous-domain proof.
     fn opaque_page(
-        &self,
+        &mut self,
+        scene: u32,
+        previous: Option<&mut SceneProofs>,
         group: GroupId,
         expr: &Expression,
         level: usize,
@@ -286,22 +323,55 @@ impl BandPools {
                 let Some(bytes) = pool.mirror.get(&slot) else {
                     return false;
                 };
-                sources.push((input.sample.bytes_per_sample(), bytes));
+                sources.push((input.sample.bytes_per_sample(), slot, bytes));
             }
         }
-        by_domain
-            || (0..rect.height()).all(|y| {
-                (0..rect.width()).all(|x| {
-                    let at = (y * page + x) as usize;
-                    let mut samples = [0u32; 7];
-                    for (sample, &(bpp, bytes)) in samples.iter_mut().zip(&sources) {
-                        let mut word = [0; 4];
-                        word[..bpp].copy_from_slice(&bytes[at * bpp..(at + 1) * bpp]);
-                        *sample = u32::from_le_bytes(word);
-                    }
-                    expr.opaque_sample(&samples)
-                })
+        if by_domain {
+            return true;
+        }
+        // Mapping and completeness are checked even on a hit. A write to
+        // any input invalidates the proof, even if readiness never changed.
+        let key = (level, px, py);
+        let versions = || {
+            sources
+                .iter()
+                .map(|&(_, slot, mirror)| (slot, mirror.written))
+        };
+        if let Some(proof) = previous.and_then(|p| p.pages.remove(&key))
+            && proof.page == page
+            && proof.dims == dims
+            && versions().eq(proof.inputs.iter().copied())
+        {
+            let opaque = proof.opaque;
+            self.proofs.get_mut(&scene).unwrap().pages.insert(key, proof);
+            return opaque;
+        }
+        #[cfg(test)]
+        {
+            self.evaluations += 1;
+        }
+        let opaque = (0..rect.height()).all(|y| {
+            (0..rect.width()).all(|x| {
+                let at = (y * page + x) as usize;
+                let mut samples = [0u32; 7];
+                for (sample, &(bpp, _, mirror)) in samples.iter_mut().zip(&sources) {
+                    let mut word = [0; 4];
+                    word[..bpp].copy_from_slice(&mirror.bytes[at * bpp..(at + 1) * bpp]);
+                    *sample = u32::from_le_bytes(word);
+                }
+                expr.opaque_sample(&samples)
             })
+        });
+        self.proofs.get_mut(&scene).unwrap().pages.insert(
+            key,
+            PageProof {
+                page,
+                dims,
+                inputs: versions().collect(),
+                opaque,
+            },
+        );
+        opaque
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -339,6 +409,8 @@ impl BandPools {
         let mut payload = Vec::new();
         let mut installed: BTreeMap<u32, (GroupId, Expression)> = BTreeMap::new();
         let mut upper_scenes: Vec<(u32, GroupId, &SceneMesh, u8)> = Vec::new();
+        // Retain only raw proofs consulted by this plan.
+        let mut previous = std::mem::take(&mut self.proofs);
         let mut certificate = BTreeMap::new();
         let scene_count = views.len().max(1) as u64;
         self.pools.retain(|_, pool| {
@@ -529,6 +601,7 @@ impl BandPools {
                 })
                 .transpose()?;
             if let (Some(lower), Some(wanted)) = (mesh, footprint.as_mut()) {
+                let reach = std::cell::OnceCell::new();
                 for &(upper_id, upper_group, upper, upper_log2) in &upper_scenes {
                     if log2 != upper_log2 {
                         continue;
@@ -536,7 +609,7 @@ impl BandPools {
                     let Some(shift) = rg_mosaic::registered_offset(lower, upper) else {
                         continue;
                     };
-                    let reach = rg_plan::filter_reach(lower, camera);
+                    let reach = reach.get_or_init(|| rg_plan::filter_reach(lower, camera));
                     let page = 1 << log2;
                     wanted.retain(|&(level, py, px), _| {
                         !upper.levels.iter().enumerate().all(|(i, l)| {
@@ -556,6 +629,8 @@ impl BandPools {
                                 (x0..=x1).all(|x| {
                                     *certificate.entry((upper_id, i, x, y)).or_insert_with(|| {
                                         self.opaque_page(
+                                            upper_id,
+                                            previous.get_mut(&upper_id),
                                             upper_group,
                                             &installed[&upper_id].1,
                                             i,
@@ -680,7 +755,7 @@ impl BandPools {
             if mosaic {
                 payload.extend([index, words.len() as u32]);
             }
-            payload.extend(words);
+            payload.extend_from_slice(&words);
             if let Some(mesh) = mesh {
                 if crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
                     first_valid: true,
@@ -693,6 +768,18 @@ impl BandPools {
                 })
                 .should_prune()
                 {
+                    if scene_count > 1 && expr.nearest_only() && !expr.opaque_by_domain() {
+                        if previous.get(&index).is_some_and(|p| p.words != words) {
+                            previous.remove(&index);
+                        }
+                        self.proofs.insert(
+                            index,
+                            SceneProofs {
+                                words,
+                                ..Default::default()
+                            },
+                        );
+                    }
                     upper_scenes.push((index, group, mesh, log2));
                 }
                 records.push(v4::Scene {
@@ -790,4 +877,199 @@ fn min_pool_bytes(
 
 pub(crate) fn free_pool(id: u32) -> [u32; 5] {
     [v4::OP_FREE_POOL | id << 8, 0, 0, 0, 0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_plan::{MeshVertex, SceneLevel};
+
+    fn expression(id: u32, expr: Expr, nodata: f64, mesh: &SceneMesh) -> Expression {
+        let mut engine = Engine::new(Config::default());
+        let ifd = IfdMetaBuilder::new(8, 8)
+            .tile_size(8, 8)
+            .bbox([0., 0., 8., 8.])
+            .offsets_and_counts(vec![4096], vec![64])
+            .build();
+        engine.register_source_index(
+            SourceId(id),
+            CogIndexBuilder::from_ifd(ifd)
+                .epsg(3857)
+                .nodata(nodata)
+                .build(),
+        );
+        Expression::resolve(
+            &engine.sources,
+            &[InputBinding::fixed(SourceId(id), 0, 0)],
+            &QueryProgram::Scalar(Program::compile(&expr).unwrap()),
+            0,
+            Some(mesh),
+            true,
+        )
+        .unwrap()
+    }
+
+    // Only the upper tile is uploaded. The lower tile remains work exactly
+    // when the upper scene cannot prove opacity.
+    fn replan(pools: &mut BandPools, seq: u32, formula: Expr, nodata: f64) -> Vec<usize> {
+        let vertices = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]].map(|px| MeshVertex {
+            off_hi: px,
+            off_lo: [0.; 2],
+            px,
+        });
+        let rect = Rect::new(0, 0, 8, 8);
+        let mesh = SceneMesh::from_parts(
+            [0.; 2],
+            rect,
+            vec![SceneLevel {
+                ifd: 0,
+                dims: [8; 2],
+                tile: [8; 2],
+                anchor: [0; 2],
+                phase: [0.; 2],
+                scale: [1.; 2],
+                octave: 0.,
+            }],
+            vertices.to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+        );
+        let mut ledger = crate::residency::ResidencyLedger::default();
+        let scenes = [
+            expression(1, formula, nodata, &mesh),
+            expression(2, Expr::band(0), 0., &mesh),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, expr)| BandScene {
+            index: i as u32,
+            group: ledger.group(&[InputBinding::fixed(expr.inputs[0].key.0, 0, 0)]),
+            expr,
+            mesh: Some(&mesh),
+            tiles: vec![PagedTile {
+                id: 0,
+                coord: rg_core::TileCoord {
+                    ifd: 0,
+                    tx: 0,
+                    ty: 0,
+                },
+                rect,
+                root: false,
+            }],
+            levels: vec![LevelGeometry {
+                dims: [8; 2],
+                tile: [8; 2],
+            }],
+        })
+        .collect();
+        let limits = PagedLimits {
+            band: true,
+            mosaic: false,
+            cap: 1 << 20,
+            fixed: 0,
+            max_texture: 4096,
+            max_layers: 2048,
+            page_size: 8,
+            lut_opaque: true,
+        };
+        let camera = PageCamera {
+            camera: Camera3857 {
+                bounds: [0., 0., 8., 8.],
+                width: 8,
+                height: 8,
+            },
+            nearest: true,
+            projection: None,
+        };
+        pools
+            .plan(
+                seq,
+                QueryId(seq),
+                scenes,
+                true,
+                limits,
+                camera,
+                1 << 20,
+                false,
+                vec![],
+                None,
+            )
+            .unwrap()
+            .work
+            .into_iter()
+            .map(|w| w.scene)
+            .collect()
+    }
+
+    fn warm() -> BandPools {
+        let mut pools = BandPools::default();
+        assert_eq!(replan(&mut pools, 1, Expr::band(0), 0.), [0, 1]);
+        assert_eq!(pools.evaluations, 0);
+        pools.observe(1, 0, 0, 8, &[7; 64]);
+        assert!(replan(&mut pools, 2, Expr::band(0), 0.).is_empty());
+        assert_eq!(pools.evaluations, 1);
+        pools
+    }
+
+    #[test]
+    fn warm_replan_skips_vm_until_last_texel_changes() {
+        let mut pools = warm();
+        assert!(replan(&mut pools, 3, Expr::band(0), 0.).is_empty());
+        assert_eq!(pools.evaluations, 1);
+        pools.observe(1, 0, 7, 8, &[7, 7, 7, 7, 7, 7, 7, 0]);
+        assert_eq!(replan(&mut pools, 4, Expr::band(0), 0.), [1]);
+        assert_eq!(pools.evaluations, 2);
+        pools.observe(1, 0, 7, 8, &[7; 8]);
+        assert!(replan(&mut pools, 5, Expr::band(0), 0.).is_empty());
+        assert_eq!(pools.evaluations, 3);
+    }
+
+    #[test]
+    fn changed_nodata_calibration_and_parameter_reprove() {
+        let mut pools = warm();
+        assert_eq!(replan(&mut pools, 3, Expr::band(0), 7.), [1]);
+        let formula = |scale, offset| {
+            Expr::sqrt(Expr::sub(
+                Expr::band_scaled(0, scale, 0.),
+                Expr::constant(offset),
+            ))
+        };
+        assert!(replan(&mut pools, 4, formula(1., 6.), 0.).is_empty());
+        assert_eq!(replan(&mut pools, 5, formula(1., 8.), 0.), [1]);
+        assert!(replan(&mut pools, 6, formula(2., 8.), 0.).is_empty());
+        assert_eq!(pools.evaluations, 5);
+    }
+
+    #[test]
+    fn evict_and_reuse_slot_in_same_pool() {
+        let mut pools = warm();
+        let key = (GroupId::ZERO, (SourceId(1), 0));
+        let pool = pools.pools.get_mut(&key).unwrap();
+        let (slot, true) = pool.pages.band_slot(0, 0, 0).unwrap() else {
+            panic!("expected mapped upper page");
+        };
+        let evicted = pool.pages.invalidate(&BTreeSet::from([GroupId::ZERO]));
+        assert_eq!(evicted, [slot]);
+        pool.mirror.remove(&slot);
+        assert_eq!(replan(&mut pools, 3, Expr::band(0), 0.), [0, 1]);
+        assert_eq!(pools.pools[&key].pages.band_slot(0, 0, 0), Some((slot, true)));
+        assert_eq!(pools.evaluations, 1);
+        pools.observe(1, 0, 0, 8, &[0; 64]);
+        assert_eq!(replan(&mut pools, 4, Expr::band(0), 0.), [1]);
+        assert_eq!(pools.evaluations, 2);
+    }
+
+    #[test]
+    fn recycled_pool_and_slot_require_fresh_evidence() {
+        let mut pools = warm();
+        let key = (GroupId::ZERO, (SourceId(1), 0));
+        let old = pools.pools[&key].pages.band_slot(0, 0, 0).unwrap();
+        assert!(pools.invalidate(SourceId(1)));
+        assert_eq!(replan(&mut pools, 3, Expr::band(0), 0.), [0, 1]);
+        assert_eq!(pools.pools[&key].id, 1);
+        assert_eq!(pools.pools[&key].pages.band_slot(0, 0, 0), Some(old));
+        pools.observe(1, 0, 0, 8, &[0; 64]);
+        assert_eq!(replan(&mut pools, 4, Expr::band(0), 0.), [1]);
+        assert_eq!(pools.evaluations, 2);
+    }
 }
