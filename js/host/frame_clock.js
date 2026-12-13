@@ -15,6 +15,7 @@ export class FrameClock {
   #clearTimer;
   #now;
   #pending = false;
+  #reqSeq = 0;
   #frameId;
   #labelTimer;
   #idleTimer;
@@ -52,9 +53,10 @@ export class FrameClock {
   schedule(isStale, run) {
     if (this.#pending) return;
     this.#pending = true;
+    const seq = ++this.#reqSeq;
     const requested = this.#now();
     this.#frameId = this.#request(() => {
-      if (isStale()) return;
+      if (seq !== this.#reqSeq || isStale()) return;
       // Clear before running: an early return or a throwing draw must not leave
       // the clock parked, or every later schedule() becomes a no-op.
       this.#pending = false;
@@ -126,6 +128,7 @@ export class FrameClock {
 
   reset() {
     this.cancelSettle();
+    this.#reqSeq++;
     if (this.#pending) this.#cancel(this.#frameId);
     this.#pending = false;
     this.#clearTimer(this.#labelTimer);
