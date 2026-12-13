@@ -69,8 +69,23 @@ let ingestPtr = 0;
 const sourceMeta = new Map();
 const resolveSource = (url, revision) => {
   const id = abi.resolveSource(url, revision);
-  sourceMeta.set(id, { revision: revision ?? null });
+  const prev = sourceMeta.get(id);
+  sourceMeta.set(id, {
+    revision: revision ?? null,
+    cacheOff: Boolean(prev?.cacheOff),
+  });
   return id;
+};
+const resolveSources = (urls, inputs, defaultRevision, { updateCachePolicy = true } = {}) => {
+  const srcIds = urls.map((url, i) => resolveSource(url, inputs?.[i]?.revision ?? defaultRevision));
+  const cacheOffSources = new Set(srcIds.filter((_, i) => inputs?.[i]?.cache === "off"));
+  if (updateCachePolicy) {
+    for (const id of srcIds) {
+      const meta = sourceMeta.get(id);
+      if (meta) meta.cacheOff = cacheOffSources.has(id);
+    }
+  }
+  return { srcIds, cacheOffSources };
 };
 
 let diskCacheOptions = { diskCache: "off", diskCacheBytes: 256 << 20 };
@@ -224,7 +239,8 @@ function pumpBackground() {
   while (true) {
     const rec = abi.poll(0);
     if (rec.code === POLL.fetch && rec.class === "speculative") {
-      void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
+      const bypassL2 = Boolean(sourceMeta.get(rec.source)?.cacheOff);
+      void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, { bypassL2 });
     } else if (rec.code === POLL.cancel) {
       activeControllers.get(rec.fetchId)?.abort();
       decodePool?.cancel(rec.fetchId);
@@ -1406,7 +1422,12 @@ async function probe(msg) {
     if (!series && (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources)) {
       throw Error(`probe needs 1..${limits.maxProbeSources} source URLs`);
     }
-    const srcIds = sources.map((url,i) => resolveSource(url,stack?.inputs[i].revision ?? msg.sourceRevision));
+    const { srcIds, cacheOffSources } = stack?.inputs
+      ? resolveSources(sources, stack.inputs, msg.sourceRevision, { updateCachePolicy: false })
+      : (() => {
+          const ids = sources.map(url => resolveSource(url, msg.sourceRevision));
+          return { srcIds: ids, cacheOffSources: new Set(ids.filter(id => sourceMeta.get(id)?.cacheOff)) };
+        })();
     const args = stack ? {bindings:srcIds.flatMap((id,i) => [id,stack.inputs[i].band]),
       counts:stack.counts,nScenes:stack.counts.length,x:msg.x,y:msg.y,level:msg.level,
       ir:msg.irBytes ?? previous?.irBytes} : null;
@@ -1433,6 +1454,12 @@ async function probe(msg) {
         if (["ok","nodata"].includes(sample.status)) fromCache++;
       }
       if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
+    }
+    if (stack?.inputs) {
+      for (const id of srcIds) {
+        const meta = sourceMeta.get(id);
+        if (meta) meta.cacheOff = cacheOffSources.has(id);
+      }
     }
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
     const run = replaceRun(() => {
@@ -1461,7 +1488,6 @@ async function probe(msg) {
         self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
       }
     };
-    const cacheOffSources = new Set(srcIds.filter((_, i) => stack?.inputs?.[i]?.cache === "off"));
     const pump = () => {
       if (!run.active) return;
       try {
@@ -1820,12 +1846,21 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "clearDiskCache") {
+    const errors = [];
     try {
       await decodePool?.clearDiskCache?.();
-      await byteCache.clear();
-      self.postMessage({ type: "diskCacheCleared", seq: msg.seq });
     } catch (e) {
-      self.postMessage({ type: "diskCacheCleared", seq: msg.seq, error: e?.message ?? String(e) });
+      errors.push(e?.message ?? String(e));
+    }
+    try {
+      await byteCache.clear();
+    } catch (e) {
+      errors.push(e?.message ?? String(e));
+    }
+    if (errors.length) {
+      self.postMessage({ type: "diskCacheCleared", seq: msg.seq, error: errors.join("; ") });
+    } else {
+      self.postMessage({ type: "diskCacheCleared", seq: msg.seq });
     }
     return;
   }
@@ -2294,13 +2329,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     abi.handle = replacement;
     configureDecoders();
     // The replacement engine's residency ledger and Manifest v4 sequence start empty.
+    sourceMeta.clear();
     dropAllTiles("engine replaced");
     native?.resetSequence();
   }
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
-  const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
-  const cacheOffSources = new Set(srcIds.filter((_, i) => inputs?.[i]?.cache === "off"));
+  const { srcIds, cacheOffSources } = resolveSources(sources, inputs, msg.sourceRevision);
   runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
   prefetchSources = { ids: srcIds, inputs, urls: sources };
   applyPrefetchPolicy();
@@ -2888,8 +2923,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       totals.httpGets++;
       fetchedUrls.add(url);
     } : null;
-    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(rec.source);
-    const revision = sourceMeta.get(rec.source)?.revision ?? null;
+    const meta = sourceMeta.get(rec.source);
+    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(rec.source) || Boolean(meta?.cacheOff);
+    const revision = meta?.revision ?? null;
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
       decodePool.dispatch(rec, {
@@ -3037,9 +3073,11 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const href = new URL(url, self.location.href);
     href.hash = "";
     const head = len === 0n;
-    const revision = sourceMeta.get(sourceId)?.revision ?? null;
+    const meta = sourceMeta.get(sourceId);
+    const revision = meta?.revision ?? null;
+    const sourceCacheOff = Boolean(meta?.cacheOff);
     const reqValidator = abi.fetchValidator(fetchId);
-    const useL2 = !head && !bypassL2 && !noStore && diskCacheOptions.diskCache !== "off";
+    const useL2 = !head && !bypassL2 && !sourceCacheOff && !noStore && diskCacheOptions.diskCache !== "off";
     if (useL2) {
       const hit = await byteCache.lookup({
         url: href.href,

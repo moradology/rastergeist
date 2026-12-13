@@ -19,6 +19,20 @@ async function budget(meta) {
   return b ? { epoch: 1, ...b } : { key: "budget", committedBytes: 0, reservedBytes: 0, sequence: 0, epoch: 1 };
 }
 
+async function recordsCurrent(db, b, records) {
+  const versions = new Map();
+  for (const r of records) {
+    if (r.epoch !== b.epoch) return false;
+    if (!versions.has(r.objectKey))
+      versions.set(r.objectKey, await request(db.objects.get(r.objectKey)));
+    const current = versions.get(r.objectKey);
+    if (!current || current.generation !== r.generation || current.versionKey !== r.versionKey ||
+        current.completeLength !== r.completeLength)
+      return false;
+  }
+  return true;
+}
+
 async function retire(db, segment) {
   const { segmentId } = segment;
   const keys = await request(db.spans.index("bySegment").getAllKeys(segmentId));
@@ -99,9 +113,10 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
         return { generation, epoch: b.epoch };
       });
     },
-    reserveSegment(segmentId, bytes, ttlMs, effectiveCap, now = Date.now()) {
+    reserveSegment(segmentId, bytes, ttlMs, effectiveCap, now = Date.now(), records = null) {
       return write(async db => {
         const b = await budget(db.meta);
+        if (records && !(await recordsCurrent(db, b, records))) return null;
         const retired = [];
         if (b.committedBytes + b.reservedBytes + bytes > effectiveCap) {
           const expired = await request(db.segments.index("byExpiry").getAll(
@@ -138,16 +153,7 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
         if (segment?.state !== "reserved" || segment.token !== token || segment.expiresAt <= Date.now())
           return false;
         const b = await budget(db.meta);
-        const versions = new Map();
-        for (const r of records) {
-          if (r.epoch !== b.epoch) return false;
-          if (!versions.has(r.objectKey))
-            versions.set(r.objectKey, await request(db.objects.get(r.objectKey)));
-          const current = versions.get(r.objectKey);
-          if (!current || current.generation !== r.generation || current.versionKey !== r.versionKey ||
-              current.completeLength !== r.completeLength)
-            return false;
-        }
+        if (!(await recordsCurrent(db, b, records))) return false;
         if (backend === "idb") db.blobs.put({ segmentId, bytes: payload });
         for (const r of records) db.spans.put({ ...r, segmentId, backend });
         db.segments.put({ segmentId, bytes: segment.bytes, backend, state: "published", sequence: ++b.sequence });

@@ -422,10 +422,12 @@ export function serveDecoder(port, env = globalThis) {
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
     } else if (m.type === "clearDiskCache") {
-      if (diskCacheMode !== "off") {
-        try { await byteCache.clear(); } catch {}
+      try {
+        if (diskCacheMode !== "off") await byteCache.clear();
+        post({ type: "diskCacheCleared", seq: m.seq });
+      } catch (e) {
+        post({ type: "diskCacheCleared", seq: m.seq, error: e?.message ?? String(e) });
       }
-      post({ type: "diskCacheCleared", seq: m.seq });
     } else if (m.type === "reset" || m.type === "bye") {
       if (m.epoch < epoch) return;
       for (const id of requests.keys()) cancel(id, epoch);
