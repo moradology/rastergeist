@@ -1551,8 +1551,11 @@ test("end to end: relaySuspend stops the relay pump until relayResync restarts t
     bridge.postMessage({ type: "relayResync", epoch: 99, resubmit: true });
     const deadline = performance.now() + 3000;
     while (!emitted.slice(mark).some((m) => m.type === "done") && performance.now() < deadline) await sleep(5);
-    assert.ok(emitted.slice(mark).some((m) => m.type === "done"));
-    assert.ok(strips(emitted.slice(mark)).length >= 4);
+    const done = emitted.findIndex((m, i) => i >= mark && m.type === "done");
+    assert.equal(emitted[done]?.epoch, 99);
+    const uploads = strips(emitted.slice(mark, done));
+    assert.ok(uploads.length >= 4);
+    assert.equal(uploads.reduce((n, op) => n + op.values.byteLength, 0), emitted[done].stripBytes);
     assert.ok(!emitted.some((m) => m.type === "error"));
   });
 
@@ -1770,6 +1773,64 @@ describe("P2-PR-06 layer hardening", () => {
     h.worker.onerror({ message: "boom" });
     assert.equal(await probe, null);
     assert.equal(h.layer._waiters.size, 0);
+  });
+
+  function startRecovery(t) {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const { viewportId, bounds } = h.worker.last("nativeTiles3857");
+    h.layer._onRenderError(new Error("replay"));
+    const { epoch } = h.worker.last("relayResync");
+    return { ...h, epoch, viewportId, bounds };
+  }
+
+  test("a replayed viewport composite resets recovery after the patch draws", (t) => {
+    const { layer, worker, gl, cam, epoch, viewportId, bounds } = startRecovery(t);
+    worker.emit({ type: "relay", epoch, ops: [
+      { op: "style", min: 0, max: 4000, bilinear: true, lut: LUT, discrete: false },
+      { op: "viewportComposite", bounds, width: 1, height: 1 },
+      { op: "compositePatch", rect: [0, 0, 1, 1], values: new Uint32Array([1]) },
+    ] });
+    worker.emit({ type: "done", epoch, viewportId, stripBytes: 4 });
+    assert.equal(layer._recovery?.attempt, 1);
+    layer.render(gl, cam.matrix);
+    assert.equal(layer._recovery, null);
+    assert.equal(layer.getTelemetry().strips, 0);
+  });
+
+  test("an empty replay needs a matching completion and a successful drain", (t) => {
+    const { layer, worker, gl, cam, epoch, viewportId } = startRecovery(t);
+    const done = { type: "done", epoch, viewportId, stripBytes: 0 };
+    worker.emit({ ...done, epoch: epoch - 1 });
+    worker.emit({ ...done, viewportId: viewportId - 1 });
+    worker.emit({ ...done, epoch: undefined });
+    worker.emit({ ...done, stripBytes: 4 });
+    assert.equal(layer._recovery?.attempt, 1);
+    worker.emit({ type: "relay", epoch, ops: [{ op: "clear" }] });
+    worker.emit(done);
+    assert.equal(layer._recovery?.attempt, 1);
+    layer.render(gl, cam.matrix);
+    assert.equal(layer._recovery, null);
+
+    layer._onRenderError(new Error("another replay"));
+    assert.equal(layer._recovery?.attempt, 1);
+    worker.emit({ ...done, epoch: worker.last("relayResync").epoch });
+    assert.equal(layer._recovery, null, "no uploads or draw required");
+  });
+
+  test("context loss and a resync without resubmission retire the in-flight plan", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    assert.equal(h.layer._t.inFlight, true);
+    h.layer._resync("source changed", false);
+    assert.equal(h.layer._t.inFlight, false);
+    h.layer._plan(true);
+    assert.equal(h.layer._t.inFlight, true);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    assert.equal(h.layer._t.inFlight, false);
   });
 
   test("recovery keeps its attempt count across replayed manifests: a manifest-then-bad-strip loop is fatal", (t) => {
