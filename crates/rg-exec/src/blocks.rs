@@ -831,6 +831,32 @@ impl Engine {
         }
     }
 
+    fn evictable_block(&self, key: &BlockKey) -> bool {
+        match self.residency(key) {
+            Some(Residency::Warm) => true,
+            // Composite admission assumes a block survives from first to last use.
+            Some(Residency::Live) => !self.query.as_ref().and_then(|q| q.plan()).is_some_and(|p| {
+                !p.accumulators.is_empty()
+                    && p.blocks
+                        .get(key)
+                        .is_some_and(|b| self.remaining_uses(key) < b.total_uses)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Bytes evict_for can release with no protected keys during a budget resize.
+    pub(super) fn reclaimable_bytes(&self) -> usize {
+        let draining = self.draining_blocks();
+        self.blocks
+            .iter()
+            .filter(|(k, _)| draining.contains(k) || self.evictable_block(k))
+            .fold(
+                self.pool_bytes.saturating_add(self.readout_cache.bytes),
+                |bytes, (_, cb)| bytes.saturating_add(cb.state.allocated_bytes()),
+            )
+    }
+
     pub(crate) fn evict_for(
         &mut self,
         needed: usize,
@@ -839,9 +865,10 @@ impl Engine {
     ) -> bool {
         // First reclaim any idle pooled buffers before evicting live cached blocks.
         self.trim_pools_for(needed);
-        let reclaim = needed
-            .saturating_add(self.arena.used())
-            .saturating_sub(self.arena.budget());
+        let reclaim = self
+            .arena
+            .used()
+            .saturating_sub(self.arena.budget().saturating_sub(needed));
         self.readout_cache.trim(
             &mut self.arena,
             self.readout_cache.bytes.saturating_sub(reclaim),
@@ -876,24 +903,7 @@ impl Engine {
                 } else {
                     self.blocks
                         .iter()
-                        .filter(|(k, _)| {
-                            // The composite simulation keeps a block from its first use to
-                            // its last. Pause admission until outstanding pins drain rather
-                            // than evicting a block the remaining contributors will reuse.
-                            let keep = plan.is_some_and(|p| {
-                                !p.accumulators.is_empty()
-                                    && p.blocks.get(k).is_some_and(|b| {
-                                        let left = self.remaining_uses(k);
-                                        left != 0 && left < b.total_uses
-                                    })
-                            });
-                            !keep
-                                && matches!(
-                                    self.residency(k),
-                                    Some(Residency::Live | Residency::Warm)
-                                )
-                                && !protected.contains(k)
-                        })
+                        .filter(|(k, _)| !protected.contains(k) && self.evictable_block(k))
                         .max_by_key(|(k, _)| {
                             (
                                 plan.map_or(usize::MAX, |p| {

@@ -607,11 +607,12 @@ impl Engine {
         }
         if capacity != 0
             && planner < self.arena.used()
-            && !self.evict_for(
-                self.arena.budget().saturating_sub(planner),
-                usize::MAX,
-                &BTreeSet::new(),
-            )
+            && (self.arena.used().saturating_sub(self.reclaimable_bytes()) > planner
+                || !self.evict_for(
+                    self.arena.budget().saturating_sub(planner),
+                    usize::MAX,
+                    &BTreeSet::new(),
+                ))
         {
             return Err(ExecError::DecodeProtocol(
                 "budget smaller than live reservations",

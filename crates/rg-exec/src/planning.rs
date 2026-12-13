@@ -332,13 +332,15 @@ impl Engine {
                             .collect();
                         if paged {
                             let cap = self.residency.cap_or(self.native_gpu_bytes);
-                            // The same shader signature serves the whole instanced scene pass.
-                            // Per-scene nodata, physical windows and textures are rebound for each draw.
-                            if self.cfg.gpu_expr && !planner.meshes().is_empty() {
-                                let geometry_confirmed = scenes
+                            let geometry_confirmed = self.cfg.dynamic_coverage
+                                && layout.kind == rg_core::CompositeKind::FirstValid
+                                && scenes
                                     .iter()
                                     .flat_map(|s| &s.inputs)
                                     .all(|b| self.sources.geometry_confirmed(b.source));
+                            // The same shader signature serves the whole instanced scene pass.
+                            // Per-scene nodata, physical windows and textures are rebound for each draw.
+                            if self.cfg.gpu_expr && !planner.meshes().is_empty() {
                                 let lut_opaque = self.residency.paged_limits(cap).lut_opaque;
                                 let views: Option<Vec<_>> = planner
                                     .meshes()
@@ -445,7 +447,9 @@ impl Engine {
                                     display,
                                     layout,
                                     cap,
-                                    self.cfg.dynamic_coverage,
+                                    self.cfg.dynamic_coverage
+                                        && geometry_confirmed
+                                        && layout.kind == rg_core::CompositeKind::FirstValid,
                                 ) {
                                     Ok((bytes, extra)) => {
                                         manifest = Some((0, Some(Action::NativeView(bytes))));
