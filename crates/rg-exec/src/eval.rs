@@ -317,7 +317,11 @@ impl Engine {
                     .max(declared_slots);
                 let needs_mirrors =
                     !companions && fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
-                let stale_mirrors = needs_mirrors && q.residency_gen != self.residency.generation();
+                // Evicting an unrelated warm pool also advances the generation.
+                // An installed scene for this query still owns its mirrors.
+                let stale_mirrors = needs_mirrors
+                    && declared_slots == 0
+                    && q.residency_gen != self.residency.generation();
                 if stale_mirrors {
                     unit_sketch = None;
                     unit_hist = None;

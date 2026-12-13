@@ -201,6 +201,7 @@ impl Model {
             )
             .unwrap();
             let scene = BandScene {
+                can_occlude: false,
                 index: 0,
                 group: GroupId::ZERO,
                 expr,
