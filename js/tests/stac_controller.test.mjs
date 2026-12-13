@@ -245,6 +245,7 @@ describe("preview first, latest values after await", () => {
       getFilter: () => ({}), sticky: () => sticky, getRankKey: () => revision,
       render: result => draws.push(result) });
     catalog.addItems([ITEM_A]);
+    controller.build();
     const refresh = controller.refresh();
     assert.equal(draws.length, 1);
     revision++;
@@ -656,4 +657,53 @@ test("a broken pack is counted while live STAC coverage still renders", async ()
   assert.equal((await pending).fetched, true);
   assert.equal(h.controller.packReadFailures, 1);
   assert.equal(h.renders.at(-1).phase, "final");
+});
+
+test("provisional preview renders do not poison sticky pins before STAC settles", async () => {
+  const shaped = (id, bbox, cloud) => {
+    const [w, s, e, n] = bbox;
+    return {
+      ...makeItem(id, bbox, cloud),
+      geometry: { type: "Polygon", coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] },
+    };
+  };
+  const tileGrid = (prefix, cols, rows, [w, s, e, n], cloud) => {
+    const out = [];
+    const dx = (e - w) / cols;
+    const dy = (n - s) / rows;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        out.push(shaped(`${prefix}-${r}-${c}`, [w + c * dx, s + r * dy, w + (c + 1) * dx, s + (r + 1) * dy], cloud));
+      }
+    }
+    return out;
+  };
+  const wide = view3857(0, 0, 10, 4);
+  const net = deferredFetch();
+  const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, padFraction: 0, maxItems: 1000 });
+  const draws = [];
+  const controller = new StacViewportController({
+    catalog,
+    getBounds: () => wide,
+    getFilter: () => ({ maxCloudCover: 25, maxScenes: 170, fillViewport: true, requiredAssets: ["red", "nir"] }),
+    render: (mosaic, info) => draws.push({ mosaic, info }),
+  });
+
+  // 170 cached western scenes (74.5% of the viewport) render as a provisional preview.
+  catalog.addItems(tileGrid("west", 17, 10, [0, 0, 7.45, 4], 15));
+  const pending = controller.refresh();
+  await flush();
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].info.phase, "preview");
+  assert.equal(draws[0].mosaic.scenes.length, 170);
+  assert.ok(draws[0].mosaic.footprintCoverage < 0.8);
+
+  // STAC settles with 170 clearer full-coverage scenes; preview pins must not lock them out.
+  net.calls[0].respond(tileGrid("full", 17, 10, [0, 0, 10, 4], 2));
+  await pending;
+  const finalDraw = draws.at(-1);
+  assert.equal(finalDraw.info.phase, "final");
+  assert.equal(finalDraw.mosaic.footprintCoverage, 1);
+  assert.equal(finalDraw.mosaic.stack.pinned, 0, "provisional preview must not commit sticky pins");
+  assert.ok(finalDraw.mosaic.scenes.every((s) => s.id.startsWith("full-")));
 });

@@ -28,6 +28,7 @@ const GRID_CELL_MIN_GAIN = 0.02;
 const CLOUD_HALF_WEIGHT = 8;
 const AGE_HALF_WEIGHT_DAYS = 20;
 const EQUIVALENT_GAIN = 0.98;
+const COVERAGE_EQUIVALENT_GAIN = 0.95;
 const VAGUE_NODATA_PERCENT = 20;
 
 // Gap-fill discovery: viewport samples, the uncovered share that justifies a follow-up,
@@ -671,6 +672,7 @@ function coverSelect(
   cells: number,
   minGainFraction: number,
   pinned?: ReadonlySet<StacItem>,
+  coverageRetry = false,
 ): StacItem[] {
   const grid = sampleGrid(bounds, cells);
   const total = grid.nx * grid.ny;
@@ -686,7 +688,9 @@ function coverSelect(
     weight: number;
     /** Cells it must add to be worth choosing. */
     need: number;
-    /** Upper bound on the cells it can still add (gains only shrink). */
+    /** Initial upper bound on cells it can cover, used when resetting between passes. */
+    initialGain: number;
+    /** Upper bound on the cells it can still add (gains only shrink within a fill pass). */
     gain: number;
     taken: boolean;
   }
@@ -702,11 +706,19 @@ function coverSelect(
     const need = small ? 1 : minGain;
     if (gain < need) return;
     const weight = sceneWeight(meta, sortBy, newestMs);
-    candidates.push({ rank, footprint: meta.footprint, runs: undefined, weight, need, gain, taken: false });
+    candidates.push({
+      rank,
+      footprint: meta.footprint,
+      runs: undefined,
+      weight,
+      need,
+      initialGain: gain,
+      gain,
+      taken: false,
+    });
   });
 
-  const covered = new Uint8Array(total);
-  const measure = (c: Candidate): number => {
+  const measure = (c: Candidate, covered: Uint8Array): number => {
     if (!c.runs) {
       c.runs = rasterizeCached(c.footprint, grid);
       // A small scene covering fewer cells than the threshold needs only what it has.
@@ -716,101 +728,164 @@ function coverSelect(
     }
     return countUncovered(c.runs, covered);
   };
-  // Max-heap on `gain * weight`, then priority.
-  const before = (a: Candidate, b: Candidate) =>
-    a.gain * a.weight - b.gain * b.weight || b.rank - a.rank;
-  const picks: Candidate[] = [];
-  // Pinned scenes (sticky panning) that still add enough ground go first, in priority order.
-  // This runs before the heap is built, so no heap key changes in place.
-  if (pinned?.size) {
+
+  const selectPass = (mode: "quality" | "coverage", softPins: boolean) => {
     for (const c of candidates) {
-      if (picks.length >= maxScenes) break;
-      if (!pinned.has(bestFirst[c.rank]!)) continue;
-      c.gain = measure(c);
-      if (c.gain < c.need) continue;
-      c.taken = true;
-      markCovered(c.runs!, covered);
-      picks.push(c);
+      c.taken = false;
+      c.gain = c.initialGain;
     }
-  }
-  const heap = candidates.filter((c) => !c.taken).sort((a, b) => before(b, a));
-  const siftDown = () => {
-    let i = 0;
-    for (;;) {
-      let top = i;
-      for (let child = 2 * i + 1; child <= 2 * i + 2 && child < heap.length; child++) {
-        if (before(heap[child]!, heap[top]!) > 0) top = child;
+    const covered = new Uint8Array(total);
+    // Max-heap on `gain * weight` (quality mode) or `gain` (coverage mode), then priority.
+    const before =
+      mode === "coverage"
+        ? (a: Candidate, b: Candidate) => a.gain - b.gain || b.rank - a.rank
+        : (a: Candidate, b: Candidate) => a.gain * a.weight - b.gain * b.weight || b.rank - a.rank;
+    const equiv = mode === "coverage" ? COVERAGE_EQUIVALENT_GAIN : EQUIVALENT_GAIN;
+
+    let picks: Candidate[] = [];
+    // Hard-pinned scenes (sticky panning) that still add enough ground go first, in priority order.
+    // This runs before the heap is built, so no heap key changes in place.
+    if (!softPins && pinned?.size) {
+      for (const c of candidates) {
+        if (picks.length >= maxScenes) break;
+        if (!pinned.has(bestFirst[c.rank]!)) continue;
+        c.gain = measure(c, covered);
+        if (c.gain < c.need) continue;
+        c.taken = true;
+        markCovered(c.runs!, covered);
+        picks.push(c);
       }
-      if (top === i) return;
-      [heap[i], heap[top]] = [heap[top]!, heap[i]!];
-      i = top;
     }
-  };
-  const pop = () => {
-    const last = heap.pop()!;
-    if (!heap.length) return;
-    heap[0] = last;
-    siftDown();
+
+    let heap = candidates.filter((c) => !c.taken).sort((a, b) => before(b, a));
+    const siftDown = () => {
+      let i = 0;
+      for (;;) {
+        let top = i;
+        for (let child = 2 * i + 1; child <= 2 * i + 2 && child < heap.length; child++) {
+          if (before(heap[child]!, heap[top]!) > 0) top = child;
+        }
+        if (top === i) return;
+        [heap[i], heap[top]] = [heap[top]!, heap[i]!];
+        i = top;
+      }
+    };
+    const pop = () => {
+      const last = heap.pop()!;
+      if (!heap.length) return;
+      heap[0] = last;
+      siftDown();
+    };
+    const runGreedy = () => {
+      while (picks.length < maxScenes && heap.length) {
+        let best = heap[0]!;
+        if (best.taken) {
+          pop();
+          continue;
+        }
+        const bound = best.gain;
+        best.gain = measure(best, covered);
+        if (best.gain < best.need) {
+          pop();
+          continue;
+        }
+        if (best.gain !== bound) {
+          siftDown();
+          continue;
+        }
+        // A higher-priority scene adding (almost) the same ground wins. Its heap key is left
+        // alone: changing a key in place would break the heap order.
+        for (const c of candidates) {
+          if (c.rank >= best.rank) break;
+          if (c.taken || c.gain < bound * equiv) continue;
+          const gain = measure(c, covered);
+          if (gain >= bound * equiv && gain >= c.need) {
+            best = c;
+            break;
+          }
+        }
+        best.taken = true;
+        markCovered(best.runs!, covered);
+        picks.push(best);
+      }
+    };
+
+    const depth = new Uint16Array(total);
+    for (;;) {
+      runGreedy();
+      const cappedBeforePrune = picks.length >= maxScenes;
+      // Drop picks whose ground the others cover, lowest priority first (never a hard-pinned pick).
+      picks.sort((a, b) => a.rank - b.rank);
+      depth.fill(0);
+      for (const { runs } of picks) {
+        for (let r = 0; r < runs!.length; r += 2) {
+          for (let c = runs![r]!; c < runs![r + 1]!; c++) depth[c]!++;
+        }
+      }
+      const kept: Candidate[] = [];
+      for (let i = picks.length - 1; i >= 0; i--) {
+        const pick = picks[i]!;
+        const runs = pick.runs!;
+        let unique = 0;
+        for (let r = 0; r < runs.length; r += 2) {
+          for (let c = runs[r]!; c < runs[r + 1]!; c++) if (depth[c] === 1) unique++;
+        }
+        // A hard-pinned pick stays: sticky panning keeps a scene that added ground when it was chosen.
+        if (unique >= pick.need || (!softPins && pinned?.has(bestFirst[pick.rank]!))) {
+          kept.push(pick);
+          continue;
+        }
+        for (let r = 0; r < runs.length; r += 2) {
+          for (let c = runs[r]!; c < runs[r + 1]!; c++) depth[c]!--;
+        }
+      }
+      kept.reverse();
+      const pruned = kept.length < picks.length;
+      picks = kept;
+      // If the scene cap stopped greedy selection and pruning freed slots, refill uncovered ground.
+      if (!cappedBeforePrune || !pruned || picks.length >= maxScenes) break;
+      let coveredCount = 0;
+      for (let c = 0; c < total; c++) {
+        const cov = depth[c]! > 0 ? 1 : 0;
+        covered[c] = cov;
+        coveredCount += cov;
+      }
+      if (coveredCount >= total) break;
+      heap = [];
+      for (const c of candidates) {
+        if (c.taken) continue;
+        if (c.runs) c.gain = countUncovered(c.runs, covered);
+        if (c.gain >= c.need) heap.push(c);
+      }
+      if (!heap.length) break;
+      heap.sort((a, b) => before(b, a));
+    }
+
+    let coveredCount = 0;
+    for (let c = 0; c < total; c++) {
+      const cov = depth[c]! > 0 ? 1 : 0;
+      covered[c] = cov;
+      coveredCount += cov;
+    }
+    return { items: picks.map((p) => bestFirst[p.rank]!), coveredCount, covered };
   };
 
-  while (picks.length < maxScenes && heap.length) {
-    let best = heap[0]!;
-    if (best.taken) {
-      pop();
-      continue;
-    }
-    const bound = best.gain;
-    best.gain = measure(best);
-    if (best.gain < best.need) {
-      pop();
-      continue;
-    }
-    if (best.gain !== bound) {
-      siftDown();
-      continue;
-    }
-    // A higher-priority scene adding (almost) the same ground wins. Its heap key is left
-    // alone: changing a key in place would break the heap order.
+  const primary = selectPass("quality", false);
+  if (coverageRetry && primary.items.length >= maxScenes && primary.coveredCount < total) {
+    let reachable = false;
     for (const c of candidates) {
-      if (c.rank >= best.rank) break;
-      if (c.taken || c.gain < bound * EQUIVALENT_GAIN) continue;
-      const gain = measure(c);
-      if (gain >= bound * EQUIVALENT_GAIN && gain >= c.need) {
-        best = c;
+      if (c.taken) continue;
+      if (measure(c, primary.covered) >= c.need) {
+        reachable = true;
         break;
       }
     }
-    best.taken = true;
-    markCovered(best.runs!, covered);
-    picks.push(best);
-  }
-
-  // Drop picks whose ground the others cover, lowest priority first (never a pinned pick).
-  picks.sort((a, b) => a.rank - b.rank);
-  const depth = new Uint16Array(total);
-  for (const { runs } of picks) {
-    for (let r = 0; r < runs!.length; r += 2) {
-      for (let c = runs![r]!; c < runs![r + 1]!; c++) depth[c]!++;
+    if (reachable) {
+      const retry = selectPass("coverage", true);
+      if (retry.coveredCount > primary.coveredCount) return retry.items;
     }
   }
-  const kept: StacItem[] = [];
-  for (let i = picks.length - 1; i >= 0; i--) {
-    const { rank, need } = picks[i]!;
-    const runs = picks[i]!.runs!;
-    let unique = 0;
-    for (let r = 0; r < runs.length; r += 2) {
-      for (let c = runs[r]!; c < runs[r + 1]!; c++) if (depth[c] === 1) unique++;
-    }
-    // A pinned pick stays: sticky panning keeps a scene that added ground when it was chosen.
-    if (unique >= need || pinned?.has(bestFirst[rank]!)) {
-      kept.push(bestFirst[rank]!);
-      continue;
-    }
-    for (let r = 0; r < runs.length; r += 2) {
-      for (let c = runs[r]!; c < runs[r + 1]!; c++) depth[c]!--;
-    }
-  }
-  return kept.reverse();
+  return primary.items;
 }
 
 /**
@@ -1149,7 +1224,7 @@ function orderStacItems(
     const pieces = clippedViews(area);
     const keep = new Set<StacItem>();
     for (const piece of pieces) {
-      for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, VIEW_SAMPLES, filter.fillViewport ? 0 : VIEW_MIN_GAIN, pinned)) {
+      for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, VIEW_SAMPLES, filter.fillViewport ? 0 : VIEW_MIN_GAIN, pinned, filter.fillViewport === true)) {
         keep.add(item);
       }
     }
