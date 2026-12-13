@@ -20,6 +20,13 @@ struct BandPool {
     mirror: BTreeMap<Slot, std::sync::Arc<[u8]>>,
 }
 
+impl BandPool {
+    // An offscreen binding reserves an ID before its first POOL command.
+    fn release(&self) -> Option<[u32; 5]> {
+        self.pages.holds_layer().then(|| free_pool(self.id))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct BandPools {
     pools: BTreeMap<(GroupId, BandKey), BandPool>,
@@ -114,7 +121,7 @@ impl BandPools {
         changed
     }
     pub fn free_all(&mut self) -> Vec<[u32; 5]> {
-        let cmds = self.pools.values().map(|p| free_pool(p.id)).collect();
+        let cmds = self.pools.values().filter_map(BandPool::release).collect();
         *self = Self::default();
         cmds
     }
@@ -336,7 +343,7 @@ impl BandPools {
         let scene_count = views.len().max(1) as u64;
         self.pools.retain(|_, pool| {
             if pool.stale {
-                commands.push(free_pool(pool.id));
+                commands.extend(pool.release());
                 false
             } else {
                 true
@@ -712,7 +719,7 @@ impl BandPools {
             }
             let p = self.pools.remove(&key).unwrap();
             needed -= p.pages.bytes();
-            commands.push(free_pool(p.id));
+            commands.extend(p.release());
         }
         if needed > limits.cap {
             return Err(Overflow {

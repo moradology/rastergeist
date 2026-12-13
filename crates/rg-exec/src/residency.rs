@@ -862,3 +862,6 @@ impl ResidencyLedger {
         self.view_query = None;
     }
 }
+
+#[cfg(test)]
+mod transactions;
