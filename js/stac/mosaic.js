@@ -9,7 +9,9 @@ export { bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857 };
 export const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
 const EARTH_RADIUS_KM = 6378.137;
 // Scene selection: samples over the viewport, and the smallest share of it worth one more scene.
+// In fillViewport mode we sample 4x finer (~2x per axis) so narrow UTM-seam sliver scenes are not skipped.
 const VIEW_SAMPLES = 7000;
+const VIEW_SAMPLES_FILL = 28000;
 const VIEW_MIN_GAIN = 0.0006;
 const GRID_CELL_SAMPLES = 1024;
 const GRID_CELL_MIN_GAIN = 0.02;
@@ -866,7 +868,8 @@ function orderStacItems(items, filter, metaOf, pins, excluded) {
         const exact = usable.filter((item) => metaOf(item).exact);
         // A viewport across the antimeridian is covered one wrapped piece at a time.
         const pieces = clippedViews(area);
-        const grids = pieces.map((piece) => sampleGrid(piece, VIEW_SAMPLES));
+        const viewSamples = filter.fillViewport ? VIEW_SAMPLES_FILL : VIEW_SAMPLES;
+        const grids = pieces.map((piece) => sampleGrid(piece, viewSamples));
         const minGainFraction = filter.fillViewport ? 0 : VIEW_MIN_GAIN;
         const measureViewport = (picks) => {
             let covered = 0;
@@ -926,7 +929,7 @@ function orderStacItems(items, filter, metaOf, pins, excluded) {
                 return [];
             const exactKeep = new Set();
             for (const piece of pieces) {
-                for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, VIEW_SAMPLES, minGainFraction, pinned, mode)) {
+                for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, viewSamples, minGainFraction, pinned, mode)) {
                     exactKeep.add(item);
                 }
             }
@@ -1918,7 +1921,7 @@ export class LazyStacCatalog {
         const measureCoverage = (scenes) => {
             let total = 0, hits = 0;
             for (const view of clippedViews(viewportBounds3857)) {
-                const grid = sampleGrid(view, VIEW_SAMPLES);
+                const grid = sampleGrid(view, VIEW_SAMPLES_FILL);
                 const mask = new Uint8Array(grid.nx * grid.ny);
                 for (const scene of scenes) {
                     const footprint = this.itemsById.get(itemKey(scene)).meta.footprint;

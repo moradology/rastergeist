@@ -488,7 +488,7 @@
         sortBy: $("sortBy").value,
         dedupeByGridCode: $("dedupeGrid").checked,
         fillViewport: filling(),
-        // Leave room for the claim surface and overlapping two-band scenes.
+        // Leave room for the claim surface and overlapping two-band scenes (~2.65 MiB/scene root minimum).
         maxScenes: filling() ? Math.floor(gpuMiB / 3) : Number($("maxScenes").value),
         requiredAssets: ["red", "nir"],
         requireCogHttps: true,
@@ -571,8 +571,11 @@
       const line = status + (stack.outranked ? ` · ${stack.outranked} better-ranked held below` : "");
       if ($("stackStatus").textContent !== line) $("stackStatus").textContent = line;
       const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
+      const cap = currentFilter().maxScenes;
+      const capped = filling() && mosaic.scenes.length >= cap && mosaic.footprintCoverage !== undefined && mosaic.footprintCoverage < 0.99;
       $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
         (mosaic.footprintCoverage === undefined ? "" : ` · ${(100 * mosaic.footprintCoverage).toFixed(1)}% footprint`) +
+        (capped ? ` · capped at ${cap}` : "") +
         (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "") +
         (stale ? " · updating…" : "");
       showStacCounters();
