@@ -509,3 +509,113 @@ test("bounded concurrent partition reads preserve manifest-order duplicate prece
   assert.equal(abortedSignals, 4);
   assert.equal(fallbackCalls, 0);
 });
+
+test("#16d: aborting during header installation stops subsequent installs and rejects instead of returning complete", async () => {
+  const partBytes = new Uint8Array(256);
+  partBytes.set([80, 65, 82, 49]);
+  partBytes.set([80, 65, 82, 49], partBytes.length - 4);
+  new DataView(partBytes.buffer).setUint32(partBytes.length - 8, 8, true);
+
+  const mkEmbedded = (tag) => {
+    const raw = new Uint8Array(16);
+    new DataView(raw.buffer).setUint32(0, 0x4b504752, true); // RGPK magic
+    raw[4] = tag;
+    return raw;
+  };
+
+  const partUrl = "https://catalog.example/headers.parquet";
+  const makeBackend = (installHeaderPack) => new GeoParquetBackend({
+    manifest: { partitions: [{ url: partUrl, size: partBytes.length, validator: '"h1"' }] },
+    fetchImpl: async (_href, { headers }) => {
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+      const start = Number(a), end = Number(b);
+      return new Response(partBytes.slice(start, end + 1), {
+        status: 206,
+        headers: { ETag: '"h1"', "Content-Range": `bytes ${start}-${end}/${partBytes.length}` },
+      });
+    },
+    reader: {
+      readFooter() {
+        return {
+          columns: ["id", "collection", "assets", "rg:headers"],
+          rowGroups: [{ rowStart: 0, rowEnd: 2 }],
+        };
+      },
+      async readRows() {
+        return [
+          {
+            ...item("scene-1"),
+            assets: { red: { href: "https://data.example/1.tif" } },
+            "rg:headers": { red: mkEmbedded(1) },
+          },
+          {
+            ...item("scene-2"),
+            assets: { red: { href: "https://data.example/2.tif" } },
+            "rg:headers": { red: mkEmbedded(2) },
+          },
+        ];
+      },
+    },
+    installHeaderPack,
+  });
+
+  // Case 1: Abort fires synchronously during the first header install.
+  const ac1 = new AbortController();
+  const reason1 = new Error("abort during install 1");
+  let installs1 = 0;
+  const backend1 = makeBackend(async () => {
+    installs1++;
+    ac1.abort(reason1);
+  });
+  await assert.rejects(backend1.search({}, { signal: ac1.signal }), (err) => err === reason1);
+  assert.equal(installs1, 1);
+
+  // Case 2: Hung header install rejects promptly when caller aborts.
+  const ac2 = new AbortController();
+  const reason2 = new Error("abort hung install");
+  let installs2 = 0;
+  const backend2 = makeBackend(() => {
+    installs2++;
+    return new Promise(() => {});
+  });
+  const pending2 = backend2.search({}, { signal: ac2.signal });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(installs2, 1);
+  ac2.abort(reason2);
+  await assert.rejects(pending2, (err) => err === reason2);
+  assert.equal(installs2, 1);
+});
+
+test("#16d: hung readRows rejects promptly on timeoutMs without falling back", async () => {
+  const partBytes = new Uint8Array(256);
+  partBytes.set([80, 65, 82, 49]);
+  partBytes.set([80, 65, 82, 49], partBytes.length - 4);
+  new DataView(partBytes.buffer).setUint32(partBytes.length - 8, 8, true);
+
+  let fallbackCalls = 0;
+  const backend = new GeoParquetBackend({
+    manifest: { partitions: [{ url: "https://catalog.example/hung.parquet", size: partBytes.length, validator: '"t1"' }] },
+    fallbackBackend: { search: async () => { fallbackCalls++; return { type: "FeatureCollection", features: [] }; } },
+    fetchImpl: async (_href, { headers }) => {
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+      const start = Number(a), end = Number(b);
+      return new Response(partBytes.slice(start, end + 1), {
+        status: 206,
+        headers: { ETag: '"t1"', "Content-Range": `bytes ${start}-${end}/${partBytes.length}` },
+      });
+    },
+    reader: {
+      readFooter() {
+        return { columns: ["id", "collection"], rowGroups: [{ rowStart: 0, rowEnd: 1 }] };
+      },
+      readRows() {
+        return new Promise(() => {}); // uncooperative hung reader
+      },
+    },
+  });
+
+  const startedAt = Date.now();
+  await assert.rejects(backend.search({}, { timeoutMs: 30 }), { name: "TimeoutError" });
+  assert.ok(Date.now() - startedAt < 1000, "timeoutMs should reject promptly");
+  assert.equal(fallbackCalls, 0);
+});
