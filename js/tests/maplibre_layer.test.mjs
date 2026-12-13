@@ -1741,6 +1741,101 @@ describe("P2-PR-06 layer hardening", () => {
     assert.deepEqual(h.layer.getStyle().range, [3, 4]);
   });
 
+  test("range ownership: duplicate provisional stretch is ignored and authoritative final sketch resolves both awaiting and provisional", (t) => {
+    const h = setup(t, { layer: { range: "auto" } });
+    assert.equal("autoRange" in h.layer._style, false, "autoRange is derived from _range, not stored in _style");
+    assert.equal(h.layer.getStyle().autoRange, true);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const vp1 = h.worker.last("nativeTiles3857").viewportId;
+
+    // First provisional stretch transitions awaitingSketch -> provisional.
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp1, p02: 10, p98: 90 });
+    assert.deepEqual(h.layer._range, { kind: "provisional", rev: h.layer._sourceRev, range: [10, 90] });
+    assert.deepEqual(h.layer.getStyle().range, [10, 90]);
+    assert.equal(h.layer.getStyle().autoRange, true, "provisional still awaits authoritative final sketch");
+    const styleCountAfterFirst = h.worker.of("nativeStyle").length;
+
+    // Second provisional stretch is ignored (must not overwrite the first).
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp1, p02: 20, p98: 80 });
+    assert.deepEqual(h.layer._range, { kind: "provisional", rev: h.layer._sourceRev, range: [10, 90] });
+    assert.deepEqual(h.layer.getStyle().range, [10, 90]);
+    assert.equal(h.worker.of("nativeStyle").length, styleCountAfterFirst, "no duplicate nativeStyle sent");
+
+    // Authoritative final sketch from provisional transitions provisional -> applied.
+    h.worker.emit({ type: "done", viewportId: vp1, sketch: SKETCH(12, 88), stats: {} });
+    assert.deepEqual(h.layer._range, { kind: "applied", rev: h.layer._sourceRev, range: [12, 88] });
+    assert.deepEqual(h.layer.getStyle().range, [12, 88]);
+    assert.equal(h.layer.getStyle().autoRange, false);
+
+    // Authoritative final sketch directly from awaitingSketch (without provisional).
+    h.layer._plan(true);
+    const vp2 = h.worker.last("nativeTiles3857").viewportId;
+    h.layer.setRange("auto");
+    assert.deepEqual(h.layer._range, { kind: "awaitingSketch", rev: h.layer._sourceRev });
+    assert.equal(h.layer.getStyle().autoRange, true);
+    h.worker.emit({ type: "done", viewportId: vp2, sketch: SKETCH(5, 95), stats: {} });
+    assert.deepEqual(h.layer._range, { kind: "applied", rev: h.layer._sourceRev, range: [5, 95] });
+    assert.deepEqual(h.layer.getStyle().range, [5, 95]);
+    assert.equal(h.layer.getStyle().autoRange, false);
+  });
+
+  test("range ownership: manual override, source replacement, and stale viewport provisional stretches", (t) => {
+    const h = setup(t, { layer: { range: "auto" } });
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const vp1 = h.worker.last("nativeTiles3857").viewportId;
+
+    // Stale viewport provisional stretch is ignored.
+    h.layer._plan(true);
+    const vp2 = h.worker.last("nativeTiles3857").viewportId;
+    const styleCountBeforeStale = h.worker.of("nativeStyle").length;
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp1, p02: 1, p98: 2 });
+    assert.deepEqual(h.layer._range, { kind: "awaitingSketch", rev: h.layer._sourceRev });
+    assert.equal(h.worker.of("nativeStyle").length, styleCountBeforeStale);
+
+    // Current viewport provisional stretch applies, then source replacement re-arms awaitingSketch for new rev.
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp2, p02: 10, p98: 50 });
+    assert.deepEqual(h.layer._range, { kind: "provisional", rev: h.layer._sourceRev, range: [10, 50] });
+    const revBefore = h.layer._sourceRev;
+    h.layer.setSource({ url: OTHER });
+    const vp3 = h.worker.last("nativeTiles3857").viewportId;
+    assert.equal(h.layer._sourceRev, revBefore + 1);
+    assert.deepEqual(h.layer._range, { kind: "awaitingSketch", rev: h.layer._sourceRev });
+    assert.equal(h.layer.getStyle().autoRange, true);
+
+    // Stale provisional & done from old source are rejected; new source accepts a fresh provisional stretch.
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp2, p02: 7, p98: 77 });
+    assert.deepEqual(h.layer._range, { kind: "awaitingSketch", rev: h.layer._sourceRev });
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp3, p02: 15, p98: 65 });
+    assert.deepEqual(h.layer._range, { kind: "provisional", rev: h.layer._sourceRev, range: [15, 65] });
+    assert.deepEqual(h.layer.getStyle().range, [15, 65]);
+
+    // Manual override from provisional locks range and rejects subsequent provisional and done sketches.
+    h.layer.setRange(100, 200);
+    assert.deepEqual(h.layer._range, { kind: "manual" });
+    assert.equal(h.layer.getStyle().autoRange, false);
+    assert.deepEqual(h.layer.getStyle().range, [100, 200]);
+    const styleCountAfterManual = h.worker.of("nativeStyle").length;
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp3, p02: 1, p98: 9 });
+    h.worker.emit({ type: "done", viewportId: vp3, sketch: SKETCH(2, 8), stats: {} });
+    assert.deepEqual(h.layer._range, { kind: "manual" });
+    assert.deepEqual(h.layer.getStyle().range, [100, 200]);
+    assert.equal(h.worker.of("nativeStyle").length, styleCountAfterManual);
+
+    // Manual override from awaitingSketch also blocks both provisional and final sketch.
+    h.layer._plan(true);
+    const vp4 = h.worker.last("nativeTiles3857").viewportId;
+    h.layer.setRange("auto");
+    assert.equal(h.layer._range.kind, "awaitingSketch");
+    h.layer.setRange(300, 400);
+    assert.deepEqual(h.layer._range, { kind: "manual" });
+    assert.equal(h.layer.getStyle().autoRange, false);
+    h.worker.emit({ type: "provisionalStretch", viewportId: vp4, p02: 3, p98: 33 });
+    h.worker.emit({ type: "done", viewportId: vp4, sketch: SKETCH(4, 44), stats: {} });
+    assert.deepEqual(h.layer.getStyle().range, [300, 400]);
+  });
+
   test("a relay startup failure is terminal: the layer fails and detaches its worker", (t) => {
     const h = setup(t, { ready: false });
     const errors = [];
