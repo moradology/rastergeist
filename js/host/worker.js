@@ -1137,6 +1137,20 @@ function retire(kind) {
   refreshReaders();
 }
 
+// Replace the current run transactionally: settle the host side first so any in-progress
+// install finishes cleanly before the engine supersedes the predecessor (preserving shared
+// in-flight GETs), then run `submitFn`. If `submitFn` throws before the replacement is
+// installed, abort the predecessor through the session so no retiring run is ever stranded.
+function replaceRun(submitFn) {
+  retire("settle");
+  try {
+    return submitFn();
+  } catch (err) {
+    if (current.live && current.retiring) retire("abort");
+    throw err;
+  }
+}
+
 function isLutOpaque(lut) {
   if (!lut) return true;
   for (let i = 3; i < lut.length; i += 4) if (lut[i] !== 255) return false;
@@ -1390,12 +1404,13 @@ async function probe(msg) {
       }
       if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
     }
-    retire("settle");
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
-    // The probe replaces the engine's render: no render qid is accurate until the next submit.
-    submittedQid = 0;
-    const qid = series ? abi.submit("pointSeries",args,{sceneValues:args.sceneValues}) : abi.submit("probe",{sources:srcIds});
-    const run = current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
+    const run = replaceRun(() => {
+      // The probe replaces the engine's render: no render qid is accurate until the next submit.
+      submittedQid = 0;
+      const qid = series ? abi.submit("pointSeries", args, { sceneValues: args.sceneValues }) : abi.submit("probe", { sources: srcIds });
+      return current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
+    });
     run.series = series;
     if (series) self.postMessage({type:"seriesStarted",seq:msg.seq});
     let completed = [], httpGets = 0, bytesMeta = 0;
