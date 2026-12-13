@@ -459,7 +459,7 @@
     let gpuMiB = 32;
     let labels = [];
     let currentMosaic = null;
-    let acceptedMosaic = null; // { renderId, mosaic } bound to the last render accepted by client.requestRender()
+    let acceptedMosaic = null; // { renderId, mosaic, modeKey, rgb, gamma, expr } bound to the last render accepted by client.requestRender()
     // True after `client.cancel({ clear: true })` until the next render is posted: the worker
     // draws only the background, so late HUD events of the blanked render are ignored.
     let frameCleared = false;
@@ -475,20 +475,29 @@
     const esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
     const setStatus = (text) => { $("status").textContent = text; };
 
-    // Persistent HUD alerts (context loss, init/render failures) that 20 Hz progress text
-    // cannot overwrite. `kind` lets a later event clear only its own alert.
-    let alertKind = null;
-    function showAlert(kind, text, info = false) {
-      alertKind = kind;
+    // Persistent HUD alerts (context loss, init/render/formula/STAC failures) that 20 Hz progress
+    // text cannot overwrite. Each kind owns its own slot; the highest-priority active alert wins.
+    const ALERT_PRIORITY = ["context", "init", "render", "formula", "stac"];
+    const alerts = new Map();
+    function syncAlert() {
       const el = $("alert");
+      const active = ALERT_PRIORITY.find((k) => alerts.has(k)) ?? alerts.keys().next().value;
+      if (!active) {
+        el.hidden = true;
+        return;
+      }
+      const { text, info } = alerts.get(active);
       el.textContent = text;
       el.classList.toggle("info", info);
       el.hidden = false;
     }
+    function showAlert(kind, text, info = false) {
+      alerts.set(kind, { text, info });
+      syncAlert();
+    }
     function clearAlert(kind) {
-      if (alertKind !== kind) return;
-      alertKind = null;
-      $("alert").hidden = true;
+      if (!alerts.delete(kind)) return;
+      syncAlert();
     }
 
     // ---- View size: cached by ResizeObserver, never read in input handlers ----
@@ -740,7 +749,7 @@
      * Scene stack UI + render options for `mosaic`, or null when there is nothing to render.
      * `stale`: a STAC search for this viewport is still running.
      */
-    function prepare(mosaic, stale = false) {
+    function prepare(mosaic, stale = false, exprOverride = null) {
       currentMosaic = mosaic;
       renderSceneStack(mosaic, stale);
       if (!mosaic.mosaic.length) {
@@ -757,7 +766,7 @@
         return null;
       }
       const mode = activeMode();
-      const expr = currentFormula();
+      const expr = exprOverride ?? currentFormula();
       const [w, h] = getViewSize();
       return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
@@ -785,36 +794,55 @@
     }
 
     const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
-    function onRenderResult(result, mosaic, info = null, bounds = null) {
+    function onRenderResult(result, mosaic, info = null, opts = null, mode = null) {
       const n = mosaic?.scenes.length ?? 0;
+      const formulaOk = result.status === "submitted" || result.status === "queued" || result.status === "deduped";
+      const hadFormulaError = alerts.has("formula");
+      if (formulaOk) clearAlert("formula");
       if (result.status === "submitted" || result.status === "queued") {
         if (mosaic && (result.renderId === undefined || result.renderId === client.renderId)) {
-          acceptedMosaic = { renderId: result.renderId ?? client.renderId, mosaic };
+          const rgb = Boolean(opts?.rgb);
+          acceptedMosaic = {
+            renderId: result.renderId ?? client.renderId,
+            mosaic,
+            modeKey: mode?.key ?? activeMode().key,
+            rgb,
+            gamma: rgb ? (opts?.gamma ?? mode?.gamma ?? 1.0) : undefined,
+            expr: rgb ? opts?.rgb : opts?.formula,
+          };
         }
-        if (bounds) lastRenderedBounds = bounds;
+        if (opts?.bounds) lastRenderedBounds = opts.bounds;
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
-        clearAlert("formula");
         setStatus(result.status === "queued"
           ? `Queued ${n}-scene mosaic until the worker is ready…`
           : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`);
       } else if (result.status === "error") {
-        showFormulaError(result.error);
-      } else if (result.status === "deduped" && info?.searched) {
-        // The settled search changed nothing: that exact request is already streaming or complete.
-        // Replace the "querying STAC…" text so the status never describes a finished search.
+        if (client.failed) {
+          clearAlert("formula");
+          if (!alerts.has("context") && !alerts.has("init")) {
+            showAlert("init", "Renderer unavailable: " + (result.error?.message ?? String(result.error)));
+          }
+          setStatus("Renderer unavailable.");
+        } else {
+          showFormulaError(result.error);
+        }
+      } else if (result.status === "deduped" && (info?.searched || hadFormulaError)) {
+        // The settled search changed nothing (or a reverted formula matched the live render):
+        // replace any stale "querying STAC…" or "Formula error…" status text.
         const shown = lastDone?.renderId === client.renderId
           ? lastDone.text
           : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`;
-        setStatus(`${shown} · STAC search done: no new scenes for this view`);
+        setStatus(info?.searched ? `${shown} · STAC search done: no new scenes for this view` : shown);
       }
       // Any other "deduped": that exact request is already streaming or complete; keep its HUD.
     }
 
     /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
-    let localBuilt = null, localOpts = null, localPending = false, localSeq = 0, localFactorySeq = 0;
-    function submitMosaic(mosaic, info = null) {
-      const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching);
+    let localBuilt = null, localOpts = null, localMode = null, localPending = false, localSeq = 0, localFactorySeq = 0;
+    function submitMosaic(mosaic, info = null, exprOverride = null) {
+      const mode = activeMode();
+      const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching, exprOverride);
       if (!opts) return;
       localSeq++; // invalidate any superseded scheduled local render's bounds capture
       let result;
@@ -824,7 +852,7 @@
         showFormulaError(err);
         return;
       }
-      onRenderResult(result, mosaic, info, opts.bounds);
+      onRenderResult(result, mosaic, info, opts, mode);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
@@ -833,6 +861,7 @@
       if (catalog.size === 0) return;
       const burst = client.scheduleRender(() => {
         localFactorySeq = ++localSeq;
+        localMode = activeMode();
         return (localOpts = prepare(localBuilt = controller.build(), controller.searching));
       }, { frame: true });
       if (localPending) return;
@@ -842,7 +871,7 @@
         const isCurrent = localFactorySeq > 0 && localFactorySeq === localSeq &&
           (result.renderId === undefined || result.renderId === client.renderId);
         if (!isCurrent) return;
-        onRenderResult(result, localBuilt, null, localOpts?.bounds ?? null);
+        onRenderResult(result, localBuilt, null, localOpts, localMode);
       });
     }
 
@@ -865,8 +894,11 @@
         clearAlert("stac");
       }
       if (e.error) {
-        // Failed or abandoned search: show what the cache has for this viewport, unmarked.
-        renderSceneStack(controller.build(), false, "No cached scenes for this viewport — press Query STAC to retry.");
+        // Failed or abandoned search: inspect cached scenes without advancing the sticky stack,
+        // and submit them if non-empty so the canvas stays in sync (deduped if already previewed).
+        const cached = controller.preview();
+        if (cached.scenes.length) submitMosaic(cached);
+        else renderSceneStack(cached, false, "No cached scenes for this viewport — press Query STAC to retry.");
       } else {
         setStackStale(false);
       }
@@ -976,7 +1008,7 @@
       const x = cam.cx + (clientX - viewLeft - viewW / 2) * cam.res;
       const y = cam.cy - (clientY - viewTop - viewH / 2) * cam.res;
       const plot = $("seriesPlot"), summary = $("seriesSummary");
-      if (activeMode().rgb) {
+      if (snapshot.rgb) {
         plot.style.display = "none";
         summary.textContent = "Inspecting RGB pixel…";
         try {
@@ -1120,6 +1152,7 @@
     };
 
     function syncModeUi() {
+      seriesGeneration++;
       const mode = activeMode();
       if ($("exprLabel")) $("exprLabel").textContent = mode.label;
       $("exprInput").value = mode.expr;
@@ -1148,7 +1181,15 @@
       const live = client.lastStyle;
       if (style.rampKind === live.rampKind && style.vmin === live.vmin && style.vmax === live.vmax &&
           style.resample === live.resample && style.gamma === live.gamma) return;
-      client.setStyle(style); // zero-GET GPU restyle for scalar; re-renders RGB stretch
+      if (client.rgb || !client.ready) {
+        if (!localPending && acceptedMosaic && acceptedMosaic.modeKey === activeMode().key) {
+          submitMosaic(acceptedMosaic.mosaic, null, acceptedMosaic.expr);
+        } else {
+          scheduleLocalRender();
+        }
+        return;
+      }
+      client.setStyle(style); // zero-GET GPU restyle for scalar
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
@@ -1162,12 +1203,17 @@
     // location counts as invalid even though a lower scene may show through.
     const fmt = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
     function showStats(s) {
-      if (activeMode().rgb) {
+      const rendered = acceptedMosaic?.renderId === client.renderId ? acceptedMosaic : null;
+      const mode = activeMode();
+      const rgb = rendered ? rendered.rgb : mode.rgb;
+      const gamma = rendered ? rendered.gamma : mode.gamma;
+      if (rgb) {
         $("autoStretchBtn").disabled = true;
-        $("statsLine").textContent = `True color · RGBA8 (γ ${activeMode().gamma ?? 1})`;
+        $("statsLine").textContent = `True color · RGBA8 (γ ${gamma ?? 1})`;
         return;
       }
-      $("autoStretchBtn").disabled = !s?.valid || !(s.p2 < s.p98);
+      const modeMismatch = Boolean(rendered) && rendered.modeKey !== mode.key;
+      $("autoStretchBtn").disabled = mode.rgb || modeMismatch || !s?.valid || !(s.p2 < s.p98);
       if (!s) {
         $("statsLine").textContent = "Waiting for viewport…";
         return;

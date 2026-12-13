@@ -183,6 +183,14 @@ export class StacViewportController {
     return this._commit(this._build(bounds, opts));
   }
 
+  /**
+   * Non-committing mosaic of cached scenes for `bounds` (default: current viewport) with the
+   * current filter: reads this viewport's painter stack without advancing it.
+   */
+  preview(bounds = this.getBounds(), opts = {}) {
+    return this._build(bounds, opts);
+  }
+
   /** Builds against this viewport's painter stack without advancing it (see `_commit`). */
   _build(bounds, opts = {}) {
     // Earlier releases accepted a positional sticky flag.

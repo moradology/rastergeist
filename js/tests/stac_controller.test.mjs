@@ -786,3 +786,30 @@ test("#16e P2: cache-only renderMosaic throw does not leak unhandled rejection f
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("preview() builds against the current stack without committing sticky pins", async () => {
+  const net = deferredFetch();
+  const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, padFraction: 0 });
+  const draws = [];
+  const controller = new StacViewportController({
+    catalog,
+    getBounds: () => VIEW_A,
+    getFilter: () => ({ maxCloudCover: 50, maxScenes: 8, requiredAssets: ["red", "nir"] }),
+    render: (m) => draws.push(m),
+  });
+
+  const cloudy = makeItem("cloudy", ITEM_A.bbox, 20);
+  catalog.addItems([cloudy]);
+  // Non-committing preview must return the cached scene without pinning it into controller._stack.
+  const peeked = controller.preview();
+  assert.deepEqual(peeked.scenes.map((s) => s.id), ["cloudy"]);
+
+  // A subsequent settled search returning a cleaner scene must rank it on top with 0 pinned scenes.
+  const pending = controller.refresh();
+  await flush();
+  net.calls[0].respond([cloudy, makeItem("clear", ITEM_A.bbox, 2)]);
+  await pending;
+  const finalDraw = draws.at(-1);
+  assert.equal(finalDraw.stack.pinned, 0, "preview() must not commit sticky pins");
+  assert.deepEqual(finalDraw.scenes.map((s) => s.id), ["cloudy", "clear"]);
+});

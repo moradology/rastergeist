@@ -248,6 +248,8 @@ export declare class StacViewportController<M extends BuiltMosaic = BuiltVisible
   build(bounds?: Bounds3857, opts?: ViewportBuildOptions): M;
   /** @deprecated Pass { sticky } as the second argument. */
   build(bounds: Bounds3857 | undefined, sticky: boolean): M;
+  /** Non-committing mosaic of cached scenes for `bounds` (default: current viewport) without advancing the sticky stack. */
+  preview(bounds?: Bounds3857, opts?: ViewportBuildOptions): M;
   /**
    * Preview cached scenes now, query STAC if the viewport needs it, then render the final
    * mosaic if this is still the latest refresh. Resolves (never rejects).
