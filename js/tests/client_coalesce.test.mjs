@@ -421,4 +421,52 @@ describe("scheduleRender coalescing", () => {
       globalThis.cancelAnimationFrame = saved.caf;
     }
   });
+
+  test("mutating caller paletteBytes after render() or setStyle() does not corrupt dedup keys", async () => {
+    const { client, worker } = await readyClient();
+    const lut = new Uint8Array(1024).fill(10);
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut, discrete: true }).status, "submitted");
+    assert.equal(worker.renders(), 1);
+
+    // Mutate caller's paletteBytes in place: next requestRender must NOT falsely dedupe.
+    lut[0] = 200;
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut, discrete: true }).status, "submitted");
+    assert.equal(worker.renders(), 2);
+
+    // Now test setStyle() with mutable paletteBytes (in-flight before styled ack, and after ack).
+    const lut2 = new Uint8Array(1024).fill(50);
+    client.setStyle({ paletteBytes: lut2, discrete: true });
+    const styleSeq = worker.last("nativeStyle").seq;
+    // Mutate lut2 before the worker acknowledges the restyle.
+    lut2[0] = 250;
+    assert.equal(
+      client.requestRender({ ...BASE, paletteBytes: lut2, discrete: true }).status,
+      "submitted",
+      "mutating paletteBytes while nativeStyle is in-flight must not falsely dedupe via _expectedKey()"
+    );
+    assert.equal(worker.renders(), 3);
+
+    // Also verify after styled ack on the latest render.
+    const lut3 = new Uint8Array(1024).fill(77);
+    client.setStyle({ paletteBytes: lut3, discrete: true });
+    const styleSeq2 = worker.last("nativeStyle").seq;
+    lut3[0] = 99;
+    worker.emit({ type: "styled", seq: styleSeq, applied: true }); // stale seq ignored
+    worker.emit({ type: "styled", seq: styleSeq2, applied: true }); // commits snapshot of 77, not mutated 99
+    assert.equal(
+      client.requestRender({ ...BASE, paletteBytes: lut3, discrete: true }).status,
+      "submitted",
+      "mutating paletteBytes before styled ack must not corrupt _restyleKey()"
+    );
+    assert.equal(worker.renders(), 4);
+
+    // Mutating caller's paletteBytes after render() must not corrupt lastStyle / lastRenderOpts
+    // when a subsequent setStyle({ vmax }) re-posts the merged style.
+    const lut4 = new Uint8Array(1024).fill(33);
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut4, discrete: true }).status, "submitted");
+    lut4[0] = 244;
+    client.setStyle({ vmax: 9 });
+    assert.equal(worker.last("nativeStyle").style.paletteBytes[0], 33, "lastStyle must retain original palette snapshot");
+    assert.equal(client.lastRenderOpts.paletteBytes[0], 33, "lastRenderOpts must retain original palette snapshot");
+  });
 });

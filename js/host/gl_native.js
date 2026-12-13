@@ -465,6 +465,7 @@ void main() {
     const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
     const paint = options?.paint !== false;
     this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
+    this.rawPass?.beginFrame();
     if (this.disposed || this.installing) {
       this.frame.miss = this.availability;
       return this.finishFrame(this.availability, 0, bounds, false, false);

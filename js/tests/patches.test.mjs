@@ -97,3 +97,28 @@ test("issue #125: interrupted first streaming render preserves partial back pixe
   patches.stream(b);
   assert.deepEqual(patches.state, { name: "swapping", front: a, back: b });
 });
+
+test("failed #clear() in swap() releases invalid textures instead of committing a stale swap", () => {
+  const { g, ledger, patches } = setup();
+  patches.allocate(g.gl, 8, 4, true);
+  patches.stream(a);
+  patches.upload(0, 0, 2, 2, new Uint8Array(16));
+  g.gl.checkFramebufferStatus = () => "INCOMPLETE";
+  assert.equal(patches.swap(), false);
+  assert.deepEqual(patches.state, { name: "empty" });
+  assert.equal(patches.front, null);
+  assert.equal(patches.back, null);
+  assert.equal(patches.hasBackPixels, false);
+  assert.deepEqual([ledger.bytes, g.bytes, patches.bytes], [0, 0, 0]);
+});
+
+test("failed #clear() during allocate() texture reuse throws and releases invalid textures", () => {
+  const { g, ledger, patches } = setup();
+  patches.allocate(g.gl, 8, 4, true);
+  patches.stream(a);
+  patches.swap();
+  g.gl.checkFramebufferStatus = () => "INCOMPLETE";
+  assert.throws(() => patches.allocate(g.gl, 8, 4, true), /texture clear failed for 8x4/);
+  assert.deepEqual(patches.state, { name: "empty" });
+  assert.deepEqual([ledger.bytes, g.bytes, patches.bytes], [0, 0, 0]);
+});

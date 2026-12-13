@@ -418,9 +418,17 @@ function objectKey(obj, skip) {
   return s + "}";
 }
 
+function clonePaletteBytes(bytes) {
+  if (bytes == null) return bytes;
+  if (ArrayBuffer.isView(bytes) || Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return bytes;
+}
+
 function pickStyle(msg) {
   const out = {};
-  for (const k of STYLE_MSG_KEYS) if (msg[k] !== undefined) out[k] = msg[k];
+  for (const k of STYLE_MSG_KEYS) {
+    if (msg[k] !== undefined) out[k] = k === "paletteBytes" ? clonePaletteBytes(msg[k]) : msg[k];
+  }
   return out;
 }
 
@@ -437,6 +445,7 @@ function sameKey(a, b) {
 /** `key` after the worker merges a posted `nativeStyle` into its query. */
 function restyledKey(key, posted) {
   const styleObj = { ...key.styleObj, ...posted };
+  if (hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = clonePaletteBytes(posted.paletteBytes);
   if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
   if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
   return { ...key, styleObj, style: objectKey(styleObj, null) };
@@ -1085,8 +1094,11 @@ export class RastergeistClient {
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
     const key = renderKey(msg);
     this._mode = mode;
-    this.lastStyle = style;
+    this.lastStyle = hasOwn(style, "paletteBytes")
+      ? { ...style, paletteBytes: clonePaletteBytes(style.paletteBytes) }
+      : style;
     const saved = { ...opts, mode };
+    if (hasOwn(saved, "paletteBytes")) saved.paletteBytes = clonePaletteBytes(saved.paletteBytes);
     delete saved.forceReplay;
     delete saved.coldReload;
     delete saved.force;
@@ -1231,11 +1243,14 @@ export class RastergeistClient {
     const patch = normalizeStyle(style);
     const prev = this.lastStyle;
     const merged = mergeStyle(prev, patch, rgb);
-    this.lastStyle = merged;
+    const stored = hasOwn(merged, "paletteBytes")
+      ? { ...merged, paletteBytes: clonePaletteBytes(merged.paletteBytes) }
+      : merged;
+    this.lastStyle = stored;
     if (this.lastRenderOpts) {
       const next = { ...this.lastRenderOpts };
       for (const k of STYLE_KEYS) delete next[k];
-      Object.assign(next, merged);
+      Object.assign(next, stored);
       this.lastRenderOpts = next;
     }
     // RGB stretch is applied on the CPU when strips are packed to RGBA8, so a changed
@@ -1244,9 +1259,12 @@ export class RastergeistClient {
     if (this._mode === "native" && !restretch) {
       if (this.ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
+        const snapshot = hasOwn(posted, "paletteBytes")
+          ? { ...posted, paletteBytes: clonePaletteBytes(posted.paletteBytes) }
+          : posted;
         const seq = ++this._requestSeq;
         this._restyles = this._restyles.filter((r) => r.renderId === this._renderSeq);
-        this._restyles.push({ seq, posted, renderId: this._renderSeq });
+        this._restyles.push({ seq, posted: snapshot, renderId: this._renderSeq });
         this._post({ type: "nativeStyle", seq, style: posted });
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the

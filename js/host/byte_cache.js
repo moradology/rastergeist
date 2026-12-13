@@ -126,9 +126,9 @@ export function createByteCache(options = {}, env = globalThis) {
 
   async function capacity() {
     try {
-      const { quota, usage } = await env.navigator.storage.estimate();
+      const { quota, usage } = await withTimeout(env.navigator.storage.estimate(), opTimeoutMs);
       if (Number.isFinite(quota - usage)) {
-        const { committedBytes } = await db.getBudget();
+        const { committedBytes } = await withTimeout(db.getBudget(), opTimeoutMs);
         return Math.min(maxBytes, committedBytes + Math.floor(Math.max(0, quota - usage) * 0.25));
       }
     } catch {}
@@ -144,9 +144,12 @@ export function createByteCache(options = {}, env = globalThis) {
     try {
       id = crypto.randomUUID();
       const records = batch.map(({ record }) => record);
-      reservation = await db.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records);
+      reservation = await withTimeout(
+        db.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records),
+        opTimeoutMs
+      );
       if (!reservation) throw new Error("cache full");
-      await remove(reservation.retired);
+      await withTimeout(remove(reservation.retired), opTimeoutMs);
       const payload = new Uint8Array(bytes);
       let position = 0;
       for (const { record, data } of batch) {
@@ -154,13 +157,13 @@ export function createByteCache(options = {}, env = globalThis) {
         payload.set(data, position);
         position += data.length;
       }
-      if (files) await files.write(id, payload);
-      if (await db.publishSegment(id, reservation.token, records, counters.backend, payload)) return;
+      if (files) await withTimeout(files.write(id, payload), opTimeoutMs);
+      if (await withTimeout(db.publishSegment(id, reservation.token, records, counters.backend, payload), opTimeoutMs)) return;
     } catch {}
     counters.l2WriteDrops += batch.length;
     if (reservation) {
-      try { await db.cancelReservation(id, reservation.token); } catch {}
-      await remove([id]);
+      try { await withTimeout(db.cancelReservation(id, reservation.token), opTimeoutMs); } catch {}
+      await withTimeout(remove([id]), opTimeoutMs).catch(() => {});
     }
   }
 
@@ -311,7 +314,7 @@ export function createByteCache(options = {}, env = globalThis) {
     stats: () => ({ ...counters }),
     clear() {
       epoch++;
-      return enqueue(async () => {
+      const run = enqueue(async () => {
         pending = [];
         size = 0;
         if (!env?.indexedDB) return;
@@ -333,6 +336,7 @@ export function createByteCache(options = {}, env = globalThis) {
         };
         await withTimeout(runClear(), opTimeoutMs);
       }, true);
+      return withTimeout(run, opTimeoutMs);
     },
   };
 }

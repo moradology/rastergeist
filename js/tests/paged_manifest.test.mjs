@@ -343,7 +343,7 @@ describe("one draw per frame", () => {
   const PAGED = { pagedNative: true };
   function standalone() {
     const g = gpu(), gl = g.gl;
-    const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), PAGED);
+    const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: true });
     const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, undefined, PAGED);
     r.layer("src", "b0", false);
     r.style(0, 20000, true, new Uint8Array(1024), false);
@@ -1302,5 +1302,165 @@ describe("renderer installation availability", () => {
     assert.equal(r.usedPages, evaluatedCount);
     r.dispose();
     assert.equal(r.usedPages, 0);
+  });
+
+  test("RawPass.pending ignores culled secondary mosaic shapes and settles to false", () => {
+    const gl = new MockWebGL2();
+    const ext = { COMPLETION_STATUS_KHR: 0x91b1 };
+    const origGetExt = gl.getExtension.bind(gl);
+    gl.getExtension = (name) => (name === "KHR_parallel_shader_compile" ? ext : origGetExt(name));
+    let ready = false;
+    const origGetProgParam = gl.getProgramParameter.bind(gl);
+    gl.getProgramParameter = (prog, pname) =>
+      pname === ext.COMPLETION_STATUS_KHR ? ready : origGetProgParam(prog, pname);
+
+    const r = direct(gl, { rawCpuMirror: false });
+    const f0 = new PagedFixture({
+      levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: () => 10 }],
+      pageLog2: 4, atlasLog2: 1, origin: [0, 0], res: 10, group: 0,
+    });
+    const f1 = new PagedFixture({
+      levels: [{ ifd: 1, dims: [16, 16], tile: [16, 16], value: () => 20 }],
+      pageLog2: 4, atlasLog2: 1, origin: [5000, 0], res: 10, group: 1,
+    });
+    const s0 = { ...f0.scene(), index: 0, group: 0 };
+    const s1 = { ...f1.scene(), index: 1, group: 1 };
+    s1.levels[0].window = 1;
+
+    const f32Bits = (x) => new Uint32Array(Float32Array.of(x).buffer)[0];
+    function encodeSceneLayer(ifd, win, extraOp) {
+      const segWords = extraOp
+        ? Uint32Array.of(
+            2, 1, 1, (1 << 8) | 2, // count=2, output=reg1, channels=1, numInputs=1, numRegs=2
+            0, (4 << 8) | 1, 0, 0, // inst0: BAND(dst=0), inst1: NEG(op=4, dst=1, a=0)
+            0, f32Bits(1), f32Bits(0), 0,
+            0, 0, 0, 0,
+          )
+        : Uint32Array.of(
+            1, 0, 1, (1 << 8) | 1,
+            0, 0, 0, 0,
+            0, f32Bits(1), f32Bits(0), 0,
+          );
+      const words = [
+        1, 1,
+        1, 0, 0, 2, 0, 0, 0, f32Bits(1), f32Bits(0), 1, ifd, win,
+        segWords.length, 1, ...segWords, f32Bits(0), f32Bits(100), 2,
+      ];
+      return Uint32Array.from(words);
+    }
+    // Distinct expression shapes give scene 0 and scene 1 distinct RawPass shapes.
+    const l0 = encodeSceneLayer(0, 0, false);
+    const l1 = encodeSceneLayer(1, 1, true);
+    const layerSection = Uint32Array.from([0, l0.length, ...l0, 1, l1.length, ...l1]);
+    const poolId = 1;
+    const commands = [
+      [(poolId << 8) | V4.POOL, 4 | (1 << 8) | (3 << 16), 1, 1 | (1 << 16), 1],
+      [(poolId << 8) | V4.WIN, 0 | (0 << 16), 0, 0, 0],
+      [(poolId << 8) | V4.WIN, 1 | (1 << 16), 0, 0, 0],
+      [(poolId << 8) | V4.MAP, 0, 0, 0, 0],
+      [(poolId << 8) | V4.MAP, 1, 0, 0, 1],
+    ];
+    const base = encodeV4({ seq: takeSeq(), flags: 1 | 4 | 16, commands, scenes: [s0, s1] });
+    const cmdEnd = 32 + 20 * commands.length;
+    const blob = new Uint8Array(base.byteLength + layerSection.byteLength);
+    blob.set(base.subarray(0, cmdEnd), 0);
+    blob.set(new Uint8Array(layerSection.buffer), cmdEnd);
+    blob.set(base.subarray(cmdEnd), cmdEnd + layerSection.byteLength);
+    new DataView(blob.buffer).setUint32(28, layerSection.length, true);
+
+    r.manifest(blob);
+    assert.equal(r.rawPass.shapes.size, 2, "two distinct shapes installed");
+    assert.equal(r.rawPass.pending, false, "nothing pending before any draw requests a shape");
+
+    // Draw only scene 0 (scene 1 at x=5000 is culled).
+    const viewS0 = [-50, -200, 250, 50];
+    r.draw(viewS0, 64, 64, false);
+    assert.equal(r.frame.scenesDrawn, 1);
+    assert.equal(r.rawPass.pending, true, "frame 1 defers compile of requested primary shape");
+
+    r.draw(viewS0, 64, 64, false);
+    assert.equal(r.rawPass.pending, true, "frame 2 starts async compile of requested primary shape");
+
+    ready = true;
+    r.draw(viewS0, 64, 64, false);
+    assert.equal(r.rawPass.pending, false, "culled secondary shape must not keep pending=true");
+    assert.equal(r.rawPass.cache.entries.size, 1, "culled secondary shape was never compiled");
+
+    // Pan to include scene 1: pending becomes true until scene 1 compiles, then settles to false.
+    ready = false;
+    const viewBoth = [-50, -200, 5250, 50];
+    r.draw(viewBoth, 64, 64, false);
+    assert.equal(r.frame.scenesDrawn, 2);
+    assert.equal(r.rawPass.pending, true);
+    r.draw(viewBoth, 64, 64, false);
+    assert.equal(r.rawPass.pending, true);
+    ready = true;
+    r.draw(viewBoth, 64, 64, false);
+    assert.equal(r.rawPass.pending, false);
+    assert.equal(r.rawPass.cache.entries.size, 2);
+    r.dispose();
+  });
+
+  test("RawPass.beginFrame runs at draw() entry so pan-cache hits never retain stale pending shapes", () => {
+    const g = gpu(), gl = g.gl;
+    const ext = { COMPLETION_STATUS_KHR: 0x91b1 };
+    const origGetExt = gl.getExtension.bind(gl);
+    gl.getExtension = (name) => (name === "KHR_parallel_shader_compile" ? ext : origGetExt(name));
+    const origGetProgParam = gl.getProgramParameter.bind(gl);
+    gl.getProgramParameter = (prog, pname) =>
+      pname === ext.COMPLETION_STATUS_KHR ? false : origGetProgParam(prog, pname);
+
+    const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: true });
+    const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, undefined, {
+      pagedNative: true, panCache: true, rawCpuMirror: false,
+    });
+    r.layer("src", "b0", false);
+    r.style(0, 100, true, new Uint8Array(1024), false);
+    const f0 = new PagedFixture({
+      levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: () => 10 }],
+      pageLog2: 4, atlasLog2: 1, origin: [0, 0], res: 10, group: 0,
+    });
+    const s0 = { ...f0.scene(), index: 0, group: 0 };
+    const f32Bits = (x) => new Uint32Array(Float32Array.of(x).buffer)[0];
+    const segWords = Uint32Array.of(
+      1, 0, 1, (1 << 8) | 1,
+      0, 0, 0, 0,
+      0, f32Bits(1), f32Bits(0), 0,
+    );
+    const l0 = Uint32Array.from([
+      1, 1,
+      1, 0, 0, 2, 0, 0, 0, f32Bits(1), f32Bits(0), 1, 0, 0,
+      segWords.length, 1, ...segWords, f32Bits(0), f32Bits(100), 2,
+    ]);
+    const layerSection = l0;
+    const poolId = 1;
+    const commands = [
+      [(poolId << 8) | V4.POOL, 4 | (1 << 8) | (3 << 16), 1, 1 | (1 << 16), 1],
+      [(poolId << 8) | V4.WIN, 0 | (0 << 16), 0, 0, 0],
+      [(poolId << 8) | V4.MAP, 0, 0, 0, 0],
+    ];
+    const base = encodeV4({ seq: takeSeq(), flags: 4 | 16, commands, scenes: [s0] });
+    const cmdEnd = 32 + 20 * commands.length;
+    const blob = new Uint8Array(base.byteLength + layerSection.byteLength);
+    blob.set(base.subarray(0, cmdEnd), 0);
+    blob.set(new Uint8Array(layerSection.buffer), cmdEnd);
+    blob.set(base.subarray(cmdEnd), cmdEnd + layerSection.byteLength);
+    new DataView(blob.buffer).setUint32(28, layerSection.length, true);
+
+    r.manifest(blob);
+    const view = [-50, -200, 250, 50];
+    // Commit arms the pan cache; first draw populates the ring and requests the shape (pending=true).
+    r.commit(64, 64);
+    assert.ok(r.panCacheBytes > 0, "pan cache reserved");
+    assert.equal(r.draw(view, 64, 64, false).kind, "full");
+    assert.equal(r.rawPass.pending, true);
+
+    // Stationary second draw hits the pan cache without shading any new strips:
+    // beginFrame() at draw() entry must clear stale _requested so pending is false!
+    const repeat = r.draw(view, 64, 64, false);
+    assert.equal(repeat.kind, "pan");
+    assert.equal(repeat.scenesDrawn, 0);
+    assert.equal(r.rawPass.pending, false, "pan-cache hit must not retain stale _requested shapes");
+    r.dispose();
   });
 });

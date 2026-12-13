@@ -367,10 +367,10 @@ export class GLStateGuard {
 
   /** Snapshot now. Nested saves are counted; only the outermost one restores. */
   save(fullOrOptions = false, verify = false) {
+    const opts = typeof fullOrOptions === "object" && fullOrOptions !== null
+      ? fullOrOptions
+      : { full: Boolean(fullOrOptions) };
     if (this.depth++ === 0) {
-      const opts = typeof fullOrOptions === "object" && fullOrOptions !== null
-        ? fullOrOptions
-        : { full: Boolean(fullOrOptions) };
       const units = opts.units ?? this.units;
       this.savedUnits = units;
       this.saved = GLStateGuard.snapshot(this.gl, units, opts, this.uboPoint);
@@ -378,6 +378,66 @@ export class GLStateGuard {
       this.verifySaved = wantVerify && !(units === this.units && this.saved.full)
         ? GLStateGuard.snapshot(this.gl, this.units, true, this.uboPoint)
         : null;
+      return;
+    }
+    const s = this.saved;
+    if (!s) return;
+    const gl = this.gl;
+    const get = (name) => gl.getParameter(gl[name]);
+    const wantFull = Boolean(opts.full);
+    if ((wantFull || opts.draw !== false) && s.draw === false) {
+      s.draw = true;
+      s.program = get("CURRENT_PROGRAM");
+      s.vao = get("VERTEX_ARRAY_BINDING");
+      s.arrayBuffer = get("ARRAY_BUFFER_BINDING");
+      s.elementBuffer = get("ELEMENT_ARRAY_BUFFER_BINDING");
+      s.caps = CAPABILITIES.map((name) => gl.isEnabled(gl[name]));
+      s.blend = BLEND_PARAMS.map(get);
+      s.depthMask = get("DEPTH_WRITEMASK");
+      s.colorMask = Array.from(get("COLOR_WRITEMASK") ?? []);
+    }
+    if ((wantFull || opts.upload !== false) && s.upload === false) {
+      s.upload = true;
+      s.unpackBuffer = get("PIXEL_UNPACK_BUFFER_BINDING");
+      s.pixelStore = UNPACK_DEFAULTS.map(([name]) => get(name));
+    }
+    if ((wantFull || opts.ubo !== false) && s.ubo === false && gl.getIndexedParameter && typeof gl.UNIFORM_BUFFER === "number") {
+      s.ubo = true;
+      s.uboPoint = this.uboPoint ?? expressionBinding(gl);
+      s.ubo = get("UNIFORM_BUFFER_BINDING");
+      s.indexedUbo = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, s.uboPoint);
+      s.uboStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, s.uboPoint);
+      s.uboSize = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, s.uboPoint);
+    }
+    const reqUnits = opts.units ?? this.units;
+    const missingUnits = reqUnits.filter((u) => !this.savedUnits.includes(u));
+    if (missingUnits.length) {
+      const curActive = get("ACTIVE_TEXTURE");
+      this.savedUnits = [...this.savedUnits, ...missingUnits];
+      for (const unit of missingUnits) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        s.textures.push(get("TEXTURE_BINDING_2D"));
+        s.arrayTextures.push(get("TEXTURE_BINDING_2D_ARRAY"));
+        s.samplers.push(get("SAMPLER_BINDING"));
+      }
+      gl.activeTexture(curActive);
+    }
+    if (wantFull && !s.full) {
+      s.full = true;
+      s.renderbuffer = get("RENDERBUFFER_BINDING");
+      s.clearStencil = get("STENCIL_CLEAR_VALUE");
+      const face = (prefix) => ["FUNC", "REF", "VALUE_MASK", "WRITEMASK", "FAIL", "PASS_DEPTH_FAIL", "PASS_DEPTH_PASS"]
+        .map((name) => get(prefix + name));
+      s.stencilFront = face("STENCIL_");
+      s.stencilBack = face("STENCIL_BACK_");
+      s.drawFramebuffer = get("DRAW_FRAMEBUFFER_BINDING");
+      s.readFramebuffer = get("READ_FRAMEBUFFER_BINDING");
+      s.transformFeedback = get("TRANSFORM_FEEDBACK_BINDING");
+      s.transformFeedbackBuffer = get("TRANSFORM_FEEDBACK_BUFFER_BINDING");
+      s.viewport = Array.from(get("VIEWPORT") ?? []);
+      s.packBuffer = get("PIXEL_PACK_BUFFER_BINDING");
+      s.packStore = PACK_DEFAULTS.map(([name]) => get(name));
+      s.clearColor = Array.from(get("COLOR_CLEAR_VALUE") ?? []);
     }
   }
 
@@ -881,6 +941,7 @@ export class SharedTileRenderer extends NativeRenderer {
    * Mosaics claim pixels in a private target before one premultiplied composite.
    */
   drawLayer(frame) {
+    this.rawPass?.beginFrame();
     if (this.viewportComposite && !this.stale) {
       this.drawComposite(frame.u32,frame.center,frame.opacity);
       return { draws:1,instances:1,scenesDrawn:1,culled:0,copies:new Set([0]),flashing:false };
@@ -982,6 +1043,7 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
   drawScenes(frame) {
     const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
     const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
+    this.rawPass?.beginFrame();
     const pass = this.stack && this.drawsPaged
       ? (this.passes.stack ??= initPagedPass(gl, linkPass(gl, layerPagedData(true), LAYER_VERTEX_SHADER)))
       : this.gpuLayer && this.drawsPaged ? this.rawPass.pass() : this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
