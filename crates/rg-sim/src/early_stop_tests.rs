@@ -559,7 +559,7 @@ impl Host {
                 content_range_start: Some(*cursor),
                 content_range_end_inclusive: Some(*end - 1),
                 content_length: Some(*end - *cursor),
-                complete_length: None,
+                complete_length: Some(self.file.len() as u64),
                 validator: Some("\"v1\"".into()),
             };
             engine.response_begin(id, &meta).unwrap();

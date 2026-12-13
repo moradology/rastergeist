@@ -59,16 +59,66 @@ export function timingTracker(perf) {
   };
 }
 
+function unsigned(value) {
+  if (!/^\d+$/.test(value)) throw new Error("invalid HTTP range length");
+  const n = BigInt(value);
+  if (n > 0xffffffffffffffffn) throw new Error("oversized HTTP range length");
+  return n;
+}
+
+function strongETag(tag) {
+  return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(tag);
+}
+
+export function rangeHeaders(start, end, validator) {
+  const headers = { Range: `bytes=${start}-${end}` };
+  if (strongETag(validator)) headers["If-Match"] = validator;
+  return headers;
+}
+
 /** Fields used by the same Rust range contract on both sides of dispatch. */
 export function responseHeaders(response, fetchId) {
   const h = response.headers;
-  const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(h.get("Content-Range") ?? "");
+  const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(h.get("Content-Range") ?? "");
+  if (response.status === 206 && !range)
+    throw new Error("missing or invalid Content-Range (check Access-Control-Expose-Headers)");
   const etag = h.get("ETag"), modified = Date.parse(h.get("Last-Modified") ?? "");
-  const validator = etag && !etag.startsWith("W/") ? etag :
+  const validator = strongETag(etag) ? etag :
     Number.isFinite(modified) ? new Date(modified).toUTCString() : etag;
-  return { fetchId, status:response.status,
-    completeLength:range && range[3] !== "*" ? BigInt(range[3]) : null,
-    crStart:range ? BigInt(range[1]) : null, crEnd:range ? BigInt(range[2]) : null,
-    len:h.has("Content-Length") ? BigInt(h.get("Content-Length")) : null,
+  return { fetchId, status: response.status,
+    completeLength: range && unsigned(range[3]),
+    crStart: range && unsigned(range[1]), crEnd: range && unsigned(range[2]),
+    len: h.has("Content-Length") ? unsigned(h.get("Content-Length")) : null,
     validator };
+}
+
+// Both workers consume a chunk completely before requesting the next one.
+// Keep the original decoder and cursor alive across one conditional suffix GET.
+export function rangeReader(response, initial, signal, { read, resume, changed }) {
+  let reader = response.body.getReader(), cursor = initial.crStart, retried = false;
+  return async () => {
+    let part;
+    try {
+      part = await read(reader);
+    } catch (error) {
+      if (signal.aborted || retried || !strongETag(initial.validator) ||
+          cursor > initial.crEnd || error?.name === "AbortError") throw error;
+      retried = true;
+      const next = await resume(rangeHeaders(cursor, initial.crEnd, initial.validator));
+      signal.throwIfAborted();
+      const h = responseHeaders(next, initial.fetchId);
+      if (h.status === 412 || (h.status === 206 &&
+          (h.validator !== initial.validator || h.completeLength !== initial.completeLength))) {
+        changed(h);
+        throw new Error("source changed during range resume");
+      }
+      if (h.status !== 206 || h.crStart !== cursor || h.crEnd !== initial.crEnd ||
+          (h.len != null && h.len !== h.crEnd - cursor + 1n))
+        throw new Error("invalid resumed Content-Range");
+      reader = next.body.getReader();
+      part = await read(reader);
+    }
+    if (!part.done) cursor += BigInt(part.value.byteLength);
+    return part;
+  };
 }

@@ -19,21 +19,14 @@ fn submit_probe(engine: &mut Engine, source: SourceId) -> FetchId {
             histogram: None,
         },
     });
-    let Action::Fetch { id, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+    let Action::Fetch {
+        id, offset, len, ..
+    } = engine.poll(WorkBudget::UNLIMITED)
+    else {
         panic!("expected metadata probe")
     };
     engine
-        .response_begin(
-            id,
-            &ResponseMeta {
-                status: 206,
-                content_range_start: Some(0),
-                content_range_end_inclusive: None,
-                content_length: None,
-                complete_length: None,
-                validator: None,
-            },
-        )
+        .response_begin(id, &ResponseMeta::partial(offset..offset + len, 1 << 32))
         .unwrap();
     id
 }
@@ -115,25 +108,18 @@ fn dispatch_head_start_concurrency_cap_and_cancellation() {
         e.submit(spec.clone());
         let mut ids = Vec::new();
         for i in 0..limit {
-            let Action::Fetch { id, offset, .. } = e.poll(WorkBudget::UNLIMITED) else {
+            let Action::Fetch {
+                id, offset, len, ..
+            } = e.poll(WorkBudget::UNLIMITED)
+            else {
                 panic!("expected range {i} with limit {limit}")
             };
             ids.push(id);
             if limit == 4 && i == 0 {
                 assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Idle));
             }
-            e.response_begin(
-                id,
-                &ResponseMeta {
-                    status: 206,
-                    content_range_start: Some(offset),
-                    content_range_end_inclusive: None,
-                    content_length: None,
-                    complete_length: None,
-                    validator: None,
-                },
-            )
-            .unwrap();
+            e.response_begin(id, &ResponseMeta::partial(offset..offset + len, 1 << 32))
+                .unwrap();
         }
         assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Idle));
         e.cancel_active();
@@ -218,21 +204,14 @@ fn overlapping_body_intervals_use_only_verified_network_bytes() {
     });
     let mut ids = vec![];
     for _ in 0..3 {
-        let Action::Fetch { id, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        let Action::Fetch {
+            id, offset, len, ..
+        } = engine.poll(WorkBudget::UNLIMITED)
+        else {
             panic!()
         };
         engine
-            .response_begin(
-                id,
-                &ResponseMeta {
-                    status: 206,
-                    content_range_start: Some(0),
-                    content_range_end_inclusive: None,
-                    content_length: None,
-                    complete_length: None,
-                    validator: None,
-                },
-            )
+            .response_begin(id, &ResponseMeta::partial(offset..offset + len, 1 << 32))
             .unwrap();
         ids.push(id);
     }

@@ -70,7 +70,7 @@ async function engine(bytes, limit, sceneCount = 8) {
           gets++;
           const file = files.get(r.source), start = Number(r.offset);
           const data = file.subarray(start, start + Number(r.len));
-          abi.responseBegin(r.fetchId, 206, r.offset);
+          abi.fixtureRange(r, file.length);
           for (let j = 0; j < data.length; j += 65536) {
             const part = data.subarray(j, j + 65536);
             new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);

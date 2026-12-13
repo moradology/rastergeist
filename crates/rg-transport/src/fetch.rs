@@ -20,6 +20,20 @@ pub struct ResponseMeta {
     pub validator: Option<String>,
 }
 
+impl ResponseMeta {
+    /// A complete 206 for an in-memory range (exclusive end).
+    pub fn partial(range: Range<u64>, total: u64) -> Self {
+        Self {
+            status: 206,
+            content_range_start: Some(range.start),
+            content_range_end_inclusive: range.end.checked_sub(1),
+            content_length: range.end.checked_sub(range.start),
+            complete_length: Some(total),
+            validator: None,
+        }
+    }
+}
+
 /// A response violated the strict range contract. The message is user-facing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeContract(pub String);
@@ -145,6 +159,8 @@ pub enum FetchOwner {
 pub enum FetchBody {
     Metadata {
         buf: Vec<u8>,
+        // In-memory producers can supply bytes without an HTTP response.
+        response_end: Option<u64>,
     },
     /// A single HTTP range covering 1 or more coalesced blocks from the same source.
     /// Chunks are demuxed into per-block slices; gap bytes are discarded without buffering.
@@ -208,6 +224,7 @@ impl Fetch {
             head_start: None,
             body: FetchBody::Metadata {
                 buf: Vec::with_capacity(cap),
+                response_end: None,
             },
         }
     }
@@ -373,14 +390,15 @@ impl Fetch {
 
     /// Why a successfully ended response is still unusable, if it is.
     pub fn end_error(&self) -> Option<String> {
-        let FetchBody::Blocks(_) = &self.body else {
-            return None;
+        let end = match &self.body {
+            FetchBody::Metadata { response_end, .. } => (*response_end)?,
+            FetchBody::Blocks(_) => self.range.end,
         };
-        if self.cursor < self.range.end {
+        if self.cursor < end {
             return Some(format!(
                 "truncated 206 body: got {}/{} bytes",
                 self.cursor.saturating_sub(self.range.start),
-                self.range.end.saturating_sub(self.range.start)
+                end.saturating_sub(self.range.start)
             ));
         }
         self.pending_shares()
@@ -837,32 +855,43 @@ impl FetchTable {
         let Some(f) = self.fetches.get_mut(&id) else {
             return Ok(None);
         };
+        if f.cursor != f.range.start {
+            return Err(RangeContract("response already has body bytes".into()));
+        }
         if meta.status != 206 {
             return Err(RangeContract(format!(
                 "expected HTTP 206 Partial Content, got {}",
                 meta.status
             )));
         }
-        if let Some(rs) = meta.content_range_start
-            && rs != f.range.start
-        {
+        let (Some(start), Some(end), Some(total)) = (
+            meta.content_range_start,
+            meta.content_range_end_inclusive,
+            meta.complete_length,
+        ) else {
+            return Err(RangeContract("missing or invalid Content-Range".into()));
+        };
+        if start != f.range.start {
             return Err(RangeContract(format!(
-                "Content-Range start {rs} != requested {}",
+                "Content-Range start {start} != requested {}",
                 f.range.start
             )));
         }
-        // Metadata probes can legitimately end at EOF before the requested
-        // upper bound. Block descriptors require the complete byte range.
-        if !f.is_metadata()
-            && (meta
+        // A metadata probe may be clipped only at the object's EOF.
+        let expected = if f.is_metadata() {
+            f.range.end.min(total)
+        } else {
+            f.range.end
+        };
+        if end < start
+            || end >= total
+            || end + 1 != expected
+            || meta
                 .content_length
-                .is_some_and(|len| len != f.range.end - f.range.start)
-                || meta
-                    .content_range_end_inclusive
-                    .is_some_and(|end| end.checked_add(1) != Some(f.range.end)))
+                .is_some_and(|len| len != expected - start)
         {
             return Err(RangeContract(
-                "response extent differs from block range".into(),
+                "invalid Content-Range extent or Content-Length".into(),
             ));
         }
         if let Some(v) = &meta.validator
@@ -874,6 +903,9 @@ impl FetchTable {
         }
         f.phase = FetchPhase::Streaming;
         f.head_start = None;
+        if let FetchBody::Metadata { response_end, .. } = &mut f.body {
+            *response_end = Some(expected);
+        }
         Ok(Some(f.source))
     }
 
@@ -920,7 +952,10 @@ impl FetchTable {
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| RangeContract("body exceeds requested range".into()))?;
         match &mut f.body {
-            FetchBody::Metadata { buf } => {
+            FetchBody::Metadata { buf, response_end } => {
+                if chunk_end > response_end.unwrap_or(f.range.end) {
+                    return Err(RangeContract("body exceeds metadata range".into()));
+                }
                 f.phase = FetchPhase::Streaming;
                 f.head_start = None;
                 buf.extend_from_slice(chunk);
@@ -981,10 +1016,10 @@ mod tests {
     fn meta(status: u16) -> ResponseMeta {
         ResponseMeta {
             status,
-            content_range_start: None,
-            content_range_end_inclusive: None,
+            content_range_start: Some(100),
+            content_range_end_inclusive: Some(129),
             content_length: None,
-            complete_length: None,
+            complete_length: Some(130),
             validator: None,
         }
     }
@@ -1142,7 +1177,7 @@ mod tests {
         assert_eq!((out.metadata_bytes, out.slices.len()), (3, 0));
         let f = &t[&FetchId(1)];
         assert_eq!((f.cursor, f.remaining_bytes()), (3, 5));
-        assert!(matches!(&f.body, FetchBody::Metadata { buf } if buf == &[1, 2, 3]));
+        assert!(matches!(&f.body, FetchBody::Metadata { buf, .. } if buf == &[1, 2, 3]));
     }
 
     #[test]
@@ -1207,6 +1242,74 @@ mod tests {
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Prepared);
         assert_eq!(begin(&mut t, &meta(206)).unwrap(), Some(S));
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
+    }
+
+    #[test]
+    fn partial_content_requires_the_entire_requested_extent_and_known_total() {
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
+        let valid = ResponseMeta::partial(100..130, 150);
+        for invalid in [
+            ResponseMeta {
+                content_range_start: None,
+                ..valid.clone()
+            },
+            ResponseMeta {
+                content_range_end_inclusive: None,
+                ..valid.clone()
+            },
+            ResponseMeta {
+                complete_length: None,
+                ..valid.clone()
+            },
+            ResponseMeta {
+                content_length: Some(29),
+                ..valid.clone()
+            },
+            ResponseMeta::partial(100..130, 129),
+            ResponseMeta::partial(100..129, 129),
+            ResponseMeta::partial(100..131, 150),
+            ResponseMeta {
+                content_range_end_inclusive: Some(u64::MAX),
+                ..valid.clone()
+            },
+        ] {
+            assert!(begin(&mut t, &invalid).is_err());
+            assert_eq!(t[&FetchId(1)].phase, FetchPhase::Prepared);
+        }
+        begin(&mut t, &valid).unwrap();
+    }
+
+    #[test]
+    fn metadata_clips_only_at_eof_and_never_rewinds_or_buffers_an_overrun() {
+        let id = FetchId(1);
+        let mut t = table_with(1, Fetch::metadata(S, 100..130).issued());
+        for invalid in [
+            ResponseMeta::partial(100..120, 121),
+            ResponseMeta::partial(100..131, 150),
+            ResponseMeta::partial(100..120, 119),
+            ResponseMeta {
+                content_length: Some(21),
+                ..ResponseMeta::partial(100..120, 120)
+            },
+        ] {
+            assert!(begin(&mut t, &invalid).is_err());
+            assert_eq!(t[&id].phase, FetchPhase::AwaitingHeaders);
+        }
+        let mut clipped = ResponseMeta::partial(100..120, 120);
+        clipped.content_length = None;
+        begin(&mut t, &clipped).unwrap();
+        t.ingest(id, &[1; 12], true, |_| None).unwrap();
+        assert_eq!(
+            t[&id].end_error().unwrap(),
+            "truncated 206 body: got 12/20 bytes"
+        );
+        assert!(begin(&mut t, &clipped).is_err());
+        assert!(t.ingest(id, &[2; 9], true, |_| None).is_err());
+        assert_eq!(t[&id].cursor, 112);
+        t.ingest(id, &[3; 8], true, |_| None).unwrap();
+        assert_eq!(t[&id].end_error(), None);
+        assert!(matches!(&t[&id].body, FetchBody::Metadata {buf,..}
+            if buf == &[&[1;12][..], &[3;8]].concat()));
     }
 
     #[test]

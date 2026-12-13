@@ -95,10 +95,11 @@ try {
   const x = (await WebAssembly.instantiate(module)).exports;
   const { tables, tile } = splitJpegTables(await makeColorJpeg());
   async function run(photo, native, handoff) {
-    const { file, tileOff } = buildJpegTiff(tables, tile, photo);
+    const { file } = buildJpegTiff(tables, tile, photo);
     const url = URL.createObjectURL(new Blob([file]));
     const pixels = new Uint8Array(W * H * 3);
-    const abi = new Abi(x, x.rg_engine_new(16 << 20, 16)), stage = x.rg_alloc(8192);
+    const abi = new Abi(x, x.rg_engine_new(16 << 20, 16)), stage = x.rg_alloc(Math.max(8192, file.length));
+    abi.setDrainingEnabled(false); // Keep tiles cold for the decoder GET.
     let port;
     if (handoff) {
       port = await new Promise(resolve => {
@@ -115,9 +116,9 @@ try {
         rec = abi.poll(1000000);
         if (rec.code === POLL.decodeFetch) break;
         if (rec.code === POLL.fetch) {
-          abi.responseBegin(rec.fetchId, 206, rec.offset);
+          abi.fixtureRange(rec, file.length);
           // Leave the JPEG tile for the worker's Blob range GET.
-          const end = Math.min(Number(rec.offset + rec.len), Number(rec.offset) === 0 ? tileOff : file.length);
+          const end = Math.min(Number(rec.offset + rec.len), file.length);
           const data = file.subarray(Number(rec.offset), end);
           new Uint8Array(x.memory.buffer, stage, data.length).set(data);
           if (x.rg_ingest_bytes(abi.handle, rec.fetchId, stage, data.length)) throw Error("metadata ingest");
@@ -153,7 +154,7 @@ try {
       });
     } finally {
       if (handoff) { port.close(); self.postMessage({ type: "releaseDecodePort", token: 1 }); } else port.terminate();
-      URL.revokeObjectURL(url); x.rg_free(stage, 8192);
+      URL.revokeObjectURL(url); x.rg_free(stage, Math.max(8192, file.length));
       x.rg_free(abi.inPtr, abi.inCap); x.rg_free(abi.outPtr, abi.outCap); x.rg_engine_free(abi.handle);
     }
   }

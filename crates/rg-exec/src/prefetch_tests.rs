@@ -62,7 +62,7 @@ fn response(start: u64, size: usize, etag: &str) -> ResponseMeta {
         content_range_start: Some(start),
         content_range_end_inclusive: Some(start + size as u64 - 1),
         content_length: Some(size as u64),
-        complete_length: None,
+        complete_length: Some(1 << 32),
         validator: Some(etag.into()),
     }
 }
@@ -764,5 +764,39 @@ fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
             assert!(e.prefetch.store.entries.contains_key(&b.key));
         }
         assert_eq!(gets, 1);
+    }
+}
+
+#[test]
+fn lost_pin_or_precondition_failure_retires_the_index_and_fails_once() {
+    for (status, validator) in [(412, None), (206, None), (206, Some("\"changed\""))] {
+        let mut e = tee_engine();
+        let (q, first) = demand_share(&mut e, 0);
+        let pin = "\"one\"";
+        e.response_begin(first, &response(block(0, 16).offset, 16, pin))
+            .unwrap();
+        e.ingest_bytes(first, &[33; 16]).unwrap();
+        e.fetch_end(first, Ok(()));
+        drain(&mut e, q, |_, _, _, _| panic!("duplicate GET"));
+
+        let (next, id) = demand_share(&mut e, 4);
+        assert_eq!(e.fetch_validator(id), Some(pin));
+        let mut meta = response(block(1, 16).offset, 16, pin);
+        meta.status = status;
+        meta.validator = validator.map(str::to_owned);
+        assert!(e.response_begin(id, &meta).is_err());
+        assert!(!e.has_fetch(id));
+        assert!(!e.sources.is_ready(SOURCE));
+        assert!(e.prefetch.store.entries.is_empty());
+        e.fetch_end(id, Err("late host failure".into()));
+        let mut failures = 0;
+        for _ in 0..8 {
+            match e.poll(WorkBudget::UNLIMITED) {
+                Action::Failed { query, .. } if query == next => failures += 1,
+                Action::Cancel { .. } | Action::Idle | Action::Yield => {}
+                other => panic!("unexpected action {other:?}"),
+            }
+        }
+        assert_eq!(failures, 1);
     }
 }

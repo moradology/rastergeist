@@ -532,11 +532,6 @@ pub enum Cmd {
         row_start: u32,
         bytes: Vec<u8>,
     },
-    ResponseBegin {
-        fetch: FetchId,
-        status: u32,
-        range_start: Option<u64>,
-    },
     IngestBytes {
         fetch: FetchId,
         bytes: Vec<u8>,

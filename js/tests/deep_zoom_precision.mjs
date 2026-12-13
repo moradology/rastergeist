@@ -36,7 +36,7 @@ function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
         gets++;
         const chunk = fixture.subarray(Number(rec.offset), Number(rec.offset + rec.len));
         new Uint8Array(mem(), scratch, chunk.length).set(chunk);
-        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        abi.fixtureRange(rec, fixture.length);
         if (wasm.rg_ingest_bytes(abi.handle, rec.fetchId, scratch, chunk.length)) throw Error("range ingest failed");
         abi.fetchEnd(rec.fetchId, true);
         break;

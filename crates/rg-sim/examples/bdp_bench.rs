@@ -236,7 +236,7 @@ impl TimedSimNet {
                         content_range_start: Some(a.offset),
                         content_range_end_inclusive: Some(a.end.saturating_sub(1)),
                         content_length: Some(a.end - a.offset),
-                        complete_length: None,
+                        complete_length: Some(self.files[&a.source].len() as u64),
                         validator: self.etags.get(&a.source).cloned(),
                     };
                     engine

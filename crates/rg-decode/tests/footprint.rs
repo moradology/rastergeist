@@ -86,7 +86,7 @@ fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_row
         content_range_start: Some(0),
         content_range_end_inclusive: Some(d.end - 1),
         content_length: Some(d.end),
-        complete_length: None,
+        complete_length: Some(d.end),
         validator: None,
     };
     let baseline = LIVE.load(Relaxed);

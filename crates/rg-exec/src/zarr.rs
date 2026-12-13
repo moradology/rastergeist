@@ -70,6 +70,9 @@ impl ZarrSources {
     pub(super) fn contains(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source) || self.ready.contains_key(&source)
     }
+    pub(super) fn validator(&self, source: SourceId, object: ObjectId) -> Option<&str> {
+        self.objects.get(&(source, object))?.validator.as_deref()
+    }
     pub(super) fn discovering(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source)
     }
@@ -644,14 +647,15 @@ impl Engine {
         };
         if !loading {
             let obj = self.zarr.objects.entry((source, object)).or_default();
-            if obj.packed && meta.status == 416
+            if meta.status == 412
+                || obj.packed && meta.status == 416
                 || obj.size.zip(size).is_some_and(|(a, b)| a != b)
                 || obj
                     .validator
                     .as_ref()
                     .zip(meta.validator.as_ref())
                     .is_some_and(|(a, b)| a != b)
-                || obj.require_validator && meta.validator.is_none()
+                || (obj.require_validator || obj.validator.is_some()) && meta.validator.is_none()
             {
                 if obj.packed {
                     self.zarr

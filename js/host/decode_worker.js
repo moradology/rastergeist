@@ -1,5 +1,5 @@
 import { CreditPool, deadline, macrotask } from "./scheduler.js";
-import { timingTracker, networkSample, responseHeaders } from "./fetch_timing.mjs";
+import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 
 const CHUNK = 65536;
@@ -191,11 +191,12 @@ export function serveDecoder(port, env = globalThis) {
     let ticket, headersAt, cause;
     const expire = (e) => ctrl.abort(e);
     try {
-      const pending = env.fetch(href, {
-        headers: { Range: `bytes=${start}-${end - 1n}` },
+      const request = headers => env.fetch(href, {
+        headers,
         cache: m.noStore ? "no-store" : "default",
         signal: ctrl.signal,
       });
+      const pending = request(rangeHeaders(start, end - 1n, m.validator));
       ticket = timings.track(href.href, started, performance.now());
       const response = await deadline(pending, m.headerMs, "headers", href.href, expire);
       if (requests.get(fetchId) !== r) return;
@@ -206,15 +207,23 @@ export function serveDecoder(port, env = globalThis) {
       post({ type: "headers", ...headers, proto, t: headersAt + performance.timeOrigin - plannerOrigin });
       if (
         withBytes(text.encode(validator ?? ""), (p, n) =>
-          x.rg_dec_response(dec, fetchId, response.status, crStart ?? -1n, crEnd ?? -1n, len ?? -1n, p, n)
+          x.rg_dec_response(dec, fetchId, response.status, headers.completeLength ?? 0n,
+            crStart ?? 0n, crEnd ?? 0n, len != null, len ?? 0n, p, n)
         ) < 0
       )
         throw new Error("range response rejected (" + response.status + ")");
       const tees = teeBlocks(b);
       let firstTee = 0, wire = start;
-      const reader = response.body.getReader();
+      const read = rangeReader(response, headers, ctrl.signal, {
+        read: reader => deadline(reader.read(), m.idleMs, "body", href.href, expire),
+        resume(suffix) {
+          m.measure = false;
+          return deadline(request(suffix), m.headerMs, "headers", href.href, expire);
+        },
+        changed: meta => post({ type: "headers", ...meta, proto, t: performance.now() + performance.timeOrigin - plannerOrigin }),
+      });
       for (;;) {
-        const { done, value } = await deadline(reader.read(), m.idleMs, "body", href.href, expire);
+        const { done, value } = await read();
         if (requests.get(fetchId) !== r) return;
         if (done) break;
         let lastFlush = performance.now(), copied = -1;
@@ -310,7 +319,7 @@ export function serveDecoder(port, env = globalThis) {
       x = (await WebAssembly.instantiate(m.module, {})).exports;
       if (!(x.memory.buffer instanceof ArrayBuffer))
         throw new Error("decoder requires ordinary linear memory");
-      if (x.rg_abi_version() !== 4) throw new Error("decoder ABI mismatch");
+      if (x.rg_abi_version() !== 5) throw new Error("decoder ABI mismatch");
       worker = m.worker;
       epoch = m.epoch;
       plannerOrigin = m.timeOrigin;

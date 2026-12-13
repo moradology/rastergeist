@@ -116,7 +116,7 @@ async function streamView(t, cap) {
     if (rec.code === POLL.fetch) {
       const chunk = fixture.subarray(Number(rec.offset), Number(rec.offset + rec.len));
       new Uint8Array(wasm.memory.buffer, scratch, chunk.length).set(chunk);
-      abi.responseBegin(rec.fetchId, 206, rec.offset);
+      abi.fixtureRange(rec, fixture.length);
       assert.equal(wasm.rg_ingest_bytes(abi.handle, rec.fetchId, scratch, chunk.length), 0);
       abi.fetchEnd(rec.fetchId, true);
     } else if (rec.code === POLL.view) {

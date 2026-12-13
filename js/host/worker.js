@@ -4,7 +4,7 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
-import { networkSample, timingTracker, responseHeaders } from "./fetch_timing.mjs";
+import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import {
@@ -1460,7 +1460,7 @@ async function probe(msg) {
           } else if (code === POLL.decodeFetch) {
             httpGets++;
             totals.httpGets++;
-            decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
+            decodePool.dispatch(rec,{validator:abi.fetchValidator(rec.fetchId),url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
           } else if (code === 5) {
             decodePool.cancel(rec.fetchId);
             activeControllers.get(rec.fetchId)?.abort();
@@ -2823,7 +2823,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
-      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
+      decodePool.dispatch(rec,{validator:abi.fetchValidator(rec.fetchId),url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
     } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
   }
 
@@ -2959,13 +2959,14 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     href.hash = "";
     const started = performance.now();
     const head = len === 0n;
-    const pending = fetch(href, {
+    const request = headers => fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
-      headers: head ? {} : { Range: `bytes=${offset}-${offset + len - 1n}` },
+      headers,
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
+    const pending = request(head ? {} : rangeHeaders(offset, offset + len - 1n, abi.fetchValidator(fetchId)));
     ticket = timings.track(href.href, started, performance.now());
     const resp = await deadline(pending, headerMs, "headers", href.href, expire);
     if (ctrl.signal.aborted) return;
@@ -2973,8 +2974,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
+    const headers = responseHeaders(resp, fetchId);
     try {
-      abi.responseHeaders(responseHeaders(resp,fetchId));
+      abi.responseHeaders(headers);
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
       cause = resp.status === 200
@@ -2992,13 +2994,18 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       current.pump?.();
       return;
     }
-    const reader = resp.body.getReader();
+    const read = rangeReader(resp, headers, ctrl.signal, {
+      read: reader => deadline(reader.read(), idleMs, "body", href.href, expire),
+      resume(suffix) {
+        transfer.measure = false;
+        return deadline(request(suffix), headerMs, "headers", href.href, expire);
+      },
+      changed: meta => abi.responseHeaders(meta),
+    });
     ctrl.streaming = true;
     const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
     while (!stale()) {
       if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
-      // The idle deadline covers only this network wait.
-      const read = () => deadline(reader.read(), idleMs, "body", href.href, expire);
       const { value, done } = await (fetchClass === "speculative" ? readerPriority.read({
         signal: ctrl.signal,
         shouldPark: () => {

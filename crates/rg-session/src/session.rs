@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId, WorkBudget};
-use rg_exec::{
-    Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, ResponseMeta, StripData,
-    Transport,
-};
+use rg_exec::{Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, StripData, Transport};
 use rg_kernel::ColorRamp;
 
 use crate::cmd::{
@@ -995,23 +992,6 @@ impl Session {
                 return vec![Event::Inspected(hit)];
             }
 
-            Cmd::ResponseBegin {
-                fetch,
-                status,
-                range_start,
-            } => {
-                let meta = ResponseMeta {
-                    status: status as u16,
-                    content_range_start: range_start,
-                    content_range_end_inclusive: None,
-                    content_length: None,
-                    complete_length: None,
-                    validator: None,
-                };
-                if let Err(e) = self.engine.response_begin(fetch, &meta) {
-                    return rejected(e.to_string());
-                }
-            }
             Cmd::SetDecodePool {
                 workers,
                 per_worker_bytes,
@@ -1605,6 +1585,10 @@ impl Session {
 
     pub fn observe_decode_us(&mut self, fetch: FetchId, bytes: u32, micros: f64) {
         self.engine.observe_decode_us(fetch, bytes, micros);
+    }
+
+    pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
+        self.engine.fetch_validator(id)
     }
 
     pub fn fetch_class(&self, id: FetchId) -> Option<rg_exec::FetchClass> {

@@ -101,8 +101,8 @@ test("range headers preserve a 64-bit complete object length and a usable weak i
     "Content-Range":range,ETag:etag,"Last-Modified":"Thu, 01 Jan 1970 00:00:02 GMT",
   }}),1n);
   assert.equal(h("bytes 2-3/9007199254740993",'"strong"').completeLength,9007199254740993n);
-  assert.equal(h("bytes 2-3/*",'W/"weak"').validator,"Thu, 01 Jan 1970 00:00:02 GMT");
-  assert.equal(h("bytes 2-3/*",'W/"weak"').completeLength,null);
+  assert.equal(h("bytes 2-3/4",'W/"weak"').validator,"Thu, 01 Jan 1970 00:00:02 GMT");
+  assert.throws(() => h("bytes 2-3/*",'W/"weak"'), /Content-Range/);
 });
 
 test("page cache keyed by (pack_rev, page_idx) avoids re-fetching unchanged pages and invalidates on rev change", async () => {

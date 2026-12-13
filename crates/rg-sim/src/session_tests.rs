@@ -118,10 +118,9 @@ fn session_window_render_matches_direct_engine_run() {
         {
             inflight.remove(&id);
             let fetch = FetchId(id);
-            s.command(Cmd::ResponseBegin {
+            s.command(Cmd::ResponseHeaders {
                 fetch,
-                status: 206,
-                range_start: Some(offset),
+                meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
             });
             let mid = offset + (end - offset) / 2;
             for part in [
@@ -211,10 +210,9 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
                 {
                     inflight.remove(&id);
                     let fetch = FetchId(id);
-                    s.command(Cmd::ResponseBegin {
+                    s.command(Cmd::ResponseHeaders {
                         fetch,
-                        status: 206,
-                        range_start: Some(offset),
+                        meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
                     });
                     s.command(Cmd::IngestBytes {
                         fetch,
@@ -259,10 +257,9 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
         {
             inflight.remove(&id);
             let fetch = FetchId(id);
-            s.command(Cmd::ResponseBegin {
+            s.command(Cmd::ResponseHeaders {
                 fetch,
-                status: 206,
-                range_start: Some(offset),
+                meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
             });
             s.command(Cmd::IngestBytes {
                 fetch,
@@ -310,7 +307,10 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
                     ..
                 },
             ) => {
-                assert_eq!(rec.query, q2.0, "stale held strip from q1 must not be delivered");
+                assert_eq!(
+                    rec.query, q2.0,
+                    "stale held strip from q1 must not be delivered"
+                );
                 q2_strips.push((tile_id, row_start, row_count));
                 s.command(Cmd::ReleaseFrag(FragToken(token)));
             }
@@ -326,10 +326,9 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
         {
             inflight.remove(&id);
             let fetch = FetchId(id);
-            s.command(Cmd::ResponseBegin {
+            s.command(Cmd::ResponseHeaders {
                 fetch,
-                status: 206,
-                range_start: Some(offset),
+                meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
             });
             s.command(Cmd::IngestBytes {
                 fetch,
@@ -343,7 +342,10 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
         1,
         "q2 must re-emit the 1 undelivered strip from q1, got {q2_strips:?}"
     );
-    assert_eq!(q2_strips[0].1, 48, "expected final 16-row strip (rows 48..64)");
+    assert_eq!(
+        q2_strips[0].1, 48,
+        "expected final 16-row strip (rows 48..64)"
+    );
     assert_eq!(q2_strips[0].2, 16);
 }
 

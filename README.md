@@ -5,6 +5,8 @@ A browser-first, sans-IO streaming raster processing engine in Rust/WASM that tr
 **Live Interactive Demo (GitHub Pages):** https://moradology.github.io/rastergeist/
 The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, or select **Step** and press `.`, to watch a tilted TIFF tile arrive in 16-row strips. Press `G` for the projected mesh and row frontier, or `M` to switch between native WebGL2 meshes and CPU screen patches. The scene menu also includes the live Sentinel-2 NDVI, ArcticDEM and REMA sources. Paste any CORS- and Range-enabled COG into **Custom COG URL** (comma-separate one URL per band) to probe its header, fly to its footprint and stream it; hover or tap the map for an exact `lon, lat · value` readout.
 
+Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 response, including the full object size (`bytes start-end/total`). To enable conditional reads and one automatic resume after a disconnect, expose a strong `ETag` and allow `If-Match` in the CORS preflight. When only `Last-Modified` is available, the worker checks it on subsequent responses and stops on disconnect.
+
 ## Highlights
 
 - **Push-incremental sub-block streaming:** Monotone row-watermark decoders (`Uncompressed`, streaming `DEFLATE` + TIFF Predictors 2 & 3, `Zstd`) start computing and emitting fragments *before* compressed tiles or HTTP responses finish downloading.
