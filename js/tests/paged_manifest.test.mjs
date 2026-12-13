@@ -9,7 +9,7 @@ import test, { describe } from "node:test";
 
 import {
   GpuAllocationError, GpuLedger, INSTANCE_BUFFER_BYTES, LUT_BYTES, ManifestSequenceError, NativeRenderer,
-  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, UPLOAD_STATUS, createTexture,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, RENDERER_STATE, UPLOAD_STATUS, createTexture,
   manifestVersion, pageTableBytes, poolBytes, poolCommand, poolGeometry, sceneGeometryBytes,
 } from "../host/gl_native.js";
 import { V4_FLAG_MOSAIC, V4_FLAG_STACK, readV4 } from "../host/gl/manifest_codec.js";
@@ -941,4 +941,337 @@ test("paged and raw-band lookup return null when GL context is lost", () => {
   r.gpuLayer = null;
   r.pools = savedPools;
   r.dispose();
+});
+
+describe("renderer installation availability", () => {
+  const fullRenderer = (options = {}, fault = {}) => {
+    const g = gpu(fault), gl = g.gl;
+    const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: true });
+    const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, new GpuLedger(),
+      { pagedNative: true, ...options });
+    r.layer("src", "b0", false);
+    r.style(0, 20000, true, new Uint8Array(1024), false);
+    return { g, gl, r, fault };
+  };
+
+  test("empty -> installing (mid-manifestSteps yield) -> installed gates draw, lookup and uploads", () => {
+    const { g, r } = fullRenderer();
+    const f = fixture({ origin: [-320, 320] });
+    const bounds = [-320, -320, 320, 320];
+    const [sampleDesc, sampleValues] = f.strip(1, 0, 0, 0, 32);
+
+    // 1. empty state
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    assert.equal(r.installing, false);
+    assert.equal(r.installed, false);
+    assert.equal(r.pagedView, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.drawsData, false);
+    assert.equal(r.lookup(0, 0), null);
+    assert.equal(r.readAnalytics([0, 1, 0, 0], 0, 4, 4), null);
+    assert.deepEqual(r.frameLabels(), []);
+    assert.equal(r.draw(bounds, 64, 64, false).draws, 0);
+    assert.throws(() => r.upload(sampleDesc, sampleValues), /installed manifest/);
+    assert.equal(r.uploadBitmap([1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0], { width: 32, height: 32 }), UPLOAD_STATUS.FALLBACK);
+
+    // 2. installing state across manifestSteps() yield
+    const firstManifest = f.manifest();
+    const steps = r.manifestSteps(firstManifest);
+    const first = steps.next();
+    assert.equal(first.done, false, "POOL command yields mid-install");
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+    assert.equal(r.installing, true);
+    assert.equal(r.installed, false);
+    assert.equal(r.pagedView, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.drawsData, false);
+    assert.equal(r.lookup(0, 0), null);
+    assert.equal(r.readAnalytics([0, 1, 0, 0], 0, 4, 4), null);
+    assert.deepEqual(r.frameLabels(), []);
+    assert.equal(r.flushPages(), 0);
+    const callsBeforeDraw = g.glCalls;
+    const midDraw = r.draw(bounds, 64, 64, false);
+    assert.equal(midDraw.kind, RENDERER_STATE.INSTALLING);
+    assert.equal(midDraw.draws, 0);
+    assert.equal(midDraw.scenesDrawn, 0);
+    assert.equal(g.glCalls, callsBeforeDraw, "draw() during installing touches no GL state");
+    assert.throws(() => r.upload(sampleDesc, sampleValues), /installed manifest/);
+    assert.throws(() => r.manifestSteps(f.manifest()).next(), /already in progress/);
+    assert.throws(() => r.beginViewportComposite(bounds, 4, 4), /during manifest installation/);
+
+    // 3. finish install -> installed
+    for (const _ of steps) { /* drain remaining steps */ }
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.installing, false);
+    assert.equal(r.installed, true);
+    assert.equal(r.pagedView, true);
+    assert.equal(r.drawsPaged, true);
+    assert.equal(r.drawsData, true);
+    stream(r, f, 1);
+    assert.equal(r.lookup(-320 + 55, 320 - 55)?.valid, true);
+    const drawn = r.draw(bounds, 64, 64, false);
+    assert.equal(drawn.draws, 1);
+    assert.equal(drawn.scenesDrawn, 1);
+
+    // 4. pre-mutation validation error (stale seq) preserves installed state without residencyLost
+    assert.throws(() => r.manifest(firstManifest), ManifestSequenceError);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.takeResidencyLost(), false);
+    assert.equal(r.drawsPaged, true);
+
+    // 5. second manifestSteps() hides prior installed state while installing
+    const f2 = fixture({ origin: [-320, 320] });
+    const steps2 = r.manifestSteps(f2.manifest());
+    assert.equal(steps2.next().done, false);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+    assert.equal(r.pagedView, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.lookup(-320 + 55, 320 - 55), null);
+    assert.equal(r.draw(bounds, 64, 64, false).kind, RENDERER_STATE.INSTALLING);
+    for (const _ of steps2) { /* finish */ }
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.drawsPaged, true);
+
+    r.dispose();
+  });
+
+  test("mid-install abort and command-time failure transition to residencyLost and recover cleanly", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    const steps = r.manifestSteps(f.manifest());
+    assert.equal(steps.next().done, false);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+    // Abort the generator mid-install without exhausting it.
+    steps.return();
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.residencyLost, true);
+    assert.equal(r.installing, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.drawsData, false);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.gpuBytes, FIXED);
+    assert.equal(r.lookup(1055, 1945), null);
+    assert.equal(r.takeResidencyLost(), true);
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    assert.equal(r.takeResidencyLost(), false);
+
+    // Command-time OOM transitions to residencyLost; next clean install recovers even without takeResidencyLost().
+    const origCreate = gl.createTexture.bind(gl);
+    gl.createTexture = () => null;
+    assert.throws(() => r.manifest(fixture().manifest()), GpuAllocationError);
+    gl.createTexture = origCreate;
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.drawsPaged, false);
+
+    const clean = fixture();
+    r.manifest(clean.manifest());
+    stream(r, clean, 1);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.drawsPaged, true);
+    assert.equal(r.lookup(1055, 1945)?.valid, true);
+    r.dispose();
+  });
+
+  test("context loss during installing or installed transitions to residencyLost and recovers on clean install", () => {
+    const { fault, r } = fullRenderer();
+    const f = fixture({ origin: [-320, 320] });
+    const bounds = [-320, -320, 320, 320];
+
+    // Context lost mid-install between yields.
+    const steps = r.manifestSteps(f.manifest());
+    assert.equal(steps.next().done, false);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+    fault.lost = true;
+    assert.throws(() => steps.next(), /context lost/);
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.lookup(0, 0), null);
+
+    // Recover on next clean install once context is restored.
+    fault.lost = false;
+    const f2 = fixture({ origin: [-320, 320] });
+    r.manifest(f2.manifest());
+    stream(r, f2, 1);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.lookup(-320 + 55, 320 - 55)?.valid, true);
+
+    // Context lost while installed: draw() reports lost and transitions to residencyLost.
+    fault.lost = true;
+    const lostFrame = r.draw(bounds, 64, 64, false);
+    assert.equal(lostFrame.kind, "lost");
+    assert.equal(lostFrame.miss, "contextLost");
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.drawsData, false);
+    assert.equal(r.lookup(-320 + 55, 320 - 55), null);
+
+    // Even after fault clears, renderer stays residencyLost until clean install.
+    fault.lost = false;
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.lookup(-320 + 55, 320 - 55), null);
+    assert.equal(r.draw(bounds, 64, 64, false).draws, 0);
+    assert.equal(r.takeResidencyLost(), true);
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+
+    const f3 = fixture({ origin: [-320, 320] });
+    r.manifest(f3.manifest());
+    stream(r, f3, 1);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.draw(bounds, 64, 64, false).draws, 1);
+    r.dispose();
+  });
+
+  test("beginViewportComposite transitions cleanly without autonomously releasing paged residency", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    const pagedBytes = r.bytes;
+    const gpuBefore = r.gpuBytes;
+    const poolCountBefore = r.pools.size;
+
+    // Transition to viewport composite without clear(): must preserve paged pools for Rust ledger sync.
+    r.beginViewportComposite([0, 0, 100, 100], 4, 4);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.pools.size, poolCountBefore, "paged pools stay intact to preserve Rust ledger accounting");
+    assert.equal(r.bytes, pagedBytes, "paged tile byte accounting is unchanged");
+    assert.equal(r.gpuBytes, gpuBefore + 4 * 4 * 4, "composite bytes added on top of intact paged bytes");
+    assert.equal(r.gpuBytes, glBytes(gl), "ledger matches live GL bytes");
+    assert.equal(r.drawsData, true);
+    assert.equal(r.drawsPaged, false, "active viewport composite supersedes paged draw");
+    assert.equal(r.holdsResidency, true);
+
+    r.uploadCompositePatch([0, 0, 4, 4], new Uint32Array(16).fill(encodeR32ui(42)));
+    assert.equal(r.lookup(25, 75)?.valid, true);
+
+    // Explicit clear() releases both composite and paged residency back to empty.
+    r.clear();
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.gpuBytes, FIXED);
+
+    // Failed beginViewportComposite (over budget) from empty stays empty.
+    r.byteCap = FIXED + 8;
+    assert.throws(() => r.beginViewportComposite([0, 0, 10, 10], 4, 4), /exceeds GPU budget/);
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    assert.equal(r.drawsData, false);
+    r.dispose();
+  });
+
+  test("dispose() is idempotent and gates all subsequent operations", () => {
+    const { g, r } = fullRenderer();
+    const f = fixture({ origin: [-320, 320] });
+    const bounds = [-320, -320, 320, 320];
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+
+    r.dispose();
+    assert.equal(r.availability, RENDERER_STATE.DISPOSED);
+    assert.equal(r.disposed, true);
+    assert.equal(r.installed, false);
+    assert.equal(r.drawsPaged, false);
+    assert.equal(r.drawsData, false);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.gpuBytes, 0);
+    assert.equal(g.live.size, 0);
+
+    // Idempotent second dispose()
+    const callsAfterDispose = g.glCalls;
+    r.dispose();
+    assert.equal(r.availability, RENDERER_STATE.DISPOSED);
+    assert.equal(r.gpuBytes, 0);
+    assert.equal(g.glCalls, callsAfterDispose);
+
+    // Subsequent operations safely refuse or no-op without touching GL
+    assert.throws(() => r.manifest(fixture().manifest()), /disposed/);
+    assert.throws(() => r.manifestSteps(fixture().manifest()).next(), /disposed/);
+    assert.throws(() => r.beginViewportComposite(bounds, 4, 4), /disposed/);
+    assert.throws(() => r.uploadCompositePatch([0, 0, 2, 2], new Uint32Array(4)), /disposed/);
+    assert.throws(() => r.upload(...f.strip(1, 0, 0, 0, 32)), /disposed/);
+    assert.equal(r.uploadBitmap([1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0], { width: 32, height: 32 }), UPLOAD_STATUS.FALLBACK);
+    assert.equal(r.lookup(0, 0), null);
+    assert.equal(r.readAnalytics([0, 1, 0, 0], 0, 4, 4), null);
+    assert.deepEqual(r.frameLabels(), []);
+    assert.equal(r.flushPages(), 0);
+    const postDraw = r.draw(bounds, 64, 64, false);
+    assert.equal(postDraw.kind, RENDERER_STATE.DISPOSED);
+    assert.equal(postDraw.draws, 0);
+    assert.equal(postDraw.scenesDrawn, 0);
+    r.clear();
+    r.commit(64, 64);
+    r.layer("other", "b1", true);
+    r.style(0, 1, false, new Uint8Array(1024), false);
+    r.setScenes(["a"]);
+    assert.equal(r.takeResidencyLost(), false);
+    assert.equal(r.availability, RENDERER_STATE.DISPOSED);
+    assert.equal(g.glCalls, callsAfterDispose, "no GL calls after dispose()");
+
+    // dispose() while paused mid-manifestSteps() keeps disposed terminal state
+    const r2 = direct();
+    const steps = r2.manifestSteps(fixture().manifest());
+    assert.equal(steps.next().done, false);
+    assert.equal(r2.availability, RENDERER_STATE.INSTALLING);
+    r2.dispose();
+    assert.equal(r2.availability, RENDERER_STATE.DISPOSED);
+    assert.equal(r2.gpuBytes, 0);
+    assert.equal(steps.next().done, true);
+    assert.equal(r2.availability, RENDERER_STATE.DISPOSED);
+  });
+
+  test("stale installation generator return() cannot clobber a replacement installation", () => {
+    const r = direct();
+    const f1 = fixture({ seq: 1 });
+    const f2 = fixture({ seq: 2 });
+    const genA = r.manifestSteps(f1.manifest());
+    assert.equal(genA.next().done, false);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+
+    // Clear and begin replacement installation B.
+    r.clear();
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    const genB = r.manifestSteps(f2.manifest());
+    assert.equal(genB.next().done, false);
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+
+    // Finalizing stale generator A must not wipe B or set residencyLost.
+    genA.return();
+    assert.equal(r.availability, RENDERER_STATE.INSTALLING);
+    assert.equal(r.residencyLost, false);
+
+    // Replacement installation B completes cleanly with live residency.
+    for (const _ of genB) { /* drain */ }
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.drawsPaged, true);
+    assert.equal(r.holdsResidency, true);
+    r.dispose();
+  });
+
+  test("context loss during draw() clears paged residency so incremental manifests cannot resurrect old pools", () => {
+    const { fault, r } = fullRenderer();
+    const f1 = fixture({ seq: 1, origin: [-320, 320] });
+    const bounds = [-320, -320, 320, 320];
+    r.manifest(f1.manifest());
+    assert.equal(r.availability, RENDERER_STATE.INSTALLED);
+    assert.equal(r.holdsResidency, true);
+    assert.ok(r.bytes > 0);
+
+    // Lose context on draw().
+    fault.lost = true;
+    const lostFrame = r.draw(bounds, 64, 64, false);
+    assert.equal(lostFrame.kind, "lost");
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.bytes, 0);
+
+    assert.equal(r.takeResidencyLost(), true);
+    assert.equal(r.availability, RENDERER_STATE.EMPTY);
+    assert.equal(r.holdsResidency, false);
+
+    // Even if context is later restored, a commandless incremental manifest cannot resurrect the old pool.
+    fault.lost = false;
+    assert.throws(() => r.manifest(f1.update([])), /before any POOL/);
+    assert.equal(r.availability, RENDERER_STATE.RESIDENCY_LOST);
+    r.dispose();
+  });
 });

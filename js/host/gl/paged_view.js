@@ -7,13 +7,22 @@
 import { stackRanks } from "./stack.js";
 import { CAP, WORLD } from "../../geo/mercator.js";
 import { BG, MAX_LEVELS } from "./programs.js";
-import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FREE_POOL, V4_POOL, readV4 } from "./manifest_codec.js";
+import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FLAG_COMPOSITE, V4_FREE_POOL, V4_POOL, readV4 } from "./manifest_codec.js";
 import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, poolBytes, pageTableBytes, poolGeometry } from "./page_pool.js";
 import { RawPass } from "./raw_pass.js";
 import { SceneGeometry, sceneGeometryBytes } from "./scene_geometry.js";
 import { decodeR32ui, meshFromVertices, meshPixel } from "./coverage.js";
 
 const RGBA8_FORMAT = 0, R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
+
+/** Centralized installation availability state for NativeRenderer. */
+export const RENDERER_STATE = Object.freeze({
+  EMPTY: "empty",
+  INSTALLING: "installing",
+  INSTALLED: "installed",
+  RESIDENCY_LOST: "residencyLost",
+  DISPOSED: "disposed",
+});
 
 /**
  * Point a freshly linked paged pass at its texture units. Samplers of different types may
@@ -30,13 +39,17 @@ export function initPagedPass(gl, pass) {
 
 // NativeRenderer methods for paged views, installed on its prototype by gl_native.js.
 // `this` is the renderer. Its paged state:
-//   pool        the PagePool (created with the first Manifest v4; its textures by POOL)
-//   paged       the installed scene, or null: mesh, anchor levels and their windows
-//   pagedView   whether the installed view is a Manifest v4 view
-//   v4          executor counters
+//   availability  RENDERER_STATE: empty | installing | installed | residencyLost | disposed
+//   pool          the PagePool (created with the first Manifest v4; its textures by POOL)
+//   paged         the installed scene, or null: mesh, anchor levels and their windows
+//   _pagedView    whether the installed view is a Manifest v4 view
+//   v4            executor counters
 export class PagedView {
   /** Whether frames have a resident Manifest v4 paged scene ready to draw. */
-  get drawsPaged() { return this.pagedView && !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry); }
+  get drawsPaged() {
+    return this.availability === RENDERER_STATE.INSTALLED && this._pagedView && !this.viewportComposite &&
+      !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry);
+  }
 
   /** Counters of the Manifest v4 executor and the pool (RFC #68 section 5.3). */
   get pagedStats() {
@@ -80,14 +93,19 @@ export class PagedView {
     this.pools.clear();
     this.pool = null;
     this.gpuLayer = null;
-    this.pagedView = false;
+    this._pagedView = false;
     this.stack = null;
+    if (this.availability === RENDERER_STATE.INSTALLED && !this.viewportComposite) {
+      this._setAvailability(RENDERER_STATE.EMPTY);
+    }
   }
 
   // Install a Manifest v4 in one step: the commands in wire order, then the scene. A failure
   // after the first command leaves nothing paged behind (`residencyLost`), since a partially
   // applied stream cannot be rolled back to what the ledger's snapshot describes.
   *_installV4(bytes) {
+    if (this.disposed) throw Error("Renderer is disposed");
+    if (this.installing) throw Error("Manifest installation already in progress");
     if (!this.pagedEnabled) throw Error("This renderer was not created with pagedNative: it cannot execute Manifest v4");
     this.syncDrawable();
     // Parsed and validated before anything changes.
@@ -98,9 +116,21 @@ export class PagedView {
     for (const record of plan.scenes) if (!record.levels.length || record.levels.length > MAX_LEVELS) {
       throw Error("Manifest v4 scene lists " + record.levels.length + " levels");
     }
+    if (this.gl.isContextLost?.()) {
+      this.clear();
+      this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
+      throw Error("WebGL2 context lost during manifest install");
+    }
+    const gen = this._installGen = (this._installGen | 0) + 1;
+    this._setAvailability(RENDERER_STATE.INSTALLING);
+    this.releaseViewportComposite();
+    if (bytes.length >= 32 && new DataView(bytes.buffer, bytes.byteOffset, 32).getUint32(8, true) & V4_FLAG_COMPOSITE) {
+      this.sceneKeys = null;
+    }
     this.streaming = true;
     this.lastSeq = plan.seq;
     this.v4.manifests++;
+    let completed = false;
     try {
       const layer = plan.gpuLayer;
       const physical = new Map(), bindings = new Map();
@@ -152,10 +182,16 @@ export class PagedView {
           pool.create(geometry);
           configure(id, pool);
           yield;
+          if (this._installGen !== gen || this.availability !== RENDERER_STATE.INSTALLING) return;
+          if (this.gl.isContextLost?.()) throw Error("WebGL2 context lost during manifest install");
         } else {
           if (!pool?.geometry) throw Error("Manifest v4 names pages before any POOL");
           pool.execute([op, ...cmd.slice(1)]);
-          if ((i & 63) === 63) yield;
+          if ((i & 63) === 63) {
+            yield;
+            if (this._installGen !== gen || this.availability !== RENDERER_STATE.INSTALLING) return;
+            if (this.gl.isContextLost?.()) throw Error("WebGL2 context lost during manifest install");
+          }
         }
       }
       this.pool = this.pools.get(record?.rawLayer?.bindings[0].poolId ?? layer?.bindings[0].poolId ?? 0) ?? null;
@@ -192,8 +228,13 @@ export class PagedView {
         const scene = this._installScene(plan.scenes[i], old);
         ordered.push(scene);
         if (old !== scene) this.pagedScenes.push(scene);
-        if (ordered.length < plan.scenes.length) yield;
+        if (ordered.length < plan.scenes.length) {
+          yield;
+          if (this._installGen !== gen || this.availability !== RENDERER_STATE.INSTALLING) return;
+          if (this.gl.isContextLost?.()) throw Error("WebGL2 context lost during manifest install");
+        }
       }
+      if (this.gl.isContextLost?.()) throw Error("WebGL2 context lost during manifest install");
       this.pagedScenes = ordered;
       this.paged = ordered[0] ?? null;
       if (this.stack?.op !== plan.stack?.op || this.stack?.q !== plan.stack?.q) this.invalidatePan("layer");
@@ -204,22 +245,30 @@ export class PagedView {
       } : null;
       this.mosaicClaims = plan.mosaic && !this.stack;
       this.installedSceneKeys = this.sceneKeys;
+      this._pagedView = true;
+      this.pagedVersion++;
+      this.rowStreaming = plan.rowStreaming;
+      this.ifd = record ? record.levels[record.refLevel]?.ifd ?? record.levels[0].ifd : undefined;
+      this.cells = record?.cells ?? 0;
+      this.viewSerial++;
+      this.settled = false;
+      // The manifest was accepted under the layer the renderer now holds.
+      this.installedLayer = this.layerKey();
+      this.stale = false;
+      this._setAvailability(RENDERER_STATE.INSTALLED);
+      completed = true;
     } catch (error) {
-      this.clear();
-      this.residencyLost = true;
+      if (this._installGen === gen && !this.disposed) {
+        this.clear();
+        this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
+      }
       throw error;
+    } finally {
+      if (!completed && this._installGen === gen && !this.disposed && this.availability === RENDERER_STATE.INSTALLING) {
+        this.clear();
+        this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
+      }
     }
-    this.pagedView = true;
-    this.pagedVersion++;
-    this.rowStreaming = plan.rowStreaming;
-    this.ifd = record ? record.levels[record.refLevel]?.ifd ?? record.levels[0].ifd : undefined;
-    this.cells = record?.cells ?? 0;
-    this.viewSerial++;
-    this.settled = false;
-    // The manifest was accepted under the layer the renderer now holds.
-    this.installedLayer = this.layerKey();
-    this.stale = false;
-
   }
 
   // The manifest's scene replaces the installed one. An unchanged mesh keeps its buffers;
@@ -276,6 +325,7 @@ export class PagedView {
   // Analytics go back through the engine. A stack request returns the scene words in
   // manifest order, which is also the order of Rust's reduction slots.
   readAnalytics([group, ifd, x, y], first, width, rows) {
+    if (this.availability !== RENDERER_STATE.INSTALLED || !this.pool?.geometry) return null;
     if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
     const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
     for (const [t, scene] of this.pagedScenes.entries()) {
@@ -296,6 +346,8 @@ export class PagedView {
 
   // A strip of the installed paged view: the pool cuts it at page boundaries.
   _uploadPaged(desc, values) {
+    if (this.disposed) throw Error("Renderer is disposed");
+    if (this.availability !== RENDERER_STATE.INSTALLED) throw Error("Native strip requires an installed manifest");
     const [, , ifd, tx, ty, start, count, w, h, format] = desc;
     if (this.gpuLayer) {
       const pool = this.pools.get(desc[10]);
@@ -320,7 +372,12 @@ export class PagedView {
   }
 
   /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */
-  flushPages() { let bytes = 0; for (const pool of this.pools.values()) bytes += pool.flush(); return bytes; }
+  flushPages() {
+    if (this.disposed || this.installing) return 0;
+    let bytes = 0;
+    for (const pool of this.pools.values()) bytes += pool.flush();
+    return bytes;
+  }
 
   // Bind the pool, the page table and the scene's uniforms for `pass`, a paged data program
   // in use. Uniforms are per program: only what changed since its last draw is sent.

@@ -5,9 +5,9 @@ import {
   TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
-  V4_FLAG_COMPOSITE, ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
+  ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
 } from "./gl/manifest_codec.js";
-import { PagedView, initPagedPass } from "./gl/paged_view.js";
+import { PagedView, RENDERER_STATE, initPagedPass } from "./gl/paged_view.js";
 import { UPLOAD_STATUS, pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
 import {
   decodeR32ui, meshFromVertices, meshPixel,
@@ -23,7 +23,7 @@ import { withDrawTarget, withReadFbo, withUnpackState } from "./gl/gl_scope.js";
 // cache, scene geometry and page pool live in ./gl/; their public names are re-exported here.
 export {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MAX_LEVELS, MESH_OVERLAY_FS, ManifestSequenceError,
-  PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE, PassContext,
+  PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE, PassContext, RENDERER_STATE,
   TILE_INPUTS_GLSL, UPLOAD_STATUS, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
   pageTableBytes, poolBytes, poolCommand, poolCommands, poolGeometry, program, sceneGeometryBytes,
   withDrawTarget, withReadFbo, withUnpackState,
@@ -154,14 +154,24 @@ export class NativeRenderer {
     this.directClaim = null;
     this.directClaimCopy = null;
     this.defaultStencil = null;
-    this.pagedView = false;
+    this._pagedView = false;
     this.pagedVersion = 0;
     this.fixedLevel = -1;
-    // Set when a failed Manifest v4 left nothing resident: the host must clear the ledger
-    // too instead of asking it to roll one manifest back.
-    this.residencyLost = false;
+    // Centralized installation availability: empty | installing | installed | residencyLost | disposed.
+    this.availability = RENDERER_STATE.EMPTY;
     this.v4 = { manifests: 0, commands: 0, divergences: 0 };
   }
+
+  _setAvailability(next) {
+    if (this.availability === RENDERER_STATE.DISPOSED && next !== RENDERER_STATE.DISPOSED) return;
+    this.availability = next;
+  }
+
+  get installing() { return this.availability === RENDERER_STATE.INSTALLING; }
+  get installed() { return this.availability === RENDERER_STATE.INSTALLED; }
+  get residencyLost() { return this.availability === RENDERER_STATE.RESIDENCY_LOST; }
+  get disposed() { return this.availability === RENDERER_STATE.DISPOSED; }
+  get pagedView() { return this.availability === RENDERER_STATE.INSTALLED && this._pagedView; }
 
   passList() {
     return [this.overlay, this.pagedData, this.pagedRgbaData, this.stackData].filter(Boolean);
@@ -174,17 +184,20 @@ export class NativeRenderer {
     return this.isRgba ? this.pagedRgbaData : this.pagedData;
   }
 
-  /** Whether a frame has data to draw (a paged scene, or tiles). */
-  get drawsData() { return Boolean(this.viewportComposite && !this.stale) || this.drawsPaged; }
+  /** Whether a frame has data to draw (a viewport composite or a paged scene). */
+  get drawsData() {
+    return this.availability === RENDERER_STATE.INSTALLED && !this.stale &&
+      (Boolean(this.viewportComposite) || this.drawsPaged);
+  }
 
   /** Whether the renderer holds anything the residency ledger counts: tiles, a page pool or a scene mesh. */
   get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged || this.viewportComposite); }
 
-  /** True once after a failed Manifest v4 dropped everything: the ledger must be cleared, not rolled back. */
+  /** True once after a failed Manifest v4 or context loss invalidated residency: the ledger must be cleared, not rolled back. */
   takeResidencyLost() {
-    const lost = this.residencyLost;
-    this.residencyLost = false;
-    return lost;
+    if (this.availability !== RENDERER_STATE.RESIDENCY_LOST) return false;
+    this.availability = RENDERER_STATE.EMPTY;
+    return true;
   }
 
   /** GPU bytes held outside tiles and the evictable pan cache: Rust's ledger input. */
@@ -197,12 +210,13 @@ export class NativeRenderer {
   // Call before the query's manifest arrives. `eligible[i] === false` marks a scene whose
   // catalog bounds miss the camera.
   setScenes(keys) {
+    if (this.disposed) return;
     this.sceneKeys = keys;
     this.markStale();
   }
 
   syncDrawable() {
-    if (!this.ownsDrawable) return;
+    if (this.disposed || !this.ownsDrawable) return;
     const bytes = (this.gl.canvas?.width || 0) * (this.gl.canvas?.height || 0) * 8;
     const delta = bytes - (this.drawableBytes ?? 0);
     if (delta > 0) this.fitPanBeforeAllocation(delta);
@@ -242,6 +256,7 @@ export class NativeRenderer {
   }
 
   layer(sources, expr, isRgba = false) {
+    if (this.disposed) return;
     const rgba = Boolean(isRgba);
     if (expr !== this.expr || sources !== this.sources || rgba !== this.isRgba) {
       this.invalidatePan("layer");
@@ -253,6 +268,7 @@ export class NativeRenderer {
   }
 
   style(min, max, bilinear, lut, discrete = false) {
+    if (this.disposed) return;
     const gl = this.gl;
     const before = [this.discrete, this.bilinear, ...(this.ramp ?? [])];
     this.discrete = Boolean(discrete);
@@ -272,20 +288,25 @@ export class NativeRenderer {
   }
 
   commit(width, height) {
+    if (this.disposed || this.installing) return;
     this.streaming = false;
     if (this.viewportComposite) return;
     this.reservePan(width, height);
   }
 
   clear() {
+    if (this.disposed) return;
+    this._installGen = (this._installGen | 0) + 1;
     this.streaming = false;
     this.releaseViewportComposite();
     this.releasePan("clear");
     this.releaseDirectClaimTarget();
     this.releasePaged();
+    this._setAvailability(RENDERER_STATE.EMPTY);
   }
 
   dispose() {
+    if (this.disposed) return;
     this.clear();
     if (this.viewportPass) this.gl.deleteProgram(this.viewportPass.p);
     this.viewportPass = null;
@@ -306,6 +327,7 @@ export class NativeRenderer {
     this.lut = this.origins = null;
     for (const pass of this.passList()) this.gl.deleteProgram(pass.p);
     this.overlay = this.pagedData = this.pagedRgbaData = this.stackData = null;
+    this._setAvailability(RENDERER_STATE.DISPOSED);
   }
 
   manifest(bytes) {
@@ -313,19 +335,14 @@ export class NativeRenderer {
   }
 
   *manifestSteps(bytes) {
-    this.installing = true;
-    try {
-      this.releaseViewportComposite();
-      if (bytes.length >= 32 && new DataView(bytes.buffer,bytes.byteOffset,32).getUint32(8,true) & V4_FLAG_COMPOSITE) {
-        this.sceneKeys = null;
-      }
-      yield* this._installV4(bytes);
-    } finally {
-      this.installing = false;
-    }
+    if (this.disposed) throw Error("Renderer is disposed");
+    if (this.installing) throw Error("Manifest installation already in progress");
+    yield* this._installV4(bytes);
   }
 
   beginViewportComposite(bounds, width, height) {
+    if (this.disposed) throw Error("Renderer is disposed");
+    if (this.installing) throw Error("Cannot begin viewport composite during manifest installation");
     this.releaseViewportComposite();
     const gl = this.gl;
     const bytes = width * height * 4;
@@ -337,10 +354,15 @@ export class NativeRenderer {
     this.sceneKeys = null;
     this.installedLayer = this.layerKey();
     this.stale = false;
+    this._setAvailability(RENDERER_STATE.INSTALLED);
     this.accountFixed(bytes);
   }
 
   uploadCompositePatch([x,y,w,h], words) {
+    if (this.disposed) throw Error("Renderer is disposed");
+    if (this.availability !== RENDERER_STATE.INSTALLED || !this.viewportComposite) {
+      throw Error("Composite patch requires an installed viewport composite");
+    }
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D,this.viewportComposite.tex);
@@ -353,6 +375,9 @@ export class NativeRenderer {
     this.gl.deleteTexture(this.viewportComposite.tex);
     const bytes = this.viewportComposite.bytes;
     this.viewportComposite = null;
+    if (this.availability === RENDERER_STATE.INSTALLED && !this._pagedView) {
+      this._setAvailability(RENDERER_STATE.EMPTY);
+    }
     this.accountFixed(-bytes);
   }
 
@@ -401,6 +426,7 @@ void main() {
   }
 
   lookup(x, y) {
+    if (this.availability !== RENDERER_STATE.INSTALLED) return null;
     const grid = this.viewportComposite;
     if (!grid) return this._pagedLookup(x,y);
     if (this.stale) return null;
@@ -423,6 +449,9 @@ void main() {
   // texels. The same FBO transfer copies each intersection into its array layer.
   // Returns UPLOAD_STATUS (WRITTEN, SKIPPED, FALLBACK, or CONTEXT_LOST).
   uploadBitmap(desc, bitmap) {
+    if (this.disposed) return UPLOAD_STATUS.FALLBACK;
+    if (this.gl?.isContextLost?.()) return UPLOAD_STATUS.CONTEXT_LOST;
+    if (this.availability !== RENDERER_STATE.INSTALLED) return UPLOAD_STATUS.FALLBACK;
     const [, , ifd, tx, ty, start, count, w, h, format, group] = desc;
     if (!this.isRgba || this.gpuLayer || !this.pool?.geometry?.rgba || format !== 0 ||
         start !== 0 || count !== h || bitmap.width < w || bitmap.height < h) return UPLOAD_STATUS.FALLBACK;
@@ -433,10 +462,14 @@ void main() {
   draw(bounds, width, height, showMesh, options = false) {
     const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
     const paint = options?.paint !== false;
-    this.syncDrawable();
     this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
+    if (this.disposed || this.installing) {
+      this.frame.miss = this.availability;
+      return this.finishFrame(this.availability, 0, bounds, false, false);
+    }
+    this.syncDrawable();
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
-    if (this.viewportComposite && !this.stale && !gl.isContextLost?.()) {
+    if (this.availability === RENDERER_STATE.INSTALLED && this.viewportComposite && !this.stale && !gl.isContextLost?.()) {
       const [left,bottom,right,top] = bounds;
       gl.viewport(0,0,width,height);
       gl.disable(gl.SCISSOR_TEST);
@@ -450,9 +483,13 @@ void main() {
       }
       return this.finishFrame("direct",width*height,bounds,false,false);
     }
-    // A lost context draws nothing: drop the ring and report the frame, no GL work.
+    // A lost context draws nothing: drop the ring and any resident GPU state, no GL work.
     if (gl.isContextLost?.()) {
       this.releasePan("contextLost");
+      if (this.holdsResidency || this.availability === RENDERER_STATE.INSTALLED) {
+        this.clear();
+        this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
+      }
       if (pan.enabled) stats.misses.contextLost = (stats.misses.contextLost ?? 0) + 1;
       pan.last = "direct";
       this.frame.miss = "contextLost";
