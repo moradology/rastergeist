@@ -351,7 +351,8 @@ impl Engine {
                     Vec::new()
                 };
                 let mut windows = aligned(slots);
-                let mut physical = vec![RowView::Invalid; slots];
+                let mut physical = vec![RowView::Invalid; if companions { 0 } else { slots }];
+                let mut masked = Vec::with_capacity(windows.len());
                 for local_y in 0..h {
                     let full = [0..w as u32];
                     let mut spans = match clip {
@@ -391,8 +392,8 @@ impl Engine {
                     let mut combined;
                     let row_views = if companions {
                         read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
-                        combined = windows.iter().map(InputWindow::view).collect();
-                        &combined
+                        masked.extend(windows.iter().map(InputWindow::view));
+                        &masked
                     } else if mirrored.is_empty() {
                         &physical
                     } else {
@@ -428,6 +429,7 @@ impl Engine {
                                     strip_hist.accumulate_r32ui_bytes(&row[start * 4..end * 4]);
                                 }
                             }
+                            masked = reset_views(masked);
                             continue;
                         }
                     }
@@ -483,6 +485,7 @@ impl Engine {
                         }
                         x = end;
                     }
+                    masked = reset_views(masked);
                     if !histogram_only && q.output.format == PixelFormat::Rgba8 {
                         apply_row_opacity(
                             &windows, &mut opacity, &mut out[row_out_base..row_out_base + w * 4],
@@ -517,8 +520,10 @@ impl Engine {
                     let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
                     if companions {
                         read_aligned(&mut windows, &self.blocks, &unit.deps, y);
-                        let views: Vec<_> = windows.iter().map(InputWindow::view).collect();
-                        evaluate(&views, 0, dst);
+                        row_views.clear();
+                        row_views.extend(windows.iter().map(InputWindow::view));
+                        evaluate(&row_views, 0, dst);
+                        row_views = reset_views(row_views);
                         if q.output.format == PixelFormat::Rgba8 {
                             apply_row_opacity(&windows, &mut opacity, dst);
                         }
@@ -761,9 +766,7 @@ impl InputWindow {
                     DepRole::Alpha { associated } => {
                         let a = rg_kernel::source_opacity(raw, spec.sample_type);
                         self.alpha.as_mut().unwrap()[i] = a;
-                        if a == 0. {
-                            win.valid[i] = 0;
-                        } else if associated {
+                        if associated && a > 0. {
                             win.values[i] /= a;
                         }
                     }
@@ -788,6 +791,15 @@ fn apply_row_opacity(windows: &[InputWindow], scratch: &mut Vec<f32>, row: &mut 
         }
     }
     rg_kernel::apply_opacity(row, scratch);
+}
+
+// End the row borrow while retaining the allocation via Vec's in-place collect.
+fn reset_views(mut views: Vec<RowView<'_>>) -> Vec<RowView<'static>> {
+    let capacity = views.capacity();
+    views.clear();
+    let empty: Vec<_> = views.into_iter().map(|_| RowView::Invalid).collect();
+    debug_assert_eq!(empty.capacity(), capacity);
+    empty
 }
 
 fn read_aligned(

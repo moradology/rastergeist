@@ -95,14 +95,10 @@ impl SourceWindow {
                 for i in 0..u_row.len() {
                     let x = u_row[i] - x0;
                     let y = v_row[i] - y0;
-                    // Preserve the native mesh's half-open footprint and explicit
-                    // nodata holes. On a shared edge either equally near texel can
-                    // supply the required half weight.
+                    // Only the footprint is a hard boundary. All missing taps
+                    // participate in the same half-weight test below.
                     if !(0.0..self.width as f32).contains(&x)
                         || !(0.0..self.height as f32).contains(&y)
-                        || (self.valid[y as usize * self.width + x as usize] == 0
-                            && x.fract() != 0.
-                            && y.fract() != 0.)
                     {
                         out_f[i] = 0.0;
                         out_m[i] = 0;
@@ -138,6 +134,7 @@ impl SourceWindow {
                                     wt
                                 };
                                 vsum += self.values[idx] * weight;
+                                // Transparent measurements still occupy their geometric weight.
                                 wsum += wt;
                             }
                         }
@@ -163,6 +160,20 @@ impl SourceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bilinear_accepts_missing_nearest_tap_with_enough_valid_neighbors() {
+        let mut win = SourceWindow::new(0, 0, 2, 2);
+        for (value, mask) in [(90., 0), (f32::NAN, 255)] {
+            win.values.copy_from_slice(&[value, 10., 10., 10.]);
+            win.valid.copy_from_slice(&[mask, 255, 255, 255]);
+            let mut f = [0.];
+            let mut m = [0];
+            win.resample_row(ResampleMode::Bilinear, &[0.9], &[0.9], &mut f, &mut m);
+            assert_eq!(m, [255]); // 1 - 0.6² = 0.64
+            assert!((f[0] - 10.).abs() < 1e-5);
+        }
+    }
+
     #[test]
     fn bilinear_requires_half_finite_valid_weight() {
         let mut win = SourceWindow::new(0, 0, 2, 1);

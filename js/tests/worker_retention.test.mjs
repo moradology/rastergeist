@@ -9,13 +9,31 @@ import { compileFormula } from "../../dist/host/expr.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
 const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
-const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+const rawTiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+// Shift IFD-0 and IFD-1 tiles past the 64 KiB header probe so every
+// 206 response is RFC-complete while keeping all tile streams controllable.
+const tileShift = 65536;
+const tiff = new Uint8Array(rawTiff.length + tileShift);
+tiff.set(rawTiff, 0);
+tiff.set(rawTiff.subarray(418, 8610), 418 + tileShift);
+tiff.set(rawTiff.subarray(8882), 8882 + tileShift);
+const tiffView = new DataView(tiff.buffer);
+for (let i = 0; i < 4; i++) {
+  const off = 226 + i * 4;
+  tiffView.setUint32(off, tiffView.getUint32(off, true) + tileShift, true);
+}
+for (let ifd = 8610, n = tiffView.getUint16(ifd, true), i = 0; i < n; i++) {
+  const off = ifd + 2 + i * 12;
+  if (tiffView.getUint16(off, true) === 324) {
+    tiffView.setUint32(off + 8, tiffView.getUint32(off + 8, true) + tileShift, true);
+  }
+}
 // The Pages build versions this import. Spy on the same renderer used by the worker.
 const [, rendererPath] = (await readFile(workerUrl, "utf8")).match(/import \{ NativeRenderer \} from "([^"]+)"/);
 const { NativeRenderer } = await import(new URL(rendererPath, workerUrl));
 
-// seam_3857.tif has four contiguous 32x32 uint16 tiles starting at byte 418.
-const first = 418, tileBytes = 32 * 32 * 2;
+// seam_3857.tif has four contiguous 32x32 uint16 tiles starting at byte 418 + tileShift.
+const first = 418 + tileShift, tileBytes = 32 * 32 * 2;
 const topPair = [1004, 1976, 1056, 1992], left = [1004, 1976, 1024, 1992];
 const right = [1040, 1976, 1056, 1992], bottom = [1040, 1944, 1056, 1960];
 const all = [1004, 1944, 1056, 1992];
@@ -83,8 +101,7 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
       return Promise.resolve(new Response(wasm, { headers: { "Content-Type": "application/wasm" } }));
     }
     const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
-    // Stop the probe before the tiles so their streams remain controllable.
-    const end = Math.min(Number(last) + 1, start === "0" ? first : tiff.length);
+    const end = Math.min(Number(last) + 1, tiff.length);
     const req = new RangeRequest(Number(start), end, options.signal);
     requests.push(req);
     if (auto || start === "0") req.finish();

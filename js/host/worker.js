@@ -2966,7 +2966,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
-    const pending = request(head ? {} : rangeHeaders(offset, offset + len - 1n, abi.fetchValidator(fetchId)));
+    const last = offset + len - 1n;
+    const pending = request(head ? {} : rangeHeaders(offset, last, abi.fetchValidator(fetchId),
+      href.origin === self.location.origin));
     ticket = timings.track(href.href, started, performance.now());
     const resp = await deadline(pending, headerMs, "headers", href.href, expire);
     if (ctrl.signal.aborted) return;
@@ -2974,7 +2976,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
-    const headers = responseHeaders(resp, fetchId);
+    const headers = responseHeaders(resp, fetchId, offset, last);
     try {
       abi.responseHeaders(headers);
     } catch (err) {

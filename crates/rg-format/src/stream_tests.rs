@@ -1563,4 +1563,73 @@ fn oversized_unpacked_block_rejected_before_allocation() {
         StreamBlockDecoder::new(four_gib),
         Err(FormatError::BlockTooLarge)
     ));
+
+    // A tall strip whose full unpacked size exceeds 128 MiB is rejected in Full
+    // mode, but allowed in Window mode when the resident ring fits the cap.
+    let tall_strip = spec(Compression::Deflate, 16_384, 16_384);
+    assert_eq!(tall_strip.total_decoded_bytes().unwrap(), 256 * 1024 * 1024);
+    assert!(matches!(
+        StreamBlockDecoder::new(tall_strip),
+        Err(FormatError::BlockTooLarge)
+    ));
+    assert!(
+        StreamBlockDecoder::with_mode(tall_strip, Vec::new(), None, SinkMode::Window { rows: 4 })
+            .is_ok()
+    );
+    assert!(matches!(
+        StreamBlockDecoder::with_mode(
+            tall_strip,
+            Vec::new(),
+            None,
+            SinkMode::Window { rows: 8193 }
+        ),
+        Err(FormatError::BlockTooLarge)
+    ));
+}
+
+#[test]
+fn ambiguous_raw_deflate_with_valid_zlib_header_falls_back_cleanly() {
+    // 0x7801 % 31 == 0 passes the RFC 1950 zlib header check, yet the stream is
+    // valid raw DEFLATE decoding to b"A" and fails zlib decoding before any output.
+    let ambiguous: [u8; 11] = [
+        0x78, 0x01, 0x00, 0xfe, 0xff, 0x41, 0x01, 0x00, 0x00, 0xff, 0xff,
+    ];
+    let block = spec(Compression::Deflate, 1, 1);
+
+    // Whole buffer
+    accepts(block, &[&ambiguous], b"A");
+    // 1-byte split and 1-byte streaming
+    accepts(block, &[&ambiguous[..1], &ambiguous[1..]], b"A");
+    accepts(
+        block,
+        &[&ambiguous[..1], &ambiguous[1..2], &ambiguous[2..]],
+        b"A",
+    );
+    check_chunks(block, &ambiguous, b"A", 1);
+
+    // Window mode (whole buffer and 1-byte chunks)
+    for chunk_size in [ambiguous.len(), 1] {
+        let mut dec =
+            StreamBlockDecoder::with_mode(block, Vec::new(), None, SinkMode::Window { rows: 1 })
+                .unwrap();
+        let mut decoded = Vec::new();
+        for mut part in ambiguous.chunks(chunk_size) {
+            while !part.is_empty() {
+                let n = dec.push_partial(part).unwrap();
+                part = &part[n..];
+                let rows = dec.exportable_rows();
+                if !rows.is_empty() {
+                    decoded.extend_from_slice(dec.rows_bytes(rows.clone()));
+                    dec.ack_rows(rows.end);
+                }
+            }
+        }
+        dec.finish_in_place().unwrap();
+        let rows = dec.exportable_rows();
+        if !rows.is_empty() {
+            decoded.extend_from_slice(dec.rows_bytes(rows.clone()));
+            dec.ack_rows(rows.end);
+        }
+        assert_eq!(decoded, b"A", "window mode chunk_size={chunk_size}");
+    }
 }
