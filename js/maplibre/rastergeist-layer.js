@@ -278,10 +278,11 @@ export class RastergeistLayer {
       if (pending) this._drainUploads();
       if (this._renderer && renderer.drawsData) {
         flashing = this._draw(m, width, height);
-        this._noteHealthy();
+        this._noteHealthy(true);
       } else {
         renderer.releaseClaimTarget();
         this._stats = null;
+        this._noteHealthy(false);
       }
     } catch (error) {
       this._onRenderError(error);
@@ -395,6 +396,7 @@ export class RastergeistLayer {
 
   /** A render-scoped worker message belongs to the latest plan of the current source. */
   _isCurrent(m, strict) {
+    if (m.epoch !== undefined && m.epoch !== this._epoch) return false;
     if (m.viewportId === undefined) return !strict;
     return m.viewportId === this._viewportId && this._planRev === this._sourceRev;
   }
@@ -721,6 +723,7 @@ export class RastergeistLayer {
     this._renderer = null;
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
+    this._t.inFlight = false;
     this._t.contextLosses++;
     this._post({ type: "relaySuspend" }); // No frames, so no acks: stop streaming until the resync.
     this._emit("context", { state: "lost" });
@@ -804,8 +807,7 @@ export class RastergeistLayer {
     this._t.errors++;
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error });
-    // The attempt count survives replayed manifests: only a batch that applies *and draws*
-    // (see `_noteHealthy`) ends the recovery.
+    // A replayed manifest alone cannot reset the attempt count (see `_noteHealthy`).
     const attempt = (this._recovery?.attempt ?? 0) + 1;
     if (attempt > 3) {
       this._fail(new Error(`Tile cache could not be resynchronized: ${error.message}`));
@@ -828,6 +830,7 @@ export class RastergeistLayer {
     this._epoch++;
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
+    if (!resubmit) this._t.inFlight = false;
     this._t.resyncs++;
     this._t.lastResync = reason;
     const r = this._renderer, gl = this._gl;
@@ -847,7 +850,7 @@ export class RastergeistLayer {
     this._guard.prepareUploads();
     gl.activeTexture(gl.TEXTURE0);
     // `bytes` is charged to the budget (a pool allocation included); `wire` is what was uploaded.
-    let bytes = 0, wire = 0, ops = 0, strips = 0;
+    let bytes = 0, wire = 0, ops = 0, sawPixels = false;
     while (this._queueHead < this._queue.length) {
       if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
       const item = this._queue[this._queueHead];
@@ -864,7 +867,7 @@ export class RastergeistLayer {
         if (words) this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
       } else renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
-      if (item.op.op === "strip") strips++;
+      if (item.op.op === "strip" || item.op.op === "compositePatch") sawPixels = true;
       bytes += item.cost;
       wire += item.wire;
       ops++;
@@ -877,7 +880,7 @@ export class RastergeistLayer {
       this._queueHead = 0;
     }
     const rec = this._recovery;
-    if (strips && rec && rec.epoch === this._epoch) rec.sawStrip = true;
+    if (sawPixels && rec && rec.epoch === this._epoch) rec.sawPixels = true;
     const t = this._t;
     // The page table rows the ops changed go up here, once, before the frame's draw.
     t.pageTableBytes += renderer.flushPages();
@@ -887,10 +890,11 @@ export class RastergeistLayer {
     t.lastUploadMs = performance.now() - start;
   }
 
-  /** Recovery ends only once a replayed strip applied, the queue drained and a frame drew. */
-  _noteHealthy() {
+  /** A drained replay needs drawn pixels or confirmation that the current plan emitted none. */
+  _noteHealthy(drew) {
     const rec = this._recovery;
-    if (rec && rec.epoch === this._epoch && rec.sawStrip && this._queueHead >= this._queue.length) this._recovery = null;
+    if (!rec || rec.epoch !== this._epoch || this._queueHead < this._queue.length) return;
+    if ((drew && rec.sawPixels) || rec.emptyViewportId === this._viewportId) this._recovery = null;
   }
 
   _draw(m, width, height) {
@@ -1164,6 +1168,11 @@ export class RastergeistLayer {
       case "done": {
         // A late result must neither end the current plan nor restretch it.
         if (!this._isCurrent(m, true)) return;
+        // Resubmission reuses viewportId. Only an epoch-tagged completion proves an empty replay.
+        if (this._recovery && m.epoch === this._epoch && m.stripBytes === 0) {
+          this._recovery.emptyViewportId = m.viewportId;
+          this._noteHealthy(false);
+        }
         t.done++;
         t.inFlight = false;
         this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };

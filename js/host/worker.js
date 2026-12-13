@@ -2564,7 +2564,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         clock.expireLabels();
         requestDraw();
-        self.postMessage({ type: "nativeView", qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        self.postMessage({ type: "nativeView", ...(relay && { epoch: relay.epoch }), qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
         // A restyle may have arrived before this nearest plan published its footprint.
         // Only now can the planner tell whether it omitted a bilinear donor.
 
@@ -2619,7 +2619,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       } else if (code === POLL.extendDecode) {
         decodePool.extend(rec);
       } else if (code === POLL.provisionalStretch) {
-        self.postMessage({ type: "provisionalStretch", qid: rec.query, viewportId: msg.viewportId,
+        self.postMessage({ type: "provisionalStretch", ...(relay && { epoch: relay.epoch }), qid: rec.query, viewportId: msg.viewportId,
           p02: rec.p02, p98: rec.p98, approx: rec.approx });
       } else if (code === 8) {
         const [tile, first, rows, width] = rec.request;
@@ -2767,9 +2767,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
           residentHiddenTiles: resident.hiddenTiles };
         const sketch = nativeMode ? readSketch(style(), rec.query) : null;
+        // Deliver the last batch before completion, even when both occur in one pump turn.
+        relay?.flush();
         run.to("done", { sketch }); // terminal poll record
         self.postMessage({
-          type: "done", sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
+          type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
           totalBytesIn,
