@@ -486,7 +486,7 @@ export class PagedView {
   // overview). An arrived nodata texel is an opaque hit with `valid: false`. The texel is
   // evaluated from native mirrors or read back from the legacy scalar pool.
   _pagedLookup(x, y) {
-    if (!this.drawsPaged || this.stack || (this.isRgba && !this.gpuLayer) || !(Math.abs(y) < CAP)) return null;
+    if (!this.drawsPaged || this.stack || (this.isRgba && !this.gpuLayer) || !(Math.abs(y) < CAP) || this.gl?.isContextLost?.()) return null;
     let top = null;
     for (const scene of this.pagedScenes) {
       const hit = this._sceneLookup(scene, x, y);
