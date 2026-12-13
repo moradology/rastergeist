@@ -1,6 +1,7 @@
 import { CreditPool, deadline, macrotask } from "./scheduler.js";
 import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
+import { createByteCache } from "./byte_cache.js";
 
 const CHUNK = 65536;
 const text = new TextEncoder();
@@ -66,6 +67,8 @@ export function serveDecoder(port, env = globalThis) {
   let plannerOrigin = 0,
     lastYield = performance.now(),
     overruns = 0;
+  let diskCacheMode = "off",
+    byteCache = createByteCache({ mode: "off" }, env);
   const requests = new Map(),
     jpeg = new JpegFallback(),
     timings = timingTracker(performance);
@@ -188,9 +191,82 @@ export function serveDecoder(port, env = globalThis) {
     requests.set(fetchId, r);
     const href = new URL(m.url, env.location?.href);
     const started = performance.now();
-    let ticket, headersAt, cause;
+    const bypassL2 = Boolean(m.bypassL2 || m.noStore || diskCacheMode === "off");
+    const tees = teeBlocks(b);
+    let firstTee = 0, wire = start;
+    let ticket, headersAt, cause, writer = null, transportSource = "http";
     const expire = (e) => ctrl.abort(e);
+    async function ingestChunk(value, onAccepted) {
+      let lastFlush = performance.now(), copied = -1;
+      for (let offset = 0; offset < value.length;) {
+        await yieldIfSpent();
+        if (requests.get(fetchId) !== r) return false;
+        const part = value.subarray(offset, offset + Math.min(CHUNK, slabBytes));
+        if (firstTee < tees.length && copied !== offset) {
+          const limit = wire + BigInt(part.length);
+          while (firstTee < tees.length && tees[firstTee].end <= wire) firstTee++;
+          for (let j = firstTee; j < tees.length && tees[j].start < limit; j++) {
+            const t = tees[j];
+            const lo = wire > t.start ? wire : t.start;
+            const hi = limit < t.end ? limit : t.end;
+            if (hi <= lo) continue;
+            while (!credits.size && requests.get(fetchId) === r) await credits.wait();
+            if (requests.get(fetchId) !== r) return false;
+            const byteLen = Number(hi - lo), slab = credits.take();
+            new Uint8Array(slab, 0, byteLen).set(part.subarray(Number(lo - wire), Number(hi - wire)));
+            post({ type: "tee", fetchId, key: t.key, gen: t.gen, at: Number(lo - t.start), byteLen, slab }, [slab]);
+          }
+          copied = offset;
+        }
+        const rc = withBytes(part, (p, n) => x.rg_dec_ingest(dec, fetchId, p, n));
+        if (rc < 0) throw new Error("range ingest rejected");
+        if (rc === 0) {
+          onAccepted?.(part);
+          offset += part.length;
+          if (tees.length) wire += BigInt(part.length);
+        }
+        else overruns++;
+        // An accepted chunk may have a staged compressed suffix. The
+        // actor refuses the next input without consuming a byte until
+        // credits advance the window. Retry at precisely the same offset.
+        if (rc === 1 || !credits.size || offset === value.length || performance.now() - lastFlush >= 2) {
+          await drain();
+          lastFlush = performance.now();
+        }
+        if (requests.get(fetchId) !== r) return false;
+      }
+      return true;
+    }
     try {
+      let hit = null;
+      if (!bypassL2) {
+        hit = await byteCache.lookup({
+          url: href.href,
+          revision: m.revision ?? null,
+          start,
+          end,
+          validator: m.validator,
+          signal: ctrl.signal,
+        });
+        if (requests.get(fetchId) !== r) return;
+      }
+      if (hit) {
+        transportSource = "l2";
+        const headers = { ...hit.headers, fetchId };
+        const { crStart, crEnd, len, validator } = headers;
+        post({ type: "headers", ...headers, transportSource: "l2", t: performance.now() + performance.timeOrigin - plannerOrigin });
+        if (
+          withBytes(text.encode(validator ?? ""), (p, n) =>
+            x.rg_dec_response(dec, fetchId, 206, headers.completeLength ?? 0n,
+              crStart ?? 0n, crEnd ?? 0n, len != null, len ?? 0n, p, n)
+          ) < 0
+        )
+          throw new Error("range response rejected (206)");
+        if (!await ingestChunk(hit.bytes)) return;
+        if (x.rg_dec_end(dec, fetchId, 1) < 0) throw new Error("truncated range response");
+        await drain();
+        return;
+      }
       const request = headers => env.fetch(href, {
         headers,
         cache: m.noStore ? "no-store" : "default",
@@ -204,7 +280,7 @@ export function serveDecoder(port, env = globalThis) {
       const headers = responseHeaders(response, fetchId, start, end - 1n);
       const { crStart, crEnd, len, validator } = headers;
       const proto = performance.getEntriesByName?.(href.href, "resource")?.at(-1)?.nextHopProtocol;
-      post({ type: "headers", ...headers, proto, t: headersAt + performance.timeOrigin - plannerOrigin });
+      post({ type: "headers", ...headers, transportSource: "http", proto, t: headersAt + performance.timeOrigin - plannerOrigin });
       if (
         withBytes(text.encode(validator ?? ""), (p, n) =>
           x.rg_dec_response(dec, fetchId, response.status, headers.completeLength ?? 0n,
@@ -212,70 +288,72 @@ export function serveDecoder(port, env = globalThis) {
         ) < 0
       )
         throw new Error("range response rejected (" + response.status + ")");
-      const tees = teeBlocks(b);
-      let firstTee = 0, wire = start;
+      const spanEnd = crEnd != null ? crEnd + 1n : end;
+      const expectedBytes = len != null ? Number(len) : Number(spanEnd - start);
+      let writtenBytes = 0;
+      if (!bypassL2 && response.status === 206) {
+        writer = await byteCache.begin({
+          url: href.href,
+          revision: m.revision ?? null,
+          start,
+          end: spanEnd,
+          headers: response.headers,
+          responseHeaders: headers,
+          noStore: m.noStore,
+          signal: ctrl.signal,
+        });
+        if (requests.get(fetchId) !== r) {
+          writer?.abort();
+          writer = null;
+          return;
+        }
+      }
       const read = rangeReader(response, headers, ctrl.signal, {
         read: reader => deadline(reader.read(), m.idleMs, "body", href.href, expire),
         resume(suffix) {
           m.measure = false;
           return deadline(request(suffix), m.headerMs, "headers", href.href, expire);
         },
-        changed: meta => post({ type: "headers", ...meta, proto, t: performance.now() + performance.timeOrigin - plannerOrigin }),
+        changed: meta => {
+          writer?.abort();
+          writer = null;
+          post({ type: "headers", ...meta, transportSource: "http", proto, t: performance.now() + performance.timeOrigin - plannerOrigin });
+        },
       });
       for (;;) {
         const { done, value } = await read();
         if (requests.get(fetchId) !== r) return;
         if (done) break;
-        let lastFlush = performance.now(), copied = -1;
-        for (let offset = 0; offset < value.length;) {
-          await yieldIfSpent();
-          if (requests.get(fetchId) !== r) return;
-          const part = value.subarray(offset, offset + Math.min(CHUNK, slabBytes));
-          if (firstTee < tees.length && copied !== offset) {
-            const limit = wire + BigInt(part.length);
-            while (firstTee < tees.length && tees[firstTee].end <= wire) firstTee++;
-            for (let j = firstTee; j < tees.length && tees[j].start < limit; j++) {
-              const t = tees[j];
-              const lo = wire > t.start ? wire : t.start;
-              const hi = limit < t.end ? limit : t.end;
-              if (hi <= lo) continue;
-              while (!credits.size && requests.get(fetchId) === r) await credits.wait();
-              if (requests.get(fetchId) !== r) return;
-              const byteLen = Number(hi - lo), slab = credits.take();
-              new Uint8Array(slab, 0, byteLen).set(part.subarray(Number(lo - wire), Number(hi - wire)));
-              post({ type: "tee", fetchId, key: t.key, gen: t.gen, at: Number(lo - t.start), byteLen, slab }, [slab]);
-            }
-            copied = offset;
+        if (!await ingestChunk(value, part => {
+          if (writer) {
+            writer.append(part);
+            writtenBytes += part.length;
           }
-          const rc = withBytes(part, (p, n) => x.rg_dec_ingest(dec, fetchId, p, n));
-          if (rc < 0) throw new Error("range ingest rejected");
-          if (rc === 0) {
-            offset += part.length;
-            if (tees.length) wire += BigInt(part.length);
-          }
-          else overruns++;
-          // An accepted chunk may have a staged compressed suffix. The
-          // actor refuses the next input without consuming a byte until
-          // credits advance the window. Retry at precisely the same offset.
-          if (rc === 1 || !credits.size || offset === value.length || performance.now() - lastFlush >= 2) {
-            await drain();
-            lastFlush = performance.now();
-          }
-          if (requests.get(fetchId) !== r) return;
-        }
+        })) return;
       }
       if (x.rg_dec_end(dec, fetchId, 1) < 0) throw new Error("truncated range response");
+      if (writer) {
+        const w = writer;
+        writer = null;
+        if (writtenBytes === expectedBytes) void Promise.resolve(w.commit()).catch(() => {});
+        else w.abort();
+      }
       await drain();
     } catch (e) {
+      writer?.abort();
+      writer = null;
       if (requests.get(fetchId) !== r) return;
       cause = (ctrl.signal.reason ?? e)?.message ?? String(e);
       if (e instanceof TypeError) cause = "network or CORS error: " + cause;
       ctrl.abort();
       x.rg_dec_cancel(dec, fetchId);
     } finally {
+      writer?.abort();
+      writer = null;
       if (requests.get(fetchId) === r) {
         const entry = ticket && timings.entry(ticket);
         const sample =
+          transportSource !== "l2" &&
           m.measure &&
           networkSample(
             entry,
@@ -295,8 +373,10 @@ export function serveDecoder(port, env = globalThis) {
           fetchId,
           ok: !cause,
           cause,
+          transportSource,
           sample,
-          proto: entry?.nextHopProtocol,
+          proto: transportSource === "l2" ? undefined : entry?.nextHopProtocol,
+          l2: byteCache.stats(),
           used: fixedBytes + x.rg_dec_used(dec),
           peakUsed,
           reserved: x.rg_dec_reserved(dec),
@@ -304,6 +384,7 @@ export function serveDecoder(port, env = globalThis) {
           overruns,
           ...openJpegResources(),
         });
+        if (!requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});
       }
       if (ticket) timings.release(ticket);
     }
@@ -312,7 +393,7 @@ export function serveDecoder(port, env = globalThis) {
     requests.get(id)?.ctrl.abort();
     requests.delete(id);
     const freed = x.rg_dec_cancel(dec, id);
-    post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed });
+    post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.stats() });
   }
   async function receive(m) {
     if (m.type === "hello") {
@@ -324,6 +405,12 @@ export function serveDecoder(port, env = globalThis) {
       epoch = m.epoch;
       plannerOrigin = m.timeOrigin;
       slabBytes = m.slabBytes;
+      diskCacheMode = m.diskCache ?? "off";
+      byteCache = createByteCache({
+        mode: diskCacheMode,
+        maxBytes: m.diskCacheBytes ?? (256 << 20),
+        writerMode: "sync",
+      }, env);
       credits = new CreditPool(m.slabs, m.slabBytes);
       fixedBytes = CHUNK + 80 + slabBytes * m.slabs.length;
       dec = x.rg_dec_new(m.budget - slabBytes * m.slabs.length, m.windowRows);
@@ -334,6 +421,8 @@ export function serveDecoder(port, env = globalThis) {
       post({ type: "ready", caps: await decoderCaps(env), memBytes: x.memory.buffer.byteLength });
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
+    } else if (m.type === "clearDiskCache") {
+      void byteCache.clear().catch(() => {});
     } else if (m.type === "reset" || m.type === "bye") {
       if (m.epoch < epoch) return;
       for (const id of requests.keys()) cancel(id, epoch);
@@ -341,6 +430,7 @@ export function serveDecoder(port, env = globalThis) {
       credits.wake();
       x.rg_dec_reset(dec, epoch);
       if (m.type === "bye") {
+        if (diskCacheMode !== "off") void byteCache.flush().catch(() => {});
         closed = true;
         x.rg_free(hdr, 80);
         x.rg_free(scratch, CHUNK);

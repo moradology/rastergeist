@@ -18,6 +18,7 @@ import { Patches } from "./patches.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
 import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
+import { createByteCache } from "./byte_cache.js";
 
 
 const timings = timingTracker(performance);
@@ -50,7 +51,7 @@ function mosaicScenes(msg, maxScenes = limits.maxScenes) {
     if (b != null && !(Array.isArray(b) && b.length === 4 && b.every(Number.isFinite))) {
       throw Error("Mosaic scene bounds3857 must be [minX, minY, maxX, maxY]");
     }
-    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision, prefetch: scene.prefetch !== false && i.prefetch !== false })));
+    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision, prefetch: scene.prefetch !== false && i.prefetch !== false, ...(scene.cache === "off" || i.cache === "off" ? { cache: "off" } : {}) })));
     counts.push(group.length);
     envelopes.push(...(b ?? [NaN, NaN, NaN, NaN]));
   }
@@ -65,7 +66,26 @@ let abi = null; // typed rg_command / rg_poll wrapper; `abi.handle` is the live 
 let ingestPtr = 0;
 
 // Source ids come from the engine's registry (URL + revision -> SourceId).
-const resolveSource = (url, revision) => abi.resolveSource(url, revision);
+const sourceMeta = new Map();
+const resolveSource = (url, revision) => {
+  const id = abi.resolveSource(url, revision);
+  sourceMeta.set(id, { revision: revision ?? null });
+  return id;
+};
+
+let diskCacheOptions = { diskCache: "off", diskCacheBytes: 256 << 20 };
+let byteCache = createByteCache({ mode: "off" });
+function l2Counters() {
+  const p = byteCache.stats();
+  const d = decodePool?.l2Stats?.();
+  return {
+    l2Hits: p.l2Hits + (d?.l2Hits ?? 0),
+    l2BytesServed: p.l2BytesServed + (d?.l2BytesServed ?? 0),
+    l2Misses: p.l2Misses + (d?.l2Misses ?? 0),
+    l2Corruptions: p.l2Corruptions + (d?.l2Corruptions ?? 0),
+    l2Backend: p.backend !== "off" ? p.backend : (d?.backend ?? "off"),
+  };
+}
 
 // Dual-texture WebGL2 compositor (patches.js holds its layers and textures).
 let canvas = null;
@@ -135,6 +155,7 @@ class Run {
     if (data) Object.assign(this, data);
     if (ending) {
       decodePool?.armIdle();
+      if (diskCacheOptions.diskCache !== "off") void byteCache.flush().catch(() => {});
       this.gate?.open("retire");
       this.steps.credit = 0;
       for (const wake of this.steps.waiters.splice(0)) wake();
@@ -801,6 +822,7 @@ function liveCounters() {
     // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes. Only a
     // renderer this worker owns has one; a relayed host's cache is the host's to report.
     ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
+    ...l2Counters(),
   };
 }
 
@@ -990,12 +1012,18 @@ function configureDecoders() {
   decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
     url:o.decodeWorkerUrl ?? new URL("./decode_worker.js", import.meta.url),
     spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort : undefined,
-    caps:o.decoders, busy:() => current.live,
+    caps:o.decoders, diskCache:diskCacheOptions.diskCache, diskCacheBytes:diskCacheOptions.diskCacheBytes,
+    busy:() => current.live,
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
     lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
     consume:async (m, route, fresh) => {
       const id = m.fetchId;
-      if (m.type === "headers" || (m.type === "end" && m.proto)) {
+      const fromL2 = m.transportSource === "l2";
+      if (!fromL2 && (m.type === "headers" || m.type === "end") && !route.httpCounted) {
+        route.httpCounted = true;
+        route.onHttpGet?.();
+      }
+      if (!fromL2 && (m.type === "headers" || (m.type === "end" && m.proto))) {
         observeProto(route.url, {nextHopProtocol:m.proto});
         configureTransport(route.url,route.source,id);
       }
@@ -1017,7 +1045,7 @@ function configureDecoders() {
         case "cancelled": abi.remoteCancelled(m); break;
         case "jpegFallback": abi.externalFailed(m); break;
         case "end":
-          if (m.sample?.rtt > 0 && m.sample.end > m.sample.start)
+          if (!fromL2 && m.sample?.rtt > 0 && m.sample.end > m.sample.start)
             abi.observeFetch(id,m.sample.rtt,m.sample.start,m.sample.end);
           if (m.ok) abi.fetchEnd(id,true);
           else {
@@ -1433,6 +1461,7 @@ async function probe(msg) {
         self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
       }
     };
+    const cacheOffSources = new Set(srcIds.filter((_, i) => stack?.inputs?.[i]?.cache === "off"));
     const pump = () => {
       if (!run.active) return;
       try {
@@ -1442,8 +1471,11 @@ async function probe(msg) {
           if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
           if (code === 0) break;
           if (code === 1) {
-            if (rec.class !== "speculative") { httpGets++; totals.httpGets++; }
-            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
+            const onHttpGet = rec.class !== "speculative" ? () => { httpGets++; totals.httpGets++; } : null;
+            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, {
+              bypassL2: cacheOffSources.has(rec.source),
+              onHttpGet,
+            });
           } else if (code === POLL.seriesSample && series) {
             publish(rec.sample);
           } else if (code === 3) {
@@ -1458,9 +1490,16 @@ async function probe(msg) {
           } else if (code === POLL.externalDecode) {
             void externalDecode(rec);
           } else if (code === POLL.decodeFetch) {
-            httpGets++;
-            totals.httpGets++;
-            decodePool.dispatch(rec,{validator:abi.fetchValidator(rec.fetchId),url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
+            const onHttpGet = () => { httpGets++; totals.httpGets++; };
+            decodePool.dispatch(rec, {
+              validator: abi.fetchValidator(rec.fetchId),
+              url: abi.sourceUrl(rec.source),
+              revision: sourceMeta.get(rec.source)?.revision ?? null,
+              bypassL2: cacheOffSources.has(rec.source),
+              onHttpGet,
+              measure: true,
+              ...fetchTimeouts,
+            });
           } else if (code === 5) {
             decodePool.cancel(rec.fetchId);
             activeControllers.get(rec.fetchId)?.abort();
@@ -1780,7 +1819,28 @@ self.onmessage = async (ev) => {
     refreshReaders();
     return;
   }
-  if (msg.type === "init") decodeOptions = msg;
+  if (msg.type === "clearDiskCache") {
+    try {
+      decodePool?.clearDiskCache?.();
+      await byteCache.clear();
+      self.postMessage({ type: "diskCacheCleared", seq: msg.seq });
+    } catch (e) {
+      self.postMessage({ type: "diskCacheCleared", seq: msg.seq, error: e?.message ?? String(e) });
+    }
+    return;
+  }
+  if (msg.type === "init") {
+    decodeOptions = msg;
+    diskCacheOptions = {
+      diskCache: msg.diskCache ?? "off",
+      diskCacheBytes: msg.diskCacheBytes ?? (256 << 20),
+    };
+    byteCache = createByteCache({
+      mode: diskCacheOptions.diskCache,
+      maxBytes: diskCacheOptions.diskCacheBytes,
+      writerMode: "async",
+    });
+  }
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
@@ -1905,6 +1965,7 @@ self.onmessage = async (ev) => {
       if (under.name !== "active") return;
       resetFrames();
       retire("abort");
+      if (diskCacheOptions.diskCache !== "off") void byteCache.flush().catch(() => {});
       decodePool?.shrink();
       // The ledger tracks only whole-cache drops, so a hidden page releases every tile.
       dropAllTiles("hidden");
@@ -2239,6 +2300,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
+  const cacheOffSources = new Set(srcIds.filter((_, i) => inputs?.[i]?.cache === "off"));
   runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
   prefetchSources = { ids: srcIds, inputs, urls: sources };
   applyPrefetchPolicy();
@@ -2782,7 +2844,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const { histogram } = rec;
         const resident = abi.residentStats(run.qid) ?? NO_RESIDENT;
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
-          residentHiddenTiles: resident.hiddenTiles };
+          residentHiddenTiles: resident.hiddenTiles, ...l2Counters() };
         const sketch = nativeMode ? readSketch(style(), rec.query) : null;
         // Deliver the last batch before completion, even when both occur in one pump turn.
         relay?.flush();
@@ -2820,15 +2882,27 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   };
 
   function issueFetch(rec) {
-    if (rec.class !== "speculative") {
+    const url = abi.sourceUrl(rec.source);
+    const onHttpGet = rec.class !== "speculative" ? () => {
       httpGets++;
       totals.httpGets++;
-      fetchedUrls.add(abi.sourceUrl(rec.source));
-    }
+      fetchedUrls.add(url);
+    } : null;
+    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(rec.source);
+    const revision = sourceMeta.get(rec.source)?.revision ?? null;
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
-      decodePool.dispatch(rec,{validator:abi.fetchValidator(rec.fetchId),url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
-    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
+      decodePool.dispatch(rec, {
+        validator: abi.fetchValidator(rec.fetchId),
+        url,
+        revision,
+        noStore: cold || msg.noStore,
+        bypassL2,
+        onHttpGet,
+        measure,
+        ...fetchTimeouts,
+      });
+    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class, { bypassL2, onHttpGet });
   }
 
   function cancelFetch(rec) {
@@ -2941,7 +3015,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 // awaiting the network, never while this worker deliberately parks the reader
 // on backpressure (PaceGate, frame slices, step/throttle pacing). An expired
 // deadline aborts the request and fails it through `Cmd::FetchFail` with the cause.
-async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground") {
+async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground", { bypassL2 = false, onHttpGet = null } = {}) {
   const handle = abi.handle;
   const url = abi.sourceUrl(sourceId);
   const ctrl = new AbortController();
@@ -2957,12 +3031,80 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
   let ticket;
+  let writer = null;
   const transfer = { measure: measureNetwork };
   try {
     const href = new URL(url, self.location.href);
     href.hash = "";
-    const started = performance.now();
     const head = len === 0n;
+    const revision = sourceMeta.get(sourceId)?.revision ?? null;
+    const reqValidator = abi.fetchValidator(fetchId);
+    const useL2 = !head && !bypassL2 && !noStore && diskCacheOptions.diskCache !== "off";
+    if (useL2) {
+      const hit = await byteCache.lookup({
+        url: href.href,
+        revision,
+        start: offset,
+        end: offset + len,
+        validator: reqValidator,
+        signal: ctrl.signal,
+      });
+      if (stale()) return;
+      if (hit) {
+        ctrl.receivedHeaders = true;
+        abi.responseHeaders({ ...hit.headers, fetchId });
+        current.pump?.();
+        ctrl.streaming = true;
+        const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
+        const bytes = hit.bytes;
+        let pos = 0;
+        while (pos < bytes.byteLength && !stale()) {
+          if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
+          if (stale()) return;
+          const available = Math.min(INGEST_SLAB_BYTES, bytes.byteLength - pos);
+          const owned = abi.foregroundBytes(fetchId, available);
+          const run = owned ? current : null;
+          if (run) {
+            await run.waitForSlice();
+            if (stale()) return;
+            while (current === run && !stale() && (run.gated || slice.exhausted)) {
+              if (run.gated) await run.gate.wait();
+              else await slice.turn();
+            }
+            if (stale()) return;
+            if (current !== run) continue;
+          } else {
+            while (slice.exhausted) await slice.turn();
+            if (stale()) return;
+          }
+          const limit = run ? Math.min(owned, run.maxSlice) : available;
+          const n = creditLimited ? await waitReadCredit(fetchId, ctrl, limit) : limit;
+          if (!n || stale()) return;
+          new Uint8Array(memory.buffer, ingestPtr, n).set(bytes.subarray(pos, pos + n));
+          const ingestStart = performance.now();
+          const ok = wasm.rg_ingest_bytes(abi.handle, fetchId, ingestPtr, n);
+          const ingestMs = performance.now() - ingestStart;
+          wasmCpuMs += ingestMs;
+          slice.charge(ingestMs);
+          if (run && fetchClass === "foreground" && prefetchEnabled && ok === 0) {
+            wasm.rg_observe_decode_us(abi.handle, fetchId, n, ingestMs * 1000);
+          }
+          if (run && fetchClass === "foreground" && transfer.measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
+          if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
+          pos += n;
+          run?.onBytes?.(n);
+          current.pump?.();
+          if (stale()) return;
+        }
+        if (ctrl.signal.aborted || stale()) return;
+        ctrl.settled = true;
+        abi.fetchEnd(fetchId, true);
+        current.pump?.();
+        return;
+      }
+    }
+    const started = performance.now();
+    onHttpGet?.();
     const request = headers => fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
@@ -2971,7 +3113,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       signal: ctrl.signal,
     });
     const last = offset + len - 1n;
-    const pending = request(head ? {} : rangeHeaders(offset, last, abi.fetchValidator(fetchId),
+    const pending = request(head ? {} : rangeHeaders(offset, last, reqValidator,
       href.origin === self.location.origin));
     ticket = timings.track(href.href, started, performance.now());
     const resp = await deadline(pending, headerMs, "headers", href.href, expire);
@@ -3000,13 +3142,37 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       current.pump?.();
       return;
     }
+    const spanEnd = headers.crEnd != null ? headers.crEnd + 1n : offset + len;
+    const expectedBytes = headers.len != null ? Number(headers.len) : Number(spanEnd - offset);
+    let writtenBytes = 0;
+    if (useL2 && resp.status === 206) {
+      writer = await byteCache.begin({
+        url: href.href,
+        revision,
+        start: offset,
+        end: spanEnd,
+        headers: resp.headers,
+        responseHeaders: headers,
+        noStore,
+        signal: ctrl.signal,
+      });
+      if (stale()) {
+        writer?.abort();
+        writer = null;
+        return;
+      }
+    }
     const read = rangeReader(resp, headers, ctrl.signal, {
       read: reader => deadline(reader.read(), idleMs, "body", href.href, expire),
       resume(suffix) {
         transfer.measure = false;
         return deadline(request(suffix), headerMs, "headers", href.href, expire);
       },
-      changed: meta => abi.responseHeaders(meta),
+      changed: meta => {
+        writer?.abort();
+        writer = null;
+        abi.responseHeaders(meta);
+      },
     });
     ctrl.streaming = true;
     const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
@@ -3051,7 +3217,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const limit = run ? Math.min(owned, run.maxSlice) : available;
         const n = creditLimited ? await waitReadCredit(fetchId, ctrl, limit) : limit;
         if (!n || stale()) return;
-        new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
+        const chunk = value.subarray(pos, pos + n);
+        new Uint8Array(memory.buffer, ingestPtr, n).set(chunk);
         const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(abi.handle, fetchId, ingestPtr, n);
         const ingestMs = performance.now() - ingestStart;
@@ -3062,6 +3229,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         }
         if (run && fetchClass === "foreground" && transfer.measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
         if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
+        if (writer) {
+          writer.append(chunk);
+          writtenBytes += n;
+        }
         pos += n;
         run?.onBytes?.(n);
         current.pump?.();
@@ -3091,8 +3262,16 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
     ctrl.settled = true;
     abi.fetchEnd(fetchId, true);
+    if (writer) {
+      const w = writer;
+      writer = null;
+      if (writtenBytes === expectedBytes) void Promise.resolve(w.commit()).catch(() => {});
+      else w.abort();
+    }
     current.pump?.();
   } catch (err) {
+    writer?.abort();
+    writer = null;
     if (stale()) return;
     const timeout = timedOut ?? (err instanceof FetchTimeoutError ? err : null);
     if (timeout) cause = timeout.message;
@@ -3103,6 +3282,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     failFetch(fetchId, `${url}: ${cause}`);
     current.pump?.();
   } finally {
+    writer?.abort();
+    writer = null;
     if (ticket) timings.release(ticket);
     // A replacement engine may already have issued this numeric ID again.
     if (activeControllers.get(fetchId) === ctrl) {
