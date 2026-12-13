@@ -16,7 +16,6 @@ const GRID_CELL_MIN_GAIN = 0.02;
 const CLOUD_HALF_WEIGHT = 8;
 const AGE_HALF_WEIGHT_DAYS = 20;
 const EQUIVALENT_GAIN = 0.98;
-const COVERAGE_EQUIVALENT_GAIN = 0.95;
 const VAGUE_NODATA_PERCENT = 20;
 // Gap-fill discovery: viewport samples, the uncovered share that justifies a follow-up,
 // the most points it queries, and how long a failed follow-up is left alone before a retry.
@@ -389,7 +388,7 @@ function sceneWeight(meta, sortBy, newestMs) {
  * `minGainFraction` of the area, except a scene itself about that small, which only has to
  * add something. Returns the chosen items, still best-first.
  */
-function coverSelect(bestFirst, bounds, sortBy, metaOf, maxScenes, cells, minGainFraction, pinned, coverageRetry = false) {
+function coverSelect(bestFirst, bounds, sortBy, metaOf, maxScenes, cells, minGainFraction, pinned, mode = "quality") {
     const grid = sampleGrid(bounds, cells);
     const total = grid.nx * grid.ny;
     const minGain = Math.max(1, Math.round(total * minGainFraction));
@@ -416,7 +415,6 @@ function coverSelect(bestFirst, bounds, sortBy, metaOf, maxScenes, cells, minGai
             runs: undefined,
             weight,
             need,
-            initialGain: gain,
             gain,
             taken: false,
         });
@@ -433,177 +431,151 @@ function coverSelect(bestFirst, bounds, sortBy, metaOf, maxScenes, cells, minGai
         }
         return countUncovered(c.runs, covered);
     };
-    const selectPass = (mode, softPins) => {
+    const softPins = mode === "coverage";
+    const covered = new Uint8Array(total);
+    // Max-heap on `gain * weight` (quality mode) or `gain` (coverage mode), then priority.
+    const before = mode === "coverage"
+        ? (a, b) => a.gain - b.gain || b.rank - a.rank
+        : (a, b) => a.gain * a.weight - b.gain * b.weight || b.rank - a.rank;
+    const equiv = mode === "coverage" ? 1 : EQUIVALENT_GAIN;
+    let picks = [];
+    // Hard-pinned scenes (sticky panning) that still add enough ground go first, in priority order.
+    // This runs before the heap is built, so no heap key changes in place.
+    if (!softPins && pinned?.size) {
         for (const c of candidates) {
-            c.taken = false;
-            c.gain = c.initialGain;
+            if (picks.length >= maxScenes)
+                break;
+            if (!pinned.has(bestFirst[c.rank]))
+                continue;
+            c.gain = measure(c, covered);
+            if (c.gain < c.need)
+                continue;
+            c.taken = true;
+            markCovered(c.runs, covered);
+            picks.push(c);
         }
-        const covered = new Uint8Array(total);
-        // Max-heap on `gain * weight` (quality mode) or `gain` (coverage mode), then priority.
-        const before = mode === "coverage"
-            ? (a, b) => a.gain - b.gain || b.rank - a.rank
-            : (a, b) => a.gain * a.weight - b.gain * b.weight || b.rank - a.rank;
-        const equiv = mode === "coverage" ? COVERAGE_EQUIVALENT_GAIN : EQUIVALENT_GAIN;
-        let picks = [];
-        // Hard-pinned scenes (sticky panning) that still add enough ground go first, in priority order.
-        // This runs before the heap is built, so no heap key changes in place.
-        if (!softPins && pinned?.size) {
-            for (const c of candidates) {
-                if (picks.length >= maxScenes)
-                    break;
-                if (!pinned.has(bestFirst[c.rank]))
-                    continue;
-                c.gain = measure(c, covered);
-                if (c.gain < c.need)
-                    continue;
-                c.taken = true;
-                markCovered(c.runs, covered);
-                picks.push(c);
-            }
-        }
-        let heap = candidates.filter((c) => !c.taken).sort((a, b) => before(b, a));
-        const siftDown = () => {
-            let i = 0;
-            for (;;) {
-                let top = i;
-                for (let child = 2 * i + 1; child <= 2 * i + 2 && child < heap.length; child++) {
-                    if (before(heap[child], heap[top]) > 0)
-                        top = child;
-                }
-                if (top === i)
-                    return;
-                [heap[i], heap[top]] = [heap[top], heap[i]];
-                i = top;
-            }
-        };
-        const pop = () => {
-            const last = heap.pop();
-            if (!heap.length)
-                return;
-            heap[0] = last;
-            siftDown();
-        };
-        const runGreedy = () => {
-            while (picks.length < maxScenes && heap.length) {
-                let best = heap[0];
-                if (best.taken) {
-                    pop();
-                    continue;
-                }
-                const bound = best.gain;
-                best.gain = measure(best, covered);
-                if (best.gain < best.need) {
-                    pop();
-                    continue;
-                }
-                if (best.gain !== bound) {
-                    siftDown();
-                    continue;
-                }
-                // A higher-priority scene adding (almost) the same ground wins. Its heap key is left
-                // alone: changing a key in place would break the heap order.
-                for (const c of candidates) {
-                    if (c.rank >= best.rank)
-                        break;
-                    if (c.taken || c.gain < bound * equiv)
-                        continue;
-                    const gain = measure(c, covered);
-                    if (gain >= bound * equiv && gain >= c.need) {
-                        best = c;
-                        break;
-                    }
-                }
-                best.taken = true;
-                markCovered(best.runs, covered);
-                picks.push(best);
-            }
-        };
-        const depth = new Uint16Array(total);
+    }
+    let heap = candidates.filter((c) => !c.taken).sort((a, b) => before(b, a));
+    const siftDown = () => {
+        let i = 0;
         for (;;) {
-            runGreedy();
-            const cappedBeforePrune = picks.length >= maxScenes;
-            // Drop picks whose ground the others cover, lowest priority first (never a hard-pinned pick).
-            picks.sort((a, b) => a.rank - b.rank);
-            depth.fill(0);
-            for (const { runs } of picks) {
-                for (let r = 0; r < runs.length; r += 2) {
-                    for (let c = runs[r]; c < runs[r + 1]; c++)
-                        depth[c]++;
-                }
+            let top = i;
+            for (let child = 2 * i + 1; child <= 2 * i + 2 && child < heap.length; child++) {
+                if (before(heap[child], heap[top]) > 0)
+                    top = child;
             }
-            const kept = [];
-            for (let i = picks.length - 1; i >= 0; i--) {
-                const pick = picks[i];
-                const runs = pick.runs;
-                let unique = 0;
-                for (let r = 0; r < runs.length; r += 2) {
-                    for (let c = runs[r]; c < runs[r + 1]; c++)
-                        if (depth[c] === 1)
-                            unique++;
-                }
-                // A hard-pinned pick stays: sticky panning keeps a scene that added ground when it was chosen.
-                if (unique >= pick.need || (!softPins && pinned?.has(bestFirst[pick.rank]))) {
-                    kept.push(pick);
-                    continue;
-                }
-                for (let r = 0; r < runs.length; r += 2) {
-                    for (let c = runs[r]; c < runs[r + 1]; c++)
-                        depth[c]--;
-                }
-            }
-            kept.reverse();
-            const pruned = kept.length < picks.length;
-            picks = kept;
-            // If the scene cap stopped greedy selection and pruning freed slots, refill uncovered ground.
-            if (!cappedBeforePrune || !pruned || picks.length >= maxScenes)
-                break;
-            let coveredCount = 0;
-            for (let c = 0; c < total; c++) {
-                const cov = depth[c] > 0 ? 1 : 0;
-                covered[c] = cov;
-                coveredCount += cov;
-            }
-            if (coveredCount >= total)
-                break;
-            heap = [];
-            for (const c of candidates) {
-                if (c.taken)
-                    continue;
-                if (c.runs)
-                    c.gain = countUncovered(c.runs, covered);
-                if (c.gain >= c.need)
-                    heap.push(c);
-            }
-            if (!heap.length)
-                break;
-            heap.sort((a, b) => before(b, a));
+            if (top === i)
+                return;
+            [heap[i], heap[top]] = [heap[top], heap[i]];
+            i = top;
         }
-        let coveredCount = 0;
+    };
+    const pop = () => {
+        const last = heap.pop();
+        if (!heap.length)
+            return;
+        heap[0] = last;
+        siftDown();
+    };
+    const runGreedy = () => {
+        while (picks.length < maxScenes && heap.length) {
+            let best = heap[0];
+            if (best.taken) {
+                pop();
+                continue;
+            }
+            const bound = best.gain;
+            best.gain = measure(best, covered);
+            if (best.gain < best.need) {
+                pop();
+                continue;
+            }
+            if (best.gain !== bound) {
+                siftDown();
+                continue;
+            }
+            // A higher-priority scene adding (almost) the same ground wins. Its heap key is left
+            // alone: changing a key in place would break the heap order.
+            for (const c of candidates) {
+                if (c.rank >= best.rank)
+                    break;
+                if (c.taken || c.gain < bound * equiv)
+                    continue;
+                const gain = measure(c, covered);
+                if (gain >= bound * equiv && gain >= c.need) {
+                    best = c;
+                    break;
+                }
+            }
+            best.taken = true;
+            markCovered(best.runs, covered);
+            picks.push(best);
+        }
+    };
+    const depth = new Uint16Array(total);
+    const rebuildCovered = () => {
+        let count = 0;
         for (let c = 0; c < total; c++) {
             const cov = depth[c] > 0 ? 1 : 0;
             covered[c] = cov;
-            coveredCount += cov;
+            count += cov;
         }
-        return { items: picks.map((p) => bestFirst[p.rank]), coveredCount, covered };
+        return count;
     };
-    const primary = selectPass("quality", false);
-    if (coverageRetry && primary.items.length >= maxScenes && primary.coveredCount < total) {
-        let reachable = false;
+    for (;;) {
+        runGreedy();
+        const cappedBeforePrune = picks.length >= maxScenes;
+        // Drop picks whose ground the others cover, lowest priority first (never a hard-pinned pick).
+        picks.sort((a, b) => a.rank - b.rank);
+        depth.fill(0);
+        for (const { runs } of picks) {
+            for (let r = 0; r < runs.length; r += 2) {
+                for (let c = runs[r]; c < runs[r + 1]; c++)
+                    depth[c]++;
+            }
+        }
+        const kept = [];
+        for (let i = picks.length - 1; i >= 0; i--) {
+            const pick = picks[i];
+            const runs = pick.runs;
+            let unique = 0;
+            for (let r = 0; r < runs.length; r += 2) {
+                for (let c = runs[r]; c < runs[r + 1]; c++)
+                    if (depth[c] === 1)
+                        unique++;
+            }
+            // A hard-pinned pick stays: sticky panning keeps a scene that added ground when it was chosen.
+            if (unique >= pick.need || (!softPins && pinned?.has(bestFirst[pick.rank]))) {
+                kept.push(pick);
+                continue;
+            }
+            for (let r = 0; r < runs.length; r += 2) {
+                for (let c = runs[r]; c < runs[r + 1]; c++)
+                    depth[c]--;
+            }
+        }
+        kept.reverse();
+        const pruned = kept.length < picks.length;
+        picks = kept;
+        // If the scene cap stopped greedy selection and pruning freed slots, refill uncovered ground.
+        if (!cappedBeforePrune || !pruned || picks.length >= maxScenes)
+            break;
+        if (rebuildCovered() >= total)
+            break;
+        heap = [];
         for (const c of candidates) {
             if (c.taken)
                 continue;
-            if (measure(c, primary.covered) >= c.need) {
-                reachable = true;
-                break;
-            }
+            if (c.runs)
+                c.gain = countUncovered(c.runs, covered);
+            if (c.gain >= c.need)
+                heap.push(c);
         }
-        if (reachable) {
-            const retry = selectPass("coverage", true);
-            if (retry.coveredCount > primary.coveredCount)
-                return retry.items;
-        }
+        if (!heap.length)
+            break;
+        heap.sort((a, b) => before(b, a));
     }
-    return primary.items;
+    return picks.map((p) => bestFirst[p.rank]);
 }
 /**
  * Redundancy removal without a target area: within each `grid:code`, keep only scenes that
@@ -894,28 +866,129 @@ function orderStacItems(items, filter, metaOf, pins, excluded) {
         const exact = usable.filter((item) => metaOf(item).exact);
         // A viewport across the antimeridian is covered one wrapped piece at a time.
         const pieces = clippedViews(area);
-        const keep = new Set();
-        for (const piece of pieces) {
-            for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, VIEW_SAMPLES, filter.fillViewport ? 0 : VIEW_MIN_GAIN, pinned, filter.fillViewport === true)) {
-                keep.add(item);
+        const grids = pieces.map((piece) => sampleGrid(piece, VIEW_SAMPLES));
+        const minGainFraction = filter.fillViewport ? 0 : VIEW_MIN_GAIN;
+        const measureViewport = (picks) => {
+            let covered = 0;
+            let total = 0;
+            const masks = [];
+            for (const grid of grids) {
+                const mask = new Uint8Array(grid.nx * grid.ny);
+                for (const item of picks) {
+                    const fp = metaOf(item).footprint;
+                    if (fp)
+                        markCovered(rasterizeCached(fp, grid), mask);
+                }
+                total += mask.length;
+                for (const cell of mask)
+                    covered += cell;
+                masks.push(mask);
+            }
+            return { covered, total, masks };
+        };
+        const pickByCoverage = (pool, limit, baseMasks) => {
+            if (pool.length <= limit)
+                return [...pool];
+            const masks = grids.map((grid, i) => baseMasks ? new Uint8Array(baseMasks[i]) : new Uint8Array(grid.nx * grid.ny));
+            const chosen = new Set();
+            for (let step = 0; step < limit; step++) {
+                let best;
+                let bestGain = -1;
+                for (const item of pool) {
+                    if (chosen.has(item))
+                        continue;
+                    const fp = metaOf(item).footprint;
+                    let gain = 0;
+                    if (fp) {
+                        for (let i = 0; i < grids.length; i++) {
+                            gain += countUncovered(rasterizeCached(fp, grids[i]), masks[i]);
+                        }
+                    }
+                    if (gain > bestGain) {
+                        bestGain = gain;
+                        best = item;
+                    }
+                }
+                if (!best)
+                    break;
+                chosen.add(best);
+                const fp = metaOf(best).footprint;
+                if (fp) {
+                    for (let i = 0; i < grids.length; i++) {
+                        markCovered(rasterizeCached(fp, grids[i]), masks[i]);
+                    }
+                }
+            }
+            return pool.filter((item) => chosen.has(item));
+        };
+        const buildSelection = (mode) => {
+            if (cap === 0)
+                return [];
+            const exactKeep = new Set();
+            for (const piece of pieces) {
+                for (const item of coverSelect(exact, piece, sortBy, metaOf, cap, VIEW_SAMPLES, minGainFraction, pinned, mode)) {
+                    exactKeep.add(item);
+                }
+            }
+            const exactCandidates = usable.filter((item) => exactKeep.has(item));
+            const exactSelected = mode === "coverage" && exactCandidates.length > cap
+                ? pickByCoverage(exactCandidates, cap)
+                : exactCandidates.slice(0, cap);
+            const remaining = cap - exactSelected.length;
+            if (remaining <= 0)
+                return exactSelected;
+            // A bbox fallback earns a remaining slot only if its bbox reaches ground the exact picks leave bare.
+            const boxed = new Set();
+            const baseMasks = [];
+            for (const grid of grids) {
+                const covered = new Uint8Array(grid.nx * grid.ny);
+                for (const item of exactSelected)
+                    markCovered(rasterizeCached(metaOf(item).footprint, grid), covered);
+                baseMasks.push(covered);
+                for (const item of usable) {
+                    const { exact: isExact, footprint } = metaOf(item);
+                    if (!isExact && (!footprint || countUncovered(rasterizeCached(footprint, grid), covered) > 0)) {
+                        boxed.add(item);
+                    }
+                }
+            }
+            if (!boxed.size)
+                return exactSelected;
+            const boxedDeduped = dedupeWithinGridCells(usable.filter((item) => boxed.has(item)), sortBy, metaOf);
+            const boxedSelected = mode === "coverage" && boxedDeduped.length > remaining
+                ? pickByCoverage(boxedDeduped, remaining, baseMasks)
+                : boxedDeduped.slice(0, remaining);
+            const keep = new Set([...exactSelected, ...boxedSelected]);
+            return usable.filter((item) => keep.has(item));
+        };
+        selected = buildSelection("quality");
+        if (cap > 0 && filter.fillViewport && selected.length >= cap) {
+            const primary = measureViewport(selected);
+            if (primary.covered < primary.total) {
+                const chosen = new Set(selected);
+                let reachable = false;
+                for (const item of exact) {
+                    if (chosen.has(item))
+                        continue;
+                    const fp = metaOf(item).footprint;
+                    if (!fp)
+                        continue;
+                    for (let i = 0; i < grids.length; i++) {
+                        if (countUncovered(rasterizeCached(fp, grids[i]), primary.masks[i]) > 0) {
+                            reachable = true;
+                            break;
+                        }
+                    }
+                    if (reachable)
+                        break;
+                }
+                if (reachable) {
+                    const retry = buildSelection("coverage");
+                    if (measureViewport(retry).covered > primary.covered)
+                        selected = retry;
+                }
             }
         }
-        // A bbox fallback earns a slot only if its bbox reaches ground the exact picks leave bare.
-        const boxed = new Set();
-        for (const piece of pieces) {
-            const grid = sampleGrid(piece, VIEW_SAMPLES);
-            const covered = new Uint8Array(grid.nx * grid.ny);
-            for (const item of keep)
-                markCovered(rasterizeCached(metaOf(item).footprint, grid), covered);
-            for (const item of usable) {
-                const { exact, footprint } = metaOf(item);
-                if (!exact && (!footprint || countUncovered(rasterizeCached(footprint, grid), covered) > 0))
-                    boxed.add(item);
-            }
-        }
-        for (const item of dedupeWithinGridCells(usable.filter((item) => boxed.has(item)), sortBy, metaOf))
-            keep.add(item);
-        selected = usable.filter((item) => keep.has(item)).slice(0, cap);
     }
     else {
         selected = dedupeWithinGridCells(bestFirst, sortBy, metaOf).slice(0, cap);
