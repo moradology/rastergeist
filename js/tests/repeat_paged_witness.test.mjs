@@ -52,6 +52,7 @@ test("lossless witnesses preserve both paged manifests and the cold underlay", a
 
   function render(stats) {
     const abi = new Abi(w, w.rg_engine_new(8 << 20, 8));
+    abi.setDrainingEnabled(false);
     const stage = w.rg_alloc(upper.length);
     const low = abi.resolveSource("js/demo/fixtures/seam_3857.tif"), high = abi.resolveSource("top.tif");
     function drive(query) {
@@ -63,7 +64,7 @@ test("lossless witnesses preserve both paged manifests and the cold underlay", a
           const file = r.source === high ? upper : lower;
           // Keep tiles cold across the probe for both sources.
           const offset = Number(r.offset);
-          const end = Math.min(offset === 0 ? firstTile : file.length, offset + Number(r.len));
+          const end = Math.min(file.length, offset + Number(r.len));
           abi.responseHeaders({fetchId:r.fetchId, status:206, crStart:offset, crEnd:end - 1,
             len:end - offset, completeLength:file.length, validator:r.source === high ? '"v"' : null});
           new Uint8Array(w.memory.buffer, stage, end - offset).set(file.subarray(offset, end));

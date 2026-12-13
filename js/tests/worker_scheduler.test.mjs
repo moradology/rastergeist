@@ -244,7 +244,7 @@ async function worker(t, { heavyMs = 0, serve, singleViewport = false, devicePro
     if (!options?.headers?.Range) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
     const [, a, b] = options.headers.Range.match(/bytes=(\d+)-(\d+)/);
     const start = +a, end = Math.min(+b + 1, tiff.length);
-    const custom = serve?.(start, end, options.signal, url, options.headers.Range);
+    const custom = serve?.(start, end, options.signal, url, options.headers.Range, options.headers["If-Match"]);
     if (custom) return custom;
     return new Response(tiff.subarray(start, end), {
       status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
@@ -551,10 +551,11 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
         deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
         gpuOptions: { size: 16384 },
         decodeWorkers,
-        serve(start, end, _signal, url, range) {
+        serve(start, end, _signal, url, range, ifMatch) {
+          assert.equal(ifMatch, start === 0 ? undefined : '"scene"');
           ranges.push([String(url), range, end - start]);
           return headers.then(() => new Response(tiff.subarray(start, end), {
-            status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
+            status: 206, headers: { ETag: '"scene"', "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
           }));
         },
       });
@@ -632,4 +633,33 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
       }
     });
   }
+});
+
+test("a pinned block resumes at the decoder cursor after a partial body", async t => {
+  const requests = [];
+  let suffix;
+  const h = await worker(t, {
+    serve(start, end, _signal, _url, _range, ifMatch) {
+      requests.push({ start, end, ifMatch });
+      let body = tiff.subarray(start, end);
+      if (start > 0 && !suffix) {
+        const chunk = body.subarray(0, 257);
+        suffix = { start: start + chunk.length, end, ifMatch: '"one"' };
+        body = new ReadableStream({
+          start(c) { c.enqueue(chunk); },
+          pull(c) { c.error(new TypeError("connection reset")); },
+        });
+      }
+      return new Response(body, { status: 206, headers: {
+        ETag: '"one"', "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}`,
+      } });
+    },
+  });
+  await h.send({ ...query, slowMo: "paced" });
+  for (let i = 0; i < 300 && !h.count("done") && !h.count("error"); i++) { await flush(); h.frame(); }
+  assert.deepEqual(h.events.filter(e => e.type === "error"), []);
+  assert.equal(h.count("done"), 1);
+  assert.ok(suffix);
+  assert.deepEqual(requests.filter(r => r.start === suffix.start), [suffix]);
+  assert.equal(requests.filter(r => r.start === suffix.start - 257).length, 1);
 });

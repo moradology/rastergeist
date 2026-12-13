@@ -546,10 +546,12 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
                 let fetch = rg_core::FetchId(id);
                 run(
                     h,
-                    &Cmd::ResponseBegin {
+                    &Cmd::ResponseHeaders {
                         fetch,
-                        status: 206,
-                        range_start: Some(offset),
+                        meta: rg_exec::ResponseMeta::partial(
+                            offset..end as u64,
+                            bytes.len() as u64,
+                        ),
                     },
                 )
                 .unwrap();

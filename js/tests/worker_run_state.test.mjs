@@ -63,7 +63,7 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     }
     const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
     const end = Math.min(Number(last) + 1, tiff.length);
-    const req = { start: Number(start), end, signal: options.signal, headers: Promise.withResolvers() };
+    const req = { start: Number(start), end, ifMatch: options.headers["If-Match"], signal: options.signal, headers: Promise.withResolvers() };
     requests.push(req);
     options.signal.addEventListener("abort", () => req.headers.reject(options.signal.reason), { once: true });
     if (badStatus) {
@@ -747,3 +747,95 @@ test("hundreds of style and palette updates while relay-suspended emit 0 ops, 0 
   assert.equal(finalOp.lut?.byteLength, 1024);
   assert.deepEqual(finalOp.lut, finalPalette);
 });
+
+function probeResponse(req, body, headers = {}) {
+  return new Response(body, { status: 206, headers: {
+    "Content-Range": `bytes ${req.start}-${req.end - 1}/${tiff.length}`, ...headers,
+  } });
+}
+
+async function waitForProbe(h) {
+  for (let i = 0; i < 100; i++) {
+    const result = h.events.find(e => e.type === "probed" || e.type === "probeError");
+    if (result) return result;
+    await flush();
+  }
+  assert.fail("probe did not settle");
+}
+
+for (const range of [null, "bytes 0-3/*", "bytes 0-3/18446744073709551616", "bytes 0-3/4junk"]) {
+  test(`probe rejects an unverifiable Content-Range (${range})`, async t => {
+    const h = await setup(t, { hold: true });
+    await h.probe(1);
+    h.requests[0].headers.resolve(new Response(tiff, {
+      status: 206, headers: range ? { "Content-Range": range } : {},
+    }));
+    assert.equal((await waitForProbe(h)).type, "probeError");
+    assert.equal(h.requests.length, 1);
+  });
+}
+
+for (const delta of [-1, 1]) {
+  test(`metadata probe rejects a body length off by ${delta}`, async t => {
+    const h = await setup(t, { hold: true });
+    await h.probe(1);
+    const [first] = h.requests;
+    const body = delta < 0 ? tiff.subarray(0, -1) : Buffer.concat([tiff, Buffer.of(0)]);
+    first.headers.resolve(probeResponse(first, body));
+    assert.equal((await waitForProbe(h)).type, "probeError");
+  });
+}
+
+for (const mode of ["resume", "412", "changed", "wrong offset", "wrong total", "wrong length", "second reset", "weak", "no validator"]) {
+  test(`mid-body disconnect with ${mode}`, async t => {
+    const h = await setup(t, { hold: true });
+    await h.probe(1);
+    const [first] = h.requests;
+    const prefix = 173;
+    const disconnect = start => new ReadableStream({
+      start(c) { c.enqueue(tiff.subarray(start, start + prefix)); },
+      pull(c) { c.error(new TypeError("connection reset")); },
+    });
+    const pinned = mode !== "weak" && mode !== "no validator";
+    first.headers.resolve(probeResponse(first, disconnect(0),
+      pinned ? { ETag: '"one"' } : mode === "weak" ? { ETag: 'W/"one"' } : {}));
+    if (pinned) {
+      for (let i = 0; i < 50 && h.requests.length === 1; i++) await flush();
+      const second = h.requests[1];
+      assert.equal(second?.ifMatch, '"one"');
+      assert.equal(second.start, prefix);
+      assert.equal(second.end, first.end);
+      second.headers.resolve(mode === "412" ? new Response(null, { status: 412 }) :
+        probeResponse(second, mode === "second reset" ? disconnect(prefix) : tiff.subarray(prefix), {
+          ETag: mode === "changed" ? '"two"' : '"one"',
+          ...(mode === "wrong total" ? { "Content-Range": `bytes ${prefix}-${first.end - 1}/${tiff.length + 1}` } : {}),
+          ...(mode === "wrong length" ? { "Content-Length": String(tiff.length) } : {}),
+          ...(mode === "wrong offset" ? { "Content-Range": `bytes 0-${first.end - 1}/${tiff.length}` } : {}),
+        }));
+    }
+    assert.equal((await waitForProbe(h)).type, mode === "resume" ? "probed" : "probeError");
+    assert.equal(h.requests.length, pinned ? 2 : 1);
+  });
+}
+
+for (const strong of [true, false]) {
+  test(`metadata pins ${strong ? "If-Match" : "Last-Modified"} on a separate block GET`, async t => {
+    const h = await setup(t, { hold: true });
+    await h.view({ slowMo: "paced" }); // Force a separate GET even for tiles inside the probe.
+    const [first] = h.requests;
+    assert.equal(first.ifMatch, undefined);
+    const headers = strong ? { ETag: '"version-1"' } : { "Last-Modified": "Thu, 01 Jan 1970 00:00:02 GMT" };
+    first.headers.resolve(probeResponse(first, tiff.subarray(first.start, first.end), headers));
+    for (let i = 0; i < 100 && h.requests.length === 1; i++) await flush();
+    const block = h.requests[1];
+    assert.ok(block?.start > 0);
+    assert.equal(block.ifMatch, strong ? headers.ETag : undefined);
+    block.headers.resolve(strong ? new Response(null, { status: 412 }) :
+      probeResponse(block, tiff.subarray(block.start, block.end), { "Last-Modified": "Thu, 01 Jan 1970 00:00:03 GMT" }));
+    for (let i = 0; i < 100 && !h.events.some(e => e.type === "error"); i++) await flush();
+    const errors = h.events.filter(e => e.type === "error");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, strong ? /412/ : /validator changed/);
+    assert.equal((await h.states("render")).at(-1), "failed");
+  });
+}

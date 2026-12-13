@@ -931,6 +931,16 @@ impl Engine {
         &self.native_stats
     }
 
+    /// The current source pin for this GET, scoped to the engine's source lifetime.
+    pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
+        let f = self.fetches.get(&id)?;
+        if self.zarr.contains(f.source) {
+            self.zarr.validator(f.source, f.object)
+        } else {
+            self.sources.validator(f.source)
+        }
+    }
+
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
         let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
@@ -960,13 +970,21 @@ impl Engine {
                     self.restart_after_speculation(source, true);
                     return Ok(());
                 }
-                return Err(ExecError::RangeContract(
-                    id,
+                let message = if meta.status == 412 {
+                    "HTTP 412 Precondition Failed".to_owned()
+                } else {
                     format!(
                         "source validator changed: pinned={old}, got={}",
                         meta.validator.as_deref().unwrap_or("")
-                    ),
-                ));
+                    )
+                };
+                if !self.fetches[&id].is_background() && self.query.is_some() {
+                    let failed = self.fail_query(ExecError::RangeContract(id, message.clone()));
+                    self.pending_actions.push_back(failed);
+                }
+                self.sources.remove(source);
+                self.invalidate_source_state(source);
+                return Err(ExecError::RangeContract(id, message));
             }
             sources::PinOutcome::Accepted => {}
         }
@@ -1134,7 +1152,7 @@ impl Engine {
         if let Some(Fetch {
             source,
             range,
-            body: FetchBody::Metadata { buf },
+            body: FetchBody::Metadata { buf, .. },
             object,
             ..
         }) = ended

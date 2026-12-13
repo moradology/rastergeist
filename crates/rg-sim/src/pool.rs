@@ -533,7 +533,11 @@ impl SimPool {
     fn local(&mut self, engine: &mut Engine, id: FetchId) -> Result<(), String> {
         let s = self.net.inflight.get_mut(&id).unwrap();
         if !s.headers_sent {
-            let meta = response(s, self.net.etags.get(&s.source).cloned());
+            let meta = response(
+                s,
+                self.net.etags.get(&s.source).cloned(),
+                self.net.files[&s.source].len() as u64,
+            );
             engine
                 .response_begin(id, &meta)
                 .map_err(|e| e.to_string())?;
@@ -559,7 +563,11 @@ impl SimPool {
         let p = &mut self.ports[w as usize];
         let s = p.net.get_mut(&id).unwrap();
         if !s.headers_sent {
-            let meta = response(s, self.net.etags.get(&s.source).cloned());
+            let meta = response(
+                s,
+                self.net.etags.get(&s.source).cloned(),
+                self.net.files[&s.source].len() as u64,
+            );
             p.actor
                 .response_begin(id, &meta)
                 .map_err(|e| e.to_string())?;
@@ -739,7 +747,11 @@ impl SimPool {
             Fault::Http503 | Fault::Truncated206 => {
                 let id = *p.net.iter().find(|(_, s)| !s.headers_sent).unwrap().0;
                 let s = p.net.remove(&id).unwrap();
-                let mut meta = response(&s, self.net.etags.get(&s.source).cloned());
+                let mut meta = response(
+                    &s,
+                    self.net.etags.get(&s.source).cloned(),
+                    self.net.files[&s.source].len() as u64,
+                );
                 let reason = if self.fault == Fault::Http503 {
                     meta.status = 503;
                     p.actor
@@ -794,13 +806,13 @@ impl SimPool {
     }
 }
 
-fn response(s: &InflightStream, validator: Option<String>) -> ResponseMeta {
+fn response(s: &InflightStream, validator: Option<String>, total: u64) -> ResponseMeta {
     ResponseMeta {
         status: 206,
         content_range_start: Some(s.offset),
         content_range_end_inclusive: Some(s.end.saturating_sub(1)),
         content_length: Some(s.end - s.offset),
-        complete_length: None,
+        complete_length: Some(total),
         validator,
     }
 }

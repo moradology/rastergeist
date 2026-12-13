@@ -223,7 +223,7 @@ async function runEngineMosaic(wasmBytes, lowerTiff, upperTiff, { lutOpaque }) {
         const file = files.get(rec.source);
         const start = Number(rec.offset), end = Math.min(start + Number(rec.len), file.length);
         const chunk = file.subarray(start, end);
-        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        abi.fixtureRange(rec, file.length);
         for (let at = 0; at < chunk.length; at += 1 << 16) {
           const part = chunk.subarray(at, at + (1 << 16));
           new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);

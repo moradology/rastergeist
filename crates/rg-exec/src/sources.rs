@@ -460,7 +460,7 @@ impl SourceTable {
             .zip(meta.complete_length)
             .is_some_and(|(a, b)| a != b);
         if let Some(i) = identity.filter(|i| matches!(i.origin, IndexOrigin::Pack { .. })) {
-            if size_changed || meta.status == 416 {
+            if size_changed || matches!(meta.status, 412 | 416) {
                 return PinOutcome::PackStale;
             }
             let matches = match meta.validator.as_deref() {
@@ -481,12 +481,14 @@ impl SourceTable {
         if size_changed {
             return PinOutcome::Changed("object size".into());
         }
-        if let Some(v) = &meta.validator {
-            if let Some(pinned) = slot.as_ref()
-                && pinned != v
-            {
-                return PinOutcome::Changed(pinned.clone());
-            }
+        if meta.status == 412 {
+            return PinOutcome::Changed("HTTP 412".into());
+        }
+        if meta.status == 206
+            && let Some(pinned) = slot
+            && meta.validator.as_ref() != Some(pinned)
+        {
+            return PinOutcome::Changed(pinned.clone());
         }
         PinOutcome::Accepted
     }

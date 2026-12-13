@@ -315,14 +315,6 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             fetch: FetchId(r.u64()?),
             len: r.u64()?,
         },
-        32 => {
-            let (fetch, status, has, start) = (FetchId(r.u64()?), r.u32()?, r.bool()?, r.u64()?);
-            Cmd::ResponseBegin {
-                fetch,
-                status,
-                range_start: has.then_some(start),
-            }
-        }
         34 => Cmd::FetchEnd {
             fetch: FetchId(r.u64()?),
             ok: r.bool()?,
@@ -850,17 +842,6 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::ForegroundBytes { fetch, len } => {
             w.u32(28).u64(fetch.0).u64(*len);
-        }
-        Cmd::ResponseBegin {
-            fetch,
-            status,
-            range_start,
-        } => {
-            w.u32(32)
-                .u64(fetch.0)
-                .u32(*status)
-                .u32(u32::from(range_start.is_some()))
-                .u64(range_start.unwrap_or(0));
         }
         Cmd::FetchEnd { fetch, ok } => {
             w.u32(34).u64(fetch.0).u32(u32::from(*ok));

@@ -16,11 +16,8 @@ const fixture = (path) => readFile(new URL(path, import.meta.url));
 const deflate = await fixture("../demo/fixtures/svalbard_deflate_3413.tif");
 const jpeg = await fixture("../tests/fixtures/jpeg-tables.tif");
 
-// Stop offset-zero probes at each fixture's first tile so block GETs still run.
 function plannerRange(file, { offset, len }) {
-  const firstTile = file === deflate ? 462 : 432;
-  const end = Number(offset) === 0 ? Math.min(Number(len), firstTile) : Number(offset + len);
-  return file.subarray(Number(offset), end);
+  return file.subarray(Number(offset), Number(offset + len));
 }
 
 // Count every host allocation, handle and transfer staging buffer against
@@ -107,6 +104,7 @@ function wire(port, ledger, side) {
 async function render(file, size, k, { crash = false, native = false, tee = false } = {}) {
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
+  abi.setDrainingEnabled(false); // Keep tiles cold for the decoder GET.
   const stage = wasm.rg_alloc(65536),
     output = new Uint8Array(size * size * 4);
   const ledgers = [],
@@ -223,13 +221,6 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
     }
     const source = abi.resolveSource("https://fixture.test/a.tif");
     const opts = { ifd: 0, window: [0, 0, size, size], vmin: 0, vmax: size === 16 ? 255 : 65535, ramp: 0 };
-    if (tee) {
-      abi.setPrefetch({enabled: true});
-      abi.cameraSample({t: 1, width: 64, height: 64, bounds: [0,0,64,64],
-        motion: "program", intent: { bounds: [128,0,192,64], etaMs: 1000 }});
-      abi.forecastTick(1);
-      assert.equal(abi.prefetchStats().forecast.idle, false);
-    }
     const submit = () => {
       if (file === deflate) {
         const second = abi.resolveSource("https://second.test/b.tif");
@@ -241,7 +232,10 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
         });
       } else abi.submit("singleBand", { ...opts, source, band: 0 });
     };
-    submit();
+    // Probe before enabling the compressed cache so only remote tees populate it.
+    let probing = tee;
+    if (probing) abi.submit("probe", { sources: [source, abi.resolveSource("https://second.test/b.tif")] });
+    else submit();
     while (!done || pool.routes.size) {
       if (failure) throw failure;
       assert.ok(performance.now() < timeout, "planner timed out: " + JSON.stringify(observed.slice(-12)));
@@ -250,8 +244,8 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
       switch (r.code) {
         case POLL.fetch: {
           getCount++;
-          abi.responseBegin(r.fetchId, 206, r.offset);
-const b = plannerRange(file, r);
+          abi.fixtureRange(r, file.length);
+          const b = plannerRange(file, r);
           for (let off = 0; off < b.length; off += 65536) {
             const chunk = b.subarray(off, off + 65536);
             new Uint8Array(wasm.memory.buffer, stage, chunk.length).set(chunk);
@@ -287,6 +281,17 @@ const b = plannerRange(file, r);
           break;
         }
         case POLL.done:
+          if (probing) {
+            probing = false;
+            abi.setDrainingEnabled(true);
+            abi.setPrefetch({enabled: true});
+            abi.cameraSample({t: 1, width: 64, height: 64, bounds: [0,0,64,64],
+              motion: "program", intent: { bounds: [128,0,192,64], etaMs: 1000 }});
+            abi.forecastTick(1);
+            assert.equal(abi.prefetchStats().forecast.idle, false);
+            submit();
+            break;
+          }
           done = r;
           break;
         case POLL.idle:
@@ -376,6 +381,7 @@ test("K=0 native JPEG settles block and second identical query reuses it with 0 
   trackAllocations(t);
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
+  abi.setDrainingEnabled(false); // Keep tiles cold for the decoder GET.
   const stage = wasm.rg_alloc(65536);
   const source = abi.resolveSource("https://fixture.test/warm-jpeg.tif");
   wasm.rg_set_external_jpeg(abi.handle, 1);
@@ -390,7 +396,7 @@ test("K=0 native JPEG settles block and second identical query reuses it with 0 
       switch (r.code) {
         case POLL.fetch: {
           gets++;
-          abi.responseBegin(r.fetchId, 206, r.offset);
+          abi.fixtureRange(r, jpeg.length);
           const b = plannerRange(jpeg, r);
           new Uint8Array(wasm.memory.buffer, stage, b.length).set(b);
           assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, stage, b.length), 0);
@@ -455,6 +461,7 @@ test("decode_worker jumbo-row JPEG emission completes without spinning and conse
   trackAllocations(t);
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
+  abi.setDrainingEnabled(false); // Keep tiles cold for the decoder GET.
   const stage = wasm.rg_alloc(65536);
   const slabBytes = 32; // smaller than 16 * 3 = 48 byte stride -> forces jumbo rows
   const ledger = {
@@ -583,7 +590,7 @@ test("decode_worker jumbo-row JPEG emission completes without spinning and conse
     while (!done || pool.routes.size) {
       const r = abi.poll(1000000);
       if (r.code === POLL.fetch) {
-        abi.responseBegin(r.fetchId, 206, r.offset);
+        abi.fixtureRange(r, jpeg.length);
         const b = plannerRange(jpeg, r);
         new Uint8Array(wasm.memory.buffer, stage, b.length).set(b);
         assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, stage, b.length), 0);
@@ -620,6 +627,7 @@ for (const inverted of [false, true]) test(inverted ?
 
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 4)), stage = wasm.rg_alloc(Math.max(jpeg.length, 768));
+  abi.setDrainingEnabled(false); // Keep tiles cold for the decoder GET.
   t.after(() => {
     wasm.rg_free(stage, Math.max(jpeg.length, 768));
     wasm.rg_free(abi.inPtr, abi.inCap);
@@ -642,7 +650,7 @@ for (const inverted of [false, true]) test(inverted ?
       if (rec.code === POLL.fetch) {
         assert.equal(view, 0);
         const portion = plannerRange(jpeg, rec);
-        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        abi.fixtureRange(rec, jpeg.length);
         new Uint8Array(wasm.memory.buffer, stage, portion.length).set(portion);
         assert.equal(wasm.rg_ingest_bytes(abi.handle, rec.fetchId, stage, portion.length), 0);
         abi.fetchEnd(rec.fetchId, true);

@@ -1054,23 +1054,16 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
                     band_rows: 16,
                 });
             }
-            let Action::Fetch { id, offset, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+            let Action::Fetch {
+                id, offset, len, ..
+            } = engine.poll(WorkBudget::UNLIMITED)
+            else {
                 panic!()
             };
             if bytes > 600_000 {
                 assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
                 engine
-                    .response_begin(
-                        id,
-                        &ResponseMeta {
-                            status: 206,
-                            content_range_start: Some(offset),
-                            content_range_end_inclusive: None,
-                            content_length: None,
-                            complete_length: None,
-                            validator: None,
-                        },
-                    )
+                    .response_begin(id, &ResponseMeta::partial(offset..offset + len, 1 << 32))
                     .unwrap();
             }
             assert!(matches!(

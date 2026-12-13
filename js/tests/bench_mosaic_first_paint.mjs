@@ -299,7 +299,7 @@ export function runOnce(wasm, name, { complete = true } = {}) {
       case 1: {
         const { fetchId: id, source, offset, len } = rec;
         const cog = cogs[source - 1];
-        abi.responseBegin(id, 206, offset);
+        abi.fixtureRange(rec, cog.length);
         const body = cog.read(Number(offset), Math.min(Number(len), cog.length - Number(offset)));
         for (let at = 0; at < body.length; at += 1 << 20) {
           const chunk = body.subarray(at, at + (1 << 20));

@@ -43,7 +43,7 @@ function host(t, files = [seam], gpuExpr = true) {
   function fetch(r) {
     const file = files[sources.indexOf(r.source)];
     const bytes = file.subarray(Number(r.offset), Number(r.offset + r.len));
-    abi.responseBegin(r.fetchId, 206, r.offset);
+    abi.fixtureRange(r, file.length);
     new Uint8Array(wasm.memory.buffer, scratch, bytes.length).set(bytes);
     assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, scratch, bytes.length), 0);
     abi.fetchEnd(r.fetchId, true);

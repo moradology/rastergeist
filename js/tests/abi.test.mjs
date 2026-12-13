@@ -10,8 +10,8 @@ const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const wasm = instance.exports;
-test("ABI 4 exposes planner and shared-nothing decoder entry points", () => {
-  assert.equal(wasm.rg_abi_version(), 4);
+test("ABI 5 exposes planner and shared-nothing decoder entry points", () => {
+  assert.equal(wasm.rg_abi_version(), 5);
   for (const name of ["ingest_rows","action_blob_ptr","action_blob_len","dec_new","dec_free","dec_tables",
     "dec_begin","dec_response","dec_ingest","dec_next","dec_rows_ptr","dec_rows_len","dec_ack","dec_extend",
     "dec_cancel","dec_end","dec_fallback_zune","dec_ycbcr_to_rgb"]) assert.equal(typeof wasm["rg_" + name], "function", name);
@@ -85,7 +85,7 @@ test("a native camera streams to Done with per-query histogram options", (t) => 
         assert.equal(abi.sourceUrl(rec.source), "https://t/seam.tif");
         const end = Math.min(Number(rec.offset + rec.len), tiff.length);
         const chunk = tiff.subarray(Number(rec.offset), end);
-        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        abi.fixtureRange(rec, tiff.length);
         for (let at = 0; at < chunk.length; at += 1 << 16) {
           const part = chunk.subarray(at, at + (1 << 16));
           new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);
@@ -194,7 +194,7 @@ test("typed native strips and scalar/RGB cursor evaluation through WASM", async 
         case POLL.fetch: {
           gets++;
           const part = tiff.subarray(Number(r.offset), Number(r.offset + r.len));
-          abi.responseBegin(r.fetchId, 206, r.offset);
+          abi.fixtureRange(r, tiff.length);
           new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);
           assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, scratch, part.length), 0);
           abi.fetchEnd(r.fetchId, true);
@@ -244,7 +244,7 @@ test("typed native strips and scalar/RGB cursor evaluation through WASM", async 
   }
 });
 
-test("ABI 4 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
+test("ABI 5 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
   const abi = engine(t);
   const id = abi.resolveSource("https://test/series.tif");
   const args = {bindings:[id,0,id,0],counts:[1,1],nScenes:2,x:1020.5,y:1980.5,level:0,ir};
@@ -261,7 +261,7 @@ test("ABI 4 series streams calibrated acquisitions and returns the same eight fi
     if (r.code === POLL.fetch) {
       const data = tiff.subarray(Number(r.offset),Number(r.offset+r.len));
       new Uint8Array(wasm.memory.buffer,ptr,data.length).set(data);
-      abi.responseBegin(r.fetchId,206,r.offset);
+      abi.fixtureRange(r, tiff.length);
       assert.equal(wasm.rg_ingest_bytes(abi.handle,r.fetchId,ptr,data.length),0);
       abi.fetchEnd(r.fetchId,true);
       gets++;

@@ -55,7 +55,7 @@ export class NativeSession {
         } finally {
           URL.revokeObjectURL(url);
         }
-        abi.responseBegin(r.fetchId, 206, r.offset);
+        abi.fixtureRange(r, file.length);
         new Uint8Array(wasm.memory.buffer, this.ptr, bytes.length).set(bytes);
         if (wasm.rg_ingest_bytes(abi.handle, r.fetchId, this.ptr, bytes.length) !== 0)
           throw Error("ingest");

@@ -53,7 +53,7 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
 }
 
 /// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
 #[unsafe(no_mangle)]
@@ -469,6 +469,20 @@ pub extern "C" fn rg_observe_decode_us(h: *mut EngineHandle, id: u64, bytes: u32
     if let Some(h) = hnd(h) {
         h.session.observe_decode_us(FetchId(id), bytes, micros);
     }
+}
+
+/// Copy the current source validator into the host scratch buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_validator(
+    h: *mut EngineHandle,
+    id: u64,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Some(v) = hnd(h).and_then(|h| h.session.fetch_validator(FetchId(id))) else {
+        return 0;
+    };
+    out_slice(out, cap).map_or(ERR_BAD_ARGS, |out| write_out(out, v.as_bytes()))
 }
 
 /// Current transport priority, including promotion and release of shared prefixes.

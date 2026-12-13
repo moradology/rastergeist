@@ -424,7 +424,7 @@ impl Http11Link {
                 content_range_start: Some(conn.req.offset),
                 content_range_end_inclusive: Some(conn.req.end.saturating_sub(1)),
                 content_length: Some(conn.req.end.saturating_sub(conn.req.offset)),
-                complete_length: None,
+                complete_length: Some(self.files[&conn.req.source].len() as u64),
                 validator: Some(format!("\"scene-{}\"", conn.req.source.0)),
             };
             engine

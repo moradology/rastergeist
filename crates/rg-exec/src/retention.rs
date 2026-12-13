@@ -618,8 +618,8 @@ mod tests {
                 status: 206,
                 content_range_start: Some(0),
                 content_length: Some(len),
-                content_range_end_inclusive: None,
-                complete_length: None,
+                content_range_end_inclusive: Some(len - 1),
+                complete_length: Some(3 * len),
                 validator: None,
             },
         )

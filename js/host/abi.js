@@ -14,7 +14,7 @@
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
 // fragment stays pinned in the engine until the engine is freed.
 
-export const ABI_VERSION = 4;
+export const ABI_VERSION = 5;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
@@ -345,6 +345,11 @@ export class Abi {
     this.run(cmd(51).u32(workers).u64(budget).u32(slabBytes).u32(slabs).u32(windowRows));
   }
   decoderLost(worker) { this.run(cmd(52).u32(worker)); }
+  fetchValidator(fetchId) {
+    const n = this.x.rg_fetch_validator(this.handle, fetchId, this.outPtr, this.outCap);
+    if (n < 0) throw new Error("source validator exceeds ABI buffer");
+    return n ? dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, n)) : null;
+  }
   remoteResponse(headers) { this.responseHeaders(headers, 53); }
   responseHeaders({fetchId, status, crStart, crEnd, len, validator, completeLength}, opcode = 58) {
     const w = cmd(opcode).u64(fetchId).u32(status);
@@ -586,10 +591,12 @@ export class Abi {
   }
 
   // ---- host I/O ---------------------------------------------------------------------
-  /** Throws `AbiError` if the engine rejects the response headers. */
-  responseBegin(fetchId, status, rangeStart) {
-    this.run(cmd(32).u64(fetchId).u32(status).bool(rangeStart !== null && rangeStart !== undefined)
-      .u64(rangeStart ?? 0));
+  /** Supply a complete 206 for an in-memory file, clipped at EOF. */
+  fixtureRange({fetchId, offset, len}, size) {
+    const completeLength = BigInt(size);
+    const end = offset + len < completeLength ? offset + len : completeLength;
+    this.responseHeaders({fetchId, status: 206, crStart: offset, crEnd: end - 1n,
+      len: end - offset, completeLength});
   }
   fetchEnd(fetchId, ok) { this.run(cmd(34).u64(fetchId).bool(ok)); }
   fetchFail(fetchId, reason) { this.run(cmd(35).u64(fetchId).str(reason)); }

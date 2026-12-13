@@ -210,10 +210,9 @@ impl Host {
         }
         if !fl.began {
             fl.began = true;
-            led.events(&s.command(Cmd::ResponseBegin {
+            led.events(&s.command(Cmd::ResponseHeaders {
                 fetch: FetchId(id),
-                status: 206,
-                range_start: Some(fl.offset),
+                meta: rg_exec::ResponseMeta::partial(fl.offset..fl.end, self.file.len() as u64),
             }));
         }
         let next = (fl.cursor + 1 + rng.below(8192) as u64).min(fl.end);
@@ -638,10 +637,9 @@ fn host_io_errors_are_rejections_not_run_failures() {
         panic!("expected a metadata fetch, got {rec:?}")
     };
     // A 206 whose Content-Range starts elsewhere violates the range contract.
-    let events = s.command(Cmd::ResponseBegin {
+    let events = s.command(Cmd::ResponseHeaders {
         fetch: FetchId(id),
-        status: 206,
-        range_start: Some(offset + 1),
+        meta: rg_exec::ResponseMeta::partial(offset + 1..100, 100),
     });
     assert!(
         matches!(events.as_slice(), [Event::Rejected { .. }]),
@@ -1965,10 +1963,12 @@ fn cancelled_held_external_decode_discards_its_spliced_attachment() {
             {
                 let fetch = FetchId(id);
                 assert!(
-                    s.command(Cmd::ResponseBegin {
+                    s.command(Cmd::ResponseHeaders {
                         fetch,
-                        status: 206,
-                        range_start: Some(offset)
+                        meta: rg_exec::ResponseMeta::partial(
+                            offset..offset + len,
+                            file.len() as u64
+                        )
                     })
                     .is_empty()
                 );

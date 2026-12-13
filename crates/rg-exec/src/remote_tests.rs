@@ -56,7 +56,7 @@ fn meta(start: u64, end: u64) -> ResponseMeta {
         content_range_start: Some(start),
         content_range_end_inclusive: Some(end - 1),
         content_length: Some(end - start),
-        complete_length: None,
+        complete_length: Some(1 << 32),
         validator: None,
     }
 }
