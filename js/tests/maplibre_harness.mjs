@@ -25,6 +25,9 @@ export const GL = {
   ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, ARRAY_BUFFER_BINDING: 0x8894, ELEMENT_ARRAY_BUFFER_BINDING: 0x8895,
   PIXEL_UNPACK_BUFFER: 0x88ec, PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
   PIXEL_PACK_BUFFER: 0x88eb, PIXEL_PACK_BUFFER_BINDING: 0x88ed,
+  UNIFORM_BUFFER: 0x8a11, UNIFORM_BUFFER_BINDING: 0x8a28, UNIFORM_BUFFER_START: 0x8a29, UNIFORM_BUFFER_SIZE: 0x8a2a,
+  MAX_UNIFORM_BUFFER_BINDINGS: 0x8a2f, MAX_UNIFORM_BLOCK_SIZE: 0x8a30, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8a34,
+  MAX_TEXTURE_IMAGE_UNITS: 0x8872,
   PACK_ALIGNMENT: 0x0d05, PACK_ROW_LENGTH: 0x0d02, PACK_SKIP_ROWS: 0x0d03, PACK_SKIP_PIXELS: 0x0d04, STATIC_DRAW: 0x88e4, STREAM_READ: 0x88e1,
   DYNAMIC_DRAW: 0x88e8,
   TRANSFORM_FEEDBACK_BUFFER: 0x8c8e, TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8c8f,
@@ -36,8 +39,8 @@ export const GL = {
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
   MAX_ARRAY_TEXTURE_LAYERS: 0x88ff, MAX_3D_TEXTURE_SIZE: 0x8073, TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_BINDING_2D_ARRAY: 0x8c1d,
   RGBA_INTEGER: 0x8d99,
-  MAX_TEXTURE_SIZE: 0x0d33, TEXTURE_2D: 0x0de1, UNSIGNED_BYTE: 0x1401, UNSIGNED_SHORT: 0x1403, UNSIGNED_INT: 0x1405,
-  FLOAT: 0x1406, RGBA: 0x1908, RED: 0x1903, RED_INTEGER: 0x8d94, R32UI: 0x8236, RGBA8: 0x8058, R8: 0x8229,
+  MAX_TEXTURE_SIZE: 0x0d33, TEXTURE_2D: 0x0de1, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403, UNSIGNED_INT: 0x1405,
+  FLOAT: 0x1406, RGBA: 0x1908, RED: 0x1903, RED_INTEGER: 0x8d94, R32UI: 0x8236, R8UI: 0x8232, R16UI: 0x8234, R16I: 0x8233, R32F: 0x822e, RGBA8: 0x8058, R8: 0x8229,
   FRAGMENT_SHADER: 0x8b30, VERTEX_SHADER: 0x8b31, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82, ACTIVE_UNIFORMS: 0x8b86,
   CURRENT_PROGRAM: 0x8b8d, NEAREST: 0x2600, LINEAR: 0x2601, TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801,
   TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, CLAMP_TO_EDGE: 0x812f,
@@ -116,8 +119,18 @@ class MockObject {
  */
 export class MockWebGL2 {
   constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], pagedPixel = [201, 83, 19, 255],
-    maxArrayTextureLayers = 2048, df64 = true, failLink = 0 } = {}) {
+    maxArrayTextureLayers = 2048, df64 = true, failLink = 0, rawInputs = false } = {}) {
     Object.assign(this, GL);
+    this.rawInputs = rawInputs;
+    if (rawInputs) {
+      this.getIndexedParameter = (pname, index) => {
+        const slot = this.s.indexedUbo.get(index);
+        if (pname === GL.UNIFORM_BUFFER_BINDING) return slot?.buffer ?? null;
+        if (pname === GL.UNIFORM_BUFFER_START) return slot?.offset ?? 0;
+        if (pname === GL.UNIFORM_BUFFER_SIZE) return slot?.size ?? 0;
+        return null;
+      };
+    }
     this.drawingBufferWidth = width;
     this.drawingBufferHeight = height;
     this.canvas = { width, height };
@@ -142,7 +155,8 @@ export class MockWebGL2 {
   resetState() {
     this.defaultVao = { type: "VertexArray", elementBuffer: null, attributes: new Map(), default: true };
     this.s = {
-      program: null, vao: null, arrayBuffer: null, unpackBuffer: null, packBuffer: null, tfBuffer: null,
+      program: null, vao: null, arrayBuffer: null, unpackBuffer: null, packBuffer: null, tfBuffer: null, ubo: null,
+      indexedUbo: new Map(),
       activeTexture: GL.TEXTURE0,
       textures: Array.from({ length: UNITS }, () => null), samplers: Array.from({ length: UNITS }, () => null),
       arrayTextures: Array.from({ length: UNITS }, () => null),
@@ -191,6 +205,7 @@ export class MockWebGL2 {
     return {
       program: s.program, vao: s.vao, elementBuffer: vao.elementBuffer, arrayBuffer: s.arrayBuffer,
       unpackBuffer: s.unpackBuffer, packBuffer: s.packBuffer, tfBuffer: s.tfBuffer, activeTexture: s.activeTexture,
+      ...(this.rawInputs ? { ubo: s.ubo, indexedUbo: Object.fromEntries([...s.indexedUbo.entries()].map(([k, v]) => [k, { ...v }])) } : {}),
       textures: [...s.textures], arrayTextures: [...s.arrayTextures], samplers: [...s.samplers],
       pixel: { ...s.pixel }, caps: { ...s.caps },
       blend: [...s.blend], depthMask: s.depthMask, colorMask: [...s.colorMask], viewport: [...s.viewport],
@@ -225,6 +240,11 @@ export class MockWebGL2 {
       case GL.PIXEL_UNPACK_BUFFER_BINDING: return s.unpackBuffer;
       case GL.PIXEL_PACK_BUFFER_BINDING: return s.packBuffer;
       case GL.TRANSFORM_FEEDBACK_BUFFER_BINDING: return s.tfBuffer;
+      case GL.UNIFORM_BUFFER_BINDING: return s.ubo;
+      case GL.MAX_UNIFORM_BUFFER_BINDINGS: return 24;
+      case GL.MAX_UNIFORM_BLOCK_SIZE: return 65536;
+      case GL.UNIFORM_BUFFER_OFFSET_ALIGNMENT: return 256;
+      case GL.MAX_TEXTURE_IMAGE_UNITS: return 16;
       case GL.ACTIVE_TEXTURE: return s.activeTexture;
       case GL.TEXTURE_BINDING_2D: return s.textures[unit];
       case GL.SAMPLER_BINDING: return s.samplers[unit];
@@ -344,9 +364,25 @@ export class MockWebGL2 {
     else if (target === GL.PIXEL_UNPACK_BUFFER) this.s.unpackBuffer = b;
     else if (target === GL.PIXEL_PACK_BUFFER) this.s.packBuffer = b;
     else if (target === GL.TRANSFORM_FEEDBACK_BUFFER) this.s.tfBuffer = b;
+    else if (target === GL.UNIFORM_BUFFER) this.s.ubo = b;
     else this.violate(`bindBuffer target 0x${target?.toString(16)}`);
   }
-  bindBufferBase(target, index, b) { this.log("bindBufferBase", [target, index, b]); this.bindBuffer(target, b); }
+  bindBufferBase(target, index, b) {
+    this.log("bindBufferBase", [target, index, b]);
+    this.bindBuffer(target, b);
+    if (target === GL.UNIFORM_BUFFER) {
+      if (b) this.s.indexedUbo.set(index, { buffer: b, offset: 0, size: 0 });
+      else this.s.indexedUbo.delete(index);
+    }
+  }
+  bindBufferRange(target, index, b, offset, size) {
+    this.log("bindBufferRange", [target, index, b, offset, size]);
+    this.bindBuffer(target, b);
+    if (target === GL.UNIFORM_BUFFER) {
+      if (b) this.s.indexedUbo.set(index, { buffer: b, offset, size });
+      else this.s.indexedUbo.delete(index);
+    }
+  }
   bindFramebuffer(target, f) {
     this.log("bindFramebuffer", [target, f]);
     if (f && !this.check(f, "Framebuffer", "bindFramebuffer")) return;
@@ -387,6 +423,8 @@ export class MockWebGL2 {
       if (s.unpackBuffer === o) s.unpackBuffer = null;
       if (s.packBuffer === o) s.packBuffer = null;
       if (s.tfBuffer === o) s.tfBuffer = null;
+      if (s.ubo === o) s.ubo = null;
+      for (const [idx, slot] of s.indexedUbo) if (slot.buffer === o) s.indexedUbo.delete(idx);
       const vao = s.vao ?? this.defaultVao;
       if (vao.elementBuffer === o) vao.elementBuffer = null;
     }
@@ -431,6 +469,8 @@ export class MockWebGL2 {
   }
   getActiveUniform(p, i) { return { name: p.uniformList[i] }; }
   getUniformLocation(p, name) { return p.uniformList.includes(name) ? { program: p, name } : null; }
+  getUniformBlockIndex() { return 0; }
+  uniformBlockBinding() {}
   setUniform(loc, value) {
     if (!loc) return;
     if (loc.program !== this.s.program) this.violate(`uniform ${loc.name} set on a program that is not current`);
@@ -443,7 +483,9 @@ export class MockWebGL2 {
   uniform4f(l, a, b, c, d) { this.setUniform(l, [a, b, c, d]); }
   uniform2i(l, a, b) { this.setUniform(l, [a, b]); }
   uniform3i(l, a, b, c) { this.setUniform(l, [a, b, c]); }
+  uniform3ui(l, a, b, c) { this.setUniform(l, [a, b, c]); }
   uniform1fv(l, v) { this.setUniform(l, Array.from(v)); }
+  uniform3iv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform4iv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform4fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform2fv(l, v) { this.setUniform(l, Array.from(v)); }
@@ -456,7 +498,8 @@ export class MockWebGL2 {
   // ---- buffers / vertex state
   boundBuffer(target) {
     return target === GL.ARRAY_BUFFER ? this.s.arrayBuffer : target === GL.ELEMENT_ARRAY_BUFFER
-      ? (this.s.vao ?? this.defaultVao).elementBuffer : target === GL.TRANSFORM_FEEDBACK_BUFFER ? this.s.tfBuffer : null;
+      ? (this.s.vao ?? this.defaultVao).elementBuffer : target === GL.TRANSFORM_FEEDBACK_BUFFER ? this.s.tfBuffer
+      : target === GL.UNIFORM_BUFFER ? this.s.ubo : null;
   }
   bufferData(target, data, usage) {
     this.log("bufferData", [target, typeof data === "number" ? data : data.byteLength, usage]);
@@ -581,8 +624,9 @@ export class MockWebGL2 {
     // One texel of a pool layer attached for value inspection.
     const pool = this.s.readFbo?.texture;
     if (f === GL.RGBA_INTEGER && pool?.image) return out.set([pool.image[(this.s.readFbo.layer * pool.h + y) * pool.w + x], 0, 0, 1]);
-    // The self-tests: the per-tile decode probe, then the paged addressing probe.
-    out.set(this.s.program?.uniformList.includes("u_pool") ? this.pagedPixel : this.selfTestPixel);
+    // The self-tests: the per-tile decode probe, the paged addressing probe, and the raw inputs probe.
+    if (this.s.program?.uniformList.includes("s0")) out.set([109, 255, 0, 255]);
+    else out.set(this.s.program?.uniformList.includes("u_pool") ? this.pagedPixel : this.selfTestPixel);
   }
 
   // ---- draws
@@ -633,8 +677,8 @@ export class MockWebGL2 {
     }
     if (s.depthMask) this.violate("draw with depth writes enabled");
     if (!s.colorMask.every(Boolean)) this.violate("draw with a partial color mask");
-    if (s.samplers[0] || s.samplers[1]) this.violate("draw with a sampler object overriding texelFetch units");
     if (p.values.u_tile !== undefined) {
+      if (s.samplers[0] || s.samplers[1]) this.violate("draw with a sampler object overriding texelFetch units");
       const tex = s.textures[p.values.u_tile];
       if (!tex || !this.alive(tex)) this.violate("draw with no live tile texture on u_tile's unit");
     }
@@ -648,9 +692,16 @@ export class MockWebGL2 {
       if (!pageTable || !this.alive(pageTable)) this.violate("paged draw with no live page table on u_pt's unit");
       const units = [p.values.u_pool, p.values.u_pt, ...(p.uniformList.includes("u_lut") ? [p.values.u_lut] : [])];
       if (units.some((u) => u === undefined) || new Set(units).size !== units.length) this.violate("paged draw with samplers sharing a unit");
-      if (s.samplers[p.values.u_pt]) this.violate("draw with a sampler object overriding the page table unit");
+      for (const u of units) if (s.samplers[u]) this.violate(`draw with a sampler object overriding unit ${u}`);
       if (!(p.values.u_levels >= 1) || !p.values.u_pool_geometry || p.values.u_level_anchor?.length !== 4 * p.values.u_levels) {
         this.violate("paged draw without its scene uniforms");
+      }
+    } else if (p.uniformList.includes("raw0")) {
+      for (const name of p.uniformList) {
+        if (name.startsWith("raw") || name.startsWith("table") || name === "u_lut") {
+          const u = p.values[name];
+          if (u !== undefined && s.samplers[u]) this.violate(`draw with a sampler object overriding unit ${u}`);
+        }
       }
     }
     // `vertices`: the words of every drawn index; `origins`: those of every instance (world copy).

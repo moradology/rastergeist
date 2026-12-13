@@ -15,7 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
 import {
-  CAP, WORLD, GLStateGuard, SharedTileRenderer, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
+  CAP, WORLD, GLStateGuard, SharedTileRenderer, TEXTURE_UNITS, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, frameGuardScope, fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
 } from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
 import {
@@ -232,6 +232,270 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.deepEqual(leaked.sort(), ["BLEND", "UNPACK_FLIP_Y_WEBGL", "textures[1]"].sort());
     assert.deepEqual(guard.restore(true), []);
     assert.deepEqual(GLStateGuard.diff(gl, GLStateGuard.snapshot(gl)), []);
+  });
+
+  // ----------------------------------------------------------------------------------------
+  // Issue #84: scoped GLStateGuard footprint per frame
+  // ----------------------------------------------------------------------------------------
+
+  function dirtyAllUnits(gl) {
+    dirtyMapLibreState(gl);
+    for (let u = 0; u < 16; u++) {
+      gl.activeTexture(gl.TEXTURE0 + u);
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, gl.createTexture());
+      gl.bindSampler(u, gl.createSampler());
+    }
+    gl.activeTexture(gl.TEXTURE5);
+    if (gl.rawInputs) {
+      const ubo = gl.createBuffer();
+      const idxUbo = gl.createBuffer();
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, 22, idxUbo, 256, 512);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+    }
+  }
+
+  function countGlCalls(gl, fn) {
+    const proto = Object.getPrototypeOf(gl);
+    const names = new Set([
+      ...Object.getOwnPropertyNames(proto),
+      ...Object.getOwnPropertyNames(gl),
+    ]);
+    const saved = [];
+    let total = 0, getParameter = 0;
+    const byName = Object.create(null);
+    const skip = new Set(["constructor", "log", "violate", "make", "alive", "check", "live", "state",
+      "resetState", "setCap", "stencilState", "deleteObject", "setUniform", "boundBuffer",
+      "attribute", "tileAttributes", "isContextLost"]);
+    for (const name of names) {
+      if (skip.has(name)) continue;
+      const own = Object.hasOwn(gl, name);
+      const orig = gl[name];
+      if (typeof orig !== "function") continue;
+      saved.push([name, own, orig]);
+      gl[name] = function (...args) {
+        total++;
+        if (name === "getParameter") getParameter++;
+        byName[name] = (byName[name] ?? 0) + 1;
+        return orig.apply(this, args);
+      };
+    }
+    try {
+      fn();
+    } finally {
+      for (const [name, own, orig] of saved) {
+        if (own) gl[name] = orig;
+        else delete gl[name];
+      }
+    }
+    return { total, getParameter, byName };
+  }
+
+  function encodeRawManifest(cx, cy, res, inputCount) {
+    const f32Bits = (x) => new Uint32Array(Float32Array.of(x).buffer)[0];
+    const f = new PagedFixture({
+      origin: [cx - 32 * res, cy + 32 * res], res, pageLog2: 5, cells: 2,
+      levels: [{ ifd: 0, dims: [64, 64], tile: [64, 64], value: () => 42 }],
+    });
+    const scene = f.scene();
+    scene.levels[0].window = 0;
+    // Build a 1-segment program with `inputCount` BAND instructions (one per raw input).
+    const segWords = [
+      inputCount, 0, 1, (inputCount << 8) | inputCount,
+      ...Array.from({ length: Math.ceil(inputCount / 4) * 4 }, (_, k) => (k < inputCount ? (k << 8) : 0)),
+    ];
+    for (let i = 0; i < inputCount; i++) {
+      segWords.push(i, f32Bits(1.0), f32Bits(0.0), 0);
+    }
+    const layerWords = [inputCount, 1];
+    for (let i = 0; i < inputCount; i++) {
+      // binding: poolId=i+1, source=i, band=0, dtype=2 (U16), flags=0, nodata(2), scale, addOffset, levels=1, (ifd=0, win=0)
+      layerWords.push(i + 1, i, 0, 2, 0, 0, 0, f32Bits(1.0), f32Bits(0.0), 1, 0, 0);
+    }
+    layerWords.push(segWords.length, 1, ...segWords, f32Bits(0), f32Bits(100), 2);
+    const layerSection = Uint32Array.from(layerWords);
+    const commands = [];
+    for (let i = 0; i < inputCount; i++) {
+      const poolId = i + 1;
+      commands.push(
+        [(poolId << 8) | V4.POOL, 5 | (1 << 8) | (3 << 16), 1, 1 | (1 << 16), 1],
+        [(poolId << 8) | V4.WIN, 0, 0, 0, 0],
+        [(poolId << 8) | V4.MAP, 0, 0, 0, 0],
+      );
+    }
+    // flags: V4_FLAG_ROW_STREAMING (4) | V4_FLAG_GPU_EXPR (16)
+    const base = encodeV4({ seq: takeSeq(), flags: 4 | 16, commands, scenes: [scene] });
+    const cmdEnd = 32 + 20 * commands.length;
+    const blob = new Uint8Array(base.byteLength + layerSection.byteLength);
+    blob.set(base.subarray(0, cmdEnd), 0);
+    blob.set(new Uint8Array(layerSection.buffer), cmdEnd);
+    blob.set(base.subarray(cmdEnd), cmdEnd + layerSection.byteLength);
+    new DataView(blob.buffer).setUint32(28, layerSection.length, true);
+    return blob;
+  }
+
+  test("scoped GLStateGuard: scalar draw-only frame leaks 0 state across all 16 units and cuts GL/getParameter calls", (t) => {
+    const h = setup(t, { dirty: true, layer: { verifyState: false, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+    h.mirror.flush(h.worker);
+    // First frame drains manifest + strips (conservative), then draws.
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), initial, "after manifest+upload frame");
+    assert.deepEqual(h.gl.violations, []);
+
+    // Measure unscoped 15-unit guard baseline on the same context.
+    const unscopedGuard = new GLStateGuard(h.gl);
+    const baseline = countGlCalls(h.gl, () => {
+      unscopedGuard.save(false);
+      unscopedGuard.prepareDraw();
+      unscopedGuard.restore(false);
+    });
+    assertSameState(h.gl.state(), initial, "after baseline");
+
+    // Measure an ordinary steady-state scalar draw frame.
+    const scope = frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false);
+    assert.deepEqual(scope, { units: [0, 1, 2], full: false, upload: false, draw: true, ubo: false });
+    h.gl.draws.length = 0;
+    const scoped = countGlCalls(h.gl, () => h.layer.render(h.gl, h.cam.matrix));
+    assert.equal(h.gl.draws.length, 1);
+    assertSameState(h.gl.state(), initial, "0 leaks across all 16 units on scalar draw");
+    assert.deepEqual(h.gl.violations, []);
+
+    // Verify major reduction vs 15-unit baseline (~204 guard calls / 67 getParameter -> <= 97 / <= 31).
+    assert.ok(baseline.total >= 200, `baseline guard calls ${baseline.total} >= 200`);
+    assert.equal(baseline.getParameter, 67, "baseline guard uses 67 getParameter calls");
+    assert.ok(scoped.total <= 120, `scoped full frame total GL calls ${scoped.total} <= 120 (baseline guard alone was ${baseline.total})`);
+    assert.ok(scoped.getParameter <= 31, `scoped frame getParameter calls ${scoped.getParameter} <= 31 (baseline guard alone was ${baseline.getParameter})`);
+  });
+
+  test("scoped GLStateGuard: RGB draw-only frame guards only units [0, 2] with 0 leaks across all 16 units", (t) => {
+    const h = setup(t, { dirty: true, layer: { verifyState: false, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }), { rgba: true });
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), initial, "after RGB manifest+upload frame");
+
+    const scope = frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false);
+    assert.deepEqual(scope, { units: [0, 2], full: false, upload: false, draw: true, ubo: false });
+    h.gl.draws.length = 0;
+    const scoped = countGlCalls(h.gl, () => h.layer.render(h.gl, h.cam.matrix));
+    assert.equal(h.gl.draws.length, 1);
+    assertSameState(h.gl.state(), initial, "0 leaks across all 16 units on RGB draw (including untouched unit 1)");
+    assert.deepEqual(h.gl.violations, []);
+    assert.ok(scoped.getParameter <= 25, `RGB draw getParameter ${scoped.getParameter} <= 25`);
+  });
+
+  test("scoped GLStateGuard: 2-input and 7-input raw GPU expression frames scope units and UBO with 0 leaks", (t) => {
+    for (const inputs of [2, 7]) {
+      const h = setup(t, { dirty: true, gl: { rawInputs: true }, layer: { verifyState: false, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+      dirtyAllUnits(h.gl);
+      const initial = h.gl.state();
+      const blob = encodeRawManifest(h.cx, h.cy, resAt(VIEW.zoom), inputs);
+      h.worker.emit({
+        type: "relay", epoch: h.init.epoch, bytes: blob.byteLength,
+        ops: [
+          { op: "layer", sources: `raw-${inputs}`, expr: "raw", rgba: false },
+          { op: "style", min: 0, max: 100, bilinear: true, lut: LUT, discrete: false },
+          { op: "manifest", bytes: blob },
+        ],
+      });
+      // Frame 1: manifest install (conservative 15-unit guard).
+      h.layer.render(h.gl, h.cam.matrix);
+      assertSameState(h.gl.state(), initial, `${inputs}-input raw after manifest`);
+      assert.deepEqual(h.gl.violations, []);
+
+      // Frame 2: steady-state raw draw.
+      const scope = frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false);
+      const expectedUnits = inputs === 7 ? [...TEXTURE_UNITS] : [0, 1, 2, 3, 14];
+      assert.deepEqual(scope, { units: expectedUnits, full: false, upload: false, draw: true, ubo: true });
+      h.gl.draws.length = 0;
+      const scoped = countGlCalls(h.gl, () => h.layer.render(h.gl, h.cam.matrix));
+      assert.equal(h.gl.draws.length, 1);
+      assertSameState(h.gl.state(), initial, `0 leaks across all 16 units + UBO on ${inputs}-input raw draw`);
+      assert.deepEqual(h.gl.violations, []);
+      if (inputs === 2) {
+        assert.ok(scoped.getParameter <= 36, `2-input raw getParameter ${scoped.getParameter} <= 36`);
+      }
+    }
+  });
+
+  test("scoped GLStateGuard: upload-only frame skips draw state and guards only upload units with 0 leaks", (t) => {
+    const h = setup(t, { dirty: true, layer: { verifyState: false, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    // Queue a style LUT upload before any manifest is installed (drawsData === false -> upload-only).
+    h.worker.emit({
+      type: "relay", epoch: h.init.epoch, bytes: LUT.byteLength,
+      ops: [{ op: "style", min: 0, max: 4000, bilinear: true, lut: LUT, discrete: false }],
+    });
+    const scope = frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false);
+    assert.deepEqual(scope, { units: [0], full: false, upload: true, draw: false, ubo: false });
+    h.gl.draws.length = 0;
+    const scoped = countGlCalls(h.gl, () => h.layer.render(h.gl, h.cam.matrix));
+    assert.equal(h.gl.draws.length, 0);
+    assertSameState(h.gl.state(), initial, "0 leaks across all 16 units on upload-only frame");
+    assert.deepEqual(h.gl.violations, []);
+    assert.ok(scoped.getParameter <= 16, `upload-only getParameter ${scoped.getParameter} <= 16`);
+    assert.ok(scoped.total <= 60, `upload-only total GL calls ${scoped.total} <= 60`);
+  });
+
+  test("scoped GLStateGuard: mixed upload + draw frame guards exact union [0, 1, 2] with 0 leaks", (t) => {
+    const h = setup(t, { dirty: true, layer: { verifyState: false, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    dirtyAllUnits(h.gl);
+    const initial = h.gl.state();
+    const tiles = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), nx: 1, ny: 1 });
+    const f = new PagedFixture({
+      origin: tiles[0].origin, res: tiles[0].extent[2] / tiles[0].w, pageLog2: 5, cells: 2,
+      levels: [{ ifd: 0, dims: [64, 64], tile: [64, 64], value: (x, y) => valueAt(tiles[0], y, x) }],
+    });
+    // Frame 1: install manifest only (no strips yet).
+    h.mirror.layer("https://example.test/dem.tif,0", "b0", false);
+    h.mirror.style(0, 4000, true, LUT, false);
+    h.mirror.manifest(f.manifest());
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), initial, "after manifest frame");
+
+    // Frame 2: stream a strip into the installed view (mixed upload + draw).
+    h.mirror.upload(...f.strip(0, 0, 0, 0, 16));
+    h.mirror.flush(h.worker);
+    const scope = frameGuardScope(h.layer._renderer, h.layer._queue, h.layer._queueHead, h.layer._uploadBudget.bytes, false);
+    assert.deepEqual(scope, { units: [0, 1, 2], full: false, upload: true, draw: true, ubo: false });
+    h.gl.draws.length = 0;
+    const scoped = countGlCalls(h.gl, () => h.layer.render(h.gl, h.cam.matrix));
+    assert.equal(h.gl.draws.length, 1);
+    assertSameState(h.gl.state(), initial, "0 leaks across all 16 units on mixed upload+draw frame");
+    assert.deepEqual(h.gl.violations, []);
+    // Note: withUnpackState inside PagePool.upload adds 3 getParameter calls (alignment, rowLength, unpackBuffer).
+    assert.ok(scoped.getParameter <= 38, `mixed upload+draw getParameter ${scoped.getParameter} <= 38`);
+  });
+
+  test("frameGuardScope falls back conservatively on manifest and unknown ops, and scopes stack/composite/readback", () => {
+    const emptyRenderer = { drawsData: false, installed: false, stale: false, mosaicClaims: false, pools: new Map() };
+    assert.deepEqual(
+      frameGuardScope(emptyRenderer, [{ op: { op: "manifest", bytes: new Uint8Array(0) }, cost: 0 }], 0, Infinity, false),
+      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
+    );
+    assert.deepEqual(
+      frameGuardScope(emptyRenderer, [{ op: { op: "unknownFutureOp" }, cost: 0 }], 0, Infinity, false),
+      { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true },
+    );
+    assert.deepEqual(
+      frameGuardScope(emptyRenderer, [{ op: { op: "stackAnalytics" }, cost: 0 }], 0, Infinity, false),
+      { units: [], full: true, upload: true, draw: false, ubo: false },
+    );
+    assert.deepEqual(
+      frameGuardScope({ ...emptyRenderer, drawsData: true, viewportComposite: {} }, [], 0, Infinity, false),
+      { units: [0, 1], full: false, upload: false, draw: true, ubo: false },
+    );
+    assert.deepEqual(
+      frameGuardScope({ ...emptyRenderer, drawsData: true, stack: { op: 1 } }, [], 0, Infinity, false),
+      { units: [0, 1, 2], full: false, upload: false, draw: true, ubo: false },
+    );
   });
 });
 

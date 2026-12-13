@@ -32,8 +32,136 @@ export const DEFAULT_UPLOAD_BUDGET = Object.freeze({ bytes: 4 * 1024 * 1024, ms:
 /** Default hillshade parameters. */
 export const DEFAULT_HILLSHADE = Object.freeze({ enabled: false, azimuth: 315, altitude: 45, strength: 0.65, exaggeration: 1 });
 // Seven native inputs use a data and a page-table unit each. Unit 14 holds the colour ramp.
-const TEXTURE_UNITS = Array.from({length: 15}, (_, i) => i);
+export const TEXTURE_UNITS = Object.freeze(Array.from({length: 15}, (_, i) => i));
+const UNITS_EMPTY = Object.freeze([]);
+const UNITS_0 = Object.freeze([0]);
+const UNITS_01 = Object.freeze([0, 1]);
+const UNITS_02 = Object.freeze([0, 2]);
+const UNITS_012 = Object.freeze([0, 1, 2]);
+const ALL_UNITS_MASK = (1 << TEXTURE_UNITS.length) - 1;
 export const TELEMETRY_INTERVAL_MS = 250;
+
+function unitsFromMask(mask) {
+  if (mask === 0) return UNITS_EMPTY;
+  if (mask === 1) return UNITS_0;
+  if (mask === 3) return UNITS_01;
+  if (mask === 5) return UNITS_02;
+  if (mask === 7) return UNITS_012;
+  if (mask === ALL_UNITS_MASK) return TEXTURE_UNITS;
+  const units = [];
+  for (let u = 0; u < TEXTURE_UNITS.length; u++) if (mask & (1 << u)) units.push(u);
+  return units;
+}
+
+function hasDirtyPages(renderer) {
+  if (!renderer?.pools) return false;
+  for (const pool of renderer.pools.values()) {
+    const dirty = pool.dirty;
+    if (!dirty) continue;
+    for (let i = 0; i < dirty.length; i++) if (dirty[i]) return true;
+  }
+  return false;
+}
+
+/**
+ * Compute the minimal GLStateGuard scope `{ units, full, upload, draw, ubo }` for a MapLibre
+ * frame given the renderer's current state and the pending upload queue prefix within the
+ * frame's byte budget. Falls back conservatively to all 15 texture units for manifest/resource
+ * setup or any operation whose footprint is unknown.
+ */
+export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceScenes = false) {
+  const pending = queue.length - queueHead;
+  let full = Boolean(sourceScenes || renderer.mosaicClaims);
+  let upload = pending > 0;
+  let willDraw = renderer.drawsData;
+  let pendingComposite = false;
+  let unitMask = 0;
+
+  if (pending > 0) {
+    let bytes = 0, ops = 0;
+    for (let i = queueHead; i < queue.length; i++) {
+      const item = queue[i];
+      if (ops > 0 && (bytes >= budgetBytes || item.cost + bytes > budgetBytes)) break;
+      const op = item.op;
+      switch (op?.op) {
+        case "scenes":
+        case "layer":
+          if (renderer.installed && renderer.stale) willDraw = true;
+          break;
+        case "style":
+          if (op.lut) unitMask |= 1 << 0;
+          break;
+        case "strip":
+          unitMask |= (1 << 0) | (1 << 2);
+          break;
+        case "viewportComposite":
+          unitMask |= (1 << 0) | (1 << 1);
+          willDraw = true;
+          pendingComposite = true;
+          break;
+        case "compositePatch":
+          unitMask |= 1 << 0;
+          break;
+        case "stackAnalytics":
+          full = true;
+          break;
+        case "clear":
+        case "resetSequence":
+          break;
+        case "manifest":
+        default:
+          return { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true };
+      }
+      bytes += item.cost;
+      ops++;
+    }
+  }
+
+  if (hasDirtyPages(renderer)) {
+    unitMask |= 1 << 2;
+    upload = true;
+  }
+
+  let ubo = false;
+  if (willDraw) {
+    if (pendingComposite || renderer.viewportComposite) {
+      unitMask |= (1 << 0) | (1 << 1);
+    } else if (renderer.stack) {
+      unitMask |= (1 << 0) | (1 << 1) | (1 << 2);
+    } else if (renderer.gpuLayer) {
+      ubo = true;
+      unitMask |= 1 << 14;
+      let maxInputs = 0;
+      const scenes = renderer.pagedScenes;
+      if (scenes?.length) {
+        for (const scene of scenes) {
+          const n = (scene.rawLayer ?? renderer.gpuLayer)?.bindings?.length ?? 0;
+          if (!n || n > 7) return { units: TEXTURE_UNITS, full, upload: true, draw: true, ubo: true };
+          if (n > maxInputs) maxInputs = n;
+        }
+      } else {
+        const n = renderer.gpuLayer.bindings?.length ?? 0;
+        if (!n || n > 7) return { units: TEXTURE_UNITS, full, upload: true, draw: true, ubo: true };
+        maxInputs = n;
+      }
+      unitMask |= (1 << (2 * maxInputs)) - 1;
+      if (renderer.mosaicClaims && scenes.length >= 2) {
+        full = true;
+        unitMask |= 1 << 0;
+      }
+    } else if (renderer.pagedScenes?.length > 0 && renderer.pool?.geometry) {
+      unitMask |= renderer.isRgba ? ((1 << 0) | (1 << 2)) : ((1 << 0) | (1 << 1) | (1 << 2));
+      if (renderer.mosaicClaims && renderer.pagedScenes.length >= 2) {
+        full = true;
+        unitMask |= 1 << 0;
+      }
+    } else {
+      return { units: TEXTURE_UNITS, full, upload: true, draw: true, ubo: true };
+    }
+  }
+
+  return { units: unitsFromMask(unitMask), full, upload, draw: willDraw, ubo };
+}
 
 // ---------------------------------------------------------------------------------------------
 // WebGL2 state hygiene
@@ -86,46 +214,63 @@ export class GLStateGuard {
     this.units = units;
     this.uboPoint = gl.getIndexedParameter ? expressionBinding(gl) : undefined;
     this.saved = null;
+    this.savedUnits = null;
     this.depth = 0;
     this.checks = 0;
     this.leaks = 0;
     this.lastLeak = null;
   }
 
-  static snapshot(gl, units = TEXTURE_UNITS, full = false, uboPoint) {
+  static snapshot(gl, units = TEXTURE_UNITS, fullOrScope = false, uboPoint) {
+    const scope = typeof fullOrScope === "object" && fullOrScope !== null
+      ? fullOrScope
+      : { full: Boolean(fullOrScope) };
+    const full = Boolean(scope.full);
+    const upload = full || scope.upload !== false;
+    const draw = full || scope.draw !== false;
+    const ubo = full || scope.ubo !== false;
     const get = (name) => gl.getParameter(gl[name]);
     const s = {
-      program: get("CURRENT_PROGRAM"),
-      vao: get("VERTEX_ARRAY_BINDING"),
-      arrayBuffer: get("ARRAY_BUFFER_BINDING"),
-      elementBuffer: get("ELEMENT_ARRAY_BUFFER_BINDING"),
-      unpackBuffer: get("PIXEL_UNPACK_BUFFER_BINDING"),
       activeTexture: get("ACTIVE_TEXTURE"),
       textures: [],
       arrayTextures: [],
       samplers: [],
-      pixelStore: UNPACK_DEFAULTS.map(([name]) => get(name)),
-      caps: CAPABILITIES.map((name) => gl.isEnabled(gl[name])),
-      blend: BLEND_PARAMS.map(get),
-      depthMask: get("DEPTH_WRITEMASK"),
-      colorMask: Array.from(get("COLOR_WRITEMASK") ?? []),
       full,
+      upload,
+      draw,
+      ubo,
     };
-    if (gl.getIndexedParameter && typeof gl.UNIFORM_BUFFER === "number") {
+    if (draw) {
+      s.program = get("CURRENT_PROGRAM");
+      s.vao = get("VERTEX_ARRAY_BINDING");
+      s.arrayBuffer = get("ARRAY_BUFFER_BINDING");
+      s.elementBuffer = get("ELEMENT_ARRAY_BUFFER_BINDING");
+      s.caps = CAPABILITIES.map((name) => gl.isEnabled(gl[name]));
+      s.blend = BLEND_PARAMS.map(get);
+      s.depthMask = get("DEPTH_WRITEMASK");
+      s.colorMask = Array.from(get("COLOR_WRITEMASK") ?? []);
+    }
+    if (upload) {
+      s.unpackBuffer = get("PIXEL_UNPACK_BUFFER_BINDING");
+      s.pixelStore = UNPACK_DEFAULTS.map(([name]) => get(name));
+    }
+    if (ubo && gl.getIndexedParameter && typeof gl.UNIFORM_BUFFER === "number") {
       s.uboPoint = uboPoint ?? expressionBinding(gl);
       s.ubo = get("UNIFORM_BUFFER_BINDING");
       s.indexedUbo = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, s.uboPoint);
       s.uboStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, s.uboPoint);
       s.uboSize = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, s.uboPoint);
     }
-    for (const unit of units) {
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      s.textures.push(get("TEXTURE_BINDING_2D"));
-      // The page pool is a TEXTURE_2D_ARRAY: its own binding point on each unit.
-      s.arrayTextures.push(get("TEXTURE_BINDING_2D_ARRAY"));
-      s.samplers.push(get("SAMPLER_BINDING"));
+    if (units.length) {
+      for (const unit of units) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        s.textures.push(get("TEXTURE_BINDING_2D"));
+        // The page pool is a TEXTURE_2D_ARRAY: its own binding point on each unit.
+        s.arrayTextures.push(get("TEXTURE_BINDING_2D_ARRAY"));
+        s.samplers.push(get("SAMPLER_BINDING"));
+      }
+      gl.activeTexture(s.activeTexture);
     }
-    gl.activeTexture(s.activeTexture);
     if (full) {
       s.renderbuffer = get("RENDERBUFFER_BINDING");
       s.clearStencil = get("STENCIL_CLEAR_VALUE");
@@ -146,30 +291,39 @@ export class GLStateGuard {
   }
 
   static apply(gl, s, units = TEXTURE_UNITS) {
-    // The element binding belongs to the VAO: rebind the VAO first.
-    gl.bindVertexArray(s.vao);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, s.elementBuffer);
-    gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
-    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, s.unpackBuffer);
-    if ("ubo" in s) {
+    if (s.draw !== false) {
+      // The element binding belongs to the VAO: rebind the VAO first.
+      gl.bindVertexArray(s.vao);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, s.elementBuffer);
+      gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
+      gl.useProgram(s.program);
+    }
+    if (s.upload !== false) {
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, s.unpackBuffer);
+    }
+    if ("uboPoint" in s) {
       if (s.indexedUbo && s.uboSize) gl.bindBufferRange(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo, s.uboStart, s.uboSize);
       else gl.bindBufferBase(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo);
       gl.bindBuffer(gl.UNIFORM_BUFFER, s.ubo);
     }
-    gl.useProgram(s.program);
-    units.forEach((unit, i) => {
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, s.textures[i]);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, s.arrayTextures[i]);
       gl.bindSampler(unit, s.samplers[i]);
-    });
+    }
     gl.activeTexture(s.activeTexture);
-    UNPACK_DEFAULTS.forEach(([name], i) => gl.pixelStorei(gl[name], s.pixelStore[i]));
-    CAPABILITIES.forEach((name, i) => (s.caps[i] ? gl.enable(gl[name]) : gl.disable(gl[name])));
-    gl.blendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
-    gl.blendEquationSeparate(s.blend[4], s.blend[5]);
-    gl.depthMask(s.depthMask);
-    if (s.colorMask.length === 4) gl.colorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+    if (s.upload !== false) {
+      UNPACK_DEFAULTS.forEach(([name], i) => gl.pixelStorei(gl[name], s.pixelStore[i]));
+    }
+    if (s.draw !== false) {
+      CAPABILITIES.forEach((name, i) => (s.caps[i] ? gl.enable(gl[name]) : gl.disable(gl[name])));
+      gl.blendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
+      gl.blendEquationSeparate(s.blend[4], s.blend[5]);
+      gl.depthMask(s.depthMask);
+      if (s.colorMask.length === 4) gl.colorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+    }
     if (s.full) {
       gl.bindRenderbuffer(gl.RENDERBUFFER, s.renderbuffer);
       gl.clearStencil(s.clearStencil);
@@ -191,11 +345,18 @@ export class GLStateGuard {
 
   /** Keys whose current value differs from snapshot `s` (empty = no leak). */
   static diff(gl, s, units = TEXTURE_UNITS) {
-    const now = GLStateGuard.snapshot(gl, units, s.full, s.uboPoint);
+    const now = GLStateGuard.snapshot(gl, units, {
+      full: s.full,
+      upload: s.upload !== false,
+      draw: s.draw !== false,
+      ubo: s.ubo !== false,
+    }, s.uboPoint);
     const out = [];
     for (const key of Object.keys(s)) {
       const a = s[key], b = now[key];
-      if (Array.isArray(a) && a.length && typeof a[0] !== "number" && typeof a[0] !== "boolean") {
+      if (key === "textures" || key === "arrayTextures" || key === "samplers") {
+        a.forEach((v, i) => { if (!sameValue(v, b[i])) out.push(`${key}[${units[i]}]`); });
+      } else if (Array.isArray(a) && a.length && typeof a[0] !== "number" && typeof a[0] !== "boolean") {
         a.forEach((v, i) => { if (!sameValue(v, b[i])) out.push(`${key}[${i}]`); });
       } else if (Array.isArray(a) && (key === "pixelStore" || key === "packStore" || key === "caps" || key === "blend")) {
         const names = key === "pixelStore" ? UNPACK_DEFAULTS.map(([n]) => n) : key === "packStore" ? PACK_DEFAULTS.map(([n]) => n)
@@ -209,20 +370,28 @@ export class GLStateGuard {
   }
 
   /** Snapshot now. Nested saves are counted; only the outermost one restores. */
-  save(full = false) {
-    if (this.depth++ === 0) this.saved = GLStateGuard.snapshot(this.gl, this.units, full, this.uboPoint);
+  save(fullOrOptions = false) {
+    if (this.depth++ === 0) {
+      const opts = typeof fullOrOptions === "object" && fullOrOptions !== null
+        ? fullOrOptions
+        : { full: Boolean(fullOrOptions) };
+      const units = opts.units ?? this.units;
+      this.savedUnits = units;
+      this.saved = GLStateGuard.snapshot(this.gl, units, opts, this.uboPoint);
+    }
   }
 
   /** Restore the outermost snapshot; with `verify`, re-read and count any leaked state. */
   restore(verify = false) {
     if (--this.depth > 0 || !this.saved) return [];
-    const s = this.saved;
+    const s = this.saved, units = this.savedUnits ?? this.units;
     this.saved = null;
+    this.savedUnits = null;
     if (this.gl.isContextLost?.()) return [];
-    GLStateGuard.apply(this.gl, s, this.units);
+    GLStateGuard.apply(this.gl, s, units);
     if (!verify) return [];
     this.checks++;
-    const leaked = GLStateGuard.diff(this.gl, s, this.units);
+    const leaked = GLStateGuard.diff(this.gl, s, units);
     if (leaked.length) {
       this.leaks += leaked.length;
       this.lastLeak = leaked;
@@ -231,12 +400,12 @@ export class GLStateGuard {
   }
 
   /** Run `fn` between save() and restore(); restores even when `fn` throws. */
-  run(fn, { full = false, verify = false } = {}) {
-    this.save(full);
+  run(fn, options = {}) {
+    this.save(options);
     try {
       return fn();
     } finally {
-      this.restore(verify);
+      this.restore(Boolean(options.verify));
     }
   }
 
@@ -255,7 +424,7 @@ export class GLStateGuard {
   }
 
   /** The draw state: premultiplied "over", no depth/stencil/scissor/cull, all channels written. */
-  prepareDraw() {
+  prepareDraw(units = this.savedUnits ?? this.units) {
     const gl = this.gl;
     for (const name of CAPABILITIES) if (name !== "BLEND") gl.disable(gl[name]);
     gl.enable(gl.BLEND);
@@ -263,7 +432,7 @@ export class GLStateGuard {
     gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
     gl.depthMask(false);
     gl.colorMask(true, true, true, true);
-    for (const unit of this.units) gl.bindSampler(unit, null);
+    for (const unit of units) gl.bindSampler(unit, null);
   }
 }
 
