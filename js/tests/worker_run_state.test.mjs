@@ -655,3 +655,95 @@ for (const kind of ["probe", "pointSeries"]) {
     });
   }
 }
+
+test("RelayForwarder suppresses style ops and byte accounting while suspended", () => {
+  const ops = [];
+  const sink = { suspended: true, inflight: 0, op(op, transfer = [], bytes = 0) { ops.push(op); this.inflight += bytes; } };
+  const forwarder = new RelayForwarder(sink);
+  const lut = new Uint8Array(1024).fill(255);
+  for (let i = 0; i < 200; i++) {
+    forwarder.style(i, i + 100, i % 2 === 0, lut, false);
+  }
+  assert.equal(ops.length, 0);
+  assert.equal(sink.inflight, 0);
+  assert.equal(forwarder.bilinear, false);
+
+  sink.suspended = false;
+  forwarder.style(10, 200, true, lut, true);
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].op, "style");
+  assert.equal(sink.inflight, 1024);
+  assert.equal(forwarder.bilinear, true);
+});
+
+test("hundreds of style and palette updates while relay-suspended emit 0 ops, 0 inflight growth, and restore cleanly", async t => {
+  const h = await setup(t, { relay: true, autoAll: true });
+  await h.view();
+  for (let i = 0; i < 200 && !h.events.some(e => e.type === "done" || e.type === "error"); i++) await flush();
+  assert.ok(h.events.some(e => e.type === "done"), JSON.stringify(h.events.filter(e => e.type === "error")));
+
+  // Acknowledge all epoch-1 relay traffic so inflight starts at 0.
+  const epoch1Bytes = h.events.filter(e => e.type === "relay" && e.epoch === 1).reduce((s, e) => s + e.bytes, 0);
+  await h.send({ type: "relayAck", epoch: 1, bytes: epoch1Bytes });
+  assert.equal((await h.rendererState()).relayInflight, 0);
+
+  // Suspend relay (e.g. MapLibre WebGL context loss) and spam 250 style/palette updates.
+  await h.send({ type: "relaySuspend" });
+  const beforeSuspendEvents = h.events.length;
+  const finalPalette = new Uint8Array(1024);
+  for (let i = 0; i < 256; i++) {
+    finalPalette[4 * i] = i;
+    finalPalette[4 * i + 1] = 255 - i;
+    finalPalette[4 * i + 2] = (i * 3) & 255;
+    finalPalette[4 * i + 3] = 255;
+  }
+
+  for (let i = 1; i <= 250; i++) {
+    const isFinal = i === 250;
+    const style = isFinal
+      ? { vmin: 12, vmax: 234, resample: 0, paletteBytes: finalPalette, discrete: true }
+      : i % 2 === 0
+        ? { vmin: i, vmax: i + 100, resample: 1, rampKind: i % 5 }
+        : { vmin: i, vmax: i + 50, resample: 0, paletteBytes: new Uint8Array(1024).fill(i & 255), discrete: true };
+    await h.send({ type: "nativeStyle", seq: i, style });
+  }
+  await flush();
+
+  const duringSuspend = h.events.slice(beforeSuspendEvents);
+  const styled = duringSuspend.filter(e => e.type === "nativeStyled");
+  assert.equal(styled.length, 250);
+  assert.ok(styled.every(e => e.applied === true), "every style update is still retained and acknowledged");
+  const suspendedRelay = duringSuspend.filter(e => e.type === "relay");
+  assert.equal(suspendedRelay.length, 0, "no renderer ops transmitted while suspended");
+
+  const suspendedState = await h.rendererState();
+  assert.equal(suspendedState.relaySuspended, true);
+  assert.equal(suspendedState.relayInflight, 0, "no inflight credit growth while suspended");
+  assert.deepEqual(suspendedState.replayStyle, {
+    rampKind: 3,
+    paletteBytes: 1024,
+    discrete: true,
+    resample: 0,
+  });
+
+  // Restore via relayResync on epoch 2: final retained style + 1024-byte LUT are applied cleanly.
+  const beforeResyncEvents = h.events.length;
+  await h.send({ type: "relayResync", epoch: 2 });
+  for (let i = 0; i < 200 && !h.events.slice(beforeResyncEvents).some(e => e.type === "done" || e.type === "error"); i++) await flush();
+  const afterResync = h.events.slice(beforeResyncEvents);
+  assert.deepEqual(afterResync.filter(e => e.type === "error"), []);
+  assert.ok(afterResync.some(e => e.type === "done" && e.epoch === 2));
+
+  const styleOps = afterResync
+    .filter(e => e.type === "relay" && e.epoch === 2)
+    .flatMap(e => e.ops)
+    .filter(op => op.op === "style");
+  assert.ok(styleOps.length >= 1, "resync emits the retained style op");
+  const finalOp = styleOps.at(-1);
+  assert.equal(finalOp.min, 12);
+  assert.equal(finalOp.max, 234);
+  assert.equal(finalOp.bilinear, false);
+  assert.equal(finalOp.discrete, true);
+  assert.equal(finalOp.lut?.byteLength, 1024);
+  assert.deepEqual(finalOp.lut, finalPalette);
+});

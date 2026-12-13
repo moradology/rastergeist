@@ -28,14 +28,19 @@ export class RelayForwarder {
   /** GPU bytes the host renderer holds outside tiles: its colour ramp and world-copy origins (the drawable is MapLibre's). */
   fixedGpuBytes() { return RENDERER_BYTES + (this.rawFixedBytes ?? 0) + (this.claimBytes ?? 0) + (this.viewportBytes ?? 0); }
 
-  setScenes(keys) { this.sink.op({ op: "scenes", keys }); }
+  setScenes(keys) {
+    if (this.sink.suspended) return;
+    this.sink.op({ op: "scenes", keys });
+  }
 
   layer(sources, expr, isRgba = false) {
+    if (this.sink.suspended) return;
     this.sink.op({ op: "layer", sources, expr, rgba: Boolean(isRgba) });
   }
 
   style(min, max, bilinear, lut, discrete = false) {
     this.bilinear = Boolean(bilinear);
+    if (this.sink.suspended) return;
     const table = lut ? copy(lut) : null;
     this.sink.op({ op: "style", min, max, bilinear: Boolean(bilinear), discrete: Boolean(discrete), lut: table },
       table ? [table.buffer] : [], table ? table.byteLength : 0);
@@ -72,13 +77,19 @@ export class RelayForwarder {
 
   commit() { this.streaming = false; }
 
-  clear() { this.viewportBytes = 0; this.claimBytes = 0; this.sink.op({ op: "clear" }); }
+  clear() {
+    this.viewportBytes = 0;
+    this.claimBytes = 0;
+    if (!this.sink.suspended) this.sink.op({ op: "clear" });
+  }
 
   // The host renderer answers value lookups from the tiles it holds.
   lookup() { return null; }
 
   // A replacement engine restarts its manifest sequence.
-  resetSequence() { this.sink.op({ op: "resetSequence" }); }
+  resetSequence() {
+    if (!this.sink.suspended) this.sink.op({ op: "resetSequence" });
+  }
 
   dispose() {}
 
