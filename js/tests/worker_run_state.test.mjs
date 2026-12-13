@@ -34,6 +34,28 @@ test("terminal transitions come only from poll records and session terminal even
 
 async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
   const requests = [], events = [];
+  let failCommand = null;
+  const origInstantiate = WebAssembly.instantiateStreaming;
+  t.mock.method(WebAssembly, "instantiateStreaming", async (resp, imports) => {
+    const res = await origInstantiate.call(WebAssembly, resp, imports);
+    const ex = res.instance.exports;
+    const wrapped = {
+      ...ex,
+      rg_command(handle, inPtr, inLen, outPtr, outCap) {
+        if (failCommand && inLen >= 4) {
+          const op = new DataView(ex.memory.buffer, inPtr, inLen).getUint32(0, true);
+          const msg = failCommand(op);
+          if (msg) {
+            const bytes = new TextEncoder().encode(msg + "\0");
+            new Uint8Array(ex.memory.buffer, outPtr, outCap).set(bytes.subarray(0, outCap));
+            return -1;
+          }
+        }
+        return ex.rg_command(handle, inPtr, inLen, outPtr, outCap);
+      },
+    };
+    return { module: res.module, instance: { exports: wrapped } };
+  });
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
     if (url instanceof URL && url.pathname.endsWith(".wasm")) {
@@ -82,7 +104,12 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     return events.splice(before).find(e => e.type === "runLog");
   }
   const states = async (kind) => (await log()).log.filter(e => e.kind === kind).map(e => e.state);
-  return { send, events, view, probe, log, states, requests };
+  async function rendererState() {
+    const before = events.length;
+    await send({ type: "rendererState" });
+    return events.splice(before).find(e => e.type === "rendererState");
+  }
+  return { send, events, view, probe, log, states, requests, rendererState, setFailCommand(fn) { failCommand = fn; } };
 }
 
 test("render supersession ends the first run Superseded and the second Done", async t => {
@@ -557,3 +584,74 @@ test("rejected calibration cannot drill or replay the previous source", async t 
   await flush();
   assert.ok(!h.events.some(e => e.viewportId === 1));
 });
+
+for (const kind of ["probe", "pointSeries"]) {
+  for (const stage of ["transport", "submit"]) {
+    test(`${kind} failure during ${stage} never strands a retiring predecessor and subsequent renders succeed`, async t => {
+      const h = await setup(t, { hold: true, relay: true });
+      await h.view();
+      await flush();
+      const before = await h.rendererState();
+      assert.equal(before.live, true);
+      assert.equal(before.retiring, false);
+
+      // Opcode 3 = setTransport (configureTransport), opcode 16 = submit (abi.submit).
+      const targetOp = stage === "transport" ? 3 : 16;
+      let armed = true;
+      h.setFailCommand((op) => {
+        if (armed && op === targetOp) {
+          armed = false;
+          return `injected ${stage} failure`;
+        }
+        return null;
+      });
+
+      if (kind === "probe") {
+        await h.probe(41);
+        const err = h.events.find(e => e.type === "probeError" && e.seq === 41);
+        assert.match(err?.message ?? "", new RegExp(`injected ${stage} failure`));
+      } else {
+        await h.send({
+          type: "inspectSeries",
+          seq: 42,
+          x: 1020.5,
+          y: 1980.5,
+          level: 0,
+          fetch: true,
+          scenes: [{ id: "a", inputs: [{ url: "https://tiles.s3.amazonaws.com/seam.tif" }] }],
+          irBytes: compileFormula("b0", { b0: 0 }),
+        });
+        const err = h.events.find(e => e.type === "seriesError" && e.seq === 42);
+        assert.match(err?.message ?? "", new RegExp(`injected ${stage} failure`));
+      }
+
+      const after = await h.rendererState();
+      assert.ok(!(after.live && after.retiring), "must never strand a live+retiring predecessor run");
+      if (stage === "transport") {
+        // Transport setup runs before settle, so the predecessor stays active and undisturbed.
+        assert.equal(after.live, true);
+        assert.equal(after.retiring, false);
+      } else {
+        // Submit fails after settle, so the predecessor must be aborted cleanly through the session.
+        assert.equal(after.live, false);
+        assert.equal((await h.log()).current.state, "cancelled");
+      }
+
+      // Subsequent renders work cleanly to completion.
+      h.events.length = 0;
+      await h.view({ bounds: [1004, 1976, 1024, 1992] });
+      for (let i = 0; i < 400 && !h.events.some(e => e.type === "done" || e.type === "error"); i++) {
+        for (const req of h.requests) {
+          if (!req.resolved && !req.signal.aborted) {
+            req.resolved = true;
+            req.headers.resolve(new Response(tiff.subarray(req.start, req.end), {
+              status: 206, headers: { "Content-Range": `bytes ${req.start}-${req.end - 1}/${tiff.length}` },
+            }));
+          }
+        }
+        await flush();
+      }
+      assert.ok(h.events.some(e => e.type === "done"), JSON.stringify(h.events.filter(e => e.type === "error")));
+    });
+  }
+}
