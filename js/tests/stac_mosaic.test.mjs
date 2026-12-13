@@ -650,3 +650,20 @@ test("lazy-heap selection equals brute-force greedy on random footprints", () =>
   }
   assert.deepEqual(differing, []);
 });
+
+test("fillViewport keeps a narrow UTM-seam sliver between coarse 7000-sample columns", () => {
+  // cellView is 100x70 units (coarse VIEW_SAMPLES=7000 has nx=100 with column centers at i+0.5).
+  // A 0.6-unit vertical sliver at [49.7, 50.3] falls strictly between coarse centers 49.5 and 50.5,
+  // but is caught by VIEW_SAMPLES_FILL=28000 (~2x finer per axis).
+  const items = [
+    cellItem("west", 0, 0, 49.7, 70, 1),
+    cellItem("east", 50.3, 0, 100, 70, 1),
+    cellItem("sliver", 49.7, 0, 50.3, 70, 1),
+  ];
+  const kept = filterAndOrderStacItems(items, {
+    coverageBounds3857: cellView,
+    fillViewport: true,
+    maxScenes: 10,
+  }).map((i) => i.id);
+  assert.deepEqual([...kept].sort(), ["east", "sliver", "west"]);
+});
