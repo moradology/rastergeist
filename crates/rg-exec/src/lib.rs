@@ -1199,8 +1199,9 @@ impl Engine {
     /// Planning is incremental: while a query's plan is staged, each poll
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
-        let action = self.poll_held(budget);
+        let action = self.poll_inner(budget);
         match &action {
+            Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } => self.ack_fetch(*id),
             Action::NativeView(_) | Action::GpuLayer(_) => self.ack_manifest(),
             Action::NativeStrip {
                 query,
@@ -1228,15 +1229,20 @@ impl Engine {
         action
     }
 
-    /// Stage a record for a host which may resize its poll buffer. A manifest or
+    /// Stage a record for a host which may resize its poll buffer. A fetch, manifest or
     /// band strip must be acknowledged when the host consumes the record.
     pub fn poll_held(&mut self, budget: WorkBudget) -> Action {
         let action = self.poll_inner(budget);
         if let Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } = &action {
-            self.fetches.mark_issued(*id);
-            self.decode_pool.issued(*id);
+            self.fetches.get_mut(id).expect("live fetch action").phase = FetchPhase::Held;
         }
         action
+    }
+
+    /// Commit host delivery. Only now can a descriptor install its worker tables.
+    pub fn ack_fetch(&mut self, id: FetchId) {
+        self.fetches.mark_issued(id);
+        self.decode_pool.issued(id);
     }
 
     /// Whether a staged manifest for this query is still deliverable.
@@ -1849,7 +1855,7 @@ impl Engine {
         q.warmup = Warmup::Warm;
         if head_start.is_some() {
             self.fetches.clear_head_start();
-            fetch.phase = FetchPhase::AwaitingHeaders { head_start };
+            fetch.head_start = head_start;
         } else {
             self.fetches.spend_head_start();
         }
