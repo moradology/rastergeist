@@ -68,7 +68,10 @@ export class PanCache {
   // the ring. POOL/CLEAR_LAYER and geometry/style changes invalidate separately.
   pagedPanChange(win, px, py, firstRow, endRow, version) {
     const pan = this.pan;
-    if (!pan?.valid || !this.drawsPaged) return;
+    const pagedReady = this.drawsPaged ||
+      (this.installing && this._pagedView && !this.viewportComposite && !this.stale &&
+        this.pagedScenes.length > 0 && Boolean(this.pool?.geometry));
+    if (!pan?.valid || !pagedReady) return;
     const scene = this.pagedScenes.find(s => s.levels.some(l => l.window === win));
     const level = scene?.levels.find(l => l.window === win);
     if (!level || (this.fixedLevel >= 0 && level !== scene.levels[this.fixedLevel])) return;
