@@ -137,9 +137,9 @@ export function serveDecoder(port, env = globalThis) {
         x.rg_dec_ack(dec);
         let pixels;
         try {
-          pixels = await jpeg.decode(key, bytes, spec, { env, wasm: x });
+          pixels = await jpeg.decode(key, bytes, spec, { env, wasm: x, signal: r.ctrl.signal });
         } catch {
-          if (requests.get(fetchId) === r) {
+          if (requests.get(fetchId) === r && !r.ctrl.signal.aborted && r.epoch === epoch) {
             post({ type: "jpegFallback", ...msg });
             x.rg_dec_fallback_zune(dec, keyPtr(key), gen);
           }
@@ -392,6 +392,7 @@ export function serveDecoder(port, env = globalThis) {
   function cancel(id, oldEpoch) {
     requests.get(id)?.ctrl.abort();
     const removed = requests.delete(id);
+    credits.wake();
     const freed = x.rg_dec_cancel(dec, id);
     post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.stats() });
     // Cancellation can retire the last request while its committed span is

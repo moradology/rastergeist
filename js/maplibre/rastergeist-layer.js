@@ -658,8 +658,9 @@ export class RastergeistLayer {
   _runProbe() {
     const gl = this._gl;
     return this._guard.run(() => {
-      // The probe uploads texels and reads one back: MapLibre may have left FLIP_Y / ROW_LENGTH /
-      // an unpack or pack buffer set.
+      // The probe uploads texels, draws into an FBO, and reads back: MapLibre may have left
+      // FLIP_Y / ROW_LENGTH / colorMask / culling / blend / samplers / unpack or pack buffers set.
+      this._guard.prepareDraw();
       this._guard.prepareUploads();
       this._guard.prepareReadback();
       gl.activeTexture(gl.TEXTURE0);

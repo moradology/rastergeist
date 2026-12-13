@@ -135,6 +135,9 @@ export class HeaderPackClient {
     this.pageCache = new Map();
     this._cachedRev = null;
     this._generation = 0;
+    this._dirRevToken = 0;
+    this._dirLoadSeq = 0;
+    this._dirCommittedSeq = 0;
     this._directoryCache = new Map();
     this._directoryInFlight = new Map();
     this._pageInFlight = new Map();
@@ -144,6 +147,8 @@ export class HeaderPackClient {
 
   invalidate() {
     this._generation++;
+    this._dirRevToken++;
+    this._dirCommittedSeq = ++this._dirLoadSeq;
     this._directoryCache.delete(this.url);
     this._directoryInFlight.clear();
     this.pageCache.clear();
@@ -222,6 +227,7 @@ export class HeaderPackClient {
     }
 
     const gen = this._generation;
+    const loadSeq = ++this._dirLoadSeq;
     const op = createSharedOp(async (opSignal) => {
       const prefix = await this.range(0n, PREFIX, opSignal);
       opSignal.throwIfAborted();
@@ -269,13 +275,17 @@ export class HeaderPackClient {
         prefixBytes: bytes,
         directory,
         entries,
+        dirRevToken: -1,
       };
-      if (gen === this._generation && !opSignal.aborted) {
+      if (gen === this._generation && !opSignal.aborted && loadSeq >= this._dirCommittedSeq) {
+        this._dirCommittedSeq = loadSeq;
         if (this._cachedRev !== null && this._cachedRev !== revIdentity) {
+          this._dirRevToken++;
           this.pageCache.clear();
           this._pageInFlight.clear();
         }
         this._cachedRev = revIdentity;
+        dir.dirRevToken = this._dirRevToken;
         this._directoryCache.set(this.url, dir);
       }
       return dir;
@@ -295,7 +305,8 @@ export class HeaderPackClient {
     const gen = this._generation;
     const dir = await this._loadDirectory({signal, revision, forceRefresh});
     signal?.throwIfAborted();
-    if (gen !== this._generation) return 0;
+    const dirToken = dir.dirRevToken;
+    if (gen !== this._generation || dirToken !== this._dirRevToken) return 0;
     const [from, to] = timeRange(datetime);
     const selected = [];
     for (const entry of dir.entries) {
@@ -319,7 +330,7 @@ export class HeaderPackClient {
     };
     const destSession = session ?? install;
     const sessionState = this._installedFor(destSession);
-    const revKey = `${dir.revIdentity}:${this.trust}`;
+    const revKey = `${dir.revIdentity}:${this.trust}:${dirToken}`;
     if (sessionState.revKey !== revKey) {
       sessionState.revKey = revKey;
       sessionState.pages = new Map();
@@ -335,7 +346,9 @@ export class HeaderPackClient {
           const page = await readPage(entry.pageOffset, entry.pageLen, opSignal);
           opSignal.throwIfAborted();
           check(crc32c(page) === entry.crc);
-          if (gen === this._generation && !opSignal.aborted) this.pageCache.set(cacheKey, page);
+          if (gen === this._generation && dirToken === this._dirRevToken && !opSignal.aborted) {
+            this.pageCache.set(cacheKey, page);
+          }
           return page;
         });
         this._pageInFlight.set(cacheKey, op);
@@ -351,7 +364,7 @@ export class HeaderPackClient {
     const next = async () => {
       while (cursor < selected.length) {
         signal?.throwIfAborted();
-        if (gen !== this._generation) return;
+        if (gen !== this._generation || dirToken !== this._dirRevToken) return;
         const entry = selected[cursor++];
         const cacheKey = `${dir.revIdentity}:${entry.index}`;
         const pageKey = entry.index;
@@ -366,7 +379,7 @@ export class HeaderPackClient {
         const op = createSharedOp(async (opSignal) => {
           const page = await fetchPage(entry, cacheKey, opSignal);
           opSignal.throwIfAborted();
-          if (gen !== this._generation) return false;
+          if (gen !== this._generation || dirToken !== this._dirRevToken) return false;
           op.installing = true;
           const ok = await install(
             singlePage(dir.prefixBytes, dir.directory.subarray(entry.recordOffset, entry.recordOffset + 64), page),
@@ -378,7 +391,7 @@ export class HeaderPackClient {
         op.promise.then(
           (ok) => {
             if (installed.get(pageKey) !== op) return;
-            if (ok && gen === this._generation) installed.set(pageKey, true);
+            if (ok && gen === this._generation && dirToken === this._dirRevToken) installed.set(pageKey, true);
             else installed.delete(pageKey);
           },
           () => {
@@ -391,7 +404,7 @@ export class HeaderPackClient {
       }
     };
     await Promise.all(Array.from({length: Math.min(4, selected.length)}, next));
-    return gen === this._generation ? selected.length : 0;
+    return gen === this._generation && dirToken === this._dirRevToken ? selected.length : 0;
   }
 }
 

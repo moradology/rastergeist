@@ -72,3 +72,10 @@ impl ReadoutCache {
         Some((word, band.counts[index]))
     }
 }
+
+#[cfg(test)]
+impl ReadoutCache {
+    pub(crate) fn seed_pixel(&mut self, arena: &mut Arena) {
+        self.insert(arena, None, Rect::new(0, 0, 1, 1), &[1; 4], &[1]);
+    }
+}

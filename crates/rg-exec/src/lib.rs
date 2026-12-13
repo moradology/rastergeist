@@ -607,11 +607,12 @@ impl Engine {
         }
         if capacity != 0
             && planner < self.arena.used()
-            && !self.evict_for(
-                self.arena.budget().saturating_sub(planner),
-                usize::MAX,
-                &BTreeSet::new(),
-            )
+            && (self.arena.used().saturating_sub(self.reclaimable_bytes()) > planner
+                || !self.evict_for(
+                    self.arena.budget().saturating_sub(planner),
+                    usize::MAX,
+                    &BTreeSet::new(),
+                ))
         {
             return Err(ExecError::DecodeProtocol(
                 "budget smaller than live reservations",
@@ -971,7 +972,7 @@ impl Engine {
     pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
         let f = self.fetches.get(&id)?;
         if self.zarr.contains(f.source) {
-            self.zarr.validator(f.source, f.object)
+            self.zarr_validator(f.source, f.object)
         } else {
             self.sources.validator(f.source)
         }

@@ -362,6 +362,37 @@ impl Engine {
         }
     }
 
+    // A finished key may already have been evicted and fetched again.
+    fn current_decoder(&self, share: &rg_transport::BlockShare) -> bool {
+        matches!(share.sink, rg_transport::ShareSink::Decoder(g)
+            if self.blocks.get(&share.block.key).is_some_and(|b| b.generation == g))
+    }
+
+    /// Mirror discard_fetch and forget_block without releasing any reservations.
+    pub(super) fn draining_blocks(&self) -> BTreeSet<BlockKey> {
+        let Some(fetch) = self.fetches.draining().and_then(|id| self.fetches.get(&id)) else {
+            return BTreeSet::new();
+        };
+        let collect = |keys: &mut BTreeSet<BlockKey>, f: &rg_transport::Fetch| {
+            keys.extend(
+                f.pending_shares()
+                    .filter(|s| self.current_decoder(s))
+                    .map(|s| s.block.key),
+            );
+        };
+        let mut keys = BTreeSet::new();
+        collect(&mut keys, fetch);
+        // The one split block also cancels its sibling reader.
+        if let Some(split) = keys.iter().copied().find(|&k| self.is_split_block(k)) {
+            for (_, sibling) in self.fetches.iter() {
+                if sibling.pending_shares().any(|s| s.block.key == split) {
+                    collect(&mut keys, sibling);
+                }
+            }
+        }
+        keys
+    }
+
     pub(super) fn discard_fetch(&mut self, id: FetchId, cancel: bool) {
         // Removal closes the transport to late events. Only an issued worker
         // lease can outlive it, cancelling until the worker acknowledges.
@@ -383,9 +414,7 @@ impl Engine {
             self.decode_pool.withdraw(id);
         }
         for share in fetch.pending_shares() {
-            // A finished key may already have been evicted and fetched again.
-            if matches!(share.sink, rg_transport::ShareSink::Decoder(g) if self.blocks.get(&share.block.key).is_some_and(|b|b.generation==g))
-            {
+            if self.current_decoder(share) {
                 self.forget_block(share.block.key);
             }
         }
@@ -733,6 +762,46 @@ mod tests {
         // Some progress, so a detached tail is eligible for the drain election.
         f.cursor = 4;
         f
+    }
+
+    #[test]
+    fn rejected_budget_preserves_disposable_memory_and_drain() {
+        let mut e = Engine::new(Config::default());
+        e.set_decode_pool(1, 3 << 20, 64, 1, 2).unwrap();
+        let capacity = e.decode_pool.capacity();
+        let (warm, drain, live) = (block_key(0), block_key(1), block_key(2));
+        for key in [warm, drain, live] {
+            streaming_block(&mut e, key, false);
+        }
+        e.decode_block_chunk(warm, &[42], true).unwrap();
+        assert_eq!(e.residency(&warm), Some(Residency::Warm));
+        e.fetches
+            .insert(FetchId(1), feeder(drain, FetchOwner::Draining).issued());
+        e.readout_cache.seed_pixel(&mut e.arena);
+        e.block_buf_pool.push(Vec::with_capacity(8));
+        e.pool_bytes = e.block_buf_pool[0].capacity();
+        e.arena.charge(e.pool_bytes);
+        let before = (e.arena.used(), e.arena.budget(), e.pool_bytes);
+
+        assert!(matches!(
+            e.try_set_budget(capacity, 1),
+            Err(ExecError::DecodeProtocol(
+                "budget smaller than live reservations"
+            ))
+        ));
+        assert_eq!((e.arena.used(), e.arena.budget(), e.pool_bytes), before);
+        assert_eq!(e.readout_cache.bytes, 6);
+        assert_eq!(e.residency(&warm), Some(Residency::Warm));
+        assert_eq!(e.fetches.draining(), Some(FetchId(1)));
+        assert!(e.pending_actions.is_empty());
+        e.assert_arena_accounting();
+
+        // Only the one-byte foreground decoder must survive.
+        e.try_set_budget(capacity + 1, 1).unwrap();
+        assert_eq!(e.arena.used(), 1);
+        assert!(e.blocks.contains_key(&live));
+        assert!(e.fetches.draining().is_none());
+        e.assert_arena_accounting();
     }
 
     /// What each exit must release or preserve.

@@ -629,3 +629,194 @@ test("#14: aborting during in-flight install rejects waiter immediately without 
   assert.equal(await client.read(viewport, { datetime }), 1);
   assert.equal(installCalls, 1);
 });
+
+test("#16c: rev-1 suspended page completing after rev-2 force-refresh does not install or corrupt pageCache", async () => {
+  const makePack = (revByte) => {
+    const b = directory();
+    b[48] = revByte;
+    b[32848] = 20 + revByte;
+    const v = new DataView(b.buffer);
+    v.setUint32(128 + 64 + 52, crc(b.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(b.subarray(0, 124)), true);
+    return b;
+  };
+  const packV1 = makePack(1);
+  const packV2 = makePack(2);
+
+  let releaseV1Page;
+  const v1PageGate = new Promise(resolve => { releaseV1Page = resolve; });
+  let v1PageStarted = false;
+  let activePack = packV1;
+  let activeEtag = '"v1"';
+
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), activePack.length - 1);
+    const pack = activePack;
+    const etag = activeEtag;
+    if (etag === '"v1"' && start > 0) {
+      v1PageStarted = true;
+      await v1PageGate;
+    }
+    return new Response(pack.slice(start, end + 1), {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end}/${pack.length}`, ETag: etag },
+    });
+  };
+
+  const installedRevs = [];
+  const session = { id: "rev-fence" };
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    session,
+    install: (bytes) => { installedRevs.push(bytes[48]); return true; },
+  });
+
+  // 1. Reader 1 loads rev-1 directory, then suspends on rev-1 page fetch.
+  const p1 = client.read(viewport, { datetime });
+  for (let i = 0; i < 20 && !v1PageStarted; i++) await Promise.resolve();
+  assert.equal(v1PageStarted, true);
+
+  // 2. Server advances to rev-2; Reader 2 force-refreshes and installs rev-2 cleanly.
+  activePack = packV2;
+  activeEtag = '"v2"';
+  assert.equal(await client.read(viewport, { datetime, forceRefresh: true }), 1);
+  assert.deepEqual(installedRevs, [2]);
+  assert.equal(client.pageCache.size, 1);
+  assert.ok([...client.pageCache.keys()][0].startsWith('"v2":'));
+
+  // 3. Release suspended rev-1 page: must NOT install after rev-2 or corrupt pageCache.
+  releaseV1Page();
+  assert.equal(await p1, 0);
+  assert.deepEqual(installedRevs, [2]);
+  assert.equal(client.pageCache.size, 1);
+  assert.ok([...client.pageCache.keys()][0].startsWith('"v2":'));
+});
+
+test("#16c P1: suspended v1 directory fetch finishing after v2 force-refresh cannot roll back v2", async () => {
+  const makePack = (revByte) => {
+    const b = directory();
+    b[48] = revByte;
+    b[32848] = 20 + revByte;
+    const v = new DataView(b.buffer);
+    v.setUint32(128 + 64 + 52, crc(b.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(b.subarray(0, 124)), true);
+    return b;
+  };
+  const packV1 = makePack(1);
+  const packV2 = makePack(2);
+
+  let releaseV1Dir;
+  const v1DirGate = new Promise(resolve => { releaseV1Dir = resolve; });
+  let v1DirStarted = false;
+  let activePack = packV1;
+  let activeEtag = '"v1"';
+
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), activePack.length - 1);
+    const pack = activePack;
+    const etag = activeEtag;
+    if (etag === '"v1"' && start === 0) {
+      v1DirStarted = true;
+      await v1DirGate;
+    }
+    return new Response(pack.slice(start, end + 1), {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end}/${pack.length}`, ETag: etag },
+    });
+  };
+
+  const installedRevs = [];
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: (bytes) => { installedRevs.push(bytes[48]); return true; },
+  });
+
+  // 1. Reader 1 starts loading v1 directory and suspends before receiving prefix.
+  const p1 = client.read(viewport, { datetime });
+  for (let i = 0; i < 20 && !v1DirStarted; i++) await Promise.resolve();
+  assert.equal(v1DirStarted, true);
+
+  // 2. Server moves to v2; Reader 2 force-refreshes and commits v2.
+  activePack = packV2;
+  activeEtag = '"v2"';
+  assert.equal(await client.read(viewport, { datetime, forceRefresh: true }), 1);
+  assert.deepEqual(installedRevs, [2]);
+  assert.equal(client._directoryCache.get("pack").validator, '"v2"');
+
+  // 3. Release suspended v1 directory response: must NOT overwrite v2 cache or install v1.
+  releaseV1Dir();
+  assert.equal(await p1, 0);
+  assert.deepEqual(installedRevs, [2]);
+  assert.equal(client._directoryCache.get("pack").validator, '"v2"');
+  assert.equal(client.pageCache.size, 1);
+  assert.ok([...client.pageCache.keys()][0].startsWith('"v2":'));
+});
+
+test("#16c P2: A->B->A revision cycle starts a fresh install instead of joining a stale A op", async () => {
+  const makePack = (revByte) => {
+    const b = directory();
+    b[48] = revByte;
+    b[32848] = 20 + revByte;
+    const v = new DataView(b.buffer);
+    v.setUint32(128 + 64 + 52, crc(b.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(b.subarray(0, 124)), true);
+    return b;
+  };
+  const packA = makePack(1);
+  const packB = makePack(2);
+
+  let releaseStaleAPage;
+  const staleAPageGate = new Promise(resolve => { releaseStaleAPage = resolve; });
+  let aPageCalls = 0;
+  let activePack = packA;
+  let activeEtag = '"vA"';
+
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), activePack.length - 1);
+    const pack = activePack;
+    const etag = activeEtag;
+    if (etag === '"vA"' && start > 0) {
+      aPageCalls++;
+      if (aPageCalls === 1) await staleAPageGate;
+    }
+    return new Response(pack.slice(start, end + 1), {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end}/${pack.length}`, ETag: etag },
+    });
+  };
+
+  const installedRevs = [];
+  const sessionA = { id: "session-A" };
+  const sessionB = { id: "session-B" };
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: (bytes) => { installedRevs.push(bytes[48]); return true; },
+  });
+
+  // 1. Reader 1 starts rev A on sessionA and suspends on its page fetch.
+  const pA1 = client.read(viewport, { datetime, session: sessionA });
+  for (let i = 0; i < 20 && aPageCalls === 0; i++) await Promise.resolve();
+  assert.equal(aPageCalls, 1);
+
+  // 2. Server switches to rev B; Reader 2 force-refreshes rev B on sessionB.
+  activePack = packB;
+  activeEtag = '"vB"';
+  assert.equal(await client.read(viewport, { datetime, session: sessionB, forceRefresh: true }), 1);
+  assert.deepEqual(installedRevs, [2]);
+
+  // 3. Server rolls back to rev A; Reader 3 force-refreshes rev A on sessionA.
+  // Must NOT join pA1's still-suspended op (which would deadlock until staleAPageGate releases).
+  activePack = packA;
+  activeEtag = '"vA"';
+  assert.equal(await client.read(viewport, { datetime, session: sessionA, forceRefresh: true }), 1);
+  assert.deepEqual(installedRevs, [2, 1]);
+  assert.equal(aPageCalls, 2);
+
+  // 4. Releasing the obsolete first rev-A page resolves pA1 with 0 and does not re-install.
+  releaseStaleAPage();
+  assert.equal(await pA1, 0);
+  assert.deepEqual(installedRevs, [2, 1]);
+});

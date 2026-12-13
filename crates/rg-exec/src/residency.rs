@@ -579,8 +579,17 @@ impl ResidencyLedger {
     /// Await source metadata before selecting the evaluated or band port.
     /// Preserve the installed pool until the replacement transaction is built.
     pub fn prepare_band_camera(&mut self) {
+        self.select_mode(Mode::Single);
+    }
+
+    fn select_mode(&mut self, mode: Mode) {
         self.tile_event();
-        self.mode = Some(Mode::Single);
+        // The host drops its own tiles on the commands the ledger emits, not
+        // before: a submit the engine rejects leaves host and ledger untouched.
+        if self.mode.is_some_and(|m| m != mode) {
+            self.clear_layer();
+        }
+        self.mode = Some(mode);
     }
 
     /// `layer()` + `setScenes()`: bring the ledger to the submitted layer.
@@ -595,13 +604,7 @@ impl ResidencyLedger {
         rgba: bool,
     ) {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
-        self.tile_event();
-        // The host drops its own tiles on the commands the ledger emits, not
-        // before: a submit the engine rejects leaves host and ledger untouched.
-        if self.mode.is_some_and(|m| m != mode) {
-            self.clear_layer();
-        }
-        self.mode = Some(mode);
+        self.select_mode(mode);
         if !mosaic {
             let keep = self.groups.len() == 1
                 && self

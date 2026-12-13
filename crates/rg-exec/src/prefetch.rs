@@ -190,8 +190,9 @@ impl Engine {
     pub fn forecast_tick(&mut self) {
         let now = self.clock_ms.unwrap_or(0.0);
         self.expire_speculative(now);
-        self.prefetch.governor.tick(now);
+        // Resolve stale predictions while they still belong to the disabled window.
         self.limit_speculative();
+        self.prefetch.governor.tick(now);
         self.prefetch.ranges.clear();
         self.prefetch.predicted.clear();
         let Some(forecast) = self.prefetch.forecast else {
@@ -661,6 +662,13 @@ impl Engine {
                 .collect();
             for key in stale {
                 self.remove_compressed(key);
+            }
+            // Also retire unresolved prediction accounting on entries whose
+            // producer was promoted to foreground, without disturbing the fetch.
+            for entry in self.prefetch.store.entries.values_mut() {
+                if !entry.resolved {
+                    entry.resolved = true;
+                }
             }
         }
     }
