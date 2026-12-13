@@ -222,43 +222,54 @@ export class StacViewportController {
     const seq = ++this._seq;
     const previous = this._wait;
     this._wait = null;
-    const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false } : buildOpts;
-    const bounds = this.getBounds();
-    const query = this.stacQuery();
-    const covered = this.catalog.isCovered(bounds, query);
-    const preview = this._build(bounds, effectiveOpts);
-    const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered && preview.footprintCoverage !== 1);
-
-    // Record the covered-cell delta before notifying a cache-only render.
-    const hit = !shouldFetch && covered ? this.catalog.ensureCoverage(bounds, query) : null;
-    if (!shouldFetch) {
-      previous?.abort();
-      if (previous && seq === this._seq) this._notifySettled({ state: "settled", seq });
-      this._rerankPending = false;
-      this._commit(preview);
-      this.renderMosaic(preview, { phase: "final", seq, searched: false });
-      await hit?.catch(() => undefined);
-      return { fetched: false };
-    }
-    if (preview.scenes.length) {
-      this.renderMosaic(preview, { phase: "preview", seq, searched: false });
-    }
-
-    const key = this._discoveryKey(bounds, query);
-    const wait = new AbortController();
     let abandoned = false;
     const abandonPrevious = () => {
       if (abandoned) return;
       abandoned = true;
       previous?.abort();
     };
+    let wait = null;
+    let registered = false;
     let reported = false;
-    // One try/finally from the moment the wait is registered: a throwing callback (or a
-    // synchronous throw from the catalog) can never strand `fetching` or `searching`.
-    this._wait = wait;
-    this._inflight++;
-    this._syncButton();
+    // One try/catch/finally covering preflight through settlement: a throwing preflight
+    // callback (`getBounds`, `getFilter`, `isCovered`, preview build/render) or catalog call
+    // always aborts the superseded wait, never strands `_wait`/`_inflight`/button state, and
+    // honors the never-reject contract.
     try {
+      const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false } : buildOpts;
+      const bounds = this.getBounds();
+      const query = this.stacQuery();
+      const covered = this.catalog.isCovered(bounds, query);
+      const preview = this._build(bounds, effectiveOpts);
+      const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered && preview.footprintCoverage !== 1);
+
+      // Record the covered-cell delta before notifying a cache-only render.
+      const hit = !shouldFetch && covered
+        ? Promise.resolve(this.catalog.ensureCoverage(bounds, query)).catch(() => undefined)
+        : null;
+      if (!shouldFetch) {
+        abandonPrevious();
+        if (previous && seq === this._seq) {
+          reported = true;
+          this._notifySettled({ state: "settled", seq });
+        }
+        this._rerankPending = false;
+        this._commit(preview);
+        this.renderMosaic(preview, { phase: "final", seq, searched: false });
+        await hit;
+        return { fetched: false };
+      }
+      if (preview.scenes.length) {
+        this.renderMosaic(preview, { phase: "preview", seq, searched: false });
+      }
+
+      const key = this._discoveryKey(bounds, query);
+      wait = new AbortController();
+      this._wait = wait;
+      this._inflight++;
+      registered = true;
+      this._syncButton();
+
       this.onDiscovery({ state: "searching", seq, cached: preview.scenes.length });
       this.setStatus(preview.scenes.length
         ? `Showing ${preview.scenes.length} cached scene(s) · querying STAC for this viewport…`
@@ -296,23 +307,26 @@ export class StacViewportController {
       this.onDiscovery({ state: "settled", seq, ...(partial ? { partial } : {}) });
       return { fetched: result.fetched, ...(partial ? { partial } : {}) };
     } catch (error) {
+      abandonPrevious();
       if (seq === this._seq) {
-        if (this._wait === wait) this._wait = null;
+        if (wait && this._wait === wait) this._wait = null;
         if (!isAbort(error)) {
-          this.setStatus(error?.name === "TimeoutError"
-            ? "STAC search timed out — showing cached scenes; pan or press Query to retry."
-            : "STAC error: " + (error?.message ?? String(error)));
+          try {
+            this.setStatus(error?.name === "TimeoutError"
+              ? "STAC search timed out — showing cached scenes; pan or press Query to retry."
+              : "STAC error: " + (error?.message ?? String(error)));
+          } catch { /* cleanup below must run */ }
         }
         if (!reported) {
-          try { this.onDiscovery({ state: "settled", seq, error }); } catch { /* cleanup below must run */ }
+          this._notifySettled({ state: "settled", seq, error });
         }
       }
       return { fetched: false, superseded: seq !== this._seq, error };
     } finally {
-      wait.abort();
+      wait?.abort();
       abandonPrevious();
-      if (this._wait === wait) this._wait = null;
-      this._inflight--;
+      if (wait && this._wait === wait) this._wait = null;
+      if (registered) this._inflight--;
       this._syncButton();
     }
   }

@@ -233,6 +233,28 @@ function windows(group, pages, matches) {
 const DEFAULT_FOOTER_TAIL_BYTES = 64 * 1024;
 const DEFAULT_CONCURRENCY = 4;
 
+function abortReason(signal) {
+  return signal?.reason !== undefined
+    ? signal.reason
+    : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+}
+
+function raceAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([Promise.resolve(promise), aborted]).finally(() => {
+    signal.removeEventListener("abort", onAbort);
+  });
+}
+
 export class GeoParquetBackend {
   constructor({
     manifest,
@@ -258,15 +280,19 @@ export class GeoParquetBackend {
   }
 
   async partitions(signal) {
+    signal?.throwIfAborted();
     if (typeof this.manifest !== "string") return this.manifest.partitions;
-    const response = await this.fetchImpl(this.manifest, { signal });
+    const response = await raceAbort(this.fetchImpl(this.manifest, { signal }), signal);
+    signal?.throwIfAborted();
     if (!response.ok) throw new Error("Cannot load partition manifest: HTTP " + response.status);
     const base = response.url || new URL(this.manifest, globalThis.location?.href).href;
-    const { partitions } = await response.json();
+    const { partitions } = await raceAbort(response.json(), signal);
+    signal?.throwIfAborted();
     return partitions.map(p => ({ ...p, url: new URL(p.url, base).href }));
   }
 
-  async footer(file, reader) {
+  async footer(file, reader, signal = file.signal) {
+    signal?.throwIfAborted();
     const cached = this.footers.get(file.url);
     const hit = () => file.validator && cached?.validator === file.validator && cached.size === file.byteLength;
     if (hit()) return cached.footer;
@@ -276,7 +302,8 @@ export class GeoParquetBackend {
     const tailStart = revalidating
       ? file.byteLength - 8
       : Math.max(4, file.byteLength - this.footerTailBytes);
-    const tail = new Uint8Array(await file.slice(tailStart, file.byteLength));
+    const tail = new Uint8Array(await raceAbort(file.slice(tailStart, file.byteLength), signal));
+    signal?.throwIfAborted();
     const view = new DataView(tail.buffer, tail.byteOffset + tail.byteLength - 8, 8);
     const length = view.getUint32(0, true);
     if (view.getUint32(4, true) !== 0x31524150 || !length || length > file.byteLength - 12 || length > 64 * 1024 * 1024) {
@@ -288,13 +315,16 @@ export class GeoParquetBackend {
     if (footerStart >= tailStart) {
       footerBytes = tail.slice(footerStart - tailStart);
     } else {
-      const prefix = new Uint8Array(await file.slice(footerStart, tailStart));
+      const prefix = new Uint8Array(await raceAbort(file.slice(footerStart, tailStart), signal));
+      signal?.throwIfAborted();
       footerBytes = new Uint8Array(length + 8);
       footerBytes.set(prefix, 0);
       footerBytes.set(tail, prefix.byteLength);
     }
-    const footer = await reader.readFooter(footerBytes);
+    const footer = await raceAbort(reader.readFooter(footerBytes), signal);
+    signal?.throwIfAborted();
     checkFooter(footer);
+    signal?.throwIfAborted();
     if (file.validator) this.footers.set(file.url, { validator: file.validator, size: file.byteLength, footer });
     return footer;
   }
@@ -303,7 +333,7 @@ export class GeoParquetBackend {
     signal?.throwIfAborted();
     const file = new PartitionFile(part, this.fetchImpl, signal);
     if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
-    const footer = await this.footer(file, reader);
+    const footer = await this.footer(file, reader, signal);
     signal?.throwIfAborted();
     const columns = footer.columns.filter(name => baseColumns.has(name) || sort.columns.has(name) || name.startsWith("proj:") ||
       Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && wantHeaders));
@@ -314,11 +344,13 @@ export class GeoParquetBackend {
     for (const group of footer.rowGroups) {
       signal?.throwIfAborted();
       if (!matches(group.stats)) continue;
-      const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
+      const pages = indexColumns.length && reader.readPageIndex
+        ? await raceAbort(reader.readPageIndex(file, footer, group, indexColumns), signal)
+        : undefined;
       signal?.throwIfAborted();
       for (const window of windows(group, pages, matches)) {
         signal?.throwIfAborted();
-        const rows = await reader.readRows(file, footer, window, columns);
+        const rows = await raceAbort(reader.readRows(file, footer, window, columns), signal);
         signal?.throwIfAborted();
         if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
           throw new Error("Incomplete Parquet row window");
@@ -352,7 +384,8 @@ export class GeoParquetBackend {
     try {
       const matchedPartitions = (await this.partitions(signal)).filter(part => partitionMatches(part, req.bbox, time));
       if (matchedPartitions.length) {
-        const reader = this.reader ??= await hyparquetReader();
+        const reader = this.reader ??= await raceAbort(hyparquetReader(), signal);
+        signal?.throwIfAborted();
         const results = new Array(matchedPartitions.length);
         const searchAbort = new AbortController();
         const workerSignal = signal ? AbortSignal.any([signal, searchAbort.signal]) : searchAbort.signal;
@@ -389,11 +422,17 @@ export class GeoParquetBackend {
     }
     signal?.throwIfAborted();
     for (const [item, payloads] of headers) {
+      signal?.throwIfAborted();
       for (const [assetKey, value] of Object.entries(payloads)) {
+        signal?.throwIfAborted();
         const bytes = embeddedHeaderPack(item, assetKey, value);
-        if (bytes) await install(bytes, opts.packTrust ?? this.trust);
+        if (bytes) {
+          await raceAbort(install(bytes, opts.packTrust ?? this.trust), signal);
+          signal?.throwIfAborted();
+        }
       }
     }
+    signal?.throwIfAborted();
     const features = Array.from(items.values());
     if (sort.compare) features.sort(sort.compare);
     return { type: "FeatureCollection", features, complete: true, numberMatched: features.length, numberReturned: features.length };

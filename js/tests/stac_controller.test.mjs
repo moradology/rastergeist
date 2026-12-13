@@ -707,3 +707,82 @@ test("provisional preview renders do not poison sticky pins before STAC settles"
   assert.equal(finalDraw.mosaic.stack.pinned, 0, "provisional preview must not commit sticky pins");
   assert.ok(finalDraw.mosaic.scenes.every((s) => s.id.startsWith("full-")));
 });
+
+test("#16e: throwing getBounds() or getFilter() aborts prior live search and cleans up controller state", async () => {
+  for (const failingHook of ["getBounds", "getFilter"]) {
+    let failNow = false;
+    let firstSignal = null;
+    const events = [];
+    const button = { disabled: false };
+    const catalog = {
+      isCovered() { return false; },
+      ensureCoverage(_bounds, opts) {
+        firstSignal = opts.signal;
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(opts.signal.reason), { once: true });
+        });
+      },
+      buildVisibleMosaic() { return { scenes: [] }; },
+    };
+    const ctrl = new StacViewportController({
+      catalog,
+      getBounds() {
+        if (failNow && failingHook === "getBounds") throw new Error("boom bounds");
+        return [0, 0, 100, 100];
+      },
+      getFilter() {
+        if (failNow && failingHook === "getFilter") throw new Error("boom filter");
+        return { maxCloudCover: 20 };
+      },
+      render: () => {},
+      queryButton: button,
+      onDiscovery: (ev) => events.push(ev),
+    });
+
+    const first = ctrl.refresh();
+    assert.equal(ctrl.searching, true);
+    assert.equal(ctrl.fetching, 1);
+    assert.equal(button.disabled, true);
+    assert.ok(firstSignal && !firstSignal.aborted);
+
+    failNow = true;
+    const second = await ctrl.refresh();
+    assert.equal(second.fetched, false);
+    assert.equal(second.superseded, false);
+    assert.match(second.error.message, new RegExp(failingHook === "getBounds" ? "boom bounds" : "boom filter"));
+    assert.equal(firstSignal.aborted, true, `${failingHook} throw must abort prior live search`);
+
+    const firstResult = await first;
+    assert.equal(firstResult.superseded, true);
+    assert.equal(ctrl.searching, false);
+    assert.equal(ctrl.fetching, 0);
+    assert.equal(button.disabled, false);
+    assert.equal(events.at(-1).state, "settled");
+    assert.equal(events.at(-1).error, second.error);
+  }
+});
+
+test("#16e P2: cache-only renderMosaic throw does not leak unhandled rejection from hit ensureCoverage", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const ctrl = new StacViewportController({
+      catalog: {
+        isCovered() { return true; },
+        ensureCoverage() { return Promise.reject(new Error("covered hit failed")); },
+        buildVisibleMosaic() { return { scenes: [] }; },
+      },
+      getBounds: () => [0, 0, 100, 100],
+      getFilter: () => ({ maxCloudCover: 20 }),
+      render() { throw new Error("render boom"); },
+    });
+    const res = await ctrl.refresh();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(res.fetched, false);
+    assert.match(res.error.message, /render boom/);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

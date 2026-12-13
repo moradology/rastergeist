@@ -2319,8 +2319,8 @@ export class LazyStacCatalog {
         const found = page.slice(initial);
         this.assertLive(generation, signal);
         if (!this.fetchedRegions.includes(region)) {
-            // The page this assessment extended is gone; keep the scenes, claim nothing.
-            return { added: this.cacheItems(found, undefined, metas), complete: false, partial: failed };
+            // The page this assessment extended is gone; discard stale results rather than resurrecting scenes.
+            return { added: 0, complete: false, partial: failed };
         }
         if (this.reusedHolds(reused)) {
             this.markAssessed(region, view, failed ? Date.now() + GAP_RETRY_MS : undefined);

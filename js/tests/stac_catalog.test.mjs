@@ -1874,4 +1874,48 @@ describe("STAC discovery & coverage validity (#13a, #13b, #13c)", () => {
     assert.deepEqual(catalog.visibleItems(TAHOE).map((i) => i.id), ["SHARED"]);
     assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["SHARED"]);
   });
+
+  test("#16a: late gap assessment completing after forced complete refresh does not resurrect scenes", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({
+      fetchImpl,
+      padFraction: 0,
+      limit: 1,
+      maxGapRequests: 1,
+    });
+    const S = (2 * 20037508.342789244) / 256;
+    const v1 = [0.05 * S, 0.2 * S, 0.4 * S, 0.8 * S];
+    const v2 = [0.6 * S, 0.2 * S, 0.95 * S, 0.8 * S];
+    const v1Bbox = bounds3857ToBbox4326(v1);
+    const v2Bbox = bounds3857ToBbox4326(v2);
+
+    // 1. Seed a truncated region covering v1.
+    const p1 = catalog.ensureCoverage(v1);
+    await flush();
+    assert.equal(calls.length, 1);
+    calls[0].respond([makeItem("S1", v1Bbox, { cloud: 2 })]);
+    await p1;
+    assert.equal(catalog.size, 1);
+
+    // 2. Start a gap assessment for v2 in the same cell (leaves assessRegion in flight).
+    const pGap = catalog.ensureCoverage(v2);
+    await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].body.intersects?.type, "MultiPoint");
+
+    // 3. Forced complete refresh returns [], retiring the originating region and S1.
+    const pForce = catalog.ensureCoverage(v1, { force: true });
+    await flush();
+    assert.equal(calls.length, 3);
+    calls[2].respond([]);
+    await pForce;
+    assert.equal(catalog.size, 0);
+
+    // 4. Late gap assessment resolves with a scene: must be discarded, never resurrecting items.
+    calls[1].respond([makeItem("ZOMBIE", v2Bbox, { cloud: 1 })]);
+    const gapResult = await pGap;
+    assert.equal(gapResult.added, 0);
+    assert.equal(catalog.size, 0);
+    assert.deepEqual(catalog.visibleItems(v2), []);
+  });
 });
