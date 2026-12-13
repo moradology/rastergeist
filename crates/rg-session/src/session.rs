@@ -1144,6 +1144,9 @@ impl Session {
         self.discard_stale_held();
         let record = self.held.take().unwrap_or_else(|| self.advance(budget));
         match (&record.tag, &record.payload) {
+            (_, Payload::Fetch { id, .. } | Payload::DecodeFetch { id, .. }) => {
+                self.engine.ack_fetch(FetchId(*id));
+            }
             (PollTag::NativeView | PollTag::GpuLayer, _) => {
                 self.engine.ack_manifest();
                 self.view = self.held_view.take();
@@ -1208,6 +1211,13 @@ impl Session {
         let Some(r) = &self.held else {
             return;
         };
+        if let Payload::Fetch { id, .. } | Payload::DecodeFetch { id, .. } = r.payload
+            && !self.engine.has_fetch(FetchId(id))
+        {
+            self.held = None;
+            self.decode_attachment = None;
+            return;
+        }
         let q = QueryId(r.query);
         let stale = match r.tag {
             PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
