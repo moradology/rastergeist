@@ -7,6 +7,7 @@ import type {
   BuiltVisibleMosaic,
   CoverageQuery,
   EnsureCoverageOptions,
+  MosaicAssetSpec,
   StacMosaicFilter,
 } from "./mosaic.js";
 
@@ -169,8 +170,10 @@ export interface StacViewportControllerOptions<M extends BuiltMosaic = BuiltVisi
   setStatus?: (text: string) => void;
   /** Search lifecycle of the latest refresh (e.g. to mark a scene list stale). */
   onDiscovery?: (event: DiscoveryEvent) => void;
-  /** Asset keys bound as formula inputs (default: `["red", "nir"]`). */
-  assets?: string[];
+  /** Asset keys or `{ asset, band?, name? }` specs bound as formula inputs (default: `["red", "nir"]`). */
+  assets?: readonly MosaicAssetSpec[];
+  /** Dynamic asset specs (read at build time, overriding `assets` when provided). */
+  getAssets?: () => readonly MosaicAssetSpec[];
   /**
    * Minimum cloud cap pushed to STAC (default: 50). A loose floor lets fixed scene counts
    * use the cache across slider changes.

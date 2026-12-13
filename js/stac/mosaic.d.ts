@@ -169,9 +169,22 @@ export interface FormulaBandBinding {
     addOffset: number;
 }
 export type FormulaBandEnv = Record<string, FormulaBandBinding>;
+/**
+ * One band input to bind from each STAC item: either an asset key (band 0, e.g. `"red"`) or an
+ * explicit `{ asset, band?, name? }` spec for multi-band COGs (e.g. `{ asset: "visual", band: 0, name: "r" }`).
+ */
+export interface MosaicAssetBinding {
+    /** STAC asset key on each item (e.g. `"visual"`, `"image"`, `"red"`). */
+    asset: string;
+    /** 0-based band index within the COG (default: 0). */
+    band?: number;
+    /** Optional formula variable name (defaults to `bandNames[asset]` or `asset` for band 0). */
+    name?: string;
+}
+export type MosaicAssetSpec = string | MosaicAssetBinding;
 export interface BuildMosaicOptions {
-    /** Ordered STAC asset keys to bind as formula inputs `0..N-1` (default: `["red", "nir"]`). */
-    assets?: readonly string[];
+    /** Ordered STAC asset keys or `{ asset, band?, name? }` specs to bind as formula inputs `0..N-1` (default: `["red", "nir"]`). */
+    assets?: readonly MosaicAssetSpec[];
     /** Optional mapping from asset key to formula variable name (defaults to asset key). */
     bandNames?: Record<string, string>;
     /** Optional STAC filter; when provided, `filterAndOrderStacItems` is applied automatically. */
