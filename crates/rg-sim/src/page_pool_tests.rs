@@ -2462,3 +2462,78 @@ fn mosaic_band_headroom_and_zoom_recovery() {
     exercise(12, 2, 512 * MIB, 32);
     exercise(64, 4, 4 * MIB, 6);
 }
+
+#[test]
+fn mosaic_zoom_in_regrowth_preserves_warm_pools_under_tight_cap() {
+    // Regression test for #125 under a tight cap: when 8->9 scenes already
+    // occupy nearly the full budget with healthy (>8 slot) pools, zooming into
+    // 2 scenes must NOT unpin/regrow them at the expense of evicting warm
+    // off-screen pools.
+    let file = cog(512, 64);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let mid = camera(256., 256., 128, 2.);
+    let full = camera(256., 256., 512, 1.); // wants 65 pages > existing 16-24 slots
+    // 9 scenes x ~16-20 slots x 4 KiB + fixed (~64 KiB) ≈ 850 KiB cap
+    let cap = 1024 * 1024;
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 64,
+        retain_warm: true,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_native_residency_cap(cap);
+    let mut net = SimNet::new(125, 64, 8192);
+    let scenes: Vec<_> = (1..=9)
+        .map(|i| {
+            let id = SourceId(i);
+            e.register_source_index(id, parse_cog(&file).unwrap());
+            net.add_source(id, file.clone(), "tight");
+            rg_exec::MosaicScene {
+                inputs: vec![InputBinding::auto(id, 0)],
+                bounds: Some([0., 0., 512., 512.]),
+            }
+        })
+        .collect();
+    let mut run = |e: &mut Engine, n: usize, cam| {
+        e.submit_native_mosaic_with_sketch(
+            scenes[..n].to_vec(),
+            cam,
+            prog.clone(),
+            Default::default(),
+            false,
+            None,
+        );
+        let (mut pools, mut freed) = (0u32, 0u32);
+        net.drive(e, |e, a| {
+            match a {
+                Action::GpuLayer(blob) => {
+                    for w in manifest_v4::decode(&blob).unwrap().commands {
+                        match w[0] & 255 {
+                            OP_POOL => pools += 1,
+                            OP_FREE_POOL => freed += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                Action::NativeBandStrip { token, .. } => e.release(token),
+                other => panic!("unexpected action {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(e.residency_gpu_bytes() <= cap);
+        (pools, freed)
+    };
+    let (p0, f0) = run(&mut e, 8, mid);
+    assert_eq!((p0, f0), (8, 0));
+    let (p1, f1) = run(&mut e, 9, mid);
+    assert_eq!((p1, f1), (1, 0));
+    // Zooming into 2 scenes with high demand must not evict warm pools.
+    let (_p2, f2) = run(&mut e, 2, full);
+    assert_eq!(f2, 0, "zoom-in regrowth must not evict warm pools");
+    // Zooming back out to 9 scenes and cycling again must emit zero pool wipes.
+    assert_eq!(run(&mut e, 9, mid), (0, 0));
+    assert_eq!(run(&mut e, 2, full), (0, 0));
+    assert_eq!(run(&mut e, 9, mid), (0, 0));
+}

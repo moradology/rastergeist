@@ -454,6 +454,7 @@ impl BandPools {
         struct ActiveBand {
             desired_bytes: u64,
             regrow_bytes: Option<u64>,
+            severely_starved: bool,
             weight: u64,
             min_bytes: u64,
             existing_bytes: Option<u64>,
@@ -506,10 +507,13 @@ impl BandPools {
                     let regrow_bytes = existing
                         .filter(|&(_, slots)| demand > slots)
                         .map(|(_, slots)| cap_for((slots * 3).div_ceil(2)));
+                    let severely_starved = existing
+                        .is_some_and(|(_, slots)| slots <= root_pages.saturating_mul(2).max(8));
                     let target = root_pages.max(demand + SPARE_SLOTS).max(ZOOM_RESERVE_SLOTS);
                     ActiveBand {
                         desired_bytes: cap_for(target).max(regrow_bytes.unwrap_or(0)),
                         regrow_bytes,
+                        severely_starved,
                         weight: b.format.bytes_per_texel(),
                         min_bytes,
                         existing_bytes: existing.map(|(bytes, _)| bytes),
@@ -535,7 +539,6 @@ impl BandPools {
         let mut kept: BTreeSet<(GroupId, BandKey)> = if pin_existing {
             active
                 .iter()
-                .filter(|(_, a)| a.regrow_bytes.is_none_or(|bytes| bytes > fair_share(a)))
                 .filter_map(|(&k, a)| a.existing_bytes.map(|_| k))
                 .collect()
         } else {
@@ -560,6 +563,54 @@ impl BandPools {
             kept_bytes -= a.existing_bytes.unwrap_or(0);
             new_min_bytes = new_min_bytes.saturating_add(a.min_bytes);
         }
+        let mut new_want_bytes: u64 = active
+            .iter()
+            .filter(|(k, _)| !kept.contains(*k))
+            .map(|(_, a)| a.desired_bytes.min(fair_share(a)).max(a.min_bytes))
+            .sum();
+        if pin_existing {
+            let warm_bytes: u64 = self
+                .pools
+                .iter()
+                .filter(|(k, _)| !active.contains_key(*k))
+                .map(|(_, p)| p.pages.bytes())
+                .sum();
+            let mut free_headroom = total_pool_cap.saturating_sub(
+                warm_bytes
+                    .saturating_add(kept_bytes)
+                    .saturating_add(new_want_bytes),
+            );
+            // Allow resolution-starved pools to regrow when zooming in without
+            // evicting warm off-screen pools (unless the pool is severely
+            // starved from a wide-view cap).
+            let candidates: Vec<_> = kept.iter().copied().collect();
+            for k in candidates {
+                let a = &active[&k];
+                let Some(rb) = a.regrow_bytes else {
+                    continue;
+                };
+                let want = a.desired_bytes.min(fair_share(a));
+                if want < rb {
+                    continue;
+                }
+                let cur = a.existing_bytes.unwrap();
+                let delta = want.saturating_sub(cur);
+                let next_active = (kept_bytes - cur)
+                    .saturating_add(new_want_bytes)
+                    .saturating_add(want);
+                if next_active > total_pool_cap {
+                    continue;
+                }
+                if delta > free_headroom && !a.severely_starved {
+                    continue;
+                }
+                kept.remove(&k);
+                kept_bytes -= cur;
+                new_min_bytes = new_min_bytes.saturating_add(a.min_bytes);
+                new_want_bytes = new_want_bytes.saturating_add(want);
+                free_headroom = free_headroom.saturating_sub(delta);
+            }
+        }
         let rem_cap = total_pool_cap.saturating_sub(kept_bytes);
         let rem_surplus = rem_cap.saturating_sub(new_min_bytes);
         let rem_weight: u64 = active
@@ -572,6 +623,8 @@ impl BandPools {
             let a = &active[id];
             if kept.contains(id) {
                 a.existing_bytes.unwrap()
+            } else if pin_existing && rem_cap >= new_want_bytes {
+                a.desired_bytes.min(fair_share(a)).max(a.min_bytes)
             } else if rem_cap >= new_min_bytes {
                 let rem_share = a
                     .min_bytes
