@@ -330,3 +330,39 @@ test("bitmapTile degrades when WASM export is absent and throws AbiError on nega
   assert.throws(() => failing.bitmapTile(1, rec, false), e => e instanceof AbiError && e.code === -4);
   assert.throws(() => failing.bitmapTile(1, rec, true), e => e instanceof AbiError && e.code === -4);
 });
+
+test("failed input scratch growth preserves inPtr/inCap and never writes to WASM address 0", (t) => {
+  const handle = wasm.rg_engine_new(1 << 24, 8);
+  t.after(() => wasm.rg_engine_free(handle));
+  let failAlloc = false;
+  const freed = [];
+  const wrapped = {
+    ...wasm,
+    rg_alloc(n) { return failAlloc ? 0 : wasm.rg_alloc(n); },
+    rg_free(ptr, len) { freed.push([ptr, len]); return wasm.rg_free(ptr, len); },
+  };
+  const abi = new Abi(wrapped, handle);
+  const oldInPtr = abi.inPtr;
+  const oldInCap = abi.inCap;
+  const mem0Before = new Uint8Array(wasm.memory.buffer, 0, 64).slice();
+
+  failAlloc = true;
+  const oversizedUrl = "https://x/" + "a".repeat(oldInCap + 128);
+  assert.throws(
+    () => abi.resolveSource(oversizedUrl, undefined),
+    (e) => e instanceof AbiError && e.code === -4,
+  );
+  assert.equal(abi.inPtr, oldInPtr, "old inPtr remains intact after failed growth");
+  assert.equal(abi.inCap, oldInCap, "old inCap remains intact after failed growth");
+  assert.deepEqual(freed, [], "old inPtr is not freed when replacement allocation fails");
+
+  const smallUrl = "https://x/small.tif";
+  const id = abi.resolveSource(smallUrl, undefined);
+  assert.ok(id > 0, "subsequent small command succeeds");
+  assert.equal(abi.sourceUrl(id), smallUrl);
+  assert.deepEqual(
+    new Uint8Array(wasm.memory.buffer, 0, 64),
+    mem0Before,
+    "WASM memory at address 0 is never written",
+  );
+});

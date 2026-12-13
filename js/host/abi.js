@@ -272,7 +272,11 @@ export class Abi {
     this.inPtr = exports.rg_alloc(this.inCap);
     this.outCap = OUT_CAP;
     this.outPtr = exports.rg_alloc(OUT_CAP);
-    if (!this.inPtr || !this.outPtr) throw new Error("WASM scratch allocation failed");
+    if (!this.inPtr || !this.outPtr) {
+      if (this.inPtr) exports.rg_free(this.inPtr, this.inCap);
+      if (this.outPtr) exports.rg_free(this.outPtr, this.outCap);
+      throw new Error("WASM scratch allocation failed");
+    }
   }
 
   get memory() { return this.x.memory; }
@@ -281,10 +285,12 @@ export class Abi {
   run(writer) {
     const bytes = writer.out();
     if (bytes.length > this.inCap) {
+      const nextCap = Math.max(bytes.length, this.inCap * 2);
+      const nextPtr = this.x.rg_alloc(nextCap);
+      if (!nextPtr) throw new AbiError("WASM allocation failed", -4);
       this.x.rg_free(this.inPtr, this.inCap);
-      this.inCap = Math.max(bytes.length, this.inCap * 2);
-      this.inPtr = this.x.rg_alloc(this.inCap);
-      if (!this.inPtr) throw new AbiError("WASM allocation failed", -4);
+      this.inPtr = nextPtr;
+      this.inCap = nextCap;
     }
     new Uint8Array(this.memory.buffer, this.inPtr, bytes.length).set(bytes);
     const n = this.x.rg_command(this.handle, this.inPtr, bytes.length, this.outPtr, this.outCap);
