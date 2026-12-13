@@ -701,6 +701,13 @@ impl Engine {
             self.zarr.documents.retain(|(id, _), _| *id != source);
         }
     }
+    fn finish_zarr_discovery(&mut self, source: SourceId, index: ZarrIndex) {
+        // Our own metadata GET completed the discovery. Only an external
+        // registration can supersede a still-loading source.
+        self.zarr.loading.remove(&source);
+        self.register_zarr_source(source, index);
+    }
+
     pub(super) fn finish_zarr_metadata(
         &mut self,
         source: SourceId,
@@ -723,7 +730,7 @@ impl Engine {
             if object == ObjectId::ROOT {
                 match ZarrIndex::parse(&buf) {
                     Ok(index) => {
-                        self.register_zarr_source(source, index);
+                        self.finish_zarr_discovery(source, index);
                         return Ok(());
                     }
                     Err(array_error) => {
@@ -746,7 +753,7 @@ impl Engine {
                 state.levels.insert(key, buf);
                 if state.next().is_none() {
                     match ZarrIndex::multiscale(&state.group, &state.levels) {
-                        Ok(index) => self.register_zarr_source(source, index),
+                        Ok(index) => self.finish_zarr_discovery(source, index),
                         Err(e) => {
                             *state = Discovery::default();
                             return Err(e.into());
