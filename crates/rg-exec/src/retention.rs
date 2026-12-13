@@ -804,6 +804,94 @@ mod tests {
         e.assert_arena_accounting();
     }
 
+    #[test]
+    fn rejected_budget_without_decode_pool_is_atomic() {
+        let mut e = Engine::new(Config::default());
+        assert_eq!(e.decode_pool.capacity(), 0);
+        let live = block_key(0);
+        streaming_block(&mut e, live, false);
+        assert!(e.arena.used() > 0);
+        let before = (e.arena.used(), e.arena.budget(), e.cfg.arena_bytes);
+
+        assert!(matches!(
+            e.try_set_budget(0, 1),
+            Err(ExecError::DecodeProtocol(
+                "budget smaller than live reservations"
+            ))
+        ));
+        assert_eq!((e.arena.used(), e.arena.budget(), e.cfg.arena_bytes), before);
+        assert!(e.blocks.contains_key(&live));
+        e.assert_arena_accounting();
+    }
+
+    #[test]
+    fn background_validator_change_fails_live_query_on_wiped_source() {
+        let mut e = Engine::new(Config::default());
+        let source = SourceId(1);
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(16, 16)
+            .tile_size(16, 16)
+            .offsets_and_counts(vec![4096], vec![64])
+            .build();
+        e.register_source_index(
+            source,
+            cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build(),
+        );
+        // Pin an initial validator on `source`.
+        let pin = crate::ResponseMeta {
+            status: 206,
+            content_range_start: Some(0),
+            content_range_end_inclusive: Some(9),
+            content_length: Some(10),
+            complete_length: Some(8192),
+            validator: Some("\"v1\"".into()),
+        };
+        e.sources.observe_response(source, &pin);
+        // Submit a live query referencing `source`.
+        let q = e.submit(crate::QuerySpec {
+            inputs: vec![rg_plan::InputBinding::fixed(source, 0, 0)],
+            window: rg_core::Rect::new(0, 0, 16, 16),
+            reproj: None,
+            resample: crate::ResampleMode::Nearest,
+            program: rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap(),
+            output: crate::OutputSpec {
+                format: rg_core::PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+        // Attach a background (draining) fetch for `source` and deliver a changed validator.
+        let bg = FetchId(99);
+        e.fetches.insert(
+            bg,
+            feeder(
+                BlockKey {
+                    source,
+                    ifd: 0,
+                    block_idx: 0,
+                },
+                FetchOwner::Draining,
+            )
+            .issued(),
+        );
+        let changed = crate::ResponseMeta {
+            validator: Some("\"v2\"".into()),
+            ..pin
+        };
+        assert!(matches!(
+            e.response_begin(bg, &changed),
+            Err(ExecError::RangeContract(id, _)) if id == bg
+        ));
+        assert!(e.query.is_none());
+        assert!(!e.sources.is_ready(source));
+        assert!(e.pending_actions.iter().any(|a| matches!(
+            a,
+            Action::Failed {
+                query,
+                err: ExecError::SourceReplaced(s),
+            } if *query == q && *s == source
+        )));
+    }
+
     /// What each exit must release or preserve.
     struct Expect {
         exit: QueryExit,

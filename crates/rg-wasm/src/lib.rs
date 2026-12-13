@@ -26,7 +26,7 @@ pub use decoder::*;
 use std::alloc::{Layout, alloc, dealloc};
 
 use rg_core::{FetchId, FragToken, QueryId, WorkBudget};
-use rg_session::{Cmd, Session, SessionConfig, decode_cmd, encode_events};
+use rg_session::{Session, SessionConfig, decode_cmd, encode_events};
 
 /// The command was understood but refused; the output holds the UTF-8 message.
 pub const ERR_REJECTED: i32 = -1;
@@ -177,9 +177,19 @@ pub extern "C" fn rg_command(
         Ok(cmd) => cmd,
         Err(e) => return write_err(out, ERR_BAD_COMMAND, &e.0),
     };
-    match encode_events(&h.session.command(cmd)) {
-        Ok(reply) => write_out(out, &reply),
-        Err(msg) => write_err(out, ERR_REJECTED, &msg),
+    let events = h.session.command(cmd);
+    match encode_events(&events) {
+        Ok(reply) => {
+            let written = write_out(out, &reply);
+            if written < 0 {
+                h.session.requeue_terminals(&events);
+            }
+            written
+        }
+        Err(msg) => {
+            h.session.requeue_terminals(&events);
+            write_err(out, ERR_REJECTED, &msg)
+        }
     }
 }
 
@@ -342,7 +352,7 @@ fn write_lane(values: &[u32], out: *mut u8, cap: usize) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
     if let Some(h) = hnd(handle) {
-        h.session.command(Cmd::ReleaseFrag(FragToken(token)));
+        h.session.release_frag(FragToken(token));
     }
 }
 
@@ -510,6 +520,14 @@ pub extern "C" fn rg_fetch_validator(
     out_slice(out, cap).map_or(ERR_BAD_ARGS, |out| write_out(out, v.as_bytes()))
 }
 
+/// Parent `SourceId` for an interned child object (e.g. a Zarr chunk), or `0` if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_source_parent(h: *const EngineHandle, source: u32) -> u32 {
+    unsafe { h.as_ref() }
+        .and_then(|h| h.session.source_parent(rg_core::SourceId(source)))
+        .map_or(0, |s| s.0)
+}
+
 /// Current transport priority, including promotion and release of shared prefixes.
 /// -1 means the engine already discarded the GET, 0 normal, 1 speculative.
 #[unsafe(no_mangle)]
@@ -608,7 +626,7 @@ pub extern "C" fn rg_action_info(h: *const EngineHandle, index: usize, out: *mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_session::{Payload, PollRecord, PollTag, Submit, encode_cmd};
+    use rg_session::{Cmd, Payload, PollRecord, PollTag, Submit, encode_cmd};
 
     /// `Ok(reply)` or `Err((code, message))`.
     fn command(handle: *mut EngineHandle, cmd: &Cmd) -> Result<Vec<u8>, (i32, String)> {
@@ -810,6 +828,56 @@ mod tests {
             (second.tag, format!("{:?}", second.payload)),
             (first.tag, format!("{:?}", first.payload))
         );
+        rg_engine_free(h);
+    }
+
+    #[test]
+    fn source_parent_exposes_zarr_parent_and_zero_for_roots() {
+        let h = rg_engine_new(1 << 20, 16);
+        let reply = command(
+            h,
+            &Cmd::ResolveSource {
+                url: "https://example.com/store.zarr".into(),
+                revision: "\"r1\"".into(),
+            },
+        )
+        .unwrap();
+        let root = u32::from_le_bytes(reply[8..12].try_into().unwrap());
+        assert_ne!(root, 0);
+        assert_eq!(rg_source_parent(h, root), 0);
+        assert_eq!(rg_source_parent(h, 9999), 0);
+        assert_eq!(rg_source_parent(std::ptr::null(), root), 0);
+        rg_engine_free(h);
+    }
+
+    #[test]
+    fn undersized_command_buffer_and_release_frag_preserve_terminal_events() {
+        let h = rg_engine_new(1 << 20, 16);
+        let q = query_of(&command(h, &Cmd::Submit(single_band())).unwrap());
+        let cancel_bytes = encode_cmd(&Cmd::Cancel(QueryId(q)));
+        // An 8-byte buffer cannot fit an EV_TERMINAL record (28 bytes), so rg_command fails
+        // with ERR_OUT_TOO_SMALL and must requeue the terminal event.
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            rg_command(
+                h,
+                cancel_bytes.as_ptr(),
+                cancel_bytes.len(),
+                tiny.as_mut_ptr(),
+                tiny.len(),
+            ),
+            ERR_OUT_TOO_SMALL
+        );
+        // `rg_release_frag` must not drain or discard the requeued terminal event.
+        rg_release_frag(h, 0);
+
+        // The next normal command delivers the requeued `EV_TERMINAL` (tag = 2) for `q`.
+        let reply = command(h, &Cmd::SetClockMs(1.0)).unwrap();
+        assert_eq!(reply.len(), 28);
+        assert_eq!(u32::from_le_bytes(reply[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), q);
+        // Subsequent command has no duplicate terminal.
+        assert!(command(h, &Cmd::SetClockMs(2.0)).unwrap().is_empty());
         rg_engine_free(h);
     }
 }

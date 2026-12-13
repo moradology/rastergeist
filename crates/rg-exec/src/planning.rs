@@ -235,6 +235,7 @@ impl Engine {
         q.prioritize_levels = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. })
             || adaptive && matches!(stage.target, Target::Native { .. });
         // Phase one stops after publishing geometry (`Ok(None)`).
+        let mut residency_rollback = None;
         let plan_res: Result<Option<Plan>, PlanError> = match &mut stage.target {
             Target::Mosaic {
                 analytics,
@@ -1297,8 +1298,9 @@ impl Engine {
                         }
                     }
                     let action = if cfg!(target_arch = "wasm32") || self.ledger_residency {
-                        self.residency
-                            .reset_derived_layer(&combined, q.program.programs());
+                        let saved_gen = q.residency_gen;
+                        let rb = self.residency.begin_derived_reset(q.program.programs());
+                        residency_rollback = Some((rb, saved_gen));
                         q.residency_gen = self.residency.generation();
                         let levels: Vec<_> = cog
                             .ifds
@@ -1380,8 +1382,6 @@ impl Engine {
                         resample_halo: 0,
                     })
                 };
-                self.composite_viewport =
-                    matches!(&grid, rg_plan::CompositeGrid::Viewport(_)).then_some(*camera);
                 let identity = |p: &Program| matches!(p.insns(),[rg_expr::Insn{op:rg_expr::Op::Band{input_idx:0,scale,add_offset,..},..}] if scale.get()==1. && add_offset.get()==0.);
                 let mask_only = q.program.scalar().is_some_and(identity)
                     && self.scene_programs.iter().all(identity);
@@ -1396,6 +1396,7 @@ impl Engine {
                 {
                     return Ok(None);
                 }
+                let is_viewport = matches!(&grid, rg_plan::CompositeGrid::Viewport(_));
                 let mut plan = Plan::build_composite_with_windows(
                     sources,
                     &stack,
@@ -1406,6 +1407,7 @@ impl Engine {
                     mask_only,
                     &q.codec_headers.windows,
                 )?;
+                self.composite_viewport = is_viewport.then_some(*camera);
                 if self.cfg.key_first
                     && !combined.iter().any(|b| {
                         self.zarr.contains(b.source) || !self.sources.geometry_confirmed(b.source)
@@ -1545,8 +1547,18 @@ impl Engine {
         });
         let (plan, sim, stretch) = match plan_res {
             Ok(Some(planned)) => planned,
-            Ok(None) if !q.codec_headers.queue.is_empty() => return StepOutcome::CodecHeaders,
+            Ok(None) if !q.codec_headers.queue.is_empty() => {
+                if let Some((rb, saved_gen)) = residency_rollback {
+                    self.residency.restore_derived(rb);
+                    q.residency_gen = saved_gen;
+                }
+                return StepOutcome::CodecHeaders;
+            }
             Ok(None) => {
+                if let Some((rb, saved_gen)) = residency_rollback {
+                    self.residency.restore_derived(rb);
+                    q.residency_gen = saved_gen;
+                }
                 // Phase one: publish the geometry now, plan on the next poll.
                 let manifest = match manifest {
                     Some((ifd, Some(blob))) => {
@@ -1560,7 +1572,13 @@ impl Engine {
                     manifest,
                 };
             }
-            Err(e) => return StepOutcome::Failed(e),
+            Err(e) => {
+                if let Some((rb, saved_gen)) = residency_rollback {
+                    self.residency.restore_derived(rb);
+                    q.residency_gen = saved_gen;
+                }
+                return StepOutcome::Failed(e);
+            }
         };
         if let Some(stretch) = stretch {
             let action = Action::ProvisionalStretch {

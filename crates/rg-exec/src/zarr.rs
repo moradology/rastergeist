@@ -692,7 +692,7 @@ impl Engine {
                     let failed = self.fail_query(ExecError::RangeContract(id, message.into()));
                     self.pending_actions.push_back(failed);
                 }
-                self.invalidate_source_state(source);
+                self.source_replaced(source);
                 return Err(ExecError::RangeContract(id, message.into()));
             }
         } else if size.is_some_and(|s| s > JSON_LIMIT) {
@@ -1421,5 +1421,176 @@ mod tests {
         assert!(!engine.zarr.discovering(source));
         let ready = engine.zarr.ready.get(&source).expect("zarr index ready after live recovery");
         assert_eq!(ready.geometry().ifds.len(), expected.geometry().ifds.len());
+    }
+
+    #[test]
+    fn background_zarr_shard_validator_change_fails_live_query() {
+        let index = ZarrIndex::parse(br#"{
+            "zarr_format":3, "node_type":"array", "data_type":"uint16",
+            "shape":[1,1,1], "dimension_names":["band","y","x"], "fill_value":0,
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,1]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "codecs":[{"name":"sharding_indexed","configuration":{
+                "chunk_shape":[1,1,1], "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}]
+            }}],
+            "attributes":{"spatial:bbox":[0,0,1,1],"proj:code":"EPSG:3857"}
+        }"#).unwrap();
+        let source = SourceId(1);
+        let mut engine = Engine::new(Config::default());
+        engine.register_zarr_source(source, index);
+        let object = ObjectId(1);
+        engine.zarr.objects.insert(
+            (source, object),
+            ObjectMeta {
+                size: Some(32),
+                validator: Some("\"v1\"".into()),
+                packed: false,
+                require_validator: false,
+                pending_prefix: None,
+            },
+        );
+        let q = engine.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, 1, 1),
+            reproj: None,
+            resample: ResampleMode::Nearest,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+        let bg = FetchId(77);
+        let mut fetch = Fetch::blocks(
+            source,
+            0..32,
+            vec![CoalescedBlock {
+                key: BlockKey {
+                    source,
+                    ifd: 0,
+                    block_idx: 0,
+                },
+                object,
+                offset: 0,
+                len: 32,
+            }],
+            FetchOwner::Draining,
+            DrainPolicy::MULTIPLEXED,
+        )
+        .issued();
+        fetch.object = object;
+        engine.fetches.insert(bg, fetch);
+
+        let meta = ResponseMeta {
+            status: 412,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: Some(0),
+            complete_length: None,
+            validator: None,
+        };
+        assert!(matches!(
+            engine.response_begin(bg, &meta),
+            Err(ExecError::RangeContract(id, _)) if id == bg
+        ));
+        assert!(engine.query.is_none());
+        assert!(engine.pending_actions.iter().any(|a| matches!(
+            a,
+            Action::Failed {
+                query,
+                err: ExecError::SourceReplaced(s),
+            } if *query == q && *s == source
+        )));
+    }
+
+    #[test]
+    fn stale_zarr_shard_replay_does_not_leak_residency_cancellation() {
+        let index = ZarrIndex::parse(br#"{
+            "zarr_format":3, "node_type":"array", "data_type":"uint16",
+            "shape":[1,1,1], "dimension_names":["band","y","x"], "fill_value":0,
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,1]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "codecs":[{"name":"sharding_indexed","configuration":{
+                "chunk_shape":[1,1,1], "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}]
+            }}],
+            "attributes":{"spatial:bbox":[0,0,1,1],"proj:code":"EPSG:3857"}
+        }"#).unwrap();
+        let source = SourceId(1);
+        let mut engine = Engine::new(Config::default());
+        engine.set_ledger_residency(true);
+        engine.set_paged_native(true, 256);
+        engine.register_zarr_source(source, index);
+
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let q = engine.submit_native_camera(
+            vec![InputBinding::fixed(source, 0, 0)],
+            Camera3857 {
+                bounds: [0.0, 0.0, 1.0, 1.0],
+                width: 1,
+                height: 1,
+            },
+            program,
+            Vec::new(),
+        );
+        // Step until the shard index fetch is issued, while keeping the queued manifest undelivered.
+        let mut shard_fetch = None;
+        for _ in 0..8 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch { id, object, .. } if object != ObjectId::ROOT => {
+                    shard_fetch = Some((id, object));
+                    break;
+                }
+                Action::NativeView(_) | Action::Yield => {}
+                other => panic!("unexpected action {other:?}"),
+            }
+        }
+        let (fetch_id, object) = shard_fetch.expect("shard fetch issued");
+        // Mark the shard as packed so 412 triggers `ReplayCause::StaleZarrShard`,
+        // and queue a fresh pending view in residency so `invalidate(source)` drops it.
+        engine.zarr.objects.insert(
+            (source, object),
+            ObjectMeta {
+                size: Some(32),
+                validator: Some("\"packed\"".into()),
+                packed: true,
+                require_validator: false,
+                pending_prefix: None,
+            },
+        );
+        let group = engine.residency.group(&[InputBinding::fixed(source, 0, 0)]);
+        let _ = engine.residency.plan_paged_view(
+            q,
+            64 << 20,
+            group,
+            &[crate::page_residency::PagedTile {
+                id: 0,
+                coord: rg_core::TileCoord { ifd: 0, tx: 0, ty: 0 },
+                rect: Rect::new(0, 0, 1, 1),
+                root: false,
+            }],
+            None,
+            None,
+            &[crate::page_residency::LevelGeometry {
+                dims: [1, 1],
+                tile: [1, 1],
+            }],
+            false,
+        );
+        assert!(engine.residency.has_pending());
+
+        let meta = ResponseMeta {
+            status: 412,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: Some(0),
+            complete_length: None,
+            validator: None,
+        };
+        engine.response_begin(fetch_id, &meta).unwrap();
+        assert_eq!(engine.take_residency_cancellation(), None);
+        assert_eq!(engine.query.as_ref().map(|q| q.id), Some(q));
     }
 }

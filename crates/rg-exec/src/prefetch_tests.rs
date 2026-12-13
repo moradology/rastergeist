@@ -821,3 +821,22 @@ fn forecast_tick_discards_failed_predictions_before_probation() {
     assert_eq!(g.stats.state, GovernorState::Probation);
     assert_eq!(g.allowance(), 256 << 10);
 }
+
+#[test]
+fn governor_disable_during_promoted_get_clears_pending_bytes() {
+    let mut e = engine();
+    let promoted = block(0, 128 << 10);
+    let id = issued(&mut e, &[promoted]);
+    // Simulate a promoted foreground fetch whose compressed entry is still unresolved.
+    assert!(e.fetches.promote(id, promoted.key, 1));
+    assert_eq!(e.prefetch.governor.stats.pending_bytes, 128 << 10);
+    assert!(!e.prefetch.store.entries[&promoted.key].resolved);
+
+    e.prefetch.governor.stats.state = GovernorState::Disabled;
+    e.limit_speculative();
+
+    assert!(e.prefetch.store.entries[&promoted.key].resolved);
+    assert_eq!(e.prefetch.governor.stats.pending_bytes, 0);
+    // The promoted foreground fetch itself must not be cancelled.
+    assert!(e.fetches.get(&id).is_some());
+}
