@@ -6,7 +6,7 @@
 //! const bytes = require("fs").readFileSync(process.argv[1]);
 //! const {run} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
 //! run(3);
-//! for (let mode = 0; mode < 7; mode++) {
+//! for (let mode = 0; mode < 8; mode++) {
 //!   console.time(String(mode)); run(mode); console.timeEnd(String(mode));
 //! }' "$(find target/wasm32-unknown-unknown/wasm-release -name 'cold-*.wasm' | head -1)"
 //! ```
@@ -64,6 +64,8 @@ pub fn run(mode: u32) -> u64 {
         _ => ndvi,
     };
     let program = Program::compile(&expr).unwrap();
+    let fused = (mode == 7).then(|| rg_kernel::R32uiPlan::compile(&program).unwrap());
+    let mut row_out = [0; WIDTH * 4];
     let mut frame = Frame::new();
     let mut out = [0; LANES * 4];
     let bins = mode == 1 || mode >= 3;
@@ -101,6 +103,16 @@ pub fn run(mode: u32) -> u64 {
                         2 => (0, 160 + edge),
                         _ => (300 - edge, WIDTH),
                     };
+                    if let Some(plan) = &fused {
+                        assert_eq!(
+                            plan.write_row(&views, 0, &mut row_out),
+                            rg_kernel::WriteRowOutcome::Written
+                        );
+                        black_box(&row_out);
+                        writer.accumulate_r32ui_bytes(&row_out[lo * 4..hi * 4]);
+                        pixels += (hi - lo) as u64;
+                        continue;
+                    }
                     for x in (0..WIDTH).step_by(LANES) {
                         let reg = frame.eval_chunk(&program, &views, x, LANES);
                         frame.pack_r32ui(reg, LANES, &mut out);
@@ -151,6 +163,7 @@ fn main() {
         "+both without merges",
         "linear +both",
         "sqrt(abs(NDVI)) +both",
+        "fused NDVI +both",
     ]
     .iter()
     .enumerate()
