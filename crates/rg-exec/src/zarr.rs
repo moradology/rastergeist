@@ -16,6 +16,7 @@ struct Discovery {
     group: Vec<u8>,
     paths: Vec<String>,
     levels: BTreeMap<String, Vec<u8>>,
+    used_packed: bool,
 }
 
 impl Discovery {
@@ -732,6 +733,9 @@ impl Engine {
     }
 
     fn replay_document(&mut self, source: SourceId, object: ObjectId, doc: PackedObject) {
+        if let Some(state) = self.zarr.loading.get_mut(&source) {
+            state.used_packed = true;
+        }
         if self
             .finish_zarr_metadata(source, object, 0..doc.size, doc.bytes)
             .is_err()
@@ -795,8 +799,13 @@ impl Engine {
                     match ZarrIndex::multiscale(&state.group, &state.levels) {
                         Ok(index) => self.finish_zarr_discovery(source, index),
                         Err(e) => {
+                            let used_packed = state.used_packed;
                             *state = Discovery::default();
                             self.discard_zarr_fetches(source);
+                            if used_packed {
+                                self.zarr.documents.retain(|(id, _), _| *id != source);
+                                return Ok(());
+                            }
                             return Err(e.into());
                         }
                     }
@@ -1158,5 +1167,100 @@ mod tests {
         assert!(engine.fetches.is_empty());
         assert!(!engine.zarr.discovering(source));
         assert!(engine.zarr.ready.contains_key(&source));
+    }
+
+    #[test]
+    fn malformed_packed_child_before_live_sibling_recovers_via_live_discovery() {
+        let (group, levels) = multiscale_fixture(2);
+        let expected = ZarrIndex::multiscale(&group, &levels).unwrap();
+
+        let source = SourceId(1);
+        let mut cfg = Config::default();
+        cfg.max_inflight_fetches = 8;
+        let mut engine = Engine::new(cfg);
+        engine.declare_zarr(source);
+        // Offer a malformed packed s0/zarr.json while s1/zarr.json is fetched live.
+        assert!(engine.offer_zarr_document(
+            source,
+            "s0/zarr.json",
+            b"{not valid json".to_vec(),
+            None,
+            PackTrust::Unverified,
+        ));
+        engine.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, 1, 1),
+            reproj: None,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            resample: ResampleMode::Nearest,
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        });
+
+        let deliver = |engine: &mut Engine, id: FetchId, body: &[u8]| {
+            let mut meta = ResponseMeta::partial(0..body.len() as u64, body.len() as u64);
+            meta.validator = Some(format!("\"v-{}\"", id.0));
+            engine.response_begin(id, &meta).unwrap();
+            engine.ingest_bytes(id, body).unwrap();
+            engine.fetch_end(id, Ok(()));
+        };
+
+        // 1. Live root zarr.json completes first.
+        let root_id = match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch { id, object, .. } => {
+                assert_eq!(object, ObjectId::ROOT);
+                id
+            }
+            other => panic!("expected root Fetch, got {other:?}"),
+        };
+        deliver(&mut engine, root_id, &group);
+
+        // 2. Malformed packed s0/zarr.json is replayed first (Action::Yield), then live s1/zarr.json is fetched.
+        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Yield));
+        let s1_id = match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch { id, object, .. } => {
+                assert_eq!(
+                    engine.object_key(source, object).as_deref(),
+                    Some("s1/zarr.json")
+                );
+                id
+            }
+            other => panic!("expected live s1/zarr.json Fetch, got {other:?}"),
+        };
+
+        // 3. Valid live sibling s1/zarr.json finishes last -> ZarrIndex::multiscale fails on malformed packed s0,
+        //    which must reset discovery and recover via live fetches instead of failing the query.
+        deliver(&mut engine, s1_id, &levels["s1"]);
+        assert!(engine.zarr.discovering(source));
+
+        // 4. Live recovery re-fetches zarr.json, s0/zarr.json, and s1/zarr.json and completes cleanly.
+        let mut live_fetches = Vec::new();
+        for _ in 0..16 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch { id, object, .. } => {
+                    let key = engine.object_key(source, object).unwrap();
+                    live_fetches.push(key.clone());
+                    let body = if key == "zarr.json" {
+                        &group
+                    } else {
+                        &levels[key.strip_suffix("/zarr.json").unwrap()]
+                    };
+                    deliver(&mut engine, id, body);
+                    if !engine.zarr.discovering(source) {
+                        break;
+                    }
+                }
+                Action::Yield => continue,
+                other @ Action::Failed { .. } => panic!("query should recover, not fail: {other:?}"),
+                other => panic!("unexpected action during live recovery: {other:?}"),
+            }
+        }
+        assert_eq!(live_fetches, vec!["zarr.json", "s0/zarr.json", "s1/zarr.json"]);
+        assert!(!engine.zarr.discovering(source));
+        let ready = engine.zarr.ready.get(&source).expect("zarr index ready after live recovery");
+        assert_eq!(ready.geometry().ifds.len(), expected.geometry().ifds.len());
     }
 }

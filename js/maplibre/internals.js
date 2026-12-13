@@ -74,7 +74,6 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
   let full = Boolean(sourceScenes || renderer.mosaicClaims);
   let upload = pending > 0;
   let willDraw = renderer.drawsData;
-  let pendingComposite = false;
   let unitMask = 0;
 
   if (pending > 0) {
@@ -85,7 +84,6 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
       const op = item.op;
       switch (op?.op) {
         case "scenes":
-        case "layer":
           if (renderer.installed && renderer.stale) willDraw = true;
           break;
         case "style":
@@ -93,11 +91,6 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
           break;
         case "strip":
           unitMask |= (1 << 0) | (1 << 2);
-          break;
-        case "viewportComposite":
-          unitMask |= (1 << 0) | (1 << 1);
-          willDraw = true;
-          pendingComposite = true;
           break;
         case "compositePatch":
           unitMask |= 1 << 0;
@@ -108,6 +101,8 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
         case "clear":
         case "resetSequence":
           break;
+        case "viewportComposite":
+        case "layer":
         case "manifest":
         default:
           return { units: TEXTURE_UNITS, full: true, upload: true, draw: true, ubo: true };
@@ -124,7 +119,7 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
 
   let ubo = false;
   if (willDraw) {
-    if (pendingComposite || renderer.viewportComposite) {
+    if (renderer.viewportComposite) {
       unitMask |= (1 << 0) | (1 << 1);
     } else if (renderer.stack) {
       unitMask |= (1 << 0) | (1 << 1) | (1 << 2);
@@ -215,6 +210,7 @@ export class GLStateGuard {
     this.uboPoint = gl.getIndexedParameter ? expressionBinding(gl) : undefined;
     this.saved = null;
     this.savedUnits = null;
+    this.verifySaved = null;
     this.depth = 0;
     this.checks = 0;
     this.leaks = 0;
@@ -370,7 +366,7 @@ export class GLStateGuard {
   }
 
   /** Snapshot now. Nested saves are counted; only the outermost one restores. */
-  save(fullOrOptions = false) {
+  save(fullOrOptions = false, verify = false) {
     if (this.depth++ === 0) {
       const opts = typeof fullOrOptions === "object" && fullOrOptions !== null
         ? fullOrOptions
@@ -378,6 +374,10 @@ export class GLStateGuard {
       const units = opts.units ?? this.units;
       this.savedUnits = units;
       this.saved = GLStateGuard.snapshot(this.gl, units, opts, this.uboPoint);
+      const wantVerify = Boolean(verify || opts.verify);
+      this.verifySaved = wantVerify && !(units === this.units && this.saved.full)
+        ? GLStateGuard.snapshot(this.gl, this.units, true, this.uboPoint)
+        : null;
     }
   }
 
@@ -385,13 +385,17 @@ export class GLStateGuard {
   restore(verify = false) {
     if (--this.depth > 0 || !this.saved) return [];
     const s = this.saved, units = this.savedUnits ?? this.units;
+    const vs = this.verifySaved;
     this.saved = null;
     this.savedUnits = null;
+    this.verifySaved = null;
     if (this.gl.isContextLost?.()) return [];
     GLStateGuard.apply(this.gl, s, units);
     if (!verify) return [];
     this.checks++;
-    const leaked = GLStateGuard.diff(this.gl, s, units);
+    const leaked = vs
+      ? GLStateGuard.diff(this.gl, vs, this.units)
+      : GLStateGuard.diff(this.gl, s, units);
     if (leaked.length) {
       this.leaks += leaked.length;
       this.lastLeak = leaked;
@@ -401,7 +405,7 @@ export class GLStateGuard {
 
   /** Run `fn` between save() and restore(); restores even when `fn` throws. */
   run(fn, options = {}) {
-    this.save(options);
+    this.save(options, Boolean(options.verify));
     try {
       return fn();
     } finally {

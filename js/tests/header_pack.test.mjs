@@ -151,6 +151,7 @@ test("warm directory cache serves another viewport page without re-fetching pref
   const installed = [];
   const client = new HeaderPackClient("pack", {
     fetchImpl,
+    revision: '"v1"',
     install: (bytes, trust) => installed.push({bytes, trust}),
   });
 
@@ -180,6 +181,7 @@ test("per-session install dedup isolates sessions, coalesces concurrent reads, a
   let failOnce = true;
   const client = new HeaderPackClient("pack", {
     fetchImpl,
+    revision: '"v1"',
     install: async (bytes, trust) => {
       if (failOnce) {
         failOnce = false;
@@ -224,4 +226,139 @@ test("per-session install dedup isolates sessions, coalesces concurrent reads, a
     1,
   );
   assert.equal(sessionBInstalls.length, 1);
+});
+
+test("unversioned read detects remote v1 -> v2 revision change on a fresh session", async () => {
+  let revByte = 1;
+  const reads = [];
+  const fetchImpl = async (_url, {headers}) => {
+    const bytes = directory();
+    bytes[48] = revByte;
+    bytes[32848] = 21 + revByte;
+    const v = new DataView(bytes.buffer);
+    v.setUint32(128 + 64 + 52, crc(bytes.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(bytes.subarray(0, 124)), true);
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    reads.push([start, end]);
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: `"v${revByte}"`,
+      },
+    });
+  };
+  const sessionA = { id: "a" };
+  const sessionB = { id: "b" };
+  const installedA = [], installedB = [];
+  const client = new HeaderPackClient("pack", { fetchImpl });
+
+  // Unversioned read on sessionA sees v1.
+  assert.equal(
+    await client.read(viewport, { datetime, session: sessionA, install: (bytes) => installedA.push(bytes) }),
+    1,
+  );
+  assert.equal(installedA.length, 1);
+  assert.equal(installedA[0][48], 1);
+  assert.equal(installedA[0][192], 22);
+
+  // Remote pack switches from v1 -> v2; fresh sessionB without explicit revision must detect v2.
+  revByte = 2;
+  assert.equal(
+    await client.read(viewport, { datetime, session: sessionB, install: (bytes) => installedB.push(bytes) }),
+    1,
+  );
+  assert.equal(installedB.length, 1);
+  assert.equal(installedB[0][48], 2);
+  assert.equal(installedB[0][192], 23);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [0, 16383], [32848, 32927]]);
+});
+
+test("explicit v1 -> v2 -> v1 rollback re-installs v1 cleanly on the same session", async () => {
+  let revByte = 1;
+  const fetchImpl = async (_url, {headers}) => {
+    const bytes = directory();
+    bytes[48] = revByte;
+    bytes[32848] = 21 + revByte;
+    const v = new DataView(bytes.buffer);
+    v.setUint32(128 + 64 + 52, crc(bytes.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(bytes.subarray(0, 124)), true);
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: `"v${revByte}"`,
+      },
+    });
+  };
+  const session = { id: "engine-rollback" };
+  const installed = [];
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    session,
+    install: (bytes) => installed.push(bytes[48]),
+  });
+
+  assert.equal(await client.read(viewport, { datetime, revision: '"v1"' }), 1);
+  assert.deepEqual(installed, [1]);
+
+  revByte = 2;
+  assert.equal(await client.read(viewport, { datetime, revision: '"v2"' }), 1);
+  assert.deepEqual(installed, [1, 2]);
+
+  // Roll back to v1 on the same session: must re-install v1 rather than skipping.
+  revByte = 1;
+  assert.equal(await client.read(viewport, { datetime, revision: '"v1"' }), 1);
+  assert.deepEqual(installed, [1, 2, 1]);
+
+  // Subsequent v1 read is deduped again.
+  assert.equal(await client.read(viewport, { datetime, revision: '"v1"' }), 1);
+  assert.deepEqual(installed, [1, 2, 1]);
+});
+
+test("concurrent cold reads coalesce to 1 prefix GET, 1 page GET, and 1 install", async () => {
+  const bytes = directory();
+  const reads = [];
+  let releasePage;
+  const pageGate = new Promise(resolve => { releasePage = resolve; });
+  let pageRequests = 0;
+
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    reads.push([start, end]);
+    if (start > 0) {
+      pageRequests++;
+      await pageGate;
+    }
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: '"v1"',
+      },
+    });
+  };
+
+  let installs = 0;
+  const session = { id: "cold-concurrent" };
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    session,
+    install: async () => { installs++; },
+  });
+
+  const p1 = client.read(viewport, { datetime });
+  const p2 = client.read(viewport, { datetime });
+  // Yield until the single page GET is in flight.
+  for (let i = 0; i < 10 && pageRequests === 0; i++) await Promise.resolve();
+  assert.equal(pageRequests, 1);
+  releasePage();
+
+  assert.deepEqual(await Promise.all([p1, p2]), [1, 1]);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(installs, 1);
 });

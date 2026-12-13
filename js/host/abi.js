@@ -280,6 +280,7 @@ export class Abi {
   }
 
   get memory() { return this.x.memory; }
+  get supportsResidentLane() { return typeof this.x.rg_resident_lane === "function"; }
 
   /** Run one command; returns the parsed event records or throws `AbiError`. */
   run(writer) {
