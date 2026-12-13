@@ -70,24 +70,37 @@ function strongETag(tag) {
   return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(tag);
 }
 
-export function rangeHeaders(start, end, validator) {
+export function rangeHeaders(start, end, validator, sendIfMatch = false) {
   const headers = { Range: `bytes=${start}-${end}` };
-  if (strongETag(validator)) headers["If-Match"] = validator;
+  if (sendIfMatch && strongETag(validator)) headers["If-Match"] = validator;
   return headers;
 }
 
 /** Fields used by the same Rust range contract on both sides of dispatch. */
-export function responseHeaders(response, fetchId) {
+export function responseHeaders(response, fetchId, start, end) {
   const h = response.headers;
-  const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(h.get("Content-Range") ?? "");
-  if (response.status === 206 && !range)
-    throw new Error("missing or invalid Content-Range (check Access-Control-Expose-Headers)");
+  const raw = h.get("Content-Range");
+  const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(raw ?? "");
+  let crStart = null, crEnd = null, completeLength = null;
+  if (response.status === 206) {
+    if (range) {
+      crStart = unsigned(range[1]);
+      crEnd = unsigned(range[2]);
+      completeLength = unsigned(range[3]);
+      if (crStart > crEnd || crEnd >= completeLength) throw new Error("invalid Content-Range");
+    } else if (response.type === "cors" && raw === null && start != null && end != null) {
+      // CORS may hide the header. Require the full requested body in this case.
+      crStart = start;
+      crEnd = end;
+    } else {
+      throw new Error("missing or invalid Content-Range");
+    }
+  }
   const etag = h.get("ETag"), modified = Date.parse(h.get("Last-Modified") ?? "");
   const validator = strongETag(etag) ? etag :
     Number.isFinite(modified) ? new Date(modified).toUTCString() : etag;
   return { fetchId, status: response.status,
-    completeLength: range && unsigned(range[3]),
-    crStart: range && unsigned(range[1]), crEnd: range && unsigned(range[2]),
+    completeLength, crStart, crEnd,
     len: h.has("Content-Length") ? unsigned(h.get("Content-Length")) : null,
     validator };
 }
@@ -100,13 +113,15 @@ export function rangeReader(response, initial, signal, { read, resume, changed }
     let part;
     try {
       part = await read(reader);
+      if (part.done && cursor <= initial.crEnd && !retried && strongETag(initial.validator))
+        throw new Error("premature EOF");
     } catch (error) {
       if (signal.aborted || retried || !strongETag(initial.validator) ||
           cursor > initial.crEnd || error?.name === "AbortError") throw error;
       retried = true;
-      const next = await resume(rangeHeaders(cursor, initial.crEnd, initial.validator));
+      const next = await resume(rangeHeaders(cursor, initial.crEnd, initial.validator, true));
       signal.throwIfAborted();
-      const h = responseHeaders(next, initial.fetchId);
+      const h = responseHeaders(next, initial.fetchId, cursor, initial.crEnd);
       if (h.status === 412 || (h.status === 206 &&
           (h.validator !== initial.validator || h.completeLength !== initial.completeLength))) {
         changed(h);

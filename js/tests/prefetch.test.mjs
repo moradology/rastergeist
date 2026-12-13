@@ -109,10 +109,26 @@ for (const outcome of ["complete", "policy off before demand", "policy off after
   "supersede", "cancel and replace", "reader parking", "error", "short EOF"]) {
 test(`real worker handles an in-flight compressed GET through ${outcome}`, { timeout: 10_000 }, async t => {
   const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
-  const [wasm, tiff] = await Promise.all([
+  const [wasm, rawTiff] = await Promise.all([
     readFile(new URL("../wasm/rg_wasm.wasm", workerUrl)),
     readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url)),
   ]);
+  const tileShift = 65536;
+  const tiff = new Uint8Array(rawTiff.length + tileShift);
+  tiff.set(rawTiff, 0);
+  tiff.set(rawTiff.subarray(418, 8610), 418 + tileShift);
+  tiff.set(rawTiff.subarray(8882), 8882 + tileShift);
+  const tiffView = new DataView(tiff.buffer);
+  for (let i = 0; i < 4; i++) {
+    const off = 226 + i * 4;
+    tiffView.setUint32(off, tiffView.getUint32(off, true) + tileShift, true);
+  }
+  for (let ifd = 8610, n = tiffView.getUint16(ifd, true), i = 0; i < n; i++) {
+    const off = ifd + 2 + i * 12;
+    if (tiffView.getUint16(off, true) === 324) {
+      tiffView.setUint32(off + 8, tiffView.getUint32(off + 8, true) + tileShift, true);
+    }
+  }
   const requests = [], events = [];
   const release = Promise.withResolvers(), prefixIngested = Promise.withResolvers();
   const foregroundRead = Promise.withResolvers(), finishForeground = Promise.withResolvers();
@@ -155,8 +171,7 @@ test(`real worker handles an in-flight compressed GET through ${outcome}`, { tim
     timingEntries.push({name:url.href, initiatorType:"fetch", startTime:started, requestStart:started,
       responseStart:started+2, responseEnd:started+5, encodedBodySize:2048, transferSize:2300});
     const [, a, b] = opts.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
-    // Stop the probe at the first tile so prefetch still needs a range GET.
-    const end = Math.min(Number(b) + 1, a === "0" ? 418 : tiff.length);
+    const end = Math.min(Number(b) + 1, tiff.length);
     let body = tiff.subarray(Number(a), end);
     if (url.pathname === "/gate.tif" && Number(a) === 0) {
       const bytes = body;

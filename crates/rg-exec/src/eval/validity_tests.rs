@@ -189,7 +189,7 @@ fn rgba16_straight_and_associated_planar_and_chunky() {
                     [[255, 128, 64, 128], [0; 4]]
                 );
             }
-            assert_eq!(render(ifd, &bytes, true, Some(2.)), [[255, 128, 64, 128]]);
+            assert_eq!(render(ifd, &bytes, true, Some(2.)), [[255, 128, 64, 64]]);
         }
     }
 }
@@ -222,6 +222,23 @@ fn byte_mask_accepts_one_and_sparse_mask_needs_no_data() {
         assert_eq!(sparse.len(), 2);
         assert!(sparse.into_iter().all(|p| f32::from_le_bytes(p).is_nan()));
     }
+}
+
+#[test]
+fn opaque_red_to_transparent_midpoint_preserves_half_coverage() {
+    let ifd = tile()
+        .sample_type(SampleType::Uint16)
+        .bands(4)
+        .extra_samples(vec![2])
+        .offsets_and_counts(vec![1], vec![16])
+        .build();
+    let mut bytes = vec![0];
+    bytes.extend(
+        [65535u16, 0, 0, 65535, 0, 0, 65535, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    assert_eq!(render(ifd, &bytes, true, Some(2.)), [[255, 0, 0, 128]]);
 }
 
 #[test]

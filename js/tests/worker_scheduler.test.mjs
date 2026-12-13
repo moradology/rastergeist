@@ -552,11 +552,16 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
         gpuOptions: { size: 16384 },
         decodeWorkers,
         serve(start, end, _signal, url, range, ifMatch) {
-          assert.equal(ifMatch, start === 0 ? undefined : '"scene"');
+          assert.equal(ifMatch, undefined);
           ranges.push([String(url), range, end - start]);
-          return headers.then(() => new Response(tiff.subarray(start, end), {
-            status: 206, headers: { ETag: '"scene"', "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
-          }));
+          return headers.then(() => {
+            const response = new Response(tiff.subarray(start, end), {
+              status: 206, headers: { ETag: '"scene"', "Content-Length": String(end - start) },
+            });
+            // The short metadata probe exposes its EOF, block GETs hide the range.
+            if (start === 0) response.headers.set("Content-Range", `bytes 0-${end - 1}/${tiff.length}`);
+            return Object.defineProperty(response, "type", { value: "cors" });
+          });
         },
       });
       const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));

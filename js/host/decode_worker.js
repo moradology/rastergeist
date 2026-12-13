@@ -196,12 +196,12 @@ export function serveDecoder(port, env = globalThis) {
         cache: m.noStore ? "no-store" : "default",
         signal: ctrl.signal,
       });
-      const pending = request(rangeHeaders(start, end - 1n, m.validator));
+      const pending = request(rangeHeaders(start, end - 1n, m.validator, href.origin === env.location?.origin));
       ticket = timings.track(href.href, started, performance.now());
       const response = await deadline(pending, m.headerMs, "headers", href.href, expire);
       if (requests.get(fetchId) !== r) return;
       headersAt = performance.now();
-      const headers = responseHeaders(response, fetchId);
+      const headers = responseHeaders(response, fetchId, start, end - 1n);
       const { crStart, crEnd, len, validator } = headers;
       const proto = performance.getEntriesByName?.(href.href, "resource")?.at(-1)?.nextHopProtocol;
       post({ type: "headers", ...headers, proto, t: headersAt + performance.timeOrigin - plannerOrigin });

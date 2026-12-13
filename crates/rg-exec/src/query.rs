@@ -1656,6 +1656,9 @@ impl Engine {
                 let zstd_window = pb.zstd_window;
                 let storage = pb.storage;
                 let floor = run.units.liveness().row_floor(&key).unwrap_or(0);
+                if alloc_bytes > rg_format::MAX_DECODED_TILE_BYTES {
+                    return Err(FormatError::BlockTooLarge.into());
+                }
                 let (buf, mode, feed) = match storage {
                     rg_plan::BlockStorage::Whole => (
                         self.take_block_buf(alloc_bytes),

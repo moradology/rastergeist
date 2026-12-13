@@ -93,7 +93,7 @@ pub extern "C" fn rg_dec_response(
             content_range_start: Some(start),
             content_range_end_inclusive: Some(end),
             content_length: has_len.then_some(len),
-            complete_length: Some(total),
+            complete_length: (total != 0).then_some(total),
             validator: (!v.is_empty()).then(|| v.to_owned()),
         },
     ))

@@ -864,11 +864,8 @@ impl FetchTable {
                 meta.status
             )));
         }
-        let (Some(start), Some(end), Some(total)) = (
-            meta.content_range_start,
-            meta.content_range_end_inclusive,
-            meta.complete_length,
-        ) else {
+        let (Some(start), Some(end)) = (meta.content_range_start, meta.content_range_end_inclusive)
+        else {
             return Err(RangeContract("missing or invalid Content-Range".into()));
         };
         if start != f.range.start {
@@ -879,13 +876,14 @@ impl FetchTable {
         }
         // A metadata probe may be clipped only at the object's EOF.
         let expected = if f.is_metadata() {
-            f.range.end.min(total)
+            meta.complete_length
+                .map_or(f.range.end, |total| f.range.end.min(total))
         } else {
             f.range.end
         };
         if end < start
-            || end >= total
-            || end + 1 != expected
+            || meta.complete_length.is_some_and(|total| end >= total)
+            || end.checked_add(1) != Some(expected)
             || meta
                 .content_length
                 .is_some_and(|len| len != expected - start)
@@ -1245,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_content_requires_the_entire_requested_extent_and_known_total() {
+    fn partial_content_requires_the_entire_requested_extent() {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         let valid = ResponseMeta::partial(100..130, 150);
         for invalid in [
@@ -1259,7 +1257,11 @@ mod tests {
             },
             ResponseMeta {
                 complete_length: None,
-                ..valid.clone()
+                ..ResponseMeta::partial(100..129, 150)
+            },
+            ResponseMeta {
+                complete_length: None,
+                ..ResponseMeta::partial(100..131, 150)
             },
             ResponseMeta {
                 content_length: Some(29),
@@ -1276,7 +1278,14 @@ mod tests {
             assert!(begin(&mut t, &invalid).is_err());
             assert_eq!(t[&FetchId(1)].phase, FetchPhase::Prepared);
         }
-        begin(&mut t, &valid).unwrap();
+        begin(
+            &mut t,
+            &ResponseMeta {
+                complete_length: None,
+                ..valid
+            },
+        )
+        .unwrap();
     }
 
     #[test]

@@ -111,7 +111,17 @@ impl StreamBlockDecoder {
         {
             return Err(FormatError::InvalidWindow);
         }
-        if spec.total_decoded_bytes()? > MAX_DECODED_TILE_BYTES {
+        let resident_bytes = match mode {
+            SinkMode::Full => spec.total_decoded_bytes()?,
+            SinkMode::Window { rows: 0 } => return Err(FormatError::InvalidWindow),
+            SinkMode::Window { rows } => {
+                let _ = spec.total_decoded_bytes()?;
+                (rows.min(spec.height) as usize)
+                    .checked_mul(spec.row_stride_bytes()?)
+                    .ok_or(FormatError::BlockTooLarge)?
+            }
+        };
+        if resident_bytes > MAX_DECODED_TILE_BYTES {
             return Err(FormatError::BlockTooLarge);
         }
         let sink = RowSink::new(spec, buf, mode)?;

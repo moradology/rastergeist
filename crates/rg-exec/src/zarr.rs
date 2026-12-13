@@ -628,7 +628,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let size = if head {
+        let size = if head && meta.status != 412 {
             if meta.status != 200 {
                 return Err(ExecError::RangeContract(
                     id,
@@ -646,7 +646,8 @@ impl Engine {
             meta.complete_length
         };
         if !loading {
-            let obj = self.zarr.objects.entry((source, object)).or_default();
+            let empty = ObjectMeta::default();
+            let obj = self.zarr.objects.get(&(source, object)).unwrap_or(&empty);
             if meta.status == 412
                 || obj.packed && meta.status == 416
                 || obj.size.zip(size).is_some_and(|(a, b)| a != b)
@@ -657,26 +658,24 @@ impl Engine {
                     .is_some_and(|(a, b)| a != b)
                 || (obj.require_validator || obj.validator.is_some()) && meta.validator.is_none()
             {
-                if obj.packed {
-                    self.zarr
-                        .ready
-                        .get_mut(&source)
-                        .ok_or(FormatError::FailedBlock)?
-                        .forget_shard(object);
-                    self.zarr.objects.remove(&(source, object));
+                let packed = obj.packed;
+                self.zarr
+                    .ready
+                    .get_mut(&source)
+                    .ok_or(FormatError::FailedBlock)?
+                    .forget_shard(object);
+                self.zarr.objects.remove(&(source, object));
+                if packed {
                     self.restart_zarr_query(source)?;
                     return Ok(());
                 }
-                return Err(ExecError::RangeContract(
-                    id,
-                    "Zarr shard validator or size changed".into(),
-                ));
-            }
-            if obj.size.is_none() {
-                obj.size = size;
-            }
-            if obj.validator.is_none() {
-                obj.validator.clone_from(&meta.validator);
+                let message = "Zarr shard validator or size changed";
+                if !self.fetches[&id].is_background() && self.query.is_some() {
+                    let failed = self.fail_query(ExecError::RangeContract(id, message.into()));
+                    self.pending_actions.push_back(failed);
+                }
+                self.invalidate_source_state(source);
+                return Err(ExecError::RangeContract(id, message.into()));
             }
         } else if size.is_some_and(|s| s > JSON_LIMIT) {
             return Err(ExecError::Format(FormatError::BlockTooLarge));
@@ -687,6 +686,15 @@ impl Engine {
             self.fetches
                 .response_begin(id, meta, |_, _| Ok(()))
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
+        }
+        if !loading {
+            let obj = self.zarr.objects.entry((source, object)).or_default();
+            if obj.size.is_none() {
+                obj.size = size;
+            }
+            if obj.validator.is_none() {
+                obj.validator.clone_from(&meta.validator);
+            }
         }
         self.network.begin(id, source);
         Ok(())
@@ -793,6 +801,99 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_shard_reopens_after_validator_change() {
+        let source = SourceId(1);
+        let index = ZarrIndex::parse(
+            br#"{
+            "zarr_format":3, "node_type":"array", "data_type":"uint16",
+            "shape":[1,1], "dimension_names":["y","x"], "fill_value":0,
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},
+            "chunk_key_encoding":{"name":"v2"},
+            "codecs":[{"name":"sharding_indexed","configuration":{
+                "chunk_shape":[1,1], "index_location":"start",
+                "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}]
+            }}]
+        }"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new(Config::default());
+        engine.register_zarr_source(source, index);
+        let shard = [16u64.to_le_bytes(), 2u64.to_le_bytes()].concat();
+        let submit = |engine: &mut Engine| {
+            engine.submit(QuerySpec {
+                inputs: vec![InputBinding::fixed(source, 0, 0)],
+                window: Rect::new(0, 0, 1, 1),
+                reproj: None,
+                program: Program::compile(&Expr::band(0)).unwrap(),
+                resample: ResampleMode::Nearest,
+                output: OutputSpec {
+                    format: PixelFormat::F32,
+                    ramp: None,
+                    histogram: None,
+                },
+            });
+        };
+        for failure in [Some(206), Some(412), None] {
+            let etag = if failure.is_some() { "\"a\"" } else { "\"b\"" };
+            submit(&mut engine);
+            let mut result = None;
+            let mut finished = false;
+            for _ in 0..30 {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::Fetch {
+                        id, offset, len, ..
+                    } => {
+                        let mut meta = ResponseMeta::partial(offset..offset + len, 18);
+                        if offset == 0 {
+                            assert_eq!(engine.fetch_validator(id), None);
+                            assert_eq!(len, 16);
+                            // A malformed first response must not pin its identity.
+                            let mut bad = ResponseMeta::partial(1..16, 19);
+                            bad.validator = Some("\"bad\"".into());
+                            assert!(engine.response_begin(id, &bad).is_err());
+                            assert_eq!(engine.fetch_validator(id), None);
+                            meta.validator = Some(etag.into());
+                            engine.response_begin(id, &meta).unwrap();
+                            engine.ingest_bytes(id, &shard).unwrap();
+                        } else {
+                            assert_eq!((offset, len), (16, 2));
+                            let pinned = engine.fetch_validator(id).unwrap();
+                            assert_eq!(pinned, etag);
+                            if let Some(status) = failure {
+                                meta.status = status;
+                                meta.validator = (status == 206).then(|| "\"b\"".into());
+                                assert!(engine.response_begin(id, &meta).is_err());
+                                continue;
+                            }
+                            meta.validator = Some("\"b\"".into());
+                            engine.response_begin(id, &meta).unwrap();
+                            engine.ingest_bytes(id, &42u16.to_le_bytes()).unwrap();
+                        }
+                        engine.fetch_end(id, Ok(()));
+                    }
+                    Action::Emit { token, data, .. } => {
+                        result = Some(f32::from_le_bytes(data[..4].try_into().unwrap()));
+                        engine.release(token);
+                    }
+                    Action::Failed { .. } if failure.is_some() => {
+                        finished = true;
+                        break;
+                    }
+                    Action::Done { .. } if failure.is_none() => {
+                        finished = true;
+                        break;
+                    }
+                    Action::Yield | Action::Cancel { .. } => (),
+                    other => panic!("unexpected action {other:?}"),
+                }
+            }
+            assert!(finished);
+            assert_eq!(result, failure.is_none().then_some(42.));
+        }
+    }
 
     #[test]
     fn partial_band_chunks_share_one_decoder_and_count_once_per_unit() {

@@ -51,11 +51,29 @@ impl<'a> BandSamples<'a> {
     }
 }
 
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0; // 2^63
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+
 // A rounded f64 sentinel can accidentally match a different, valid f32 sample.
 #[inline]
 pub(crate) fn exact_f32(value: f64) -> Option<f32> {
     let narrowed = value as f32;
     (f64::from(narrowed) == value).then_some(narrowed)
+}
+
+#[inline]
+fn exact_i64(value: f64) -> Option<i64> {
+    (value.is_finite()
+        && value.fract() == 0.0
+        && value >= (i64::MIN as f64)
+        && value < TWO_POW_63)
+        .then_some(value as i64)
+}
+
+#[inline]
+fn exact_u64(value: f64) -> Option<u64> {
+    (value.is_finite() && value.fract() == 0.0 && value >= 0.0 && value < TWO_POW_64)
+        .then_some(value as u64)
 }
 
 pub(crate) fn load_band_chunk(
@@ -273,6 +291,33 @@ fn load_strided(
     };
     let bps = sample_type.bytes_per_sample();
     let mut valid = 0;
+    match sample_type {
+        SampleType::Int64 => {
+            let exact_nd = nodata.and_then(exact_i64);
+            for i in 0..len {
+                let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
+                let raw = read_i64(&bytes[start..start + bps], byte_order);
+                let missing = exact_nd == Some(raw);
+                mask[i] = u8::from(!missing).wrapping_neg();
+                values[i] = if missing { 0. } else { transform(raw as f32) };
+                valid += usize::from(!missing);
+            }
+            return summary_from_counts(valid, len);
+        }
+        SampleType::Uint64 => {
+            let exact_nd = nodata.and_then(exact_u64);
+            for i in 0..len {
+                let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
+                let raw = read_u64(&bytes[start..start + bps], byte_order);
+                let missing = exact_nd == Some(raw);
+                mask[i] = u8::from(!missing).wrapping_neg();
+                values[i] = if missing { 0. } else { transform(raw as f32) };
+                valid += usize::from(!missing);
+            }
+            return summary_from_counts(valid, len);
+        }
+        _ => {}
+    }
     for i in 0..len {
         let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
         let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
@@ -374,14 +419,8 @@ pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
                 && v.fract() == 0.0
                 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v)
         }
-        SampleType::Uint64 => {
-            v.is_finite() && v.fract() == 0.0 && (0.0..=(u64::MAX as f64)).contains(&v)
-        }
-        SampleType::Int64 => {
-            v.is_finite()
-                && v.fract() == 0.0
-                && ((i64::MIN as f64)..=(i64::MAX as f64)).contains(&v)
-        }
+        SampleType::Uint64 => exact_u64(v).is_some(),
+        SampleType::Int64 => exact_i64(v).is_some(),
         SampleType::Float32 => v.is_nan() || f64::from(v as f32) == v,
         SampleType::Float64 => true,
         SampleType::Float16
@@ -467,6 +506,28 @@ pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 }
 
 #[inline]
+fn read_u64(bytes: &[u8], bo: ByteOrder) -> u64 {
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    match bo {
+        ByteOrder::Little => u64::from_le_bytes(arr),
+        ByteOrder::Big => u64::from_be_bytes(arr),
+    }
+}
+
+#[inline]
+fn read_i64(bytes: &[u8], bo: ByteOrder) -> i64 {
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    match bo {
+        ByteOrder::Little => i64::from_le_bytes(arr),
+        ByteOrder::Big => i64::from_be_bytes(arr),
+    }
+}
+
+#[inline]
 fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
     match st {
         SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
@@ -493,22 +554,8 @@ fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
             }
             ByteOrder::Big => i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
         },
-        SampleType::Uint64 => match bo {
-            ByteOrder::Little => u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]) as f64,
-            ByteOrder::Big => u64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]) as f64,
-        },
-        SampleType::Int64 => match bo {
-            ByteOrder::Little => i64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]) as f64,
-            ByteOrder::Big => i64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]) as f64,
-        },
+        SampleType::Uint64 => read_u64(bytes, bo) as f64,
+        SampleType::Int64 => read_i64(bytes, bo) as f64,
         SampleType::Float32 => match bo {
             ByteOrder::Little => {
                 f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
@@ -787,11 +834,123 @@ mod tests {
             assert_eq!(sum, Summary::AllValid, "u64 nodata={nd}");
         }
         assert!(nodata_representable(SampleType::Uint64, 0.0));
-        assert!(nodata_representable(SampleType::Uint64, u64::MAX as f64));
+        assert!(nodata_representable(
+            SampleType::Uint64,
+            18_446_744_073_709_549_568.0
+        ));
+        assert!(!nodata_representable(SampleType::Uint64, TWO_POW_64));
+        assert!(!nodata_representable(SampleType::Uint64, u64::MAX as f64));
         assert!(nodata_representable(SampleType::Int64, i64::MIN as f64));
-        assert!(nodata_representable(SampleType::Int64, i64::MAX as f64));
+        assert!(nodata_representable(
+            SampleType::Int64,
+            9_223_372_036_854_774_784.0
+        ));
+        assert!(!nodata_representable(SampleType::Int64, TWO_POW_63));
+        assert!(!nodata_representable(SampleType::Int64, i64::MAX as f64));
         assert!(!nodata_representable(SampleType::Int64, 0.5));
         assert!(!nodata_representable(SampleType::Int64, f64::NAN));
+    }
+
+    #[test]
+    fn int64_and_uint64_nodata_exact_integer_comparison_above_2_pow_53() {
+        // 9007199254740992 (2^53) and 9007199254740993 (2^53 + 1) both round to
+        // 9007199254740992.0 in f64, so converting raw samples to f64 before
+        // comparing would falsely mask 9007199254740993.
+        let i64_samples: [i64; 4] = [
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let i64_bytes: Vec<u8> = i64_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut out_f = [0.0f32; LANES];
+        let mut out_m = [0x00u8; LANES];
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &i64_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(9_007_199_254_740_992.0),
+            },
+            0,
+            i64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::Mixed);
+        assert_eq!(&out_m[..4], &[0x00, 0xFF, 0xFF, 0xFF]);
+
+        // Sentinel 2^63 (i64::MAX as f64) is outside i64's domain and must not match i64::MAX or i64::MAX - 1.
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &i64_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(TWO_POW_63),
+            },
+            0,
+            i64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::AllValid);
+        assert_eq!(&out_m[..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let u64_samples: [u64; 4] = [
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let u64_bytes: Vec<u8> = u64_samples.iter().flat_map(|v| v.to_be_bytes()).collect();
+
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &u64_bytes,
+                sample_type: SampleType::Uint64,
+                byte_order: ByteOrder::Big,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(9_007_199_254_740_992.0),
+            },
+            0,
+            u64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::Mixed);
+        assert_eq!(&out_m[..4], &[0x00, 0xFF, 0xFF, 0xFF]);
+
+        // Sentinel 2^64 (u64::MAX as f64) is outside u64's domain and must not match u64::MAX or u64::MAX - 1.
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &u64_bytes,
+                sample_type: SampleType::Uint64,
+                byte_order: ByteOrder::Big,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(TWO_POW_64),
+            },
+            0,
+            u64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::AllValid);
+        assert_eq!(&out_m[..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
     }
 
     #[test]

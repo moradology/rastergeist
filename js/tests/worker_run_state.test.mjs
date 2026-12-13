@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
+import { responseHeaders } from "../host/fetch_timing.mjs";
 import { gpu } from "./gl_mock.mjs";
 import { RelayForwarder } from "../../dist/host/relay.js";
 
@@ -32,7 +33,7 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /current\.to\(outcome\)/);
 });
 
-async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
+async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false, location = workerUrl } = {}) {
   const requests = [], events = [];
   let failCommand = null;
   const origInstantiate = WebAssembly.instantiateStreaming;
@@ -75,7 +76,7 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     }
     return req.headers.promise;
   });
-  const scope = { location: workerUrl, postMessage: msg => events.push(msg) };
+  const scope = { location, postMessage: msg => events.push(msg) };
   globalThis.self = scope;
   globalThis.requestAnimationFrame = () => {};
   await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
@@ -763,6 +764,19 @@ async function waitForProbe(h) {
   assert.fail("probe did not settle");
 }
 
+test("CORS accepts hidden Content-Range with Last-Modified but rejects malformed exposed ranges", () => {
+  const modified = "Thu, 01 Jan 1970 00:00:02 GMT";
+  const headers = new Headers({ "Last-Modified": modified, "Content-Length": "10" });
+  const parse = () => responseHeaders({ type: "cors", status: 206, headers }, 1n, 10n, 19n);
+  assert.deepEqual(parse(), {
+    fetchId: 1n, status: 206, crStart: 10n, crEnd: 19n, completeLength: null, len: 10n, validator: modified,
+  });
+  for (const range of ["", "bytes 10-19/*", "bytes 10-19/19", "bytes 19-10/20", "invalid"]) {
+    headers.set("Content-Range", range);
+    assert.throws(parse, /Content-Range/);
+  }
+});
+
 for (const range of [null, "bytes 0-3/*", "bytes 0-3/18446744073709551616", "bytes 0-3/4junk"]) {
   test(`probe rejects an unverifiable Content-Range (${range})`, async t => {
     const h = await setup(t, { hold: true });
@@ -786,7 +800,7 @@ for (const delta of [-1, 1]) {
   });
 }
 
-for (const mode of ["resume", "412", "changed", "wrong offset", "wrong total", "wrong length", "second reset", "weak", "no validator"]) {
+for (const mode of ["resume", "clean EOF", "412", "changed", "wrong offset", "wrong total", "wrong length", "second reset", "weak", "no validator"]) {
   test(`mid-body disconnect with ${mode}`, async t => {
     const h = await setup(t, { hold: true });
     await h.probe(1);
@@ -794,7 +808,7 @@ for (const mode of ["resume", "412", "changed", "wrong offset", "wrong total", "
     const prefix = 173;
     const disconnect = start => new ReadableStream({
       start(c) { c.enqueue(tiff.subarray(start, start + prefix)); },
-      pull(c) { c.error(new TypeError("connection reset")); },
+      pull(c) { if (mode === "clean EOF") c.close(); else c.error(new TypeError("connection reset")); },
     });
     const pinned = mode !== "weak" && mode !== "no validator";
     first.headers.resolve(probeResponse(first, disconnect(0),
@@ -813,14 +827,15 @@ for (const mode of ["resume", "412", "changed", "wrong offset", "wrong total", "
           ...(mode === "wrong offset" ? { "Content-Range": `bytes 0-${first.end - 1}/${tiff.length}` } : {}),
         }));
     }
-    assert.equal((await waitForProbe(h)).type, mode === "resume" ? "probed" : "probeError");
+    assert.equal((await waitForProbe(h)).type, (mode === "resume" || mode === "clean EOF") ? "probed" : "probeError");
     assert.equal(h.requests.length, pinned ? 2 : 1);
   });
 }
 
-for (const strong of [true, false]) {
-  test(`metadata pins ${strong ? "If-Match" : "Last-Modified"} on a separate block GET`, async t => {
-    const h = await setup(t, { hold: true });
+for (const [strong, sameOrigin] of [[true, true], [true, false], [false, false]]) {
+  test(`metadata pins ${strong ? "ETag" : "Last-Modified"} on a ${sameOrigin ? "same" : "cross"}-origin block GET`, async t => {
+    const location = sameOrigin ? new URL("https://tiles.s3.amazonaws.com/worker.js") : workerUrl;
+    const h = await setup(t, { hold: true, location });
     await h.view({ slowMo: "paced" }); // Force a separate GET even for tiles inside the probe.
     const [first] = h.requests;
     assert.equal(first.ifMatch, undefined);
@@ -829,13 +844,13 @@ for (const strong of [true, false]) {
     for (let i = 0; i < 100 && h.requests.length === 1; i++) await flush();
     const block = h.requests[1];
     assert.ok(block?.start > 0);
-    assert.equal(block.ifMatch, strong ? headers.ETag : undefined);
-    block.headers.resolve(strong ? new Response(null, { status: 412 }) :
-      probeResponse(block, tiff.subarray(block.start, block.end), { "Last-Modified": "Thu, 01 Jan 1970 00:00:03 GMT" }));
+    assert.equal(block.ifMatch, sameOrigin && strong ? headers.ETag : undefined);
+    block.headers.resolve(sameOrigin ? new Response(null, { status: 412 }) :
+      probeResponse(block, tiff.subarray(block.start, block.end), strong ? { ETag: '"version-2"' } : { "Last-Modified": "Thu, 01 Jan 1970 00:00:03 GMT" }));
     for (let i = 0; i < 100 && !h.events.some(e => e.type === "error"); i++) await flush();
     const errors = h.events.filter(e => e.type === "error");
     assert.equal(errors.length, 1);
-    assert.match(errors[0].message, strong ? /412/ : /validator changed/);
+    assert.match(errors[0].message, sameOrigin ? /412/ : /validator changed/);
     assert.equal((await h.states("render")).at(-1), "failed");
   });
 }
