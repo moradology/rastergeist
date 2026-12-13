@@ -307,6 +307,173 @@ fn derived_reset_keeps_installed_mesh_accounted_until_delivery() {
 }
 
 #[test]
+fn composite_planning_residency_overflow_rolls_back_derived_reset() {
+    let mut e = crate::Engine::new(crate::Config::default());
+    e.set_ledger_residency(true);
+    e.set_paged_native(true, 256);
+    let source = SourceId(1);
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+        .tile_size(256, 256)
+        .bbox([0., 0., 256., 256.])
+        .offsets_and_counts(vec![4096], vec![256 * 256])
+        .build();
+    e.register_source_index(
+        source,
+        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(3857)
+            .build(),
+    );
+    // Establish an initial resident single-view layer.
+    let program = Program::compile(&rg_expr::Expr::band(0)).unwrap();
+    let inputs = vec![InputBinding::fixed(source, 0, 0)];
+    e.residency
+        .select_layer(false, &inputs, std::slice::from_ref(&program), None, false);
+    let group = e.residency.group(&inputs);
+    let initial = e
+        .residency
+        .plan_paged_view(
+            QueryId(1),
+            64 << 20,
+            group,
+            &[PagedTile {
+                id: 0,
+                coord: rg_core::TileCoord {
+                    ifd: 0,
+                    tx: 0,
+                    ty: 0,
+                },
+                rect: Rect::new(0, 0, 256, 256),
+                root: false,
+            }],
+            None,
+            None,
+            &[LevelGeometry {
+                dims: [256, 256],
+                tile: [256, 256],
+            }],
+            false,
+        )
+        .unwrap();
+    let _ = initial;
+    e.residency.delivered();
+    let before_gen = e.residency.generation();
+    let before_mode = e.residency.mode;
+    let before_outbox = e.residency.page_outbox.clone();
+    assert_eq!(before_mode, Some(Mode::Single));
+
+    // Force `plan_paged_view` inside composite planning to overflow with a 1-byte cap.
+    e.set_native_residency_cap(1);
+    let q = e.submit_composite(
+        vec![crate::MosaicScene {
+            inputs: inputs.clone(),
+            bounds: None,
+        }],
+        CAMERA,
+        program,
+        crate::CompositeOp::Max,
+        false,
+        false,
+        None,
+    );
+    let action = e.poll(rg_core::WorkBudget::UNLIMITED);
+    assert!(matches!(
+        action,
+        crate::Action::Failed {
+            query,
+            err: crate::ExecError::Plan(rg_plan::PlanError::ResidencyOverflow { .. }),
+        } if query == q
+    ));
+    // `reset_derived_layer` + `plan_paged_view` must have rolled back atomically.
+    assert_eq!(e.residency.generation(), before_gen);
+    assert_eq!(e.residency.mode, before_mode);
+    assert_eq!(e.residency.page_outbox, before_outbox);
+    assert!(!e.residency.has_pending());
+}
+
+#[test]
+fn composite_planning_simulate_min_failure_rolls_back_derived_reset() {
+    let mut e = crate::Engine::new(crate::Config {
+        arena_bytes: 16,
+        ..crate::Config::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_paged_native(true, 256);
+    let source = SourceId(1);
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+        .tile_size(256, 256)
+        .bbox([0., 0., 256., 256.])
+        .offsets_and_counts(vec![4096], vec![256 * 256])
+        .build();
+    e.register_source_index(
+        source,
+        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(3857)
+            .build(),
+    );
+    let program = Program::compile(&rg_expr::Expr::band(0)).unwrap();
+    let inputs = vec![InputBinding::fixed(source, 0, 0)];
+    e.residency
+        .select_layer(false, &inputs, std::slice::from_ref(&program), None, false);
+    let group = e.residency.group(&inputs);
+    let _ = e
+        .residency
+        .plan_paged_view(
+            QueryId(1),
+            64 << 20,
+            group,
+            &[PagedTile {
+                id: 0,
+                coord: rg_core::TileCoord {
+                    ifd: 0,
+                    tx: 0,
+                    ty: 0,
+                },
+                rect: Rect::new(0, 0, 256, 256),
+                root: false,
+            }],
+            None,
+            None,
+            &[LevelGeometry {
+                dims: [256, 256],
+                tile: [256, 256],
+            }],
+            false,
+        )
+        .unwrap();
+    e.residency.delivered();
+    let before_gen = e.residency.generation();
+    let before_mode = e.residency.mode;
+    let before_outbox = e.residency.page_outbox.clone();
+
+    // Generous GPU residency cap so `plan_paged_view` succeeds, but tiny 16-byte arena
+    // so `simulate_min()` fails with `BudgetInfeasible`.
+    let q = e.submit_composite(
+        vec![crate::MosaicScene {
+            inputs: inputs.clone(),
+            bounds: None,
+        }],
+        CAMERA,
+        program,
+        crate::CompositeOp::Max,
+        false,
+        false,
+        None,
+    );
+    let action = e.poll(rg_core::WorkBudget::UNLIMITED);
+    assert!(matches!(
+        action,
+        crate::Action::Failed {
+            query,
+            err: crate::ExecError::Plan(rg_plan::PlanError::BudgetInfeasible { .. }),
+        } if query == q
+    ));
+    assert_eq!(e.residency.generation(), before_gen);
+    assert_eq!(e.residency.mode, before_mode);
+    assert_eq!(e.residency.page_outbox, before_outbox);
+    assert!(!e.residency.has_pending());
+}
+
+#[test]
 fn offscreen_band_binding_never_frees_unallocated_storage() {
     for bands in [false, true] {
         let mut t = Model::new();

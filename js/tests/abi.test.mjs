@@ -366,3 +366,12 @@ test("failed input scratch growth preserves inPtr/inCap and never writes to WASM
     "WASM memory at address 0 is never written",
   );
 });
+
+test("sourceParent returns 0 for root sources and degrades when export is absent", (t) => {
+  const abi = engine(t);
+  const root = abi.resolveSource("https://example.com/store.zarr", "v1");
+  assert.equal(abi.sourceParent(root), 0);
+  assert.equal(abi.sourceParent(999999), 0);
+  const withoutExport = new Abi({ ...wasm, rg_source_parent: undefined }, abi.handle);
+  assert.equal(withoutExport.sourceParent(root), 0);
+});

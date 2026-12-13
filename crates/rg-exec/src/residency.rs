@@ -126,7 +126,78 @@ const MIN_ARRAY_LAYERS: u32 = 256;
 /// `MAX_TEXTURE_SIZE` every WebGL2 context guarantees.
 const MIN_TEXTURE_SIZE: u32 = 2048;
 
+/// O(1) move-based rollback state for composite derived-layer planning.
+pub(crate) struct DerivedRollback {
+    mode: Option<Mode>,
+    programs: Vec<Program>,
+    stretch: Option<[u32; 7]>,
+    rgba: bool,
+    groups: BTreeMap<(Vec<InputBinding>, Option<usize>), GroupId>,
+    view_query: Option<rg_core::QueryId>,
+    seq: u32,
+    pending: Pending<Undo>,
+    pages: PageState,
+    bands: crate::band_pool::BandPools,
+    page_outbox: Vec<PageCmd>,
+    epoch: u64,
+    generation: ResidencyGeneration,
+}
+
 impl ResidencyLedger {
+    /// Reset into a derived layer while moving previous owned state out in O(1)
+    /// so rollback on planning failure/bailout requires no deep ledger clone.
+    pub(super) fn begin_derived_reset(&mut self, value: &[Program]) -> DerivedRollback {
+        let host_pages = self
+            .pending
+            .queued_state()
+            .map_or(&self.pages, |u| &u.view.pages)
+            .cleared_layer();
+        let next_bands = self
+            .pending
+            .queued_state()
+            .map_or(&self.bands, |u| &u.view.bands)
+            .clone();
+        let holds_layer = host_pages.holds_layer();
+        let prev = DerivedRollback {
+            mode: self.mode,
+            programs: std::mem::replace(&mut self.programs, value.to_vec()),
+            stretch: self.stretch.take(),
+            rgba: std::mem::replace(&mut self.rgba, false),
+            groups: std::mem::take(&mut self.groups),
+            view_query: self.view_query.take(),
+            seq: self.seq,
+            pending: std::mem::take(&mut self.pending),
+            pages: std::mem::replace(&mut self.pages, host_pages),
+            bands: std::mem::replace(&mut self.bands, next_bands),
+            page_outbox: std::mem::take(&mut self.page_outbox),
+            epoch: self.epoch,
+            generation: self.generation,
+        };
+        self.epoch += 1;
+        self.generation.0 += 1;
+        if holds_layer {
+            self.page_outbox.push(PageCmd::ClearLayer);
+        }
+        self.mode = Some(Mode::Derived);
+        prev
+    }
+
+    pub(crate) fn restore_derived(&mut self, prev: DerivedRollback) {
+        self.mode = prev.mode;
+        self.programs = prev.programs;
+        self.stretch = prev.stretch;
+        self.rgba = prev.rgba;
+        self.groups = prev.groups;
+        self.view_query = prev.view_query;
+        self.seq = prev.seq;
+        self.pending = prev.pending;
+        self.pages = prev.pages;
+        self.bands = prev.bands;
+        self.page_outbox = prev.page_outbox;
+        self.epoch = prev.epoch;
+        self.generation = prev.generation;
+    }
+
     fn restore_pending(&mut self, undo: Undo) {
         self.restore_view(undo.view);
         let later = std::mem::replace(&mut self.page_outbox, undo.page_outbox);
@@ -765,10 +836,9 @@ impl ResidencyLedger {
         Some(plan.manifest)
     }
 
-    pub(super) fn reset_derived_layer(&mut self, inputs: &[InputBinding], value: &[Program]) {
-        self.clear_layer();
-        self.select_layer(false, inputs, value, None, false);
-        self.mode = Some(Mode::Derived);
+    #[cfg(test)]
+    pub(super) fn reset_derived_layer(&mut self, _inputs: &[InputBinding], value: &[Program]) {
+        let _ = self.begin_derived_reset(value);
     }
     fn clear_layer(&mut self) {
         self.generation.0 += 1;

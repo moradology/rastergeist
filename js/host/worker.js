@@ -67,6 +67,9 @@ let ingestPtr = 0;
 
 // Source ids come from the engine's registry (URL + revision -> SourceId).
 const sourceMeta = new Map();
+function sourceOwner(id) {
+  return sourceMeta.has(id) ? id : (abi?.sourceParent(id) || id);
+}
 const resolveSource = (url, revision) => {
   const id = abi.resolveSource(url, revision);
   const prev = sourceMeta.get(id);
@@ -239,7 +242,7 @@ function pumpBackground() {
   while (true) {
     const rec = abi.poll(0);
     if (rec.code === POLL.fetch && rec.class === "speculative") {
-      const bypassL2 = Boolean(sourceMeta.get(rec.source)?.cacheOff);
+      const bypassL2 = Boolean(sourceMeta.get(sourceOwner(rec.source))?.cacheOff);
       void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, { bypassL2 });
     } else if (rec.code === POLL.cancel) {
       activeControllers.get(rec.fetchId)?.abort();
@@ -1511,7 +1514,7 @@ async function probe(msg) {
           if (code === 1) {
             const onHttpGet = rec.class !== "speculative" ? () => { httpGets++; totals.httpGets++; } : null;
             void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, {
-              bypassL2: cacheOffSources.has(rec.source),
+              bypassL2: cacheOffSources.has(sourceOwner(rec.source)),
               onHttpGet,
             });
           } else if (code === POLL.seriesSample && series) {
@@ -1529,11 +1532,12 @@ async function probe(msg) {
             void externalDecode(rec);
           } else if (code === POLL.decodeFetch) {
             const onHttpGet = () => { httpGets++; totals.httpGets++; };
+            const owner = sourceOwner(rec.source);
             decodePool.dispatch(rec, {
               validator: abi.fetchValidator(rec.fetchId),
               url: abi.sourceUrl(rec.source),
-              revision: sourceMeta.get(rec.source)?.revision ?? null,
-              bypassL2: cacheOffSources.has(rec.source),
+              revision: sourceMeta.get(owner)?.revision ?? null,
+              bypassL2: cacheOffSources.has(owner),
               onHttpGet,
               measure: true,
               ...fetchTimeouts,
@@ -2940,8 +2944,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       totals.httpGets++;
       fetchedUrls.add(url);
     } : null;
-    const meta = sourceMeta.get(rec.source);
-    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(rec.source) || Boolean(meta?.cacheOff);
+    const owner = sourceOwner(rec.source);
+    const meta = sourceMeta.get(owner);
+    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(owner) || Boolean(meta?.cacheOff);
     const revision = meta?.revision ?? null;
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
@@ -3090,7 +3095,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const href = new URL(url, self.location.href);
     href.hash = "";
     const head = len === 0n;
-    const meta = sourceMeta.get(sourceId);
+    const meta = sourceMeta.get(sourceOwner(sourceId));
     const revision = meta?.revision ?? null;
     const sourceCacheOff = Boolean(meta?.cacheOff);
     const reqValidator = abi.fetchValidator(fetchId);

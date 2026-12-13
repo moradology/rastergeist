@@ -2074,3 +2074,163 @@ fn invalid_rgb_scene_programs_preserve_active_query() {
         assert_eq!(s.outcome(live), None);
     }
 }
+
+#[test]
+fn registry_object_tracks_parent_and_separates_revisions() {
+    let mut reg = crate::Registry::default();
+    let s1 = reg.source("https://example.com/store.zarr", "\"v1\"");
+    let s2 = reg.source("https://example.com/store.zarr", "\"v2\"");
+    assert_ne!(s1, s2);
+    assert_eq!(reg.parent(s1), None);
+    assert_eq!(reg.parent(s2), None);
+
+    let c1 = reg.object(s1, "c/0/0").expect("child 1");
+    let c2 = reg.object(s2, "c/0/0").expect("child 2");
+    assert_ne!(c1, c2);
+    assert_eq!(reg.parent(c1), Some(s1));
+    assert_eq!(reg.parent(c2), Some(s2));
+    assert_eq!(reg.url(c1), Some("https://example.com/store.zarr/c/0/0"));
+    assert_eq!(reg.url(c2), Some("https://example.com/store.zarr/c/0/0"));
+
+    // Child objects live in their own keyspace and never collide with explicit public revisions.
+    let explicit_empty = reg.source("https://example.com/store.zarr/c/0/0", "");
+    let explicit_tagged = reg.source(
+        "https://example.com/store.zarr/c/0/0",
+        &format!("object:{}", s1.0),
+    );
+    assert_ne!(explicit_empty, c1);
+    assert_ne!(explicit_tagged, c1);
+    assert_eq!(reg.parent(explicit_empty), None);
+    assert_eq!(reg.parent(explicit_tagged), None);
+    assert_eq!(reg.object(s1, "c/0/0"), Some(c1));
+}
+
+#[test]
+fn rejected_command_retains_terminal_for_next_accepted_command() {
+    let file = cog_bytes();
+    let mut s = session();
+    let src_a = match s
+        .command(Cmd::ResolveSource {
+            url: "https://example.com/a.tif".into(),
+            revision: "".into(),
+        })
+        .into_iter()
+        .next()
+    {
+        Some(Event::Reply(crate::Reply::Source(id))) => id,
+        other => panic!("expected Source reply, got {other:?}"),
+    };
+    let src_b = match s
+        .command(Cmd::ResolveSource {
+            url: "https://example.com/b.tif".into(),
+            revision: "".into(),
+        })
+        .into_iter()
+        .next()
+    {
+        Some(Event::Reply(crate::Reply::Source(id))) => id,
+        other => panic!("expected Source reply, got {other:?}"),
+    };
+    register(&mut s, src_a.0, &file);
+    register(&mut s, src_b.0, &file);
+    s.command(Cmd::SetPagedNative {
+        on: true,
+        page_size: 256,
+    });
+    s.command(Cmd::SetPrefetch(rg_exec::PrefetchPolicy {
+        enabled: true,
+        ..Default::default()
+    }));
+    s.command(Cmd::SetTransport {
+        source: src_a,
+        origin: 1,
+        connections: 0,
+    });
+
+    // Start a query on src_a and fetch its tile, pinning validator "v1".
+    let (q1, _) = submit(
+        &mut s,
+        Submit::SingleBand {
+            source: src_a.0,
+            ifd: 0,
+            band: 0,
+            window: [0, 0, 128, 128],
+            vmin: 0.0,
+            vmax: 4000.0,
+            ramp: 0,
+        },
+    );
+    let (fetch_a, offset_a, len_a) = match s.poll(WorkBudget::UNLIMITED).payload {
+        Payload::Fetch {
+            id, offset, len, ..
+        } => (id, offset, len),
+        other => panic!("expected Fetch for src_a, got {other:?}"),
+    };
+    let evs = s.command(Cmd::ResponseHeaders {
+        fetch: FetchId(fetch_a),
+        meta: rg_exec::ResponseMeta {
+            status: 206,
+            content_range_start: Some(offset_a),
+            content_range_end_inclusive: Some(offset_a + len_a - 1),
+            content_length: Some(len_a),
+            complete_length: Some(file.len() as u64),
+            validator: Some("\"v1\"".into()),
+        },
+    });
+    assert!(evs.is_empty());
+    s.ingest_bytes(FetchId(fetch_a), &file[offset_a as usize..offset_a as usize + 1])
+        .unwrap();
+
+    // Supersede q1 with a native camera view on src_b so fetch_a becomes a background tail,
+    // and peek (without delivering) so src_b queues an undelivered manifest.
+    let (q2, _) = submit(
+        &mut s,
+        Submit::NativeCamera {
+            bindings: vec![(src_b.0, 0)],
+            bounds: BBOX,
+            width: 256,
+            height: 256,
+            ir: BAND0_IR.to_vec(),
+        },
+    );
+    assert_ne!(q1, q2);
+    let _ = s.peek_len(WorkBudget::UNLIMITED);
+
+    // Deliver a 412 on fetch_a (for src_a, NOT src_b).
+    // `invalidate_source_state(src_a)` calls `residency.invalidate(src_a)` which drops
+    // the queued manifest for q2 and cancels q2, while `ResponseHeaders` itself returns
+    // `Event::Rejected`.
+    let rejected = s.command(Cmd::ResponseHeaders {
+        fetch: FetchId(fetch_a),
+        meta: rg_exec::ResponseMeta {
+            status: 412,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: Some(0),
+            complete_length: None,
+            validator: None,
+        },
+    });
+    assert!(matches!(rejected.as_slice(), [Event::Rejected { .. }]));
+    assert!(crate::wire::encode_events(&rejected).is_err());
+
+    // Releasing fragments between the rejected command and the next accepted command
+    // must not consume retained terminal events.
+    s.release_frag(FragToken(0));
+    assert!(s.command(Cmd::ReleaseFrag(FragToken(0))).is_empty());
+
+    // The next accepted command must deliver the retained `Terminal::Cancelled` for q2.
+    let next = s.command(Cmd::SetClockMs(1.0));
+    assert!(matches!(
+        next.as_slice(),
+        [Event::Terminal(Terminal {
+            query,
+            outcome: Outcome::Cancelled,
+            ..
+        })] if *query == q2
+    ));
+    assert!(crate::wire::encode_events(&next).is_ok());
+
+    // A subsequent command must not duplicate the terminal event.
+    assert!(s.command(Cmd::SetClockMs(2.0)).is_empty());
+}

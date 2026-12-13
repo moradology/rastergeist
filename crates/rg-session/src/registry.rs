@@ -14,6 +14,10 @@ pub struct Registry {
     /// IDs reserved by spatial pages, claimed by the first matching signed href.
     packed: BTreeMap<String, SourceId>,
     latest: BTreeMap<String, SourceId>,
+    /// Interned child objects (e.g. Zarr chunks/metadata), keyed independently of public revisions.
+    objects: BTreeMap<(SourceId, String), SourceId>,
+    /// Parent source for interned child objects (e.g. Zarr chunks/metadata).
+    parents: BTreeMap<u32, SourceId>,
     origins: BTreeMap<String, u32>,
 }
 
@@ -46,12 +50,25 @@ impl Registry {
         id
     }
 
-    /// Intern a transport URL independently of the parent source's block identity.
+    /// Intern a transport URL independently of the parent source's block identity
+    /// and public `(url, revision)` registrations.
     pub(crate) fn object(&mut self, source: SourceId, key: &str) -> Option<SourceId> {
         let base = self.url(source)?;
         let (path, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
         let url = format!("{}/{}{}", path.trim_end_matches('/'), key, suffix);
-        Some(self.source(&url, ""))
+        if let Some(&id) = self.objects.get(&(source, url.clone())) {
+            return Some(id);
+        }
+        let id = SourceId(self.urls.len() as u32 + 1);
+        self.objects.insert((source, url.clone()), id);
+        self.urls.insert(id.0, url);
+        self.parents.insert(id.0, source);
+        Some(id)
+    }
+
+    /// Parent source for an interned child object, if any.
+    pub fn parent(&self, source: SourceId) -> Option<SourceId> {
+        self.parents.get(&source.0).copied()
     }
 
     pub fn url(&self, source: SourceId) -> Option<&str> {

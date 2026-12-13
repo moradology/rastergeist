@@ -333,6 +333,10 @@ export class Abi {
     const { view, len } = this.one(cmd(11).u32(source), EV.url);
     return len ? dec.decode(new Uint8Array(view.buffer, view.byteOffset + 4, len - 4)) : undefined;
   }
+  sourceParent(source) {
+    if (typeof this.x.rg_source_parent !== "function") return 0;
+    return this.x.rg_source_parent(this.handle, source) >>> 0;
+  }
   /** The engine's input-count limits (the single source of truth; see rg-session `limits`). */
   limits() {
     const v = this.one(cmd(12), EV.limits).view;

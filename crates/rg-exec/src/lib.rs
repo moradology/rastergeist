@@ -605,8 +605,7 @@ impl Engine {
         {
             plan.simulate_min(planner)?;
         }
-        if capacity != 0
-            && planner < self.arena.used()
+        if planner < self.arena.used()
             && (self.arena.used().saturating_sub(self.reclaimable_bytes()) > planner
                 || !self.evict_for(
                     self.arena.budget().saturating_sub(planner),
@@ -1020,7 +1019,7 @@ impl Engine {
                     self.pending_actions.push_back(failed);
                 }
                 self.sources.remove(source);
-                self.invalidate_source_state(source);
+                self.source_replaced(source);
                 return Err(ExecError::RangeContract(id, message));
             }
             sources::PinOutcome::Accepted => {}
