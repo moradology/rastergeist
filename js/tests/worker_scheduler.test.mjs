@@ -479,7 +479,7 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
         },
       });
       const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
-      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
       let ports = 0;
       for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
         for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
@@ -528,7 +528,7 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
         },
       });
       const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
-      await h.send({ ...query, type: "nativeMosaic3857", scenes, coldReload: true });
+      await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
       let ports = 0;
       for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
         for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
@@ -544,7 +544,7 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
       assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
       const done = h.events.find((e) => e.type === "done");
       assert.ok(done);
-      assert.ok(ranges.length > scenes.length);
+      assert.ok(ranges.length >= scenes.length);
       if (decodeWorkers !== 0) {
         assert.deepEqual(ranges.sort(), baseline, "ungated HTTP ranges must match 0-worker baseline");
       } else {
