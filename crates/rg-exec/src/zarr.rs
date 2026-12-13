@@ -328,6 +328,14 @@ impl Engine {
     }
 
     pub fn register_zarr_source(&mut self, source: SourceId, index: ZarrIndex) {
+        self.install_zarr_index(source, index, true);
+    }
+
+    fn finish_zarr_discovery(&mut self, source: SourceId, index: ZarrIndex) {
+        self.install_zarr_index(source, index, false);
+    }
+
+    fn install_zarr_index(&mut self, source: SourceId, index: ZarrIndex, external: bool) {
         let had_loading = self.zarr.loading.remove(&source).is_some();
         let had_ready = self.zarr.ready.remove(&source).is_some();
         if had_ready {
@@ -337,7 +345,7 @@ impl Engine {
         let replaced = self
             .sources
             .install_external(source, index.geometry().clone());
-        if had_loading || had_ready || replaced {
+        if (external && had_loading) || had_ready || replaced {
             self.source_replaced(source);
         }
         self.zarr.ready.insert(source, index);
@@ -723,7 +731,7 @@ impl Engine {
             if object == ObjectId::ROOT {
                 match ZarrIndex::parse(&buf) {
                     Ok(index) => {
-                        self.register_zarr_source(source, index);
+                        self.finish_zarr_discovery(source, index);
                         return Ok(());
                     }
                     Err(array_error) => {
@@ -746,7 +754,7 @@ impl Engine {
                 state.levels.insert(key, buf);
                 if state.next().is_none() {
                     match ZarrIndex::multiscale(&state.group, &state.levels) {
-                        Ok(index) => self.register_zarr_source(source, index),
+                        Ok(index) => self.finish_zarr_discovery(source, index),
                         Err(e) => {
                             *state = Discovery::default();
                             return Err(e.into());

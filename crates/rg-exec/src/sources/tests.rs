@@ -150,3 +150,53 @@ fn parser_completion_keeps_identity_until_ready_replacement() {
     );
     assert_fresh(&e);
 }
+
+#[test]
+fn zarr_discovery_completes_without_replacement_and_external_retires_discovery() {
+    const ZARR_JSON: &[u8] = br#"{
+        "zarr_format":3,"node_type":"array","shape":[8,8],"data_type":"uint16",
+        "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,8]}},
+        "chunk_key_encoding":{"name":"default"},"fill_value":0,
+        "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+        "attributes":{"proj:epsg":3857,"bounds":[0,0,8,8]}
+    }"#;
+
+    let mut e = Engine::new(Config::default());
+    e.declare_zarr(ID);
+    let query = e.submit_probe(&[ID]);
+    let Action::Fetch { id, .. } = e.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected zarr metadata fetch");
+    };
+    let size = ZARR_JSON.len() as u64;
+    e.response_begin(
+        id,
+        &ResponseMeta {
+            status: 206,
+            content_range_start: Some(0),
+            content_range_end_inclusive: Some(size - 1),
+            content_length: Some(size),
+            complete_length: Some(size),
+            validator: Some(ETAG.into()),
+        },
+    )
+    .unwrap();
+    e.ingest_bytes(id, ZARR_JSON).unwrap();
+    e.fetch_end(id, Ok(()));
+    assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Done { query: q, .. } if q == query));
+    assert_fresh(&e);
+    assert!(e.zarr.contains(ID));
+    assert!(!e.zarr.discovering(ID));
+
+    let mut e2 = Engine::new(Config::default());
+    e2.declare_zarr(ID);
+    let q2 = e2.submit_probe(&[ID]);
+    let Action::Fetch { id: id2, .. } = e2.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected zarr metadata fetch");
+    };
+    e2.register_zarr_source(ID, rg_format::ZarrIndex::parse(ZARR_JSON).unwrap());
+    assert!(matches!(e2.poll(WorkBudget::UNLIMITED), Action::Cancel { id: old } if old == id2));
+    assert!(
+        matches!(e2.poll(WorkBudget::UNLIMITED), Action::Failed { query: q, err: ExecError::SourceReplaced(ID) } if q == q2)
+    );
+    assert_fresh(&e2);
+}
