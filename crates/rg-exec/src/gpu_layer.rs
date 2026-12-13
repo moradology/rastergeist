@@ -145,6 +145,7 @@ impl Expression {
                 let ifd = &cog.ifds[l as usize];
                 ifd.sample_type != sample
                     || ifd.mask_ifd.is_some()
+                    || rg_plan::source_alpha(ifd, b.band).is_some()
                     || !source_table.dense_level(b.source, l)
             }) {
                 return None;

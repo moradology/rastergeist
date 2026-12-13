@@ -69,6 +69,7 @@ impl Plan {
         for unit in &mut self.units {
             // A raw GPU band goes to the renderer before the expression is evaluated.
             if unit.deps.is_empty()
+                || unit.deps.iter().any(|d| d.role != crate::DepRole::Value)
                 || matches!(
                     unit.kind,
                     UnitKind::Native {
@@ -203,6 +204,13 @@ impl Plan {
         stats: &dyn BlockStats,
         affines: &dyn Fn(SourceId) -> Affine1,
     ) -> Option<ProvisionalStretch> {
+        if self
+            .units
+            .iter()
+            .any(|u| u.deps.iter().any(|d| d.role != crate::DepRole::Value))
+        {
+            return None;
+        }
         let form = program
             .linear_form()
             .filter(|f| f.right.is_none() && f.numerator_scale.is_none());

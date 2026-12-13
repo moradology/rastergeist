@@ -73,12 +73,47 @@ impl Frame {
         let vals = &self.f[reg].0;
         let mask = &self.m[reg].0;
         for i in 0..len {
-            let v = if summary == Summary::NoneValid || (summary == Summary::Mixed && mask[i] == 0) {
+            let v = if summary == Summary::NoneValid || (summary == Summary::Mixed && mask[i] == 0)
+            {
                 f32::NAN
             } else {
                 vals[i]
             };
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// TIFF integer alpha spans the full sample range. Floating alpha is normalized.
+pub fn source_opacity(raw: f64, sample: rg_core::SampleType) -> f32 {
+    use rg_core::SampleType::*;
+    if !raw.is_finite() || raw <= 0. {
+        return 0.;
+    }
+    let max = match sample {
+        Uint8 => 255.,
+        Uint16 => 65535.,
+        Uint32 => u32::MAX as f64,
+        Uint4 => 15.,
+        Uint12 => 4095.,
+        Uint64 => u64::MAX as f64,
+        Int8 => 127.,
+        Int16 => 32767.,
+        Int32 => i32::MAX as f64,
+        Int64 => i64::MAX as f64,
+        _ => 1.,
+    };
+    (raw / max).min(1.) as f32
+}
+
+/// Modulate straight RGBA (including ramp alpha). Never revive an invalid RGB
+/// triple, and keep fully transparent pixels canonical.
+pub fn apply_opacity(out: &mut [u8], opacity: &[f32]) {
+    debug_assert_eq!(out.len(), opacity.len() * 4);
+    for (pixel, &a) in out.chunks_exact_mut(4).zip(opacity) {
+        pixel[3] = (f32::from(pixel[3]) * a + 0.5) as u8;
+        if pixel[3] == 0 {
+            pixel.fill(0);
         }
     }
 }

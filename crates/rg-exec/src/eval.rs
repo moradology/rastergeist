@@ -241,6 +241,13 @@ impl Engine {
                 }
             };
 
+            let companions = unit.deps.iter().any(|d| d.role != rg_plan::DepRole::Value);
+            let mut opacity = Vec::new();
+            let aligned = |slots: usize| -> Vec<_> {
+                (0..if companions { slots } else { 0 })
+                    .map(|_| InputWindow::new(w, 1))
+                    .collect()
+            };
             if let Some((_, sample)) = raw_band {
                 let dep = &unit.deps[0];
                 let spec = BlockRows::spec(&self.blocks, &dep.block);
@@ -280,14 +287,23 @@ impl Engine {
                     &mut self.warp_u_scratch,
                     &mut self.warp_v_scratch,
                     &mut self.native_stats,
-                    |y, views, _| evaluate(views, 0, &mut out[y * w * bpp..(y + 1) * w * bpp]),
+                    |y, views, alpha| {
+                        let row = &mut out[y * w * bpp..(y + 1) * w * bpp];
+                        evaluate(views, 0, row);
+                        if q.output.format == PixelFormat::Rgba8
+                            && let Some(a) = alpha
+                        {
+                            rg_kernel::apply_opacity(row, a);
+                        }
+                    },
                 );
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
                 // A mosaic scene's slots can alias one physical binding, which the
                 // query's deduplicated input list holds only once: size by slot index,
                 // program arity and the scene's declared logical bindings so mirrored
                 // band slots never index out of bounds.
-                let scene = tile.map(|t| analytics.native().map_or(0, |h| h.group(t.tile_id) as u32));
+                let scene =
+                    tile.map(|t| analytics.native().map_or(0, |h| h.group(t.tile_id) as u32));
                 let declared_slots =
                     scene.map_or(0, |s| self.residency.bands().declared_inputs(q.id, s));
                 let slots = unit
@@ -299,7 +315,8 @@ impl Engine {
                     .max(q.inputs.len())
                     .max(q.program.max_inputs(usize::from(unit.scene.0)))
                     .max(declared_slots);
-                let needs_mirrors = fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
+                let needs_mirrors =
+                    !companions && fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
                 let stale_mirrors = needs_mirrors && q.residency_gen != self.residency.generation();
                 if stale_mirrors {
                     unit_sketch = None;
@@ -323,8 +340,8 @@ impl Engine {
                 } else {
                     None
                 };
-                let dep_specs: Vec<_> = unit
-                    .deps
+                let raw_deps: &[_] = if companions { &[] } else { &unit.deps };
+                let dep_specs: Vec<_> = raw_deps
                     .iter()
                     .map(|dep| BlockRows::spec(&self.blocks, &dep.block))
                     .collect();
@@ -333,6 +350,7 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
+                let mut windows = aligned(slots);
                 let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -344,7 +362,7 @@ impl Engine {
                     if histogram_only && spans.is_empty() {
                         continue;
                     }
-                    for (dep, &spec) in unit.deps.iter().zip(&dep_specs) {
+                    for (dep, &spec) in raw_deps.iter().zip(&dep_specs) {
                         let row = dep.row_start + local_y as u32;
                         let mut band = self.blocks.plane_rows(
                             &dep.block,
@@ -371,7 +389,11 @@ impl Engine {
                         Vec::new()
                     };
                     let mut combined;
-                    let row_views = if mirrored.is_empty() {
+                    let row_views = if companions {
+                        read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
+                        combined = windows.iter().map(InputWindow::view).collect();
+                        &combined
+                    } else if mirrored.is_empty() {
                         &physical
                     } else {
                         combined = physical.clone();
@@ -461,6 +483,11 @@ impl Engine {
                         }
                         x = end;
                     }
+                    if !histogram_only && q.output.format == PixelFormat::Rgba8 {
+                        apply_row_opacity(
+                            &windows, &mut opacity, &mut out[row_out_base..row_out_base + w * 4],
+                        );
+                    }
                 }
                 strip_hist.finish();
                 }
@@ -477,9 +504,10 @@ impl Engine {
                     .unwrap_or(0)
                     .max(q.inputs.len());
                 let mut row_views = vec![RowView::Invalid; slots];
-                // A full-width strip has no gaps between source rows. Bind and evaluate
-                // its contiguous pixels once. Cropped tiles still advance by source stride.
-                let full_width = fused.is_some()
+                let mut windows = aligned(slots);
+                // Full-width unmasked strips can bind contiguous rows once.
+                let full_width = !companions
+                    && fused.is_some()
                     && unit.deps.iter().all(|dep| {
                         dep.tile_x_off == 0
                             && BlockRows::spec(&self.blocks, &dep.block).width as usize == w
@@ -487,6 +515,15 @@ impl Engine {
                 let rows = if full_width { h } else { 1 };
                 for y in (0..h).step_by(rows.max(1)) {
                     let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
+                    if companions {
+                        read_aligned(&mut windows, &self.blocks, &unit.deps, y);
+                        let views: Vec<_> = windows.iter().map(InputWindow::view).collect();
+                        evaluate(&views, 0, dst);
+                        if q.output.format == PixelFormat::Rgba8 {
+                            apply_row_opacity(&windows, &mut opacity, dst);
+                        }
+                        continue;
+                    }
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let first = dep.row_start + y as u32;
@@ -631,9 +668,7 @@ impl Engine {
     }
 }
 
-/// Bounding box, in tile coordinates, of the nodata words of an R32UI strip
-/// covering `r`: the evidence of opacity a strip leaves (the frontier derives
-/// the same box from the same words).
+/// Bounds of pixels that cannot certify opaque coverage over a lower tile.
 pub(super) fn invalid_bounds(r: Rect, data: &[u8], format: PixelFormat) -> Option<Rect> {
     let width = r.width() as usize;
     let mut invalid: Option<Rect> = None;
@@ -643,7 +678,7 @@ pub(super) fn invalid_bounds(r: Rect, data: &[u8], format: PixelFormat) -> Optio
             .enumerate()
             .filter(|(_, p)| match format {
                 PixelFormat::R32ui => **p == rg_core::r32ui::NODATA.to_le_bytes(),
-                PixelFormat::Rgba8 => p[3] == 0,
+                PixelFormat::Rgba8 => p[3] < 255,
                 PixelFormat::F32 => false,
             });
         let Some((first, _)) = bad.next() else {
@@ -658,6 +693,121 @@ pub(super) fn invalid_bounds(r: Rect, data: &[u8], format: PixelFormat) -> Optio
     invalid
 }
 
+/// Scratch for one warped input, or a single row on the aligned companion path.
+struct InputWindow {
+    samples: SourceWindow,
+    alpha: Option<Vec<f32>>,
+}
+
+impl InputWindow {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            samples: SourceWindow::new(0, 0, width, height),
+            alpha: None,
+        }
+    }
+    fn view(&self) -> RowView<'_> {
+        RowView::ResampledF32 {
+            values: &self.samples.values,
+            valid: &self.samples.valid,
+        }
+    }
+
+    // register_input emits each tile's value first, then its mask and alpha.
+    // Sparse tiles have no entries and retain the initial zero validity.
+    fn read(&mut self, blocks: &BlockStore, dep: &rg_plan::BlockDep, rect: Rect) {
+        use rg_plan::DepRole;
+        let spec = BlockRows::spec(blocks, &dep.block);
+        let (bx, by) = (dep.block_origin_x, dep.block_origin_y);
+        let Some(area) = rect.intersect(Rect::new(
+            bx,
+            by,
+            bx.saturating_add(spec.width),
+            by.saturating_add(spec.height),
+        )) else {
+            return;
+        };
+        let win = &mut self.samples;
+        let bps = spec.bytes_per_sample();
+        if matches!(dep.role, DepRole::Alpha { .. }) && self.alpha.is_none() {
+            self.alpha = Some(vec![0.; win.values.len()]);
+        }
+        for sy in area.y0..area.y1 {
+            let row = sy - by;
+            let band = blocks.plane_rows(&dep.block, row..row + 1, dep.band_offset, spec);
+            let start = (sy - rect.y0) as usize * win.width;
+            for sx in area.x0..area.x1 {
+                let off = band.byte_offset((sx - bx) as usize, bps);
+                let raw = decode_sample_f64(
+                    &band.bytes[off..off + bps],
+                    spec.sample_type,
+                    spec.byte_order,
+                );
+                let i = start + (sx - rect.x0) as usize;
+                match dep.role {
+                    DepRole::Value => {
+                        win.values[i] = raw as f32;
+                        win.valid[i] = if rg_kernel::nodata_matches(spec.sample_type, spec.nodata, raw) {
+                            0
+                        } else {
+                            255
+                        };
+                    }
+                    DepRole::ValidityMask => {
+                        if !raw.is_finite() || raw <= 0. {
+                            win.valid[i] = 0;
+                        }
+                    }
+                    DepRole::Alpha { associated } => {
+                        let a = rg_kernel::source_opacity(raw, spec.sample_type);
+                        self.alpha.as_mut().unwrap()[i] = a;
+                        if a == 0. {
+                            win.valid[i] = 0;
+                        } else if associated {
+                            win.values[i] /= a;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Shared alpha accompanies each color channel. Take the intersection once,
+// so repeated bindings never multiply the source opacity by itself.
+fn apply_row_opacity(windows: &[InputWindow], scratch: &mut Vec<f32>, row: &mut [u8]) {
+    let mut alphas = windows.iter().filter_map(|win| win.alpha.as_deref());
+    let Some(first) = alphas.next() else {
+        return;
+    };
+    scratch.clear();
+    scratch.extend_from_slice(first);
+    for alpha in alphas {
+        for (a, &b) in scratch.iter_mut().zip(alpha) {
+            *a = a.min(b);
+        }
+    }
+    rg_kernel::apply_opacity(row, scratch);
+}
+
+fn read_aligned(
+    windows: &mut [InputWindow],
+    blocks: &BlockStore,
+    deps: &[rg_plan::BlockDep],
+    y: usize,
+) {
+    for dep in deps {
+        let window = &mut windows[dep.input_idx as usize];
+        let x = dep.block_origin_x + dep.tile_x_off;
+        let row = dep.block_origin_y + dep.row_start + y as u32;
+        window.read(
+            blocks,
+            dep,
+            Rect::new(x, row, x + window.samples.width as u32, row + 1),
+        );
+    }
+}
+
 /// Sample inputs onto one output patch before running either expression.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn warped_rows(
@@ -670,61 +820,24 @@ pub(super) fn warped_rows(
     u_scratch: &mut Vec<f32>,
     v_scratch: &mut Vec<f32>,
     stats: &mut NativeStats,
-    mut visit: impl FnMut(usize, &[RowView<'_>], &[f32]),
+    mut visit: impl FnMut(usize, &[RowView<'_>], Option<&[f32]>),
 ) {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     // Reprojected path: assemble halo-padded SourceWindow per input, compute
     // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
     // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-    let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
-    for warp in warps {
-        let sw = warp.src_rect.width() as usize;
-        let sh = warp.src_rect.height() as usize;
-        let mut win = SourceWindow::new(
-            0, // fill_patch returns window-local pixel edges
-            0, sw, sh,
-        );
-        if sw > 0 && sh > 0 {
-            for dep in deps.iter().filter(|d| d.input_idx == warp.input_idx) {
-                let spec = BlockRows::spec(blocks, &dep.block);
-                let bx0 = dep.block_origin_x;
-                let by0 = dep.block_origin_y;
-                let bx1 = bx0 + spec.width;
-                let by1 = by0 + spec.height;
-                let ix0 = warp.src_rect.x0.max(bx0);
-                let iy0 = warp.src_rect.y0.max(by0);
-                let ix1 = warp.src_rect.x1.min(bx1);
-                let iy1 = warp.src_rect.y1.min(by1);
-                if ix0 >= ix1 || iy0 >= iy1 {
-                    continue;
-                }
-                let bps = spec.sample_type.bytes_per_sample();
-                for sy in iy0..iy1 {
-                    let row = sy - by0;
-                    let band = blocks.plane_rows(&dep.block, row..row + 1, dep.band_offset, spec);
-                    let dst_y = (sy - warp.src_rect.y0) as usize;
-                    for sx in ix0..ix1 {
-                        let byte_off = band.byte_offset((sx - bx0) as usize, bps);
-                        let raw = decode_sample_f64(
-                            &band.bytes[byte_off..byte_off + bps],
-                            spec.sample_type,
-                            spec.byte_order,
-                        );
-                        let is_nd = match spec.nodata {
-                            Some(nd) if nd.is_nan() => raw.is_nan(),
-                            Some(nd) => raw == nd,
-                            None => false,
-                        };
-                        let dst_idx = dst_y * sw + ((sx - warp.src_rect.x0) as usize);
-                        if !is_nd {
-                            win.values[dst_idx] = raw as f32;
-                            win.valid[dst_idx] = 0xFF;
-                        }
-                    }
-                }
-            }
-        }
-        windows.push(win);
+    let mut windows: Vec<_> = warps
+        .iter()
+        .map(|warp| {
+            InputWindow::new(
+                warp.src_rect.width() as usize,
+                warp.src_rect.height() as usize,
+            )
+        })
+        .collect();
+    for dep in deps {
+        let i = usize::from(dep.input_idx);
+        windows[i].read(blocks, dep, warps[i].src_rect);
     }
 
     // Compute on-the-fly (u, v) grids per input for this patch (`w * h` pixels).
@@ -756,17 +869,34 @@ pub(super) fn warped_rows(
     let mut resampled_f: Vec<Vec<f32>> = vec![vec![0.0; w]; warps.len()];
     let mut resampled_m: Vec<Vec<u8>> = vec![vec![0; w]; warps.len()];
 
+    let mut opacity = windows
+        .iter()
+        .any(|win| win.alpha.is_some())
+        .then(|| vec![1.; w]);
+    let mut alpha_row = vec![0.; if opacity.is_some() { w } else { 0 }];
     for local_y in 0..h {
+        if let Some(a) = &mut opacity {
+            a.fill(1.);
+        }
         let row_off = local_y * w;
         for i in 0..warps.len() {
             let base = i * patch_px + row_off;
-            windows[i].resample_row(
+            windows[i].samples.resample_with_alpha(
                 resample,
                 &u_scratch[base..base + w],
                 &v_scratch[base..base + w],
                 &mut resampled_f[i],
                 &mut resampled_m[i],
+                windows[i]
+                    .alpha
+                    .as_deref()
+                    .map(|a| (a, alpha_row.as_mut_slice())),
             );
+            if windows[i].alpha.is_some() {
+                for (a, &b) in opacity.as_mut().unwrap().iter_mut().zip(&alpha_row) {
+                    *a = f32::min(*a, b);
+                }
+            }
         }
         let row_views: Vec<RowView<'_>> = (0..warps.len())
             .map(|i| RowView::ResampledF32 {
@@ -775,7 +905,7 @@ pub(super) fn warped_rows(
             })
             .collect();
 
-        visit(local_y, &row_views, &u_scratch[row_off..row_off + w]);
+        visit(local_y, &row_views, opacity.as_deref());
     }
 }
 
@@ -813,7 +943,13 @@ fn late_camera_fallback_discards_staged_lane_count() {
         valid: &[255],
     }];
     let mut row = [0; 12];
-    assert_eq!(write_camera_row(&plan, &views, &[0..1, 2..3], &mut row), None);
+    assert_eq!(
+        write_camera_row(&plan, &views, &[0..1, 2..3], &mut row),
+        None
+    );
     assert_ne!(&row[..4], &[0; 4]);
     assert_eq!(&row[8..], &[0; 4]);
 }
+
+#[cfg(test)]
+mod validity_tests;

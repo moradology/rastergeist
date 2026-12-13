@@ -376,20 +376,22 @@ fn bilinear_outliers_survive_vm_and_signature_analysis() {
         };
         let (mut values, mut valid) = ([0.], [0]);
         window.resample_row(ResampleMode::Bilinear, &[u], &[v], &mut values, &mut valid);
-        assert_eq!(valid, [255]);
         let nearest = BandInterval::from_sig(GpuInputSig {
             nearest: true,
             ..sig
         });
         let sampled = BandInterval::from_sig(sig);
         if dtype == GpuDtype::U8 {
+            assert_eq!(valid, [255]);
             assert_eq!(values[0].to_bits(), 0x437f0001);
             assert_eq!(nearest.interval, Interval { lo: 0., hi: 255. });
             assert!(sampled.interval.contains(values[0]));
             assert!(sampled.interval.lo <= (0..4).fold(0.0f32, |v, _| v.next_down()));
             assert!(sampled.interval.hi >= (0..4).fold(255.0f32, |v, _| v.next_up()));
         } else {
-            assert!(values[0].is_nan());
+            // CPU sampling discards both infinite taps. GPU interval analysis
+            // must still cover NaN from opposite infinities in shader arithmetic.
+            assert_eq!(valid, [0]);
             assert!(!nearest.may_nan && sampled.may_nan);
         }
         let p = Program::compile(&expr).unwrap();
@@ -404,7 +406,11 @@ fn bilinear_outliers_survive_vm_and_signature_analysis() {
             1,
         );
         let observed = lane(&frame, out, 0);
-        assert!(observed.is_some_and(f32::is_nan));
+        if dtype == GpuDtype::U8 {
+            assert!(observed.is_some_and(f32::is_nan));
+        } else {
+            assert!(observed.is_none());
+        }
         let facts = analyze(&p, &[sampled]).outputs[0];
         assert!(enclosed(facts, observed));
         assert!(!facts.finite && facts.may_nan);
