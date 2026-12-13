@@ -51,8 +51,8 @@ export class PagedView {
       !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry);
   }
 
-  /** Total resident GPU pages across pool 0 and all raw band pools (mapped + parked). */
-  get residentPages() {
+  /** Total used GPU page slots across pool 0 and all raw band pools (mapped + parked). */
+  get usedPages() {
     let total = 0;
     for (const p of this.pools.values()) total += p.used;
     return total;
@@ -67,7 +67,7 @@ export class PagedView {
     }
     return {
       ...stats,
-      residentPages: this.residentPages,
+      usedPages: this.usedPages,
       bandPools: Array.from(this.pools, ([id,p]) => ({id,format:p.geometry?.format,
         storageBytes:p.geometry ? poolBytes(p.geometry) : 0, cpuSampleBytes:p.sampleBytes})).filter(p=>p.id),
       pool: g ? { pageSize: 1 << g.pageLog2, atlas: 1 << g.atlasLog2, layers: g.layers, slots: pool.slotCount,
