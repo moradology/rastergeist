@@ -105,7 +105,7 @@ test("range headers preserve a 64-bit complete object length and a usable weak i
   assert.throws(() => h("bytes 2-3/*",'W/"weak"'), /Content-Range/);
 });
 
-test("page cache keyed by (pack_rev, page_idx) avoids re-fetching unchanged pages and invalidates on rev change", async () => {
+test("warm directory and page cache avoid re-fetching prefix or unchanged pages and invalidate on rev change", async () => {
   let revByte = 1;
   const reads = [];
   const fetchImpl = async (_url, {headers}) => {
@@ -130,16 +130,98 @@ test("page cache keyed by (pack_rev, page_idx) avoids re-fetching unchanged page
   });
 
   // First read: fetches prefix + page 1.
+  assert.equal(await client.read(viewport, {datetime, revision: '"v1"'}), 1);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(installed.length, 1);
+
+  // Second warm read with same revision: 0 HTTP fetches (directory + page cached) and deduped install.
+  assert.equal(await client.read(viewport, {datetime, revision: '"v1"'}), 1);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(installed.length, 1);
+
+  // Third read after revision changes: invalidates directory + page cache, re-fetches prefix + page 1, and re-installs.
+  revByte = 2;
+  assert.equal(await client.read(viewport, {datetime, revision: '"v2"'}), 1);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [0, 16383], [32848, 32927]]);
+  assert.equal(installed.length, 2);
+});
+
+test("warm directory cache serves another viewport page without re-fetching prefix and handles invalidate()", async () => {
+  const {reads, fetchImpl} = store();
+  const installed = [];
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: (bytes, trust) => installed.push({bytes, trust}),
+  });
+
+  // Viewport 1 hits page 1 (antimeridian). Fetches prefix + page 1.
   assert.equal(await client.read(viewport, {datetime}), 1);
   assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(installed.length, 1);
 
-  // Second read with same pack_rev: fetches prefix only, serves page 1 from cache.
-  assert.equal(await client.read(viewport, {datetime}), 1);
-  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [0, 16383]]);
+  // Viewport 2 hits page 0 ([-5, -5, 5, 5]). Reuses cached directory: only fetches page 0!
+  assert.equal(await client.read([-1, -1, 1, 1], {datetime}), 1);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [32768, 32847]]);
+  assert.equal(installed.length, 2);
 
-  // Third read after pack_rev changes: cache misses and re-fetches page 1.
-  revByte = 2;
+  // Explicit invalidate() forces prefix + page re-fetch and re-install.
+  client.invalidate();
   assert.equal(await client.read(viewport, {datetime}), 1);
-  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [0, 16383], [0, 16383], [32848, 32927]]);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927], [32768, 32847], [0, 16383], [32848, 32927]]);
   assert.equal(installed.length, 3);
+});
+
+test("per-session install dedup isolates sessions, coalesces concurrent reads, and retries after install error", async () => {
+  const {reads, fetchImpl} = store();
+  const sessionAInstalls = [], sessionBInstalls = [];
+  const sessionA = { id: "engine-a" };
+  const sessionB = { id: "engine-b" };
+
+  let failOnce = true;
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: async (bytes, trust) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient install failure");
+      }
+      sessionAInstalls.push({bytes, trust});
+    },
+  });
+
+  // Failed install does not poison session dedup; retry succeeds from cached directory + page with 0 extra RTTs.
+  await assert.rejects(client.read(viewport, {datetime, session: sessionA}), /transient install failure/);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(sessionAInstalls.length, 0);
+
+  // Concurrent reads for the same session install the page exactly once.
+  await Promise.all([
+    client.read(viewport, {datetime, session: sessionA}),
+    client.read(viewport, {datetime, session: sessionA}),
+  ]);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(sessionAInstalls.length, 1);
+
+  // A distinct destination session still receives the install, with 0 extra HTTP fetches.
+  assert.equal(
+    await client.read(viewport, {
+      datetime,
+      session: sessionB,
+      install: (bytes, trust) => sessionBInstalls.push({bytes, trust}),
+    }),
+    1,
+  );
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+  assert.equal(sessionBInstalls.length, 1);
+
+  // Repeat read for sessionB is deduped.
+  assert.equal(
+    await client.read(viewport, {
+      datetime,
+      session: sessionB,
+      install: (bytes, trust) => sessionBInstalls.push({bytes, trust}),
+    }),
+    1,
+  );
+  assert.equal(sessionBInstalls.length, 1);
 });
