@@ -481,6 +481,7 @@ impl QueryPhase {
 pub(crate) struct ActiveQuery {
     pub(crate) accumulators: composite::AccPool,
     pub(crate) shard_pages: zarr::ShardPages,
+    pub(crate) staged_shards: zarr::StagedShards,
     pub(crate) codec_headers: crate::codec_headers::CodecHeaders,
     pub(crate) id: QueryId,
     pub(crate) inputs: Vec<InputBinding>,
@@ -1350,6 +1351,7 @@ impl Engine {
         self.query = Some(ActiveQuery {
             accumulators: Default::default(),
             shard_pages: BTreeMap::new(),
+            staged_shards: BTreeMap::new(),
             codec_headers: Default::default(),
             id,
             inputs,

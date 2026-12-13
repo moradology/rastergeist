@@ -245,6 +245,27 @@ fn stopped_horizon_can_grow_only_before_it_is_reached() {
 }
 
 #[test]
+fn missing_response_validator_requires_an_unpinned_descriptor() {
+    let mut d = desc(vec![block(0, 150, 32)]);
+    let mut response = meta(&d);
+    response.validator = None;
+    let mut pinned = DecodeWorker::default();
+    pinned.begin_fetch(&d.encode().unwrap()).unwrap();
+    assert!(pinned.response_begin(d.fetch, &response).is_err());
+    assert!(matches!(
+        pinned.ingest(d.fetch, &[1]),
+        Err(DecodeError::Inactive)
+    ));
+    pinned.response_begin(d.fetch, &meta(&d)).unwrap();
+
+    d.validator = None;
+    let mut unpinned = DecodeWorker::default();
+    unpinned.begin_fetch(&d.encode().unwrap()).unwrap();
+    unpinned.response_begin(d.fetch, &response).unwrap();
+    unpinned.ingest(d.fetch, &[1]).unwrap();
+}
+
+#[test]
 fn truncated_body_and_wrong_validator_cannot_settle() {
     let b = block(0, 150, 32);
     let d = desc(vec![b]);
