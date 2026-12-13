@@ -688,3 +688,131 @@ test("remote compressed tee replays after complete planner eviction on a single 
   assert.ok(active.teeBytes > 0);
   t.diagnostic(`Replayed ${active.teeBytes} compressed bytes after eviction with 0 additional GETs`);
 });
+
+test("DecodePool.prime() awaits admitted capacity for in-flight lanes or drops them on timeout", async (t) => {
+  const ports = [], admitted = [];
+  const pool = new DecodePool({
+    cap: 2,
+    epoch: 1,
+    spawn() {
+      const port = { closed: false, close() { this.closed = true; }, postMessage() {} };
+      ports.push(port);
+      return port;
+    },
+    activate(w) {
+      admitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+
+  // Lane 0 is starting (in-flight, not yet ready): prime(1) must NOT resolve early.
+  await pool.start();
+  assert.equal(pool.lanes.size, 1);
+  assert.equal(pool.lanes.get(0).ready, false);
+  let settled1 = false;
+  const p1 = pool.prime(1, 5000).then(() => { settled1 = true; });
+  await delay(5);
+  assert.equal(settled1, false, "prime(1) must wait while lane 0 is still starting");
+  ports[0].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p1;
+  assert.equal(settled1, true);
+  assert.deepEqual(admitted, [0]);
+  assert.equal(pool.lanes.get(0).ready, true);
+
+  // Lane 0 is ready and lane 1 is starting (lanes.size === 2, readyCount === 1): prime(2) must await lane 1.
+  await pool.start();
+  assert.equal(pool.lanes.size, 2);
+  assert.equal(pool.lanes.get(1).ready, false);
+  let settled2 = false;
+  const p2 = pool.prime(2, 5000).then(() => { settled2 = true; });
+  await delay(5);
+  assert.equal(settled2, false, "prime(2) must wait while lane 1 is still starting");
+  ports[1].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p2;
+  assert.equal(settled2, true);
+  assert.deepEqual(admitted, [0, 1]);
+  assert.equal(pool.readyCount(), 2);
+
+  // Timeout while awaiting an already-starting lane drops it cleanly.
+  const silentPorts = [];
+  const timeoutPool = new DecodePool({
+    cap: 1,
+    epoch: 1,
+    spawn() {
+      const port = { closed: false, close() { this.closed = true; }, postMessage() {} };
+      silentPorts.push(port);
+      return port;
+    },
+    activate() { return true; },
+    lost() {},
+  });
+  t.after(() => timeoutPool.shrink());
+  await timeoutPool.start();
+  assert.equal(timeoutPool.lanes.size, 1);
+  await timeoutPool.prime(1, 15);
+  assert.equal(timeoutPool.lanes.size, 0, "timed-out starting lane must be dropped");
+  assert.equal(timeoutPool.readyCount(), 0);
+  assert.equal(silentPorts[0].closed, true);
+});
+
+test("DecodePool.reset() fences late ready and late async spawn activation", async (t) => {
+  // 1. Late ready after reset() must not activate or spawn another lane.
+  const ports = [], admitted = [];
+  const pool = new DecodePool({
+    cap: 2,
+    epoch: 1,
+    spawn() {
+      const port = { postMessage() {} };
+      ports.push(port);
+      return port;
+    },
+    activate(w) {
+      admitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+
+  const p = pool.prime(2, 5000);
+  await delay(5);
+  assert.equal(ports.length, 1);
+  pool.reset(2);
+  ports[0].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p;
+  assert.deepEqual(admitted, [], "late ready after reset must not activate");
+  assert.equal(ports.length, 1, "reset must prevent spawning subsequent lanes");
+  assert.equal(pool.lanes.size, 0);
+
+  // 2. Late async spawn resolution after reset() must close the port without sending hello or activating.
+  let resolveSpawn;
+  const asyncMessages = [];
+  let asyncClosed = false;
+  const asyncPool = new DecodePool({
+    cap: 1,
+    epoch: 1,
+    spawn: () => new Promise((r) => { resolveSpawn = r; }),
+    activate(w) {
+      admitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => asyncPool.shrink());
+
+  const pAsync = asyncPool.prime(1, 5000);
+  await delay(5);
+  asyncPool.reset(2);
+  resolveSpawn({
+    postMessage(m) { asyncMessages.push(m.type); },
+    close() { asyncClosed = true; },
+  });
+  await pAsync;
+  await delay(5);
+  assert.deepEqual(admitted, [], "late spawn after reset must not activate");
+  assert.equal(asyncMessages.includes("hello"), false, "stale spawned port must not receive hello");
+  assert.equal(asyncClosed, true, "stale spawned port must be closed");
+  assert.equal(asyncPool.lanes.size, 0);
+});
