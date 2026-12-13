@@ -1316,6 +1316,35 @@ fn latest_mailboxes_are_scoped_to_their_query() {
 }
 
 #[test]
+fn only_consumed_fetch_records_require_host_cancellation() {
+    for issued in [false, true] {
+        let mut s = session();
+        let (q, _) = submit(&mut s, Submit::Probe { sources: vec![3] });
+        let size = s.peek_len(WorkBudget::UNLIMITED);
+        assert_eq!(size, s.peek_len(WorkBudget(0)));
+        let fetch = issued.then(|| {
+            let Payload::Fetch { id, .. } = s.poll(WorkBudget(0)).payload else {
+                panic!("expected metadata request")
+            };
+            id
+        });
+        s.command(Cmd::Cancel(q));
+        if let Some(id) = fetch {
+            assert_eq!(s.poll(WorkBudget(0)).payload, Payload::CancelFetch { id });
+            s.ingest_bytes(FetchId(id), &[1]).unwrap();
+            assert!(
+                s.command(Cmd::FetchEnd {
+                    fetch: FetchId(id),
+                    ok: true
+                })
+                .is_empty()
+            );
+        }
+        assert_eq!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::Idle);
+    }
+}
+
+#[test]
 fn peek_len_holds_the_record_until_poll_consumes_it() {
     let mut s = session();
     let (q, _) = submit(&mut s, viewport(&[1]));
@@ -1808,18 +1837,45 @@ fn decode_protocol_round_trips_records_and_strictly_frames_commands() {
     }
 }
 
-#[test]
-fn session_decode_attachment_survives_peeks_and_worker_loss_replays_to_done() {
-    let file = cog_bytes();
-    let mut s = session();
-    register(&mut s, 1, &file);
-    let configure = Cmd::SetDecodePool {
+fn single_worker_pool() -> Cmd {
+    Cmd::SetDecodePool {
         workers: 1,
         per_worker_bytes: 2 << 20,
         slab_bytes: 65536,
         slabs: 1,
         window_rows: 2,
-    };
+    }
+}
+
+#[test]
+fn cancelling_a_held_descriptor_frees_the_pool_before_the_next_poll() {
+    let file = cog_bytes();
+    let mut s = session();
+    register(&mut s, 1, &file);
+    assert!(s.command(single_worker_pool()).is_empty());
+    let (q, _) = submit(&mut s, viewport(&[1]));
+    // A registered source can dispatch its first block immediately.
+    let size = s.peek_len(WorkBudget::UNLIMITED);
+    assert!(s.take_decode_attachment().is_none());
+    s.command(Cmd::Cancel(q));
+    // Reconfiguration rejects any outstanding lease.
+    assert!(s.command(single_worker_pool()).is_empty());
+    assert_eq!(s.poll(WorkBudget(0)).tag, PollTag::Idle);
+    assert!(s.take_decode_attachment().is_none());
+
+    submit(&mut s, viewport(&[1]));
+    let record = s.poll(WorkBudget::UNLIMITED);
+    assert_eq!(record.tag, PollTag::DecodeFetch);
+    assert_eq!(record.encode().len(), size);
+    assert!(s.take_decode_attachment().is_some());
+}
+
+#[test]
+fn session_decode_attachment_survives_peeks_and_worker_loss_replays_to_done() {
+    let file = cog_bytes();
+    let mut s = session();
+    register(&mut s, 1, &file);
+    let configure = single_worker_pool();
     assert!(
         s.command(decode_cmd(&encode_cmd(&configure)).unwrap())
             .is_empty()

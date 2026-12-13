@@ -1,5 +1,5 @@
-//! The planner's shadow of each worker's live memory. Cancelling a GET does
-//! not change its charge until the owner acknowledges disposal.
+//! The planner's shadow of each worker's live memory. Withdrawal refunds a
+//! reservation immediately. Issued work stays charged until disposal is acknowledged.
 use super::*;
 use rg_decode::{BlockDescriptor, FetchDescriptor};
 
@@ -660,6 +660,75 @@ mod tests {
         assert_eq!(pool.workers()[0].used(), 0);
         pool.finish(b.fetch);
         assert!(!pool.outstanding());
+    }
+
+    #[test]
+    fn delivery_controls_worker_credit_and_table_installation() {
+        for phase in [
+            FetchPhase::Prepared,
+            FetchPhase::Held,
+            FetchPhase::AwaitingHeaders,
+        ] {
+            let mut e = Engine::new(Config::default());
+            e.decode_pool = DecodePool::new(1, 2 << 20, 256, 1, 0).unwrap();
+            let base = e.decode_pool.workers()[0].used();
+            let mut d = descriptor(1);
+            d.blocks[0].spec.compression = Compression::Jpeg;
+            d.blocks[0].sink_mode = SinkMode::Full;
+            let id = d.fetch;
+            let tables = BTreeMap::from([((d.source, 0), &[1, 2, 3][..])]);
+            let (worker, tables) = e.decode_pool.assign(&d, &tables).unwrap().ok().unwrap();
+            let charged = e.decode_pool.workers()[0].used();
+            assert!(charged > base);
+            let mut fetch = Fetch::blocks(
+                d.source,
+                d.start..d.end,
+                vec![],
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            );
+            fetch.head_start = Some(0);
+            e.fetches.insert(id, fetch);
+            e.pending_actions.push_back(Action::DecodeFetch {
+                id,
+                worker,
+                epoch: d.epoch,
+                desc: d.encode().unwrap(),
+                tables,
+            });
+            if phase != FetchPhase::Prepared {
+                assert!(matches!(
+                    e.poll_held(WorkBudget(0)),
+                    Action::DecodeFetch { .. }
+                ));
+            }
+            if phase == FetchPhase::AwaitingHeaders {
+                e.ack_fetch(id);
+            }
+            assert_eq!(e.fetches[&id].phase, phase);
+            assert!(e.fetches.dispatch_gated());
+            e.decode_pool.invalidate_tables(d.source);
+            e.cancel_active();
+            assert!(!e.has_fetch(id));
+            assert!(!e.fetches.dispatch_gated());
+            if phase == FetchPhase::AwaitingHeaders {
+                assert!(matches!(e.poll(WorkBudget(0)), Action::Cancel { id: i } if i == id));
+                e.ingest_bytes(id, &[1]).unwrap();
+                e.fetch_end(id, Ok(()));
+                assert!(e.decode_pool.leases[&id].cancelling);
+                assert_eq!(e.decode_pool.workers()[0].used(), charged);
+                e.remote_cancelled(worker, d.epoch, id, 0);
+                assert_eq!(
+                    e.decode_pool.workers()[0].used(),
+                    base + rg_decode::table_overhead(3).unwrap()
+                );
+            } else {
+                assert_eq!(e.decode_pool.workers()[0].used(), base);
+                assert!(e.decode_pool.workers()[0].tables.is_empty());
+            }
+            assert!(!e.decode_pool.outstanding());
+            assert!(matches!(e.poll(WorkBudget(0)), Action::Idle));
+        }
     }
 
     #[test]

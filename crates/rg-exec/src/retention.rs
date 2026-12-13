@@ -351,45 +351,42 @@ impl Engine {
                 self.forget_block(block.key);
             }
         }
-        // These GETs have no network progress and no host controller to cancel.
-        let mut queued = Vec::new();
-        self.pending_actions.retain(|action| match action {
-            Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } => {
-                queued.push(*id);
-                false
-            }
-            _ => true,
-        });
-        for id in queued {
+        // Include records held outside the engine by a sizing poll.
+        let unissued: Vec<_> = self
+            .fetches
+            .iter()
+            .filter_map(|(&id, f)| (!f.phase.is_issued()).then_some(id))
+            .collect();
+        for id in unissued {
             self.discard_fetch(id, false);
         }
     }
 
     pub(super) fn discard_fetch(&mut self, id: FetchId, cancel: bool) {
+        // Removal closes the transport to late events. Only an issued worker
+        // lease can outlive it, cancelling until the worker acknowledges.
+        let Some(fetch) = self.fetches.remove(&id) else {
+            return;
+        };
         self.network.end(id, false);
-        let queued = self
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
-        if queued {
-            self.pending_actions
-                .retain(|a| !matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
+        if fetch.phase == crate::FetchPhase::Prepared {
+            self.pending_actions.retain(|a| {
+                !matches!(a,
+                Action::Fetch { id: fid, .. } | Action::DecodeFetch { id: fid, .. } if *fid == id)
+            });
         }
-        let cancel = cancel && !queued;
-        // Removing the fetch also drops its drain election and dispatch gate.
-        if let Some(fetch) = self.fetches.remove(&id) {
-            self.producer_ended(id, &fetch, false);
-            if cancel {
-                self.decode_pool.cancel(id);
-            } else {
-                self.decode_pool.withdraw(id);
-            }
-            for share in fetch.pending_shares() {
-                // A finished key may already have been evicted and fetched again.
-                if matches!(share.sink, rg_transport::ShareSink::Decoder(g) if self.blocks.get(&share.block.key).is_some_and(|b|b.generation==g))
-                {
-                    self.forget_block(share.block.key);
-                }
+        let cancel = cancel && fetch.phase.is_issued();
+        self.producer_ended(id, &fetch, false);
+        if cancel {
+            self.decode_pool.cancel(id);
+        } else {
+            self.decode_pool.withdraw(id);
+        }
+        for share in fetch.pending_shares() {
+            // A finished key may already have been evicted and fetched again.
+            if matches!(share.sink, rg_transport::ShareSink::Decoder(g) if self.blocks.get(&share.block.key).is_some_and(|b|b.generation==g))
+            {
+                self.forget_block(share.block.key);
             }
         }
         if cancel {
@@ -480,7 +477,7 @@ mod tests {
             DrainPolicy::default(),
         );
         f.cursor = 100 + received;
-        f
+        f.issued()
     }
 
     #[test]
@@ -565,6 +562,76 @@ mod tests {
             exit(&mut engine);
             assert!(engine.histogram_cache.leased.is_empty(), "exit {i}");
         }
+    }
+
+    #[test]
+    fn preemption_precedes_delivery_and_headers_release_the_gate() {
+        use crate::{FetchPhase, WorkBudget};
+        let mut e = Engine::new(Config::default());
+        let source = SourceId(1);
+        e.set_transport(source, 1, crate::Transport::Multiplexed);
+        e.submit_probe(&[source]);
+        // A multiplexed link keeps the nearer speculative completion.
+        for n in [10, 11] {
+            e.fetches.insert(
+                FetchId(n),
+                Fetch::blocks(
+                    source,
+                    0..n,
+                    vec![],
+                    FetchOwner::Speculative,
+                    DrainPolicy::MULTIPLEXED,
+                )
+                .issued(),
+            );
+        }
+        let len = 1 << 20;
+        for start in [0, 2 * len] {
+            e.planned_ranges.push_back(crate::CoalescedRange {
+                source,
+                object: rg_core::ObjectId::ROOT,
+                start,
+                end: start + len,
+                blocks: vec![],
+            });
+        }
+        let request = e.dispatch_range().unwrap();
+        let Action::Fetch { id, .. } = request else {
+            panic!("expected range")
+        };
+        e.pending_actions.push_back(request);
+        assert!(matches!(
+            e.poll(WorkBudget(0)),
+            Action::Cancel { id: FetchId(11) }
+        ));
+        assert_eq!(e.fetches[&id].phase, FetchPhase::Prepared);
+        assert!(e.dispatch_range().is_none());
+        assert!(matches!(e.poll_held(WorkBudget(0)), Action::Fetch { id: i, .. } if i == id));
+        assert_eq!(e.fetches[&id].phase, FetchPhase::Held);
+        assert!(e.dispatch_range().is_none());
+        e.ack_fetch(id);
+        assert_eq!(e.fetches[&id].phase, FetchPhase::AwaitingHeaders);
+        assert!(e.dispatch_range().is_none());
+        e.response_begin(
+            id,
+            &crate::ResponseMeta {
+                status: 206,
+                content_range_start: Some(0),
+                content_length: Some(len),
+                content_range_end_inclusive: None,
+                complete_length: None,
+                validator: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(e.fetches[&id].phase, FetchPhase::Streaming);
+        assert!(
+            matches!(e.dispatch_range(), Some(Action::Fetch { offset, .. }) if offset == 2 * len)
+        );
+        e.fetches.advance(id, len).unwrap();
+        e.fetch_end(id, Ok(()));
+        assert!(!e.has_fetch(id));
+        assert!(e.pending_actions.is_empty());
     }
 
     #[test]
@@ -726,9 +793,10 @@ mod tests {
             streaming_block(&mut engine, block_key(2), true);
             // A tail left by an earlier generation.
             streaming_block(&mut engine, block_key(4), false);
-            engine
-                .fetches
-                .insert(FetchId(2), feeder(block_key(4), FetchOwner::Detached));
+            engine.fetches.insert(
+                FetchId(2),
+                feeder(block_key(4), FetchOwner::Detached).issued(),
+            );
             // The query's own GET is already a tail once it has completed.
             streaming_block(&mut engine, block_key(3), false);
             let owner = if completed {
@@ -738,7 +806,7 @@ mod tests {
             };
             engine
                 .fetches
-                .insert(FetchId(1), feeder(block_key(3), owner));
+                .insert(FetchId(1), feeder(block_key(3), owner).issued());
             if !completed {
                 // A GET planned and queued but never handed to the host.
                 streaming_block(&mut engine, block_key(5), false);

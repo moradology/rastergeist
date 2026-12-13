@@ -812,15 +812,13 @@ impl Engine {
         for id in touched {
             if self.reassign_fetch(id) == OwnerChange::Detached {
                 changed = true;
-                if self.fetches[&id].phase == FetchPhase::Unissued {
+                if !self.fetches[&id].phase.is_issued() {
                     unissued.push(id);
                 }
             }
         }
         // A GET still queued for the host has no network progress to keep.
         for id in unissued {
-            self.pending_actions
-                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } | Action::DecodeFetch {id:fid,..} if *fid == id));
             self.discard_fetch(id, false);
         }
         if changed {

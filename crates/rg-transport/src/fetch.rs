@@ -63,16 +63,20 @@ impl DrainPolicy {
 /// Where a fetch is in its request lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPhase {
-    /// Created by the engine but not yet handed to the host: `poll()` has not returned
-    /// its `Action::Fetch`. It has no network progress and nothing to cancel.
-    Unissued,
-    /// Issued to the host; no response bytes yet.
-    Queued,
-    /// Issued and gating sibling dispatch: `Some(n)` lets `n` more siblings
-    /// dispatch before the next waits for this fetch's headers.
-    AwaitingHeaders { head_start: Option<usize> },
+    /// The engine owns the request, possibly behind a preemption in its queue.
+    Prepared,
+    /// Staged by poll_held, still invisible to the host.
+    Held,
+    /// Delivered to the host, with no response yet.
+    AwaitingHeaders,
     /// Headers or body bytes have arrived.
     Streaming,
+}
+
+impl FetchPhase {
+    pub fn is_issued(self) -> bool {
+        matches!(self, Self::AwaitingHeaders | Self::Streaming)
+    }
 }
 
 /// What became of one block's share of a coalesced GET.
@@ -187,6 +191,8 @@ pub struct Fetch {
     /// Absolute offset of the next byte expected.
     pub cursor: u64,
     pub phase: FetchPhase,
+    /// Siblings allowed before dispatch waits for headers, reserved at planning.
+    pub head_start: Option<usize>,
     pub body: FetchBody,
 }
 
@@ -198,7 +204,8 @@ impl Fetch {
             source,
             cursor: range.start,
             range,
-            phase: FetchPhase::Unissued,
+            phase: FetchPhase::Prepared,
+            head_start: None,
             body: FetchBody::Metadata {
                 buf: Vec::with_capacity(cap),
             },
@@ -225,7 +232,8 @@ impl Fetch {
             source,
             cursor: range.start,
             range,
-            phase: FetchPhase::Unissued,
+            phase: FetchPhase::Prepared,
+            head_start: None,
             body: FetchBody::Blocks(BlocksBody {
                 from_speculation: owner == FetchOwner::Speculative,
                 shares: blocks
@@ -258,7 +266,7 @@ impl Fetch {
 
     /// Mark the fetch as already handed to the host.
     pub fn issued(mut self) -> Self {
-        self.phase = FetchPhase::Queued;
+        self.phase = FetchPhase::AwaitingHeaders;
         self
     }
 
@@ -735,12 +743,12 @@ impl FetchTable {
         }
     }
 
-    /// The fetch's `Unissued` phase ends: `poll()` handed its request to the host.
+    /// The host consumed the request, directly or after staging.
     pub fn mark_issued(&mut self, id: FetchId) {
         if let Some(f) = self.fetches.get_mut(&id)
-            && f.phase == FetchPhase::Unissued
+            && !f.phase.is_issued()
         {
-            f.phase = FetchPhase::Queued;
+            f.phase = FetchPhase::AwaitingHeaders;
         }
     }
 
@@ -791,38 +799,29 @@ impl FetchTable {
 
     /// Whether dispatch of sibling GETs must wait for a gated fetch's headers.
     pub fn dispatch_gated(&self) -> bool {
-        self.fetches.values().any(|f| {
-            f.phase
-                == FetchPhase::AwaitingHeaders {
-                    head_start: Some(0),
-                }
-        })
+        self.fetches.values().any(|f| f.head_start == Some(0))
     }
 
     /// A sibling dispatched without its own head start spends one of the gate's slots.
     pub fn spend_head_start(&mut self) {
         for f in self.fetches.values_mut() {
-            if let FetchPhase::AwaitingHeaders {
-                head_start: Some(n),
-            } = &mut f.phase
-            {
+            if let Some(n) = &mut f.head_start {
                 *n -= 1;
             }
         }
     }
 
-    /// Drop every dispatch gate (new gates, a fixed-coalescing switch, a superseded query).
+    /// Drop every dispatch gate without changing delivery ownership.
     pub fn clear_head_start(&mut self) {
         for f in self.fetches.values_mut() {
-            if matches!(f.phase, FetchPhase::AwaitingHeaders { .. }) {
-                f.phase = FetchPhase::Queued;
-            }
+            f.head_start = None;
         }
     }
 
     pub fn mark_streaming(&mut self, id: FetchId) {
         if let Some(f) = self.fetches.get_mut(&id) {
             f.phase = FetchPhase::Streaming;
+            f.head_start = None;
         }
     }
 
@@ -874,6 +873,7 @@ impl FetchTable {
             )));
         }
         f.phase = FetchPhase::Streaming;
+        f.head_start = None;
         Ok(Some(f.source))
     }
 
@@ -893,6 +893,7 @@ impl FetchTable {
         };
         f.cursor = cursor;
         f.phase = FetchPhase::Streaming;
+        f.head_start = None;
         Ok(Advance {
             received,
             foreground,
@@ -921,6 +922,7 @@ impl FetchTable {
         match &mut f.body {
             FetchBody::Metadata { buf } => {
                 f.phase = FetchPhase::Streaming;
+                f.head_start = None;
                 buf.extend_from_slice(chunk);
                 f.cursor = chunk_end;
                 Ok(Ingest {
@@ -1096,7 +1098,7 @@ mod tests {
         let err = t.ingest(id, &[0; 31], true, |_| Some(1)).unwrap_err();
         assert_eq!(err.0, "body exceeds requested range");
         assert_eq!(t[&id].cursor, 100);
-        assert_eq!(t[&id].phase, FetchPhase::Unissued);
+        assert_eq!(t[&id].phase, FetchPhase::Prepared);
         assert_eq!(t[&id].pending_shares().count(), 2);
 
         let start = u64::MAX - 1;
@@ -1110,7 +1112,7 @@ mod tests {
         let mut t = table_with(1, f);
         assert!(t.ingest(id, &[0; 2], true, |_| Some(1)).is_err());
         assert_eq!(t[&id].cursor, start);
-        assert_eq!(t[&id].phase, FetchPhase::Unissued);
+        assert_eq!(t[&id].phase, FetchPhase::Prepared);
         assert_eq!(t[&id].pending_shares().count(), 1);
     }
 
@@ -1202,7 +1204,7 @@ mod tests {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         let err = begin(&mut t, &meta(200)).unwrap_err();
         assert_eq!(err.0, "expected HTTP 206 Partial Content, got 200");
-        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Unissued);
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Prepared);
         assert_eq!(begin(&mut t, &meta(206)).unwrap(), Some(S));
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
     }
@@ -1259,27 +1261,26 @@ mod tests {
     fn head_start_gate_counts_down_and_releases_on_first_byte() {
         let mut t = FetchTable::default();
         let mut gated = two_block_fetch(FetchOwner::Foreground);
-        gated.phase = FetchPhase::AwaitingHeaders {
-            head_start: Some(1),
-        };
+        gated.head_start = Some(1);
         t.insert(FetchId(1), gated);
         assert!(!t.dispatch_gated());
         t.spend_head_start();
+        assert!(t.dispatch_gated());
+        t.mark_issued(FetchId(1));
         assert!(t.dispatch_gated());
         t.ingest(FetchId(1), &[0; 1], true, |_| None).unwrap();
         assert!(!t.dispatch_gated());
     }
 
     #[test]
-    fn clearing_head_start_reverts_to_queued() {
+    fn clearing_head_start_does_not_issue() {
         let mut t = FetchTable::default();
         let mut gated = two_block_fetch(FetchOwner::Foreground);
-        gated.phase = FetchPhase::AwaitingHeaders {
-            head_start: Some(0),
-        };
+        gated.head_start = Some(0);
         t.insert(FetchId(1), gated);
         t.clear_head_start();
-        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Queued);
+        assert!(!t.dispatch_gated());
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Prepared);
     }
 
     // --- end / drain ---
@@ -1480,7 +1481,7 @@ mod tests {
     fn issuing_ends_the_unissued_phase_once() {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         t.mark_issued(FetchId(1));
-        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Queued);
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::AwaitingHeaders);
         t.mark_streaming(FetchId(1));
         t.mark_issued(FetchId(1));
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
