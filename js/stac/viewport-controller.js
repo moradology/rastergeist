@@ -144,7 +144,7 @@ export class StacViewportController {
     this.packReadFailures = 0;
     this._wait = null;
     this._rerankPending = false;
-    // This viewport's own painter stack: only builds that were rendered advance it.
+    // This viewport's own painter stack: only finalized renders (or explicit build()) advance it.
     this._stack = null;
   }
 
@@ -194,7 +194,7 @@ export class StacViewportController {
     });
   }
 
-  /** Adopt the stack of a mosaic that is about to be rendered; unrendered builds never call this. */
+  /** Adopt the stack of a finalized mosaic; provisional previews never call this. */
   _commit(built) {
     if (built?.painterStack) this._stack = built.painterStack;
     return built;
@@ -241,7 +241,6 @@ export class StacViewportController {
       return { fetched: false };
     }
     if (preview.scenes.length) {
-      this._commit(preview);
       this.renderMosaic(preview, { phase: "preview", seq, searched: false });
     }
 
@@ -284,7 +283,6 @@ export class StacViewportController {
       if (drifted && !this.catalog.isCovered(liveBounds, liveQuery)) {
         // The search answered another viewport/filter: show what is cached, but do not claim
         // this viewport was searched.
-        this._commit(built);
         this.renderMosaic(built, { phase: "preview", seq, searched: false });
         this.setStatus("Viewport changed during the STAC search — pan or press Query to search it.");
         reported = true;

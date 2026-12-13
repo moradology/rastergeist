@@ -1607,4 +1607,73 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     catalog.rerank();
     assert.deepEqual(build(catalog, false), ["clearer"], "a fresh ranking needs only the clearer scene");
   });
+
+  test("post-prune refill fills slots freed when redundancy pruning drops an overlapping pick", () => {
+    const view = bboxTo3857([0, 0, 1, 1]);
+    const catalog = new LazyStacCatalog();
+    // Greedy picks west-clear (0.5 * 1.0 = 0.5) then wide-mid (0.3 * 0.5 = 0.15), hitting
+    // maxScenes: 2. Pruning drops west-clear (fully covered by wide-mid), freeing a slot
+    // that refill must populate with east-gap for 100% coverage.
+    catalog.addItems([
+      shaped("west-clear", [0, 0, 0.5, 1], { cloud: 0 }),
+      shaped("wide-mid", [0, 0, 0.8, 1], { cloud: 8 }),
+      shaped("east-gap", [0.8, 0, 1.0, 1], { cloud: 15 }),
+    ]);
+    const filled = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 2, fillViewport: true } });
+    assert.deepEqual(filled.scenes.map((s) => s.id), ["east-gap", "wide-mid"]);
+    assert.equal(filled.footprintCoverage, 1);
+
+    // Also works without fillViewport (refill itself is independent of coverage-first retry).
+    const plain = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 2 } });
+    assert.deepEqual(plain.scenes.map((s) => s.id), ["east-gap", "wide-mid"]);
+  });
+
+  test("unconstrained fillViewport preserves cloud-quality picks instead of switching to a cloudier full scene", () => {
+    const view = bboxTo3857([0, 0, 1, 1]);
+    const catalog = new LazyStacCatalog();
+    catalog.addItems([
+      shaped("A", [0, 0, 0.6, 1], { cloud: 0 }),
+      shaped("B", [0, 0, 1.0, 1], { cloud: 25 }),
+      shaped("C", [0.5, 0, 1.0, 1], { cloud: 0 }),
+    ]);
+    const res = catalog.buildVisibleMosaic(view, { filter: { maxScenes: 170, fillViewport: true } });
+    assert.deepEqual(res.scenes.map((s) => s.id).sort(), ["A", "C"]);
+    assert.equal(res.footprintCoverage, 1);
+  });
+
+  test("constrained fillViewport retries coverage-first with soft pins when maxScenes leaves reachable ground bare", () => {
+    const tileGrid = (prefix, cols, rows, [w, s, e, n], cloud) => {
+      const out = [];
+      const dx = (e - w) / cols;
+      const dy = (n - s) / rows;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          out.push(shaped(`${prefix}-${r}-${c}`, [w + c * dx, s + r * dy, w + (c + 1) * dx, s + (r + 1) * dy], { cloud }));
+        }
+      }
+      return out;
+    };
+    const wide = bboxTo3857([0, 0, 10, 4]);
+    // 170 0%-cloud western partials (74.8% of viewport) outscore 88 larger 25%-cloud full tiles
+    // under quality-weighted greedy (0.176 * 1.0 > 0.455 * 0.242), exhausting maxScenes: 170.
+    const westPartials = tileGrid("west", 17, 10, [0, 0, 7.48, 4], 0);
+    const fullTiles = tileGrid("full", 11, 8, [0, 0, 10, 4], 25);
+
+    const catalog = new LazyStacCatalog({ maxItems: 1000 });
+    catalog.addItems([...westPartials, ...fullTiles]);
+    const res = catalog.buildVisibleMosaic(wide, { filter: { maxScenes: 170, fillViewport: true } });
+    assert.equal(res.footprintCoverage, 1);
+    assert.equal(res.scenes.length, 88);
+
+    // Earlier sticky pins on the 170 western partials must also yield under a binding cap.
+    const stickyCat = new LazyStacCatalog({ maxItems: 1000 });
+    stickyCat.addItems(westPartials);
+    const initial = stickyCat.buildVisibleMosaic(wide, { sticky: true, filter: { maxScenes: 170, fillViewport: true } });
+    assert.equal(initial.scenes.length, 170);
+    assert.ok(initial.footprintCoverage < 0.8);
+    stickyCat.addItems(fullTiles);
+    const after = stickyCat.buildVisibleMosaic(wide, { sticky: true, filter: { maxScenes: 170, fillViewport: true } });
+    assert.equal(after.footprintCoverage, 1);
+    assert.equal(after.scenes.length, 88);
+  });
 });
