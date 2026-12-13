@@ -1276,7 +1276,32 @@ test("diskCache options validate, forward in init, and clearDiskCache awaits wor
   assert.throws(() => makeClient({ diskCache: "bogus" }), RangeError);
   assert.throws(() => makeClient({ diskCacheBytes: 0 }), RangeError);
   assert.throws(() => makeClient({ diskCacheBytes: -1 }), RangeError);
+  assert.throws(() => makeClient({ diskCacheBytes: 0.5 }), RangeError);
+  assert.throws(() => makeClient({ diskCacheBytes: 1.5 }), RangeError);
   assert.throws(() => makeClient({ diskCacheBytes: NaN }), RangeError);
+
+  // Invalid diskCache / diskCacheBytes in init() reject before transferring canvas or spawning worker
+  {
+    let spawned = 0;
+    const worker = new MockWorker(null);
+    const client = new RastergeistClient({
+      workerFactory: (url) => { spawned++; worker.url = url; return worker; },
+    });
+    const canvas = new MockHtmlCanvas();
+    await assert.rejects(client.init(canvas, { diskCache: "bogus" }), RangeError);
+    await assert.rejects(client.init(canvas, { diskCacheBytes: 0.5 }), RangeError);
+    await assert.rejects(client.init(canvas, { diskCacheBytes: 0 }), RangeError);
+    assert.equal(canvas.transfers, 0, "canvas must not be transferred on invalid init diskCache options");
+    assert.equal(spawned, 0, "worker must not be spawned on invalid init diskCache options");
+    // Subsequent valid init() succeeds cleanly without being stranded
+    const p = client.init(canvas, { diskCache: "idb", diskCacheBytes: 1024 });
+    assert.equal(canvas.transfers, 1);
+    assert.equal(spawned, 1);
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(client.ready, true);
+    client.dispose();
+  }
 
   const { client, worker } = makeClient({ diskCache: "idb", diskCacheBytes: 64 << 20 });
   const initPromise = client.init(new MockOffscreen());

@@ -511,4 +511,35 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   assert.ok(second.l2Responses > 0, "expected decode_worker to mark responses with transportSource: 'l2'");
   assert.ok(second.l2Stats.l2Hits > 0, "expected decodePool.l2Stats().l2Hits > 0");
   assert.deepEqual(second.output, first.output, "warm decode_worker L2 render must produce identical RGBA output");
+
+  // DecodePool.clearDiskCache() awaits explicit ack from live decode worker and clears IDB.
+  const clearPool = new DecodePool({
+    module: compiledWasm,
+    cap: 1,
+    epoch: 1,
+    budget: 8 << 20,
+    slabs: 1,
+    slabBytes: 4096,
+    windowRows: 4,
+    diskCache: "idb",
+    diskCacheBytes: 64 << 20,
+    spawn: () => {
+      const { port1, port2 } = new MessageChannel();
+      serveDecoder(port2, {
+        location: { href: "https://app.example.test/", origin: "https://app.example.test" },
+        indexedDB: mem.indexedDB,
+        IDBKeyRange: mem.IDBKeyRange,
+        crypto: globalThis.crypto,
+      });
+      return port1;
+    },
+    activate: () => true,
+    lost: () => {},
+    consume: async () => {},
+  });
+  t.after(() => clearPool.shrink());
+  await clearPool.prime(1, 5000);
+  await clearPool.clearDiskCache(2000);
+  assert.equal(mem.rows("spans").length, 0);
+  assert.equal(mem.rows("segments").length, 0);
 });

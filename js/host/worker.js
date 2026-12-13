@@ -1821,7 +1821,7 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "clearDiskCache") {
     try {
-      decodePool?.clearDiskCache?.();
+      await decodePool?.clearDiskCache?.();
       await byteCache.clear();
       self.postMessage({ type: "diskCacheCleared", seq: msg.seq });
     } catch (e) {

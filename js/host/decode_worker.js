@@ -190,11 +190,10 @@ export function serveDecoder(port, env = globalThis) {
       r = { ctrl, epoch, cursor: start, reported: start, end };
     requests.set(fetchId, r);
     const href = new URL(m.url, env.location?.href);
-    const started = performance.now();
     const bypassL2 = Boolean(m.bypassL2 || m.noStore || diskCacheMode === "off");
     const tees = teeBlocks(b);
     let firstTee = 0, wire = start;
-    let ticket, headersAt, cause, writer = null, transportSource = "http";
+    let started, ticket, headersAt, cause, writer = null, transportSource = "http";
     const expire = (e) => ctrl.abort(e);
     async function ingestChunk(value, onAccepted) {
       let lastFlush = performance.now(), copied = -1;
@@ -267,6 +266,7 @@ export function serveDecoder(port, env = globalThis) {
         await drain();
         return;
       }
+      started = performance.now();
       const request = headers => env.fetch(href, {
         headers,
         cache: m.noStore ? "no-store" : "default",
@@ -422,7 +422,10 @@ export function serveDecoder(port, env = globalThis) {
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
     } else if (m.type === "clearDiskCache") {
-      void byteCache.clear().catch(() => {});
+      if (diskCacheMode !== "off") {
+        try { await byteCache.clear(); } catch {}
+      }
+      post({ type: "diskCacheCleared", seq: m.seq });
     } else if (m.type === "reset" || m.type === "bye") {
       if (m.epoch < epoch) return;
       for (const id of requests.keys()) cancel(id, epoch);

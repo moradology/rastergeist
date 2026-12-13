@@ -584,7 +584,6 @@ export interface RunStats {
   l2Misses?: number;
   l2Corruptions?: number;
   l2Backend?: "off" | "opfs" | "idb";
-  [key: string]: number | string | DecodePathStats | undefined;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {

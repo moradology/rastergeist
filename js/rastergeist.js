@@ -305,10 +305,10 @@ function normalizeDiskCache(mode) {
 }
 function normalizeDiskCacheBytes(bytes) {
   if (bytes === undefined || bytes === null) return DEFAULT_DISK_CACHE_BYTES;
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
-    throw new RangeError(`Invalid diskCacheBytes ${JSON.stringify(bytes)} (expected a finite number > 0)`);
+  if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 1) {
+    throw new RangeError(`Invalid diskCacheBytes ${JSON.stringify(bytes)} (expected a positive integer >= 1)`);
   }
-  return Math.floor(bytes);
+  return bytes;
 }
 
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
@@ -652,6 +652,14 @@ export class RastergeistClient {
     if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
     if (this._state !== "uninit") return Promise.reject(new Error("RastergeistClient is already initialized"));
+    let diskCache = this._diskCache;
+    let diskCacheBytes = this._diskCacheBytes;
+    try {
+      if (opts.diskCache !== undefined) diskCache = normalizeDiskCache(opts.diskCache);
+      if (opts.diskCacheBytes !== undefined) diskCacheBytes = normalizeDiskCacheBytes(opts.diskCacheBytes);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     let offscreen = canvas;
     try {
       if (canvas && typeof canvas.transferControlToOffscreen === "function") {
@@ -662,6 +670,8 @@ export class RastergeistClient {
     } catch (e) {
       return Promise.reject(e);
     }
+    this._diskCache = diskCache;
+    this._diskCacheBytes = diskCacheBytes;
     const testHooks = opts.testHooks ?? this._testHooks;
     this._testHooks = Boolean(testHooks);
     let waiter;
@@ -670,8 +680,6 @@ export class RastergeistClient {
     this._worker.onerror = (e) => this._onWorkerError(e);
     this._transition("initializing", waiter);
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
-    if (opts.diskCache !== undefined) this._diskCache = normalizeDiskCache(opts.diskCache);
-    if (opts.diskCacheBytes !== undefined) this._diskCacheBytes = normalizeDiskCacheBytes(opts.diskCacheBytes);
     const init = {
       type: "init",
       canvas: offscreen,

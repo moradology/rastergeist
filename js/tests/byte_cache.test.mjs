@@ -340,8 +340,11 @@ test("FIFO eviction removes the oldest physical segment even after a hit", async
   await hit(c, 4, 12, "reconstructed");
   await c.clear();
   assert.equal(env.files.size, 0);
-  for (const name of ["objects", "segments", "spans", "blobs", "meta"])
+  for (const name of ["objects", "segments", "spans", "blobs"])
     assert.deepEqual(env.rows(name), []);
+  assert.equal(env.rows("meta")[0].committedBytes, 0);
+  assert.equal(env.rows("meta")[0].reservedBytes, 0);
+  assert.ok(env.rows("meta")[0].epoch >= 2);
 });
 
 test("generation fences stale buffered writers, including validator reuse and length change", async () => {
@@ -522,4 +525,129 @@ test("IDB quota abort rolls back publication and frees the reservation", async (
   assert.equal(env.rows("meta")[0].reservedBytes, 0);
   assert.equal(env.rows("meta")[0].committedBytes, 0);
   assert.equal(env.reads.length, 0);
+});
+
+test("persistent cacheEpoch fences stale buffered writer across clearAll and completeLength change", async () => {
+  const env = environment();
+  const a = createByteCache({}, env);
+  const b = createByteCache({}, env);
+  // A buffers [0, 4) with completeLength 1000n (not flushed yet)
+  await put(a, 0, 4, tag, { headers: { validator: tag, completeLength: 1000n } });
+  // B clears the cache, bumping persistent epoch
+  await b.clear();
+  // B publishes [4, 8) with completeLength 2000n
+  await put(b, 4, 8, tag, { headers: { validator: tag, completeLength: 2000n } });
+  await b.flush();
+  // A flushes its pre-clear buffered [0, 4)
+  await a.flush();
+  // [0, 4) MUST miss and never resurrect or corrupt completeLength
+  assert.equal(await b.lookup(range(0, 4)), null);
+  assert.equal(await a.lookup(range(0, 4)), null);
+  assert.equal(a.stats().l2WriteDrops, 1);
+  const h = await hit(b, 4, 8, "exact");
+  assert.equal(h.headers.completeLength, 2000n);
+});
+
+test("clearAll retains retiring segment rows when OPFS removal fails and mode=off clear still wipes persisted data", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  await put(c, 0, 4);
+  await c.flush();
+  const [segId] = env.files.keys();
+  env.locks.add(segId);
+  await c.clear();
+  // Metadata is cleared, but locked segment stays retiring for later recovery
+  assert.deepEqual(env.rows("objects"), []);
+  assert.deepEqual(env.rows("spans"), []);
+  assert.equal(env.rows("segments").length, 1);
+  assert.equal(env.rows("segments")[0].state, "retiring");
+  assert.equal(env.files.has(segId), true);
+  // Unlock and let a fresh instance recover retiring segments on init
+  env.locks.delete(segId);
+  const c2 = createByteCache({}, env);
+  await c2.lookup(range(0, 4));
+  assert.equal(env.files.size, 0);
+  assert.deepEqual(env.rows("segments"), []);
+  // Populate again, then verify a mode="off" cache still clears persisted origin data
+  await put(c2, 0, 4);
+  await c2.flush();
+  assert.equal(env.files.size, 1);
+  const offCache = createByteCache({ mode: "off" }, env);
+  await offCache.clear();
+  assert.equal(env.files.size, 0);
+  assert.deepEqual(env.rows("spans"), []);
+  assert.deepEqual(env.rows("segments"), []);
+});
+
+test("reserveSegment sweeps expired reservations live before rejecting", async () => {
+  const env = environment(), db = await openByteCacheDB(env);
+  const now = 10_000;
+  const r1 = await db.reserveSegment("seg1", 4, 100, 4, now);
+  assert.ok(r1);
+  assert.equal(await db.reserveSegment("seg2", 4, 100, 4, now + 50), null);
+  const r2 = await db.reserveSegment("seg2", 4, 100, 4, now + 100);
+  assert.ok(r2);
+  assert.deepEqual(r2.retired, ["seg1"]);
+  assert.equal((await db.getBudget()).reservedBytes, 4);
+});
+
+test("small maxBytes seals buffered segments against min(maxSegmentBytes, maxBytes)", async () => {
+  const env = environment(), c = createByteCache({ maxBytes: 6 }, env);
+  await put(c, 0, 4);
+  await put(c, 4, 8);
+  await c.flush();
+  assert.equal(c.stats().l2WriteDrops, 0);
+  await hit(c, 4, 8, "exact");
+});
+
+test("blocked IDB open and stalled lookup/begin degrade cleanly within opTimeoutMs", async () => {
+  // 1. Blocked IDB open
+  const blockedEnv = environment();
+  blockedEnv.indexedDB.open = () => {
+    const req = {};
+    queueMicrotask(() => req.onblocked?.());
+    return req;
+  };
+  const blockedCache = createByteCache({ opTimeoutMs: 25 }, blockedEnv);
+  assert.equal(await blockedCache.lookup(range(0, 4)), null);
+  assert.equal(await blockedCache.begin(input(0, 4)), null);
+  assert.equal(blockedCache.stats().backend, "off");
+
+  // 2. Stalled lookup/begin on an otherwise open DB
+  const stalledEnv = environment();
+  const c = createByteCache({ opTimeoutMs: 25 }, stalledEnv);
+  await put(c, 0, 4);
+  await c.flush();
+  // Stall OPFS getFileHandle read
+  const root = await stalledEnv.navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle("rastergeist-byte-cache-v1");
+  dir.getFileHandle = () => new Promise(() => {});
+  assert.equal(await c.lookup(range(0, 4)), null);
+});
+
+test("IDB fallback reuses segment blob reads within a single reconstructed lookup", async () => {
+  const env = environment();
+  const c = createByteCache({ mode: "idb" }, env);
+  await put(c, 0, 4);
+  await put(c, 4, 8);
+  await c.flush();
+  assert.equal(env.rows("blobs").length, 1);
+  // Spy on indexedDB transactions to verify blobs store is only read once for 2 spans in 1 segment
+  const origOpen = env.indexedDB.open;
+  let blobTxCount = 0;
+  env.indexedDB.open = (...args) => {
+    const req = origOpen(...args);
+    const origOnSuccess = req.onsuccess;
+    queueMicrotask(() => {
+      const db = req.result;
+      const origTx = db.transaction;
+      db.transaction = (names, ...rest) => {
+        if (names.length === 1 && names[0] === "blobs") blobTxCount++;
+        return origTx.call(db, names, ...rest);
+      };
+    });
+    return req;
+  };
+  const reader = createByteCache({ mode: "idb" }, env);
+  await hit(reader, 0, 8, "reconstructed");
+  assert.equal(blobTxCount, 1);
 });

@@ -39,11 +39,36 @@ function select(rows, start, end, canJoin) {
   return cursor >= end ? parts : null;
 }
 
+function asBytes(raw) {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  return new Uint8Array(raw);
+}
+
+async function withTimeout(promise, ms) {
+  if (!(ms > 0)) return promise;
+  let timer;
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("byte cache timeout")), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([guarded, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // begin and lookup are async. append copies synchronously, await commit for
 // backpressure and flush at idle to publish a partially filled segment.
 export function createByteCache(options = {}, env = globalThis) {
   const { mode = "auto", maxBytes = 256 << 20, maxSpanBytes = 2 << 20,
-    maxSegmentBytes = 4 << 20, maxSegmentRecords = 256, writerMode = "async" } = options;
+    maxSegmentBytes = 4 << 20, maxSegmentRecords = 256, writerMode = "async",
+    opTimeoutMs = 500 } = options;
+  const segmentCap = Math.min(maxSegmentBytes, maxBytes);
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
   const keys = new Map();
@@ -51,7 +76,7 @@ export function createByteCache(options = {}, env = globalThis) {
   let pending = [], size = 0, tail = Promise.resolve();
   const crypto = env.crypto ?? globalThis.crypto;
 
-  async function remove(ids) {
+  async function remove(ids, targetDb = db) {
     for (const id of ids) {
       try {
         if (files) await files.remove(id);
@@ -62,7 +87,7 @@ export function createByteCache(options = {}, env = globalThis) {
             await dir.removeEntry(id);
           } catch (e) { if (e.name !== "NotFoundError") throw e; }
         }
-        await db.finishRemoval(id);
+        await targetDb.finishRemoval(id);
         counters.l2SegmentsRemoved++;
       } catch {} // Retry retiring entries on the next sweep.
     }
@@ -70,12 +95,13 @@ export function createByteCache(options = {}, env = globalThis) {
 
   async function init() {
     try {
-      db = await openByteCacheDB(env);
+      db = await openByteCacheDB(env, opTimeoutMs);
       if (mode !== "idb") {
-        try { files = await openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()); }
-        catch {}
+        try {
+          files = await withTimeout(openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()), opTimeoutMs);
+        } catch {}
       }
-      await remove(await db.sweepExpiredReservations());
+      await withTimeout(remove(await db.sweepExpiredReservations()), opTimeoutMs).catch(() => {});
       counters.backend = files ? "opfs" : "idb";
       return true;
     } catch { return false; }
@@ -143,83 +169,92 @@ export function createByteCache(options = {}, env = globalThis) {
     return tail;
   }
 
-  async function begin(q) {
-    try {
-      const localEpoch = epoch;
-      const { start, end } = q;
-      const length = Number(end - start);
-      if (!(length > 0 && length <= Math.min(maxSpanBytes, maxSegmentBytes, maxBytes))) return null;
-      // Accept the parsed range contract and the original Fetch Headers.
-      const parsedResponse = q.responseHeaders && ("validator" in q.responseHeaders ||
-        "crStart" in q.responseHeaders || "completeLength" in q.responseHeaders);
-      const h = (parsedResponse ? q.responseHeaders : q.headers) ?? {};
-      const raw = parsedResponse ? q.headers : q.responseHeaders ?? q.headers;
-      const get = name => raw?.get?.(name) ?? raw?.[name] ?? raw?.[name.toLowerCase()];
-      if (/\b(no-store|private)\b/i.test(get("Cache-Control") ?? "") ||
-          (h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
-          (h.crStart != null && BigInt(h.crStart) !== start) ||
-          (h.crEnd != null && BigInt(h.crEnd) !== end - 1n)) return null;
-      const v = version(h.validator ?? get("ETag")) ?? version(get("Last-Modified"));
-      const completeLength = h.completeLength == null ? null : BigInt(h.completeLength);
-      if (!v || (completeLength != null && completeLength < end)) return null;
-      const startHex = hex64(start), endHex = hex64(end);
-      const object = await objectKey(q);
-      if (!object || epoch !== localEpoch) return null;
-      const generation = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil: 0 });
-      const record = { objectKey: object, versionKey: v.versionKey, generation, completeLength,
-        startHex, endHex, length, crc: 0 };
-      let data = new Uint8Array(length), at = 0;
-      return {
-        append(chunk) {
-          if (!data) return;
-          if (!(chunk instanceof Uint8Array) || at + chunk.length > length) {
-            data = null;
+  async function beginImpl(q) {
+    const localEpoch = epoch;
+    const { start, end } = q;
+    const length = Number(end - start);
+    if (!(length > 0 && length <= Math.min(maxSpanBytes, segmentCap))) return null;
+    // Accept the parsed range contract and the original Fetch Headers.
+    const parsedResponse = q.responseHeaders && ("validator" in q.responseHeaders ||
+      "crStart" in q.responseHeaders || "completeLength" in q.responseHeaders);
+    const h = (parsedResponse ? q.responseHeaders : q.headers) ?? {};
+    const raw = parsedResponse ? q.headers : q.responseHeaders ?? q.headers;
+    const get = name => raw?.get?.(name) ?? raw?.[name] ?? raw?.[name.toLowerCase()];
+    if (/\b(no-store|private)\b/i.test(get("Cache-Control") ?? "") ||
+        (h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
+        (h.crStart != null && BigInt(h.crStart) !== start) ||
+        (h.crEnd != null && BigInt(h.crEnd) !== end - 1n)) return null;
+    const v = version(h.validator ?? get("ETag")) ?? version(get("Last-Modified"));
+    const completeLength = h.completeLength == null ? null : BigInt(h.completeLength);
+    if (!v || (completeLength != null && completeLength < end)) return null;
+    const startHex = hex64(start), endHex = hex64(end);
+    const object = await objectKey(q);
+    if (!object || epoch !== localEpoch) return null;
+    const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil: 0 });
+    const record = { objectKey: object, versionKey: v.versionKey, generation, epoch: cacheEpoch, completeLength,
+      startHex, endHex, length, crc: 0 };
+    let data = new Uint8Array(length), at = 0;
+    return {
+      append(chunk) {
+        if (!data) return;
+        if (!(chunk instanceof Uint8Array) || at + chunk.length > length) {
+          data = null;
+          counters.l2WriteDrops++;
+          return;
+        }
+        data.set(chunk, at);
+        record.crc = update(record.crc, chunk);
+        at += chunk.length;
+      },
+      abort() { data = null; },
+      commit() {
+        if (!data) return;
+        const copy = data;
+        data = null;
+        if (at !== length) { counters.l2WriteDrops++; return; }
+        return enqueue(async () => {
+          if (epoch !== localEpoch) return;
+          // A version change can occur before the idle flush, even with
+          // outstanding writers committing in reverse order.
+          if (pending.some(p => p.record.objectKey === object && p.record.generation > generation)) {
             counters.l2WriteDrops++;
             return;
           }
-          data.set(chunk, at);
-          record.crc = update(record.crc, chunk);
-          at += chunk.length;
-        },
-        abort() { data = null; },
-        commit() {
-          if (!data) return;
-          const copy = data;
-          data = null;
-          if (at !== length) { counters.l2WriteDrops++; return; }
-          return enqueue(async () => {
-            if (epoch !== localEpoch) return;
-            // A version change can occur before the idle flush, even with
-            // outstanding writers committing in reverse order.
-            if (pending.some(p => p.record.objectKey === object && p.record.generation > generation)) {
-              counters.l2WriteDrops++;
-              return;
-            }
-            pending = pending.filter(p => {
-              if (p.record.objectKey !== object || p.record.generation === generation) return true;
-              size -= p.record.length;
-              counters.l2WriteDrops++;
-              return false;
-            });
-            if (size + length > maxSegmentBytes) await seal();
-            pending.push({ record, data: copy });
-            size += length;
-            if (size >= maxSegmentBytes || pending.length >= maxSegmentRecords) await seal();
+          pending = pending.filter(p => {
+            if (p.record.objectKey !== object || p.record.generation === generation) return true;
+            size -= p.record.length;
+            counters.l2WriteDrops++;
+            return false;
           });
-        },
-      };
+          if (size + length > segmentCap) await seal();
+          pending.push({ record, data: copy });
+          size += length;
+          if (size >= segmentCap || pending.length >= maxSegmentRecords) await seal();
+        });
+      },
+    };
+  }
+
+  async function begin(q) {
+    try {
+      return await withTimeout(beginImpl(q), opTimeoutMs);
     } catch { counters.l2WriteDrops++; return null; }
   }
 
-  async function read(r) {
+  async function read(r, blobCache) {
     let bytes;
     try {
       if (r.backend === "opfs") {
         if (!files) return null;
         bytes = await files.read(r.segmentId, r.position, r.length);
       } else {
-        const blob = await db.readBlob(r.segmentId);
-        if (blob) bytes = new Uint8Array(blob.bytes).subarray(r.position, r.position + r.length);
+        let seg = blobCache.get(r.segmentId);
+        if (seg === undefined) {
+          const blob = await db.readBlob(r.segmentId);
+          seg = blob?.bytes != null ? asBytes(blob.bytes) : null;
+          blobCache.set(r.segmentId, seg);
+        }
+        if (seg) bytes = seg.subarray(r.position, r.position + r.length);
       }
       if (bytes?.length === r.length && update(0, bytes) === r.crc) return bytes;
     } catch (e) { if (e.name !== "NotFoundError") return null; }
@@ -243,9 +278,10 @@ export function createByteCache(options = {}, env = globalThis) {
     const hitKind = parts.length > 1 ? "reconstructed" :
       first.startHex === lo && first.endHex === hi ? "exact" : "covering";
     const bytes = new Uint8Array(Number(end - start));
+    const blobCache = new Map();
     let cursor = start;
     for (const r of parts) {
-      const data = await read(r);
+      const data = await read(r, blobCache);
       if (!data || signal?.aborted) return null;
       const offset = BigInt("0x" + r.startHex), stop = BigInt("0x" + r.endHex);
       const next = stop < end ? stop : end;
@@ -264,7 +300,7 @@ export function createByteCache(options = {}, env = globalThis) {
     begin,
     async lookup(q) {
       try {
-        const result = await find(q);
+        const result = await withTimeout(find(q), opTimeoutMs);
         if (result) return result;
       } catch {}
       counters.l2Misses++;
@@ -277,7 +313,18 @@ export function createByteCache(options = {}, env = globalThis) {
       return enqueue(async () => {
         pending = [];
         size = 0;
-        if (mode !== "off" && await (ready ??= init())) await remove(await db.clearAll());
+        if (mode === "off") {
+          let tmpDb;
+          try {
+            tmpDb = await openByteCacheDB(env, opTimeoutMs);
+            const ids = await withTimeout(tmpDb.clearAll(), opTimeoutMs);
+            if (ids?.length) await remove(ids, tmpDb);
+          } catch {} finally {
+            try { tmpDb?.close?.(); } catch {}
+          }
+          return;
+        }
+        if (await (ready ??= init())) await remove(await db.clearAll());
       });
     },
   };
