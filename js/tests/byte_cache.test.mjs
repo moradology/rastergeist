@@ -1,0 +1,525 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { crc32, update } from "../host/byte_cache_crc32.js";
+import { createByteCache } from "../host/byte_cache.js";
+import { hex64, openByteCacheDB } from "../host/byte_cache_idb.js";
+import { responseHeaders } from "../host/fetch_timing.mjs";
+
+function compare(a, b) {
+  if (!Array.isArray(a)) return a < b ? -1 : a > b ? 1 : 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const c = compare(a[i], b[i]);
+    if (c) return c;
+  }
+  return a.length - b.length;
+}
+
+const path = (row, key) => Array.isArray(key) ? key.map(k => row[k]) : row[key];
+
+// One FIFO transaction queue shared across connections. Requests see staged
+// writes in order. Commit a snapshot only after all request callbacks drain.
+function memoryDB() {
+  let stores = {}, queue = Promise.resolve(), created = false;
+  const faults = {};
+  const db = {
+    createObjectStore(name, { keyPath }) {
+      const store = stores[name] = { keyPath, indexes: {}, rows: new Map() };
+      return { createIndex(index, key) { store.indexes[index] = key; } };
+    },
+    transaction(names) {
+      let copy, active = true, count = 0;
+      const previous = queue;
+      let release;
+      queue = new Promise(resolve => { release = resolve; });
+      const start = previous.then(() => { copy = structuredClone(stores); });
+      function request(fn) {
+        const req = {};
+        count++;
+        start.then(() => {
+          if (!active) return;
+          try {
+            req.result = structuredClone(fn());
+            req.onsuccess?.();
+          } catch (e) {
+            req.error = tx.error = e;
+            req.onerror?.();
+            tx.abort();
+          }
+          if (!--count) setImmediate(() => {
+            if (!active || count) return;
+            stores = copy;
+            active = false;
+            tx.oncomplete();
+            release();
+          });
+        });
+        return req;
+      }
+      const tx = {
+        abort() {
+          if (active) { active = false; tx.onabort(); release(); }
+        },
+        objectStore(name) {
+          assert.ok(names.includes(name));
+          const store = () => copy[name];
+          function query(index, arg) {
+            const key = index ? store().indexes[index] : store().keyPath;
+            const entries = [...store().rows.values()].map(row => ({ row, k: path(row, key) }));
+            return entries.filter(({ k }) => arg === undefined || (arg?.lower !== undefined ?
+              compare(k, arg.lower) >= (arg.lowerOpen ? 1 : 0) && compare(k, arg.upper) <= 0 : compare(k, arg) === 0))
+              .sort((a, b) => compare(a.k, b.k)).map(e => e.row);
+          }
+          const reader = index => ({
+            get: key => request(() => query(index, key)[0]),
+            getAll: (key, n) => request(() => query(index, key).slice(0, n)),
+            getAllKeys: key => request(() => query(index, key).map(r => path(r, store().keyPath))),
+          });
+          function put(row, unique) {
+            return request(() => {
+              if (faults.fullStore === name) throw new DOMException("full", "QuotaExceededError");
+              const key = JSON.stringify(path(row, store().keyPath));
+              if (unique && store().rows.has(key)) throw new Error("duplicate");
+              store().rows.set(key, structuredClone(row));
+            });
+          }
+          function openCursor(key, direction) {
+            const cursor = {};
+            let rows;
+            function next() {
+              const req = request(() => {
+                if (!rows) {
+                  rows = query(undefined, key);
+                  if (direction === "prev") rows.reverse();
+                }
+                return rows.shift();
+              });
+              req.onsuccess = () => {
+                cursor.result = req.result && { value: req.result, continue: next };
+                cursor.onsuccess();
+              };
+            }
+            next();
+            return cursor;
+          }
+          return { ...reader(), openCursor, index: reader, add: row => put(row, true), put: row => put(row, false),
+            clear: () => request(() => { store().rows.clear(); }),
+            delete: key => request(() => store().rows.delete(JSON.stringify(key))) };
+        },
+      };
+      return tx;
+    },
+  };
+  return {
+    faults, rows: name => [...stores[name].rows.values()],
+    IDBKeyRange: { bound: (lower, upper, lowerOpen) => ({ lower, upper, lowerOpen }) },
+    indexedDB: {
+      open(name, version) {
+        assert.equal(name, "rastergeist-byte-cache");
+        assert.equal(version, 1);
+        const req = { result: db };
+        queueMicrotask(() => {
+          if (!created) req.onupgradeneeded();
+          created = true;
+          req.onsuccess();
+        });
+        return req;
+      },
+    },
+  };
+}
+
+function environment() {
+  const files = new Map(), locks = new Set(), removed = [], reads = [];
+  const missing = () => { throw new DOMException("missing", "NotFoundError"); };
+  const env = { ...memoryDB(), files, locks, removed, reads, navigator: { connection: {} } };
+  function checkQuota() {
+    if (env.full) throw new DOMException("full", "QuotaExceededError");
+  }
+  const dir = {
+    async getFileHandle(id, { create } = {}) {
+      if (!files.has(id)) {
+        if (!create) missing();
+        files.set(id, new Uint8Array());
+      }
+      return {
+        async createSyncAccessHandle() {
+          if (locks.has(id)) throw new Error("exclusive");
+          locks.add(id);
+          return {
+            write(data, { at }) {
+              checkQuota();
+              const n = Math.min(2, data.length);
+              const bytes = new Uint8Array(at + n);
+              bytes.set(files.get(id));
+              bytes.set(data.subarray(0, n), at);
+              files.set(id, bytes);
+              return n;
+            },
+            flush() { env.onFlush?.(id); },
+            close() { locks.delete(id); },
+          };
+        },
+        async createWritable() {
+          let bytes;
+          return {
+            async write(data) { checkQuota(); bytes = data.slice(); },
+            async close() { files.set(id, bytes); },
+            async abort() {},
+          };
+        },
+        async getFile() {
+          reads.push(id);
+          if (locks.has(id)) throw new Error("locked");
+          if (env.badProbe) return new Blob([]);
+          return new Blob([files.get(id)]);
+        },
+      };
+    },
+    async removeEntry(id) {
+      if (locks.has(id)) throw new Error("locked");
+      if (!files.delete(id)) missing();
+      removed.push(id);
+    },
+  };
+  env.navigator.storage = { async getDirectory() {
+    return { async getDirectoryHandle(name) {
+      assert.equal(name, "rastergeist-byte-cache-v1");
+      return dir;
+    } };
+  } };
+  return env;
+}
+
+const url = "https://example.org/a.tif";
+const tag = '"v1"';
+const lm = "Wed, 21 Oct 2015 07:28:00 GMT";
+const range = (start, end, validator = tag) => ({ url, start: BigInt(start), end: BigInt(end), validator });
+const data = (start, end) => Uint8Array.from({ length: end - start }, (_, i) => i + start);
+function input(a, b, validator = tag) {
+  return { ...range(a, b, validator), headers: { validator, completeLength: 1000n } };
+}
+async function put(cache, a, b, validator = tag, extra = {}) {
+  const writer = await cache.begin({ ...input(a, b, validator), ...extra });
+  assert.ok(writer);
+  const bytes = data(a, b);
+  writer.append(bytes.subarray(0, 1));
+  writer.append(bytes.subarray(1));
+  await writer.commit();
+}
+async function hit(cache, a, b, kind, validator = tag) {
+  const result = await cache.lookup(range(a, b, validator));
+  assert.equal(result?.hitKind, kind);
+  assert.deepEqual(result.bytes, data(a, b));
+  return result;
+}
+
+test("IEEE CRC32 and unsigned keys", () => {
+  const bytes = new TextEncoder().encode("123456789");
+  assert.equal(crc32(bytes), 0xcbf43926);
+  assert.equal(update(crc32(bytes.slice(0, 3)), bytes.slice(3)), 0xcbf43926);
+  assert.equal(hex64(1n), "0000000000000001");
+  assert.equal(hex64(2n ** 64n - 1n), "ffffffffffffffff");
+  assert.throws(() => hex64(2n ** 64n));
+  assert.throws(() => hex64(-1n));
+});
+
+test("idle flush, exact and smallest covering range, revision and fragment isolation", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  await put(c, 0, 40);
+  await put(c, 10, 30, tag, { url: url + "#ignored" });
+  assert.equal(await c.lookup(range(10, 30)), null);
+  await c.flush();
+  assert.equal(env.files.size, 1);
+  const result = await hit(c, 10, 30, "exact");
+  assert.deepEqual(result.headers, { status: 206, crStart: 10n, crEnd: 29n, len: 20n,
+    completeLength: 1000n, validator: tag });
+  env.files.values().next().value[0] ^= 1; // larger record must not be selected
+  for (const [a, b] of [[10, 15], [25, 30], [14, 20]]) await hit(c, a, b, "covering");
+  assert.equal(c.stats().l2CoveringHits, 3);
+  assert.equal(c.stats().l2BytesServed, 36);
+  assert.equal(await c.lookup(range(30, 41)), null);
+  assert.equal(await c.lookup({ ...range(10, 30), revision: "other" }), null);
+  assert.equal(await c.lookup({ ...range(10, 30), signal: AbortSignal.abort() }), null);
+});
+
+test("greedy contiguous reconstruction, overlap, four-record bound and one byte hole", async () => {
+  const c = createByteCache({ maxSegmentRecords: 2 }, environment());
+  for (const [a,b] of [[0,5],[5,10],[9,15],[15,20],[20,25],[26,30]]) await put(c,a,b);
+  await hit(c, 1, 9, "reconstructed");
+  await hit(c, 0, 20, "reconstructed");
+  assert.equal(c.stats().l2ReconstructedHits, 2);
+  assert.equal(await c.lookup(range(0, 25)), null);
+  assert.equal(await c.lookup(range(20, 30)), null);
+});
+
+test("Sentinel-2 CORS hidden ETag and Content-Range, visible Last-Modified only", async () => {
+  const c = createByteCache({}, environment());
+  const raw = new Headers({ "Last-Modified": lm, "Content-Length": "5" });
+  for (const a of [0, 5]) {
+    const headers = responseHeaders({ status: 206, type: "cors", headers: raw }, 1, BigInt(a), BigInt(a+4));
+    await put(c, a, a + 5, lm, { headers, responseHeaders: raw });
+  }
+  await c.flush();
+  assert.equal((await hit(c, 1, 4, "covering", lm)).headers.completeLength, null);
+  assert.equal(await c.lookup(range(0, 10, lm)), null);
+});
+
+for (const fault of ["flip", "missing", "short"]) test(fault + " prunes only corrupt mapping", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  await put(c, 0, 10);
+  await c.flush();
+  const [[id, bytes]] = env.files;
+  if (fault === "missing") env.files.delete(id);
+  if (fault === "flip") bytes[9] ^= 1;
+  if (fault === "short") env.files.set(id, bytes.slice(0, 9));
+  for (let i = 0; i < 2; i++) assert.equal(await c.lookup(range(0, 2)), null);
+  assert.equal(c.stats().l2Corruptions, 1);
+  assert.equal(env.rows("spans").length, 0);
+});
+
+test("sync short writes stay unpublished until close, concurrent workers share metadata", async () => {
+  const env = environment(), writer = createByteCache({ writerMode: "sync" }, env);
+  const reader = createByteCache({}, env);
+  await reader.lookup(range(0, 8));
+  await put(writer, 0, 8);
+  // A sync handle cannot yield on this thread. Pause the worker at the
+  // publication boundary, retaining its exclusive lock across the reader tx.
+  const root = await env.navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle("rastergeist-byte-cache-v1");
+  const original = dir.getFileHandle;
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  dir.getFileHandle = async (...args) => {
+    const file = await original(...args);
+    const sync = file.createSyncAccessHandle;
+    file.createSyncAccessHandle = async () => {
+      const handle = await sync();
+      paused.resolve(args[0]);
+      await resume.promise;
+      return handle;
+    };
+    return file;
+  };
+  const db = await openByteCacheDB(env);
+  const [{ objectKey, versionKey }] = env.rows("objects");
+  let duringWrite, lockedAtFlush;
+  env.onFlush = segmentId => {
+    lockedAtFlush = env.locks.has(segmentId);
+    // Start a second connection's transaction after the final short write
+    // but before close releases the lock.
+    duringWrite = db.lookupCandidates(objectKey, versionKey, hex64(0), hex64(0), hex64(8));
+  };
+  const flushing = writer.flush();
+  const id = await paused.promise;
+  assert.ok(env.locks.has(id));
+  assert.equal(await reader.lookup(range(0, 8)), null);
+  assert.ok(!env.reads.includes(id));
+  resume.resolve();
+  await flushing;
+  env.onFlush = null;
+  assert.equal(lockedAtFlush, true);
+  assert.deepEqual(await duringWrite, []);
+  assert.equal(env.locks.size, 0);
+  await hit(reader, 0, 8, "exact");
+  await Promise.all([put(writer, 8, 12), put(reader, 12, 20)]);
+  await Promise.all([writer.flush(), reader.flush()]);
+  await hit(reader, 0, 20, "reconstructed");
+  assert.equal(env.rows("meta")[0].committedBytes, 20);
+});
+
+test("FIFO eviction removes the oldest physical segment even after a hit", async () => {
+  const env = environment(), c = createByteCache({ maxBytes: 8, maxSegmentBytes: 4 }, env);
+  await put(c, 0, 4);
+  const [id] = env.files.keys();
+  await put(c, 4, 8);
+  await hit(c, 0, 4, "exact");
+  await put(c, 8, 12);
+  assert.ok(env.removed.includes(id));
+  assert.equal(env.files.size, 2);
+  assert.equal(c.stats().l2SegmentsRemoved, 1);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await hit(c, 4, 12, "reconstructed");
+  await c.clear();
+  assert.equal(env.files.size, 0);
+  for (const name of ["objects", "segments", "spans", "blobs", "meta"])
+    assert.deepEqual(env.rows(name), []);
+});
+
+test("generation fences stale buffered writers, including validator reuse and length change", async () => {
+  const env = environment(), c = createByteCache({}, env), other = createByteCache({}, env);
+  await put(c, 0, 4);
+  await c.flush();
+  await put(c, 4, 8);
+  await put(other, 0, 4, '"new"');
+  await other.flush();
+  await c.flush();
+  assert.equal(c.stats().l2WriteDrops, 1);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await hit(c, 0, 4, "exact", '"new"');
+  await put(c, 8, 12);
+  await c.flush();
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await put(c, 12, 16, tag, { headers: { validator: tag, completeLength: 2000n } });
+  await c.flush();
+  assert.equal(await c.lookup(range(8, 16)), null);
+  assert.equal(env.rows("objects")[0].generation, 4);
+});
+
+test("reservation ownership, expiry, budget and conditional pruning", async () => {
+  const env = environment(), db = await openByteCacheDB(env);
+  const r = await db.reserveSegment("a", 8, 1000, 10);
+  assert.equal(await db.reserveSegment("b", 3, 1000, 10), null);
+  assert.equal(await db.publishSegment("a", "wrong", [], "opfs"), false);
+  assert.deepEqual(await db.sweepExpiredReservations(Date.now() + 2000), ["a"]);
+  assert.equal((await db.getBudget()).reservedBytes, 0);
+  assert.equal(await db.publishSegment("a", r.token, [], "opfs"), false);
+  const c = createByteCache({ maxSegmentRecords: 1 }, env);
+  await put(c, 0, 4);
+  const [old] = env.rows("spans");
+  await put(c, 0, 4);
+  await db.invalidateSpan([old.objectKey, old.versionKey, old.startHex, old.endHex], old.segmentId, old.position);
+  await hit(c, 0, 4, "exact");
+});
+
+test("admission vetoes sensitive and bypassed requests on both paths", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  const q = input(0, 2);
+  for (const name of ["X-Amz-Signature","X-Goog-Signature","sig","Signature","Policy","Key-Pair-Id",
+    "AWSAccessKeyId","token","X-Amz-Request-Payer","userProject","X-Amz-SignedHeaders"]) {
+    const query = { ...q, url: url + "?" + name + "=x-amz-request-payer" };
+    assert.equal(await c.begin(query), null, name);
+    assert.equal(await c.lookup(query), null);
+  }
+  for (const extra of [{ url: "https://user:pass@example.org" }, { bypass: true }, { coldReload: true },
+    { cache: "off" }, { noStore: true }, { saveData: true }, { bypass: { noStore: true } },
+    { headers: { validator: 'W/"weak"' } }, { headers: {} }, { headers: { validator: tag, status: 200 } }])
+    assert.equal(await c.begin({ ...q, ...extra }), null);
+  for (const value of ["public, no-store", "PRIVATE", 'private="foo"'])
+    assert.equal(await c.begin({ ...q, responseHeaders: new Headers({ "Cache-Control": value }) }), null);
+  env.navigator.connection.saveData = true;
+  assert.equal(await c.begin(q), null);
+  env.navigator.connection.saveData = false;
+  assert.equal(await createByteCache({ mode: "off" }, env).begin(q), null);
+  assert.equal(env.reads.length, 0);
+});
+
+test("bounded writers reject oversized, partial, aborted and overlong records", async () => {
+  const env = environment(), c = createByteCache({ maxSpanBytes: 4 }, env);
+  assert.equal(await c.begin(input(0, 5)), null);
+  for (const n of [3, 4, 5]) {
+    const w = await c.begin(input(0, 4));
+    w.append(data(0, n));
+    if (n === 4) w.abort();
+    await w.commit();
+  }
+  await c.flush();
+  assert.equal(env.files.size, 0);
+  assert.equal(c.stats().l2WriteDrops, 2);
+});
+
+test("capacity uses committed plus a quarter of available storage", async () => {
+  const env = environment(), c = createByteCache({ maxSegmentRecords: 1 }, env);
+  env.navigator.storage.estimate = async () => ({ quota: 100, usage: 83 });
+  await put(c, 0, 5);
+  assert.equal(c.stats().l2WriteDrops, 1);
+  await put(c, 0, 4);
+  await put(c, 4, 8);
+  await hit(c, 0, 8, "reconstructed");
+});
+
+for (const writerMode of ["sync", "async"]) test(writerMode + " quota failure releases reservation", async () => {
+  const env = environment(), c = createByteCache({ writerMode }, env);
+  await put(c, 0, 4);
+  env.full = true;
+  await c.flush();
+  assert.equal(env.locks.size, 0);
+  assert.equal(env.files.size, 0);
+  assert.equal(env.rows("meta")[0].reservedBytes, 0);
+  assert.equal(c.stats().l2WriteDrops, 1);
+  env.full = false;
+  await put(c, 0, 4);
+  await c.flush();
+  await hit(c, 0, 4, "exact");
+});
+
+test("failed probe falls back to IDB blobs and verifies CRC across connections", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  env.badProbe = true;
+  await put(c, 0, 4);
+  await c.flush();
+  assert.equal(c.stats().backend, "idb");
+  assert.equal(env.files.size, 0);
+  const reader = createByteCache({ mode: "idb" }, env);
+  assert.equal((await hit(reader, 0, 4, "exact")).backend, "idb");
+  env.rows("blobs")[0].bytes[3] ^= 1;
+  assert.equal(await reader.lookup(range(0, 2)), null);
+  assert.equal(reader.stats().l2Corruptions, 1);
+  await reader.clear();
+  assert.deepEqual(env.rows("blobs"), []);
+});
+
+test("unavailable IDB disables persistence and absorbs asynchronous errors", async () => {
+  const env = environment();
+  env.indexedDB.open = () => {
+    const req = { error: new Error("denied") };
+    queueMicrotask(() => req.onerror());
+    return req;
+  };
+  const c = createByteCache({}, env);
+  assert.equal(await c.begin(input(0, 4)), null);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await c.flush();
+  await c.clear();
+  assert.equal(c.stats().backend, "off");
+  assert.equal(env.reads.length, 0);
+});
+
+test("a version change before idle flush keeps fresh and unrelated records", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  const stale = await c.begin(input(0, 4));
+  stale.append(data(0, 4));
+  await put(c, 4, 8);
+  await put(c, 8, 12, tag, { revision: "independent" });
+  await put(c, 12, 16, '"new"');
+  await stale.commit();
+  await c.flush();
+  assert.equal(c.stats().l2WriteDrops, 2);
+  assert.equal(env.rows("meta")[0].committedBytes, 8);
+  await hit(c, 12, 16, "exact", '"new"');
+  assert.deepEqual((await c.lookup({ ...range(8, 12), revision: "independent" })).bytes, data(8, 12));
+});
+
+test("high u64 offsets survive storage, lookup and slicing without Number rounding", async () => {
+  const env = environment(), c = createByteCache({}, env);
+  const end = (1n << 64n) - 1n;
+  const q = range(end - 8n, end);
+  const writer = await c.begin({ ...q, headers: { validator: tag, completeLength: end } });
+  writer.append(data(0, 8));
+  await writer.commit();
+  await c.flush();
+  const hit = await c.lookup({ ...q, start: end - 3n });
+  assert.equal(hit.headers.crEnd, end - 1n);
+  assert.deepEqual(hit.bytes, data(5, 8));
+});
+
+test("dense lookback window still finds nearby covering and adjacent spans", async () => {
+  const c = createByteCache({}, environment());
+  for (let i = 0; i < 70; i++) await put(c, i, i + 1);
+  await put(c, 70, 80);
+  await put(c, 80, 90);
+  await c.flush();
+  await hit(c, 72, 78, "covering");
+  await hit(c, 72, 85, "reconstructed");
+});
+
+test("IDB quota abort rolls back publication and frees the reservation", async () => {
+  const env = environment(), c = createByteCache({ mode: "idb" }, env);
+  await put(c, 0, 8);
+  env.faults.fullStore = "spans";
+  await c.flush();
+  assert.equal(c.stats().l2WriteDrops, 1);
+  assert.deepEqual(env.rows("blobs"), []);
+  assert.deepEqual(env.rows("spans"), []);
+  assert.equal(env.rows("meta")[0].reservedBytes, 0);
+  assert.equal(env.rows("meta")[0].committedBytes, 0);
+  assert.equal(env.reads.length, 0);
+});

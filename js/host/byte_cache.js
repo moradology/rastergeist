@@ -1,0 +1,284 @@
+import { requesterPays } from "./prefetch.js";
+import { update } from "./byte_cache_crc32.js";
+import { openOPFS } from "./byte_cache_opfs.js";
+import { hex64, openByteCacheDB } from "./byte_cache_idb.js";
+
+const sensitive = /^(x-amz-signature|x-goog-signature|sig|signature|policy|key-pair-id|awsaccesskeyid|token)$/i;
+const strong = /^"[\x21\x23-\x7e\x80-\xff]*"$/;
+
+function version(value) {
+  const tag = value?.trim();
+  if (strong.test(tag)) return { validator: tag, strong: true, versionKey: "etag:" + tag };
+  if (!tag || /^W\//i.test(tag)) return null;
+  const time = Date.parse(tag);
+  if (!Number.isFinite(time)) return null;
+  const validator = new Date(time).toUTCString();
+  return { validator, strong: false, versionKey: "lm:" + validator };
+}
+
+function veto(o) {
+  return o?.cache === "off" || o?.coldReload || o?.noStore || o?.saveData;
+}
+
+function select(rows, start, end, canJoin) {
+  const covers = rows.filter(r => r.startHex <= start && r.endHex >= end);
+  if (covers.length) return [covers.sort((a, b) => a.length - b.length)[0]];
+  if (!canJoin) return null;
+  const parts = [];
+  let cursor = start;
+  while (cursor < end && parts.length < 4) {
+    let best;
+    for (const r of rows) {
+      if (r.startHex <= cursor && r.endHex > cursor && (!best || r.endHex > best.endHex) &&
+          (!parts.length || r.completeLength === parts[0].completeLength)) best = r;
+    }
+    if (!best) return null;
+    parts.push(best);
+    cursor = best.endHex;
+  }
+  return cursor >= end ? parts : null;
+}
+
+// begin and lookup are async. append copies synchronously, await commit for
+// backpressure and flush at idle to publish a partially filled segment.
+export function createByteCache(options = {}, env = globalThis) {
+  const { mode = "auto", maxBytes = 256 << 20, maxSpanBytes = 2 << 20,
+    maxSegmentBytes = 4 << 20, maxSegmentRecords = 256, writerMode = "async" } = options;
+  const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
+    l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
+  const keys = new Map();
+  let db, files, ready, epoch = 0;
+  let pending = [], size = 0, tail = Promise.resolve();
+  const crypto = env.crypto ?? globalThis.crypto;
+
+  async function remove(ids) {
+    for (const id of ids) {
+      try {
+        if (files) await files.remove(id);
+        else if (env.navigator?.storage?.getDirectory) {
+          const root = await env.navigator.storage.getDirectory();
+          try {
+            const dir = await root.getDirectoryHandle("rastergeist-byte-cache-v1");
+            await dir.removeEntry(id);
+          } catch (e) { if (e.name !== "NotFoundError") throw e; }
+        }
+        await db.finishRemoval(id);
+        counters.l2SegmentsRemoved++;
+      } catch {} // Retry retiring entries on the next sweep.
+    }
+  }
+
+  async function init() {
+    try {
+      db = await openByteCacheDB(env);
+      if (mode !== "idb") {
+        try { files = await openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()); }
+        catch {}
+      }
+      await remove(await db.sweepExpiredReservations());
+      counters.backend = files ? "opfs" : "idb";
+      return true;
+    } catch { return false; }
+  }
+
+  async function objectKey(q) {
+    if (mode === "off" || veto(options) || veto(q) || q.bypass === true || veto(q.bypass) ||
+        env.navigator?.connection?.saveData || q.signal?.aborted) return null;
+    const url = new URL(q.url, env.location?.href);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password || requesterPays(url) ||
+        [...url.searchParams.keys()].some(name => sensitive.test(name))) return null;
+    url.hash = "";
+    if (!await (ready ??= init())) return null;
+    const key = JSON.stringify([url.href, q.revision ?? null]);
+    if (!keys.has(key)) {
+      if (keys.size >= 1024) keys.delete(keys.keys().next().value);
+      keys.set(key, crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))
+        .then(hash => Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("")));
+    }
+    return keys.get(key);
+  }
+
+  async function capacity() {
+    try {
+      const { quota, usage } = await env.navigator.storage.estimate();
+      if (Number.isFinite(quota - usage)) {
+        const { committedBytes } = await db.getBudget();
+        return Math.min(maxBytes, committedBytes + Math.floor(Math.max(0, quota - usage) * 0.25));
+      }
+    } catch {}
+    return maxBytes;
+  }
+
+  async function seal() {
+    if (!pending.length) return;
+    const batch = pending, bytes = size;
+    pending = [];
+    size = 0;
+    let id, reservation;
+    try {
+      id = crypto.randomUUID();
+      reservation = await db.reserveSegment(id, bytes, 60000, await capacity());
+      if (!reservation) throw new Error("cache full");
+      await remove(reservation.retired);
+      const payload = new Uint8Array(bytes);
+      let position = 0;
+      const records = batch.map(({ record, data }) => {
+        record.position = position;
+        payload.set(data, position);
+        position += data.length;
+        return record;
+      });
+      if (files) await files.write(id, payload);
+      if (await db.publishSegment(id, reservation.token, records, counters.backend, payload)) return;
+    } catch {}
+    counters.l2WriteDrops += batch.length;
+    if (reservation) {
+      try { await db.cancelReservation(id, reservation.token); } catch {}
+      await remove([id]);
+    }
+  }
+
+  function enqueue(work) {
+    tail = tail.then(work).catch(() => { counters.l2WriteDrops++; });
+    return tail;
+  }
+
+  async function begin(q) {
+    try {
+      const localEpoch = epoch;
+      const { start, end } = q;
+      const length = Number(end - start);
+      if (!(length > 0 && length <= Math.min(maxSpanBytes, maxSegmentBytes, maxBytes))) return null;
+      // Accept the parsed range contract and the original Fetch Headers.
+      const parsedResponse = q.responseHeaders && ("validator" in q.responseHeaders ||
+        "crStart" in q.responseHeaders || "completeLength" in q.responseHeaders);
+      const h = (parsedResponse ? q.responseHeaders : q.headers) ?? {};
+      const raw = parsedResponse ? q.headers : q.responseHeaders ?? q.headers;
+      const get = name => raw?.get?.(name) ?? raw?.[name] ?? raw?.[name.toLowerCase()];
+      if (/\b(no-store|private)\b/i.test(get("Cache-Control") ?? "") ||
+          (h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
+          (h.crStart != null && BigInt(h.crStart) !== start) ||
+          (h.crEnd != null && BigInt(h.crEnd) !== end - 1n)) return null;
+      const v = version(h.validator ?? get("ETag")) ?? version(get("Last-Modified"));
+      const completeLength = h.completeLength == null ? null : BigInt(h.completeLength);
+      if (!v || (completeLength != null && completeLength < end)) return null;
+      const startHex = hex64(start), endHex = hex64(end);
+      const object = await objectKey(q);
+      if (!object || epoch !== localEpoch) return null;
+      const generation = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil: 0 });
+      const record = { objectKey: object, versionKey: v.versionKey, generation, completeLength,
+        startHex, endHex, length, crc: 0 };
+      let data = new Uint8Array(length), at = 0;
+      return {
+        append(chunk) {
+          if (!data) return;
+          if (!(chunk instanceof Uint8Array) || at + chunk.length > length) {
+            data = null;
+            counters.l2WriteDrops++;
+            return;
+          }
+          data.set(chunk, at);
+          record.crc = update(record.crc, chunk);
+          at += chunk.length;
+        },
+        abort() { data = null; },
+        commit() {
+          if (!data) return;
+          const copy = data;
+          data = null;
+          if (at !== length) { counters.l2WriteDrops++; return; }
+          return enqueue(async () => {
+            if (epoch !== localEpoch) return;
+            // A version change can occur before the idle flush, even with
+            // outstanding writers committing in reverse order.
+            if (pending.some(p => p.record.objectKey === object && p.record.generation > generation)) {
+              counters.l2WriteDrops++;
+              return;
+            }
+            pending = pending.filter(p => {
+              if (p.record.objectKey !== object || p.record.generation === generation) return true;
+              size -= p.record.length;
+              counters.l2WriteDrops++;
+              return false;
+            });
+            if (size + length > maxSegmentBytes) await seal();
+            pending.push({ record, data: copy });
+            size += length;
+            if (size >= maxSegmentBytes || pending.length >= maxSegmentRecords) await seal();
+          });
+        },
+      };
+    } catch { counters.l2WriteDrops++; return null; }
+  }
+
+  async function read(r) {
+    let bytes;
+    try {
+      if (r.backend === "opfs") {
+        if (!files) return null;
+        bytes = await files.read(r.segmentId, r.position, r.length);
+      } else {
+        const blob = await db.readBlob(r.segmentId);
+        if (blob) bytes = new Uint8Array(blob.bytes).subarray(r.position, r.position + r.length);
+      }
+      if (bytes?.length === r.length && update(0, bytes) === r.crc) return bytes;
+    } catch (e) { if (e.name !== "NotFoundError") return null; }
+    counters.l2Corruptions++;
+    await db.invalidateSpan([r.objectKey, r.versionKey, r.startHex, r.endHex], r.segmentId, r.position);
+    return null;
+  }
+
+  async function find(q) {
+    const { start, end, signal } = q;
+    const v = version(q.validator);
+    if (!v || end <= start || end - start > 4n * BigInt(maxSpanBytes)) return null;
+    const key = await objectKey(q);
+    if (!key || signal?.aborted) return null;
+    const lo = hex64(start), hi = hex64(end);
+    const lower = start - BigInt(maxSpanBytes);
+    const rows = await db.lookupCandidates(key, v.versionKey, lo, hex64(lower < 0n ? 0n : lower), hi);
+    const parts = select(rows, lo, hi, v.strong);
+    if (!parts) return null;
+    const first = parts[0];
+    const hitKind = parts.length > 1 ? "reconstructed" :
+      first.startHex === lo && first.endHex === hi ? "exact" : "covering";
+    const bytes = new Uint8Array(Number(end - start));
+    let cursor = start;
+    for (const r of parts) {
+      const data = await read(r);
+      if (!data || signal?.aborted) return null;
+      const offset = BigInt("0x" + r.startHex), stop = BigInt("0x" + r.endHex);
+      const next = stop < end ? stop : end;
+      bytes.set(data.subarray(Number(cursor - offset), Number(next - offset)), Number(cursor - start));
+      cursor = next;
+    }
+    counters.l2Hits++;
+    counters.l2BytesServed += bytes.length;
+    if (hitKind === "covering") counters.l2CoveringHits++;
+    if (hitKind === "reconstructed") counters.l2ReconstructedHits++;
+    return { bytes, backend: first.backend, hitKind, headers: { status: 206, crStart: start,
+      crEnd: end - 1n, completeLength: first.completeLength, len: end - start, validator: v.validator } };
+  }
+
+  return {
+    begin,
+    async lookup(q) {
+      try {
+        const result = await find(q);
+        if (result) return result;
+      } catch {}
+      counters.l2Misses++;
+      return null;
+    },
+    flush: () => enqueue(seal),
+    stats: () => ({ ...counters }),
+    clear() {
+      epoch++;
+      return enqueue(async () => {
+        pending = [];
+        size = 0;
+        if (mode !== "off" && await (ready ??= init())) await remove(await db.clearAll());
+      });
+    },
+  };
+}

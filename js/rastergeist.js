@@ -296,6 +296,21 @@ const WORKER_EVENT = {
 };
 const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
+const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
+const DEFAULT_DISK_CACHE_BYTES = 256 * 1024 * 1024;
+function normalizeDiskCache(mode) {
+  if (mode === undefined || mode === null) return "off";
+  if (typeof mode === "string" && DISK_CACHE_MODES.includes(mode)) return mode;
+  throw new RangeError(`Invalid diskCache ${JSON.stringify(mode)} (expected one of ${DISK_CACHE_MODES.join(", ")})`);
+}
+function normalizeDiskCacheBytes(bytes) {
+  if (bytes === undefined || bytes === null) return DEFAULT_DISK_CACHE_BYTES;
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    throw new RangeError(`Invalid diskCacheBytes ${JSON.stringify(bytes)} (expected a finite number > 0)`);
+  }
+  return Math.floor(bytes);
+}
+
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
 export const MAX_MOSAIC_SCENES = 256;
 
@@ -314,8 +329,9 @@ export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
         inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
       throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
     }
-    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch }) => ({
+    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch, cache }) => ({
       ...(prefetch === false || scene.prefetch === false ? { prefetch: false } : {}),
+      ...(cache === "off" || scene.cache === "off" ? { cache: "off" } : {}),
       ...(scale === undefined ? {} : {scale}), ...(addOffset === undefined ? {} : {addOffset}),
       url, ...(band !== undefined ? { band } : {}), ...(revision !== undefined ? { revision } : {}),
     })) };
@@ -551,6 +567,8 @@ export class RastergeistClient {
     this._worker = null;
     this._prefetch = options.prefetch ?? "off";
     prefetchPolicy(this._prefetch);
+    this._diskCache = normalizeDiskCache(options.diskCache);
+    this._diskCacheBytes = normalizeDiskCacheBytes(options.diskCacheBytes);
     // Lifecycle (`CLIENT_TRANSITIONS`); written only by `_transition()`.
     this._state = "uninit";
     this._mode = "native";
@@ -578,6 +596,7 @@ export class RastergeistClient {
     this._requestSeq = 0;
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
+    this._diskCacheWaiters = new Map();
   }
 
   get ready() { return this._state === "ready"; }
@@ -651,7 +670,15 @@ export class RastergeistClient {
     this._worker.onerror = (e) => this._onWorkerError(e);
     this._transition("initializing", waiter);
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
-    const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
+    if (opts.diskCache !== undefined) this._diskCache = normalizeDiskCache(opts.diskCache);
+    if (opts.diskCacheBytes !== undefined) this._diskCacheBytes = normalizeDiskCacheBytes(opts.diskCacheBytes);
+    const init = {
+      type: "init",
+      canvas: offscreen,
+      testHooks: this._testHooks,
+      diskCache: this._diskCache,
+      diskCacheBytes: this._diskCacheBytes,
+    };
     Object.assign(init,this._decodeBridge.options);
     if (opts.singleViewport) init.singleViewport = true;
     init.pagedNative = this._pagedNative;
@@ -775,6 +802,14 @@ export class RastergeistClient {
       w.resolve(normalizeInspection(m));
       return;
     }
+    if (m.type === "diskCacheCleared") {
+      const w = this._diskCacheWaiters.get(m.seq);
+      if (!w) return;
+      this._diskCacheWaiters.delete(m.seq);
+      if (m.error) w.reject(new Error(m.error));
+      else w.resolve();
+      return;
+    }
     if (m.type === "probed" || m.type === "probeError") {
       const w = this._probeWaiters.get(m.seq);
       if (!w) return;
@@ -872,6 +907,8 @@ export class RastergeistClient {
       w.reject(err);
     }
     this._probeWaiters.clear();
+    for (const w of this._diskCacheWaiters.values()) w.reject(err);
+    this._diskCacheWaiters.clear();
   }
 
   _terminate() {
@@ -1213,6 +1250,18 @@ export class RastergeistClient {
     if (this.lastRenderOpts) return this.render({ ...this.lastRenderOpts, ...opts, ...force });
     if (opts.sources || opts.inputs || opts.mosaic) return this.render({ ...opts, ...force });
     return false;
+  }
+
+  /** Clear the persistent L2 disk cache (OPFS/IDB) and await confirmation from the worker. */
+  clearDiskCache() {
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
+    if (!this.ready) return Promise.reject(new Error("RastergeistClient is not ready"));
+    const seq = ++this._requestSeq;
+    return new Promise((resolve, reject) => {
+      this._diskCacheWaiters.set(seq, { resolve, reject });
+      this._post({ type: "clearDiskCache", seq });
+    });
   }
 
   /**

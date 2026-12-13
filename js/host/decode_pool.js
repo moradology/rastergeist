@@ -23,6 +23,8 @@ export class DecodePool {
     slabBytes = 128 << 10,
     windowRows = 64,
     caps = {},
+    diskCache = "off",
+    diskCacheBytes = 256 << 20,
     now = () => performance.now(),
     idleMs = 60000,
   }) {
@@ -41,6 +43,8 @@ export class DecodePool {
       slabBytes,
       windowRows,
       caps,
+      diskCache,
+      diskCacheBytes,
       now,
       idleMs,
     });
@@ -52,6 +56,7 @@ export class DecodePool {
     this.firstSample = 0;
     this.priming = null;
     this.generation = 0;
+    this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
   }
 
   charge(ms, backlog) {
@@ -187,6 +192,8 @@ export class DecodePool {
           slabBytes: this.slabBytes,
           windowRows: this.windowRows,
           caps: this.caps,
+          diskCache: this.diskCache,
+          diskCacheBytes: this.diskCacheBytes,
           timeOrigin: performance.timeOrigin,
           slabs,
         },
@@ -226,9 +233,11 @@ export class DecodePool {
       const route = this.routes.get(m.fetchId);
       if (route?.lane !== lane || route.epoch !== m.epoch) return;
       if (m.type === "cancelled") {
+        if (m.l2) lane.l2 = m.l2;
         await this.consume(m, route, fresh);
         this.routes.delete(m.fetchId);
       } else if (fresh() && !route.cancelled) {
+        if (m.l2) lane.l2 = m.l2;
         await this.consume(m, route, () => fresh() && !route.cancelled);
         if (m.type === "end") {
           lane.memBytes = m.memBytes;
@@ -259,6 +268,29 @@ export class DecodePool {
       })),
     };
   }
+  l2Stats() {
+    let l2Hits = this.l2Retired.l2Hits;
+    let l2BytesServed = this.l2Retired.l2BytesServed;
+    let l2Misses = this.l2Retired.l2Misses;
+    let l2Corruptions = this.l2Retired.l2Corruptions;
+    let backend = this.l2Retired.backend;
+    for (const lane of this.lanes.values()) {
+      if (!lane.l2) continue;
+      l2Hits += lane.l2.l2Hits ?? 0;
+      l2BytesServed += lane.l2.l2BytesServed ?? 0;
+      l2Misses += lane.l2.l2Misses ?? 0;
+      l2Corruptions += lane.l2.l2Corruptions ?? 0;
+      if (backend === "off" && lane.l2.backend && lane.l2.backend !== "off") backend = lane.l2.backend;
+    }
+    return { l2Hits, l2BytesServed, l2Misses, l2Corruptions, backend };
+  }
+  clearDiskCache() {
+    this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
+    for (const lane of this.lanes.values()) {
+      lane.l2 = null;
+      lane.port?.postMessage({ type: "clearDiskCache", epoch: this.epoch });
+    }
+  }
   returnSlab(lane, slab) {
     lane.held--;
     if (lane.port) lane.port.postMessage({ type: "credit", epoch: this.epoch, slabs: [slab] }, [slab]);
@@ -268,15 +300,18 @@ export class DecodePool {
     if (!lane?.ready || rec.epoch !== this.epoch) throw new Error("inactive decode lane");
     for (const table of rec.tables)
       lane.port.postMessage({ type: "tables", epoch: rec.epoch, ...table }, [table.bytes]);
+    const { onHttpGet, ...fetchOptions } = options;
     const desc = rec.blob.buffer;
     this.routes.set(rec.fetchId, {
       lane,
       epoch: rec.epoch,
       source: rec.source,
-      url: options.url,
+      url: fetchOptions.url,
       cursor: new DataView(desc).getBigUint64(24, true),
+      onHttpGet,
+      httpCounted: false,
     });
-    lane.port.postMessage({ type: "fetch", fetchId: rec.fetchId, epoch: rec.epoch, desc, ...options }, [
+    lane.port.postMessage({ type: "fetch", fetchId: rec.fetchId, epoch: rec.epoch, desc, ...fetchOptions }, [
       desc,
     ]);
     this.armIdle();
@@ -320,6 +355,16 @@ export class DecodePool {
   }
   drop(lane) {
     if (this.lanes.get(lane.worker) !== lane) return;
+    if (lane.l2) {
+      this.l2Retired.l2Hits += lane.l2.l2Hits ?? 0;
+      this.l2Retired.l2BytesServed += lane.l2.l2BytesServed ?? 0;
+      this.l2Retired.l2Misses += lane.l2.l2Misses ?? 0;
+      this.l2Retired.l2Corruptions += lane.l2.l2Corruptions ?? 0;
+      if (this.l2Retired.backend === "off" && lane.l2.backend && lane.l2.backend !== "off") {
+        this.l2Retired.backend = lane.l2.backend;
+      }
+      lane.l2 = null;
+    }
     this.lanes.delete(lane.worker);
     const onReady = lane.onReady;
     lane.onReady = undefined;

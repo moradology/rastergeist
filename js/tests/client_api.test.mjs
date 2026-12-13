@@ -112,7 +112,14 @@ describe("RastergeistClient lifecycle", () => {
     const p = client.init(canvas);
     assert.equal(canvas.transfers, 1);
     const init = worker.posted[0];
-    assert.deepEqual(init, { type: "init", canvas: canvas.offscreen, testHooks: true, pagedNative: true });
+    assert.deepEqual(init, {
+      type: "init",
+      canvas: canvas.offscreen,
+      testHooks: true,
+      diskCache: "off",
+      diskCacheBytes: 256 * 1024 * 1024,
+      pagedNative: true,
+    });
     assert.deepEqual(worker.transfers[0], [canvas.offscreen]);
     assert.ok(String(worker.url).endsWith("/host/worker.js"));
     worker.emit({ type: "ready", renderer: "webgl2" });
@@ -1263,4 +1270,40 @@ test("series uses the submitted expression even after caller edits", async () =>
   await pending;
   assert.deepEqual(req.irBytes, compileFormula("b0 + 5", { b0: 0 }));
   client.dispose();
+});
+
+test("diskCache options validate, forward in init, and clearDiskCache awaits worker ack", async () => {
+  assert.throws(() => makeClient({ diskCache: "bogus" }), RangeError);
+  assert.throws(() => makeClient({ diskCacheBytes: 0 }), RangeError);
+  assert.throws(() => makeClient({ diskCacheBytes: -1 }), RangeError);
+  assert.throws(() => makeClient({ diskCacheBytes: NaN }), RangeError);
+
+  const { client, worker } = makeClient({ diskCache: "idb", diskCacheBytes: 64 << 20 });
+  const initPromise = client.init(new MockOffscreen());
+  assert.equal(worker.posted[0].diskCache, "idb");
+  assert.equal(worker.posted[0].diskCacheBytes, 64 << 20);
+  worker.emit({ type: "ready", renderer: "webgl2" });
+  await initPromise;
+
+  const clearing = client.clearDiskCache();
+  const clearMsg = worker.last("clearDiskCache");
+  assert.ok(clearMsg && typeof clearMsg.seq === "number");
+  worker.emit({ type: "diskCacheCleared", seq: clearMsg.seq });
+  await clearing;
+
+  // Per-source cache: "off" is preserved through normalizeMosaic.
+  client.render({
+    mosaic: [{ url: "https://t/a.tif", cache: "off" }, { inputs: [{ url: "https://t/b.tif" }], cache: "off" }],
+    formula: "b0",
+    env: { b0: 0 },
+    bounds: [0, 0, 2, 2],
+    width: 2,
+    height: 2,
+  });
+  const mosaicMsg = worker.last("nativeMosaic3857");
+  assert.equal(mosaicMsg.scenes[0].inputs[0].cache, "off");
+  assert.equal(mosaicMsg.scenes[1].inputs[0].cache, "off");
+
+  client.dispose();
+  await assert.rejects(client.clearDiskCache(), /disposed/);
 });

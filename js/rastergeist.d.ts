@@ -205,6 +205,8 @@ export interface NormalizedStyle {
 
 export interface SourceInput {
   prefetch?: false;
+  /** Set to `"off"` to opt this source out of persistent L2 disk caching. */
+  cache?: "off";
   /** Override the matching formula operand. Value = (raw + addOffset) * scale.
    * Each RGB mosaic scene may supply its own coefficients. */
   scale?: number;
@@ -222,7 +224,7 @@ export interface SourceInput {
 export type MosaicScene =
   | string
   | (SourceInput & { bounds3857?: Bounds3857; id?: string; datetime?: string | null })
-  | { inputs: SourceInput[]; prefetch?: false; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
+  | { inputs: SourceInput[]; prefetch?: false; cache?: "off"; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
 /** Validate mosaic scenes into the worker's `{ inputs, id?, datetime?, bounds3857? }` records (throws `TypeError`). */
@@ -371,7 +373,13 @@ export interface ScheduleRenderOptions {
   force?: boolean;
 }
 
+export type DiskCacheMode = "auto" | "opfs" | "idb" | "off";
+
 export interface RastergeistClientOptions {
+  /** Persistent L2 compressed-byte cache backend. Defaults to `"off"`. */
+  diskCache?: DiskCacheMode;
+  /** Maximum persistent L2 disk cache budget in bytes. Defaults to 256 MiB (`256 * 1024 * 1024`). */
+  diskCacheBytes?: number;
   /** Predictive compressed-block prefetch. Defaults to off. */
   prefetch?: "auto" | "off";
   /** Default: `new URL("./host/worker.js", import.meta.url)`. */
@@ -412,6 +420,10 @@ export interface PagedNativeOptions {
 }
 
 export interface InitOptions {
+  /** Persistent L2 compressed-byte cache backend. Overrides constructor `diskCache`. */
+  diskCache?: DiskCacheMode;
+  /** Maximum persistent L2 disk cache budget in bytes. Overrides constructor `diskCacheBytes`. */
+  diskCacheBytes?: number;
   /** Allow up to 512 MiB of GPU residency on desktop for large mosaics. */
   largeDesktopMosaic?: boolean;
   /** Use the preserved native drawable for camera previews instead of the pan ring. */
@@ -498,6 +510,11 @@ export interface ProofCounters {
   panBudgetEvictions: number;
   /** Pan frames snapped to whole pixels (shown up to half a pixel off until the settle frame). */
   panSubpixelSnaps: number;
+  l2Hits?: number;
+  l2BytesServed?: number;
+  l2Misses?: number;
+  l2Corruptions?: number;
+  l2Backend?: "off" | "opfs" | "idb";
   [key: string]: unknown;
 }
 
@@ -562,7 +579,12 @@ export interface RunStats {
   bytesBlocks: number;
   unitsEmitted: number;
   peakArenaBytes: number;
-  [key: string]: number | DecodePathStats;
+  l2Hits?: number;
+  l2BytesServed?: number;
+  l2Misses?: number;
+  l2Corruptions?: number;
+  l2Backend?: "off" | "opfs" | "idb";
+  [key: string]: number | string | DecodePathStats | undefined;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {
@@ -858,6 +880,8 @@ export declare class RastergeistClient {
   step(): boolean;
   /** Re-submits the last render cold (fresh arena, GPU tiles and HTTP cache). */
   clearCache(opts?: RenderOptions): boolean;
+  /** Clear the persistent L2 disk cache (OPFS/IDB) and await confirmation from the worker. */
+  clearDiskCache(): Promise<void>;
   /**
    * Aborts the worker's active query; drops a pending/queued render and the dedup key. With
    * `{ clear: true }` the display is also blanked (see `CancelOptions`). Returns true when posted.
