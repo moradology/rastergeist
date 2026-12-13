@@ -1740,3 +1740,138 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.equal(res.footprintCoverage, 1);
   });
 });
+
+describe("STAC discovery & coverage validity (#13a, #13b, #13c)", () => {
+  test("#13a: concurrent disjoint viewports in the same snapped cell still gap-assess the waiter", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({
+      fetchImpl,
+      padFraction: 0,
+      limit: 1,
+      maxGapRequests: 1,
+    });
+    // Two disjoint viewports inside the same level-8 Web Mercator cell [0, 0, S, S].
+    const S = (2 * 20037508.342789244) / 256;
+    const v1 = [0.05 * S, 0.2 * S, 0.4 * S, 0.8 * S];
+    const v2 = [0.6 * S, 0.2 * S, 0.95 * S, 0.8 * S];
+    const v1Bbox = bounds3857ToBbox4326(v1);
+    const v2Bbox = bounds3857ToBbox4326(v2);
+
+    const p1 = catalog.ensureCoverage(v1);
+    const p2 = catalog.ensureCoverage(v2);
+    await flush();
+    // Both share the single primary cell POST.
+    assert.equal(calls.length, 1);
+    assert.equal(catalog.sharedRequests, 1);
+
+    // Primary POST returns a truncated first page (1 === limit) covering only v1.
+    calls[0].respond([makeItem("S1", v1Bbox, { cloud: 2 })]);
+    await flush();
+    await flush();
+
+    // v2 must trigger a gap-assessment follow-up POST (no duplicate primary POST).
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].body.intersects?.type, "MultiPoint");
+    calls[1].respond([makeItem("S2", v2Bbox, { cloud: 3 })]);
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.fetched, true);
+    assert.equal(r2.fetched, true);
+    assert.equal(r2.shared, true);
+    assert.equal(catalog.stacQueries, 2);
+    assert.deepEqual(catalog.visibleItems(v2).map((i) => i.id), ["S2"]);
+  });
+
+  test("#13b: same-bbox item replacement with cloud 5 -> 98 invalidates dependent coverage", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, padFraction: 0 });
+    const p = catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 });
+    await flush();
+    calls[0].respond([makeItem("A", [-120.6, 38.7, -119.7, 39.4], { cloud: 5 })]);
+    await p;
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), true);
+
+    // Replace A with identical ID and bbox, but cloud cover 98 (ineligible under cap 50).
+    catalog.addItems([makeItem("A", [-120.6, 38.7, -119.7, 39.4], { cloud: 98 })]);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+  });
+
+  test("#13c: forced complete refresh returning [] retires disappeared items while preserving other regions", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, padFraction: 0 });
+    const eastView = shift(TAHOE, 500000);
+    const eastBbox = bounds3857ToBbox4326(eastView);
+
+    const p1 = catalog.ensureCoverage(TAHOE);
+    const p2 = catalog.ensureCoverage(eastView);
+    await flush();
+    calls[0].respond([makeItem("A")]);
+    calls[1].respond([makeItem("B", eastBbox)]);
+    await Promise.all([p1, p2]);
+    assert.deepEqual(catalog.visibleItems(TAHOE).map((i) => i.id), ["A"]);
+    assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["B"]);
+
+    // Forced complete refresh for TAHOE returns []: A disappeared and must be retired.
+    const forced = catalog.ensureCoverage(TAHOE, { force: true });
+    await flush();
+    assert.equal(calls.length, 3);
+    calls[2].respond([]);
+    await forced;
+
+    assert.deepEqual(catalog.visibleItems(TAHOE), []);
+    assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["B"]);
+  });
+
+  test("#13c + #13b: forced complete refresh with semantic replacement still retires disappeared items", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, padFraction: 0 });
+
+    const initial = catalog.ensureCoverage(TAHOE);
+    await flush();
+    calls[0].respond([
+      makeItem("A", [-120.6, 38.7, -119.7, 39.4], { cloud: 5 }),
+      makeItem("B", [-120.6, 38.7, -119.7, 39.4], { cloud: 5 }),
+    ]);
+    await initial;
+    assert.deepEqual(catalog.visibleItems(TAHOE).map((i) => i.id).sort(), ["A", "B"]);
+
+    // Force-refresh with complete response where A's cloud changed (5 -> 6) and B disappeared.
+    const forced = catalog.ensureCoverage(TAHOE, { force: true });
+    await flush();
+    calls[1].respond([makeItem("A", [-120.6, 38.7, -119.7, 39.4], { cloud: 6 })]);
+    await forced;
+
+    const visible = catalog.visibleItems(TAHOE);
+    assert.deepEqual(visible.map((i) => i.id), ["A"]);
+    assert.equal(visible[0].properties["eo:cloud_cover"], 6);
+  });
+
+  test("#13c: shared item backed by two regions survives forced complete refresh of only one region", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, padFraction: 0 });
+    const eastView = shift(TAHOE, 500000);
+    const wideBbox = [
+      bounds3857ToBbox4326(TAHOE)[0],
+      bounds3857ToBbox4326(TAHOE)[1],
+      bounds3857ToBbox4326(eastView)[2],
+      bounds3857ToBbox4326(eastView)[3],
+    ];
+    const shared = makeItem("SHARED", wideBbox, { cloud: 5 });
+
+    const p1 = catalog.ensureCoverage(TAHOE);
+    const p2 = catalog.ensureCoverage(eastView);
+    await flush();
+    calls[0].respond([shared, makeItem("ONLY-WEST")]);
+    calls[1].respond([shared]);
+    await Promise.all([p1, p2]);
+
+    // Force-refresh TAHOE with []: ONLY-WEST is retired, SHARED survives because eastView still backs it.
+    const forced = catalog.ensureCoverage(TAHOE, { force: true });
+    await flush();
+    calls[2].respond([]);
+    await forced;
+
+    assert.deepEqual(catalog.visibleItems(TAHOE).map((i) => i.id), ["SHARED"]);
+    assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["SHARED"]);
+  });
+});

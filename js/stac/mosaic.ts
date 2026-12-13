@@ -1726,6 +1726,44 @@ function rectsEqual(a: readonly number[], b: readonly number[]): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
+function footprintsEqual(a: Footprint | undefined, b: Footprint | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i]!, pb = b[i]!;
+    if (pa.length !== pb.length) return false;
+    for (let j = 0; j < pa.length; j++) {
+      const ra = pa[j]!, rb = pb[j]!;
+      if (ra.length !== rb.length) return false;
+      for (let k = 0; k < ra.length; k++) {
+        if (ra[k] !== rb[k]) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function itemMetaSemanticallyEqual(a: ItemMeta, b: ItemMeta): boolean {
+  if (a === b) return true;
+  if (
+    a.boundsParts3857.length !== b.boundsParts3857.length ||
+    a.boundsParts3857.some((p, i) => !rectsEqual(p, b.boundsParts3857[i]!))
+  ) {
+    return false;
+  }
+  if (
+    a.cloud !== b.cloud ||
+    a.timeStart !== b.timeStart ||
+    a.timeEnd !== b.timeEnd ||
+    a.timestamp !== b.timestamp ||
+    a.vague !== b.vague ||
+    a.exact !== b.exact
+  ) {
+    return false;
+  }
+  return footprintsEqual(a.footprint, b.footprint);
+}
+
 function clippedViews(view: readonly number[]): Rect[] {
   if (!view.every(Number.isFinite) || view[0]! > view[2]! || view[1]! > view[3]!) {
     throw new RangeError("Expected finite, ordered viewport bounds in EPSG:3857");
@@ -1917,6 +1955,8 @@ interface InFlightSearch {
   params: SearchParams;
   /** Half-open integer cell rectangle reserved by this request. */
   cells: Rect;
+  /** Viewport area whose holes this discovery will assess if its first page is truncated. */
+  gapView?: Rect;
   controller: AbortController;
   waiters: number;
   settled: boolean;
@@ -2273,7 +2313,16 @@ export class LazyStacCatalog {
     region: CoveredRegion | undefined,
     metas?: ReadonlyMap<StacItem, ItemMeta>,
     existing = false,
+    force = false,
   ): number {
+    const retireAbsent = Boolean(force && region && !existing && region.complete && region.retryAt === undefined);
+    const preRetiredCandidates = retireAbsent ? new Set<string>() : undefined;
+    if (preRetiredCandidates && region) {
+      for (const r of this.fetchedRegions) {
+        if (!replacesRegion(region, r)) continue;
+        for (const id of r.itemIds) preRetiredCandidates.add(id);
+      }
+    }
     let added = 0;
     for (const item of items) {
       if (!item || typeof item.id !== "string" || !item.id) continue;
@@ -2281,12 +2330,7 @@ export class LazyStacCatalog {
       const prev = this.itemsById.get(key);
       const meta = prev && prev.item === item ? prev.meta : (metas?.get(item) ?? computeItemMeta(item));
       if (prev) {
-        const prevParts = prev.meta.boundsParts3857;
-        const nextParts = meta.boundsParts3857;
-        if (
-          prevParts.length !== nextParts.length ||
-          prevParts.some((p, i) => !rectsEqual(p, nextParts[i]!))
-        ) {
+        if (!itemMetaSemanticallyEqual(prev.meta, meta)) {
           this.invalidateItem(prev);
         }
         this.itemsById.delete(key);
@@ -2303,7 +2347,14 @@ export class LazyStacCatalog {
         entry.regions.add(region);
       }
     }
-    if (region && !existing) this.addRegion(region);
+    if (region && !existing) this.addRegion(region, force);
+    if (preRetiredCandidates && region) {
+      for (const id of preRetiredCandidates) {
+        if (region.itemIds.has(id)) continue;
+        const entry = this.itemsById.get(id);
+        if (entry && entry.regions.size === 0) this.itemsById.delete(id);
+      }
+    }
     this.evictItems();
     return added;
   }
@@ -2331,7 +2382,7 @@ export class LazyStacCatalog {
     const plan = (force: boolean) => {
       const waits: Promise<number>[] = [];
       const sharedNonExact: InFlightSearch[] = [];
-      const toStart: Array<{ cells: Rect; level: number; view: Rect }> = [];
+      const toStart: Array<{ cells: Rect; level: number; view: Rect; force: boolean }> = [];
       const toAssess: AssessTask[] = [];
       const counts = { hit: 0, shared: 0, queried: 0 };
       for (const view of views) {
@@ -2362,14 +2413,20 @@ export class LazyStacCatalog {
           const shared = cellCount(missing) - cellCount(rest);
           if (!shared) continue;
           counts.shared += shared;
-          if (!isExact) sharedNonExact.push(search);
+          const waiterGapView = isExact ? intersectRects(view, cellBounds(search.cells, search.level)) : undefined;
+          const sameGapView =
+            isExact &&
+            (params.maxGapRequests <= 0 ||
+              !waiterGapView ||
+              (search.gapView !== undefined && bboxContains(search.gapView, waiterGapView)));
+          if (!sameGapView) sharedNonExact.push(search);
           relied.push(search);
           waits.push(this.wait(search, opts.signal));
           missing = rest;
         }
         counts.queried += cellCount(missing);
         for (const cells of rowRuns(missing)) {
-          toStart.push({ cells, level: grid.level, view });
+          toStart.push({ cells, level: grid.level, view, force });
         }
       }
       return { waits, sharedNonExact, toStart, toAssess, counts };
@@ -2381,8 +2438,8 @@ export class LazyStacCatalog {
         relied.push(search);
         planned.waits.push(this.wait(search, opts.signal));
       }
-      for (const { cells, level, view } of planned.toStart) {
-        const search = this.startSearch(params, cells, level, view, timeoutMs);
+      for (const { cells, level, view, force } of planned.toStart) {
+        const search = this.startSearch(params, cells, level, view, timeoutMs, force);
         relied.push(search);
         planned.waits.push(this.wait(search, opts.signal));
       }
@@ -2656,6 +2713,7 @@ export class LazyStacCatalog {
     level: number,
     view: Rect,
     timeoutMs: number,
+    force = false,
   ): InFlightSearch {
     const bounds = cellBounds(cells, level);
     // Gap-fill covers only the viewport part of this search, never its padding.
@@ -2666,8 +2724,14 @@ export class LazyStacCatalog {
       Math.min(bounds[3], view[3]),
     ];
     const req: StacSearchRequest = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
-    return this.launch(params, cells, level, timeoutMs, undefined, (signal) =>
-      this.discover(params, cells, level, gapView, req, signal),
+    return this.launch(
+      params,
+      cells,
+      level,
+      timeoutMs,
+      undefined,
+      (signal) => this.discover(params, cells, level, gapView, req, signal, force),
+      gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined,
     );
   }
 
@@ -2702,6 +2766,7 @@ export class LazyStacCatalog {
     timeoutMs: number,
     assess: AssessTask | undefined,
     run: (signal: AbortSignal) => Promise<SearchOutcome>,
+    gapView?: Rect,
   ): InFlightSearch {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2715,6 +2780,7 @@ export class LazyStacCatalog {
       params,
       cells,
       level,
+      ...(gapView ? { gapView } : {}),
       controller,
       waiters: 0,
       settled: false,
@@ -2768,6 +2834,7 @@ export class LazyStacCatalog {
     view: Rect,
     req: StacSearchRequest,
     signal: AbortSignal,
+    force = false,
   ): Promise<SearchOutcome> {
     const generation = this.catalogGeneration;
     const first = await this.request(req, signal);
@@ -2803,7 +2870,7 @@ export class LazyStacCatalog {
       if (failed) region.retryAt = Date.now() + GAP_RETRY_MS;
       this.linkReused(region, reused);
     }
-    return { added: this.cacheItems(found, region, metas), complete, partial: failed };
+    return { added: this.cacheItems(found, region, metas, false, force), complete, partial: failed };
   }
 
   /** Throws when the catalog was reset since `generation` or `signal` aborted for any reason but its deadline. */
@@ -3025,35 +3092,37 @@ export class LazyStacCatalog {
     search.controller.abort(namedError("AbortError", "STAC search abandoned by every caller"));
   }
 
-  private addRegion(region: CoveredRegion): void {
+  private addRegion(region: CoveredRegion, force = false): void {
     const kept: CoveredRegion[] = [];
+    const retiredCandidates = new Set<string>();
+    const retireAbsent = force && region.complete && region.retryAt === undefined;
     for (const r of this.fetchedRegions) {
-      // A complete region subsumes what it contains. A truncated one answers only its exact
-      // search, so it replaces just an earlier run of that search, unless it is partial (it
-      // expires) and the earlier run is not.
-      const rerun =
-        region.params.key === r.params.key &&
-        region.level === r.level &&
-        rectsEqual(region.bounds, r.bounds) &&
-        (region.retryAt === undefined || r.retryAt !== undefined);
-      const subsumes =
-        region.complete &&
-        region.retryAt === undefined &&
-        bboxContains(region.bounds, r.bounds) &&
-        regionCovers(region, r.params);
-      if (!rerun && !subsumes) {
+      if (!replacesRegion(region, r)) {
         kept.push(r);
         continue;
       }
       // Subsumed: its claims move to the containing region, so evictions still invalidate it.
+      // For a forced complete refresh, items absent from the fresh complete response have
+      // disappeared from this scope: detach them and retire if no other region backs them.
       for (const id of r.itemIds) {
-        region.itemIds.add(id);
         const entry = this.itemsById.get(id);
+        if (retireAbsent && !region.itemIds.has(id)) {
+          if (entry) {
+            entry.regions.delete(r);
+            if (entry.regions.size === 0) retiredCandidates.add(id);
+          }
+          continue;
+        }
+        region.itemIds.add(id);
         if (entry) {
           entry.regions.delete(r);
           entry.regions.add(region);
         }
       }
+    }
+    for (const id of retiredCandidates) {
+      const entry = this.itemsById.get(id);
+      if (entry && entry.regions.size === 0) this.itemsById.delete(id);
     }
     kept.push(region);
     while (kept.length > this.maxRegions) this.detachRegion(kept.shift()!);
@@ -3105,6 +3174,23 @@ function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
   if (!region.complete) return false;
   if (region.params.key === params.key) return true;
   return region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
+}
+
+function replacesRegion(region: CoveredRegion, r: CoveredRegion): boolean {
+  // A complete region subsumes what it contains. A truncated one answers only its exact
+  // search, so it replaces just an earlier run of that search, unless it is partial (it
+  // expires) and the earlier run is not.
+  const rerun =
+    region.params.key === r.params.key &&
+    region.level === r.level &&
+    rectsEqual(region.bounds, r.bounds) &&
+    (region.retryAt === undefined || r.retryAt !== undefined);
+  const subsumes =
+    region.complete &&
+    region.retryAt === undefined &&
+    bboxContains(region.bounds, r.bounds) &&
+    regionCovers(region, r.params);
+  return rerun || subsumes;
 }
 
 /**

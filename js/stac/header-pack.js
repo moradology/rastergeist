@@ -55,6 +55,75 @@ function packRevHex(header) {
   return out;
 }
 
+function abortError(message = "Aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function abortReason(signal) {
+  return signal.reason !== undefined ? signal.reason : abortError();
+}
+
+function createSharedOp(run) {
+  const controller = new AbortController();
+  const op = { controller, waiters: 0, settled: false, promise: null };
+  op.promise = run(controller.signal).then(
+    (value) => {
+      op.settled = true;
+      return value;
+    },
+    (error) => {
+      op.settled = true;
+      throw error;
+    },
+  );
+  op.promise.catch(() => {});
+  return op;
+}
+
+function waitSharedOp(op, signal, onAbandoned) {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  op.waiters++;
+  if (!signal) {
+    op.promise.then(
+      () => { op.waiters--; },
+      () => { op.waiters--; },
+    );
+    return op.promise;
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      op.waiters--;
+      reject(abortReason(signal));
+      if (op.waiters === 0 && !op.settled) {
+        onAbandoned?.();
+        op.controller.abort(abortError("Header pack operation abandoned by every caller"));
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    op.promise.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        op.waiters--;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        op.waiters--;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export class HeaderPackClient {
   constructor(url, {fetchImpl = fetch, install, trust = "verified", revision, session} = {}) {
     this.url = url;
@@ -133,6 +202,7 @@ export class HeaderPackClient {
   }
 
   async _loadDirectory({signal, revision, forceRefresh}) {
+    signal?.throwIfAborted();
     const cached = this._directoryCache.get(this.url);
     const cacheHit = !forceRefresh && revision != null && cached && (
       cached.revision === revision ||
@@ -145,15 +215,16 @@ export class HeaderPackClient {
     if (!forceRefresh) {
       const inflight = this._directoryInFlight.get(inflightKey);
       if (inflight) {
-        const dir = await inflight;
-        signal?.throwIfAborted();
-        return dir;
+        return waitSharedOp(inflight, signal, () => {
+          if (this._directoryInFlight.get(inflightKey) === inflight) this._directoryInFlight.delete(inflightKey);
+        });
       }
     }
 
     const gen = this._generation;
-    const load = (async () => {
-      const prefix = await this.range(0n, PREFIX, signal);
+    const op = createSharedOp(async (opSignal) => {
+      const prefix = await this.range(0n, PREFIX, opSignal);
+      opSignal.throwIfAborted();
       const bytes = prefix.bytes, dv = view(bytes);
       check(bytes.length >= 128 && dv.getUint32(0, true) === 0x4b504752 && dv.getUint16(4, true) === 1 &&
         dv.getUint32(8, true) === 128 && dv.getUint32(64, true) === 4326 &&
@@ -163,7 +234,8 @@ export class HeaderPackClient {
         off >= 128n && off % 8n === 0n && off + BigInt(len) <= prefix.total);
       const directory = off + BigInt(len) <= BigInt(bytes.length)
         ? bytes.subarray(Number(off), Number(off) + len)
-        : (await this.range(off, len, signal, prefix)).bytes;
+        : (await this.range(off, len, opSignal, prefix)).bytes;
+      opSignal.throwIfAborted();
       const records = view(directory);
       const entries = [];
       let entriesCount = 0n, previousEnd = off + BigInt(len);
@@ -198,7 +270,7 @@ export class HeaderPackClient {
         directory,
         entries,
       };
-      if (gen === this._generation) {
+      if (gen === this._generation && !opSignal.aborted) {
         if (this._cachedRev !== null && this._cachedRev !== revIdentity) {
           this.pageCache.clear();
           this._pageInFlight.clear();
@@ -207,18 +279,23 @@ export class HeaderPackClient {
         this._directoryCache.set(this.url, dir);
       }
       return dir;
-    })();
-    if (!forceRefresh) this._directoryInFlight.set(inflightKey, load);
-    try {
-      return await load;
-    } finally {
-      if (this._directoryInFlight.get(inflightKey) === load) this._directoryInFlight.delete(inflightKey);
-    }
+    });
+    if (!forceRefresh) this._directoryInFlight.set(inflightKey, op);
+    op.promise.finally(() => {
+      if (this._directoryInFlight.get(inflightKey) === op) this._directoryInFlight.delete(inflightKey);
+    }).catch(() => {});
+    return waitSharedOp(op, signal, () => {
+      if (this._directoryInFlight.get(inflightKey) === op) this._directoryInFlight.delete(inflightKey);
+    });
   }
 
   async read(bbox, {datetime, signal, install = this.install, revision = this.revision, session = this.session, forceRefresh = false} = {}) {
     if (!install) throw new TypeError("A header pack install callback is required");
+    signal?.throwIfAborted();
+    const gen = this._generation;
     const dir = await this._loadDirectory({signal, revision, forceRefresh});
+    signal?.throwIfAborted();
+    if (gen !== this._generation) return 0;
     const [from, to] = timeRange(datetime);
     const selected = [];
     for (const entry of dir.entries) {
@@ -227,14 +304,16 @@ export class HeaderPackClient {
         selected.push(entry);
       }
     }
-    const readPage = async (offset, size) => {
+    const readPage = async (offset, size, opSignal) => {
       if (offset + BigInt(size) <= BigInt(dir.prefixBytes.length)) {
         return dir.prefixBytes.subarray(Number(offset), Number(offset) + size);
       }
       try {
-        return (await this.range(offset, size, signal, dir)).bytes;
+        return (await this.range(offset, size, opSignal, dir)).bytes;
       } catch (error) {
-        if (this._directoryCache.get(this.url) === dir) this._directoryCache.delete(this.url);
+        if (!opSignal?.aborted && this._directoryCache.get(this.url) === dir) {
+          this._directoryCache.delete(this.url);
+        }
         throw error;
       }
     };
@@ -246,58 +325,73 @@ export class HeaderPackClient {
       sessionState.pages = new Map();
     }
     const installed = sessionState.pages;
-    const gen = this._generation;
-    const fetchPage = (entry, cacheKey) => {
+    const fetchPage = (entry, cacheKey, waiterSignal) => {
+      waiterSignal?.throwIfAborted();
       const cachedPage = this.pageCache.get(cacheKey);
       if (cachedPage) return Promise.resolve(cachedPage);
-      const inflight = this._pageInFlight.get(cacheKey);
-      if (inflight) return inflight;
-      const promise = (async () => {
-        const page = await readPage(entry.pageOffset, entry.pageLen);
-        check(crc32c(page) === entry.crc);
-        if (gen === this._generation) this.pageCache.set(cacheKey, page);
-        return page;
-      })();
-      this._pageInFlight.set(cacheKey, promise);
-      promise.finally(() => {
-        if (this._pageInFlight.get(cacheKey) === promise) this._pageInFlight.delete(cacheKey);
-      }).catch(() => {});
-      return promise;
+      let op = this._pageInFlight.get(cacheKey);
+      if (!op) {
+        op = createSharedOp(async (opSignal) => {
+          const page = await readPage(entry.pageOffset, entry.pageLen, opSignal);
+          opSignal.throwIfAborted();
+          check(crc32c(page) === entry.crc);
+          if (gen === this._generation && !opSignal.aborted) this.pageCache.set(cacheKey, page);
+          return page;
+        });
+        this._pageInFlight.set(cacheKey, op);
+        op.promise.finally(() => {
+          if (this._pageInFlight.get(cacheKey) === op) this._pageInFlight.delete(cacheKey);
+        }).catch(() => {});
+      }
+      return waitSharedOp(op, waiterSignal, () => {
+        if (this._pageInFlight.get(cacheKey) === op) this._pageInFlight.delete(cacheKey);
+      });
     };
     let cursor = 0;
     const next = async () => {
       while (cursor < selected.length) {
         signal?.throwIfAborted();
+        if (gen !== this._generation) return;
         const entry = selected[cursor++];
         const cacheKey = `${dir.revIdentity}:${entry.index}`;
         const pageKey = entry.index;
         const existing = installed.get(pageKey);
         if (existing === true) continue;
         if (existing) {
-          await existing;
-          signal?.throwIfAborted();
+          await waitSharedOp(existing, signal, () => {
+            if (!existing.installing && installed.get(pageKey) === existing) installed.delete(pageKey);
+          });
           continue;
         }
-        const pending = (async () => {
-          const page = await fetchPage(entry, cacheKey);
-          signal?.throwIfAborted();
-          await install(
+        const op = createSharedOp(async (opSignal) => {
+          const page = await fetchPage(entry, cacheKey, opSignal);
+          opSignal.throwIfAborted();
+          if (gen !== this._generation) return false;
+          op.installing = true;
+          const ok = await install(
             singlePage(dir.prefixBytes, dir.directory.subarray(entry.recordOffset, entry.recordOffset + 64), page),
             this.trust,
           );
-        })();
-        installed.set(pageKey, pending);
-        try {
-          await pending;
-          if (installed.get(pageKey) === pending) installed.set(pageKey, true);
-        } catch (error) {
-          if (installed.get(pageKey) === pending) installed.delete(pageKey);
-          throw error;
-        }
+          return ok !== false;
+        });
+        installed.set(pageKey, op);
+        op.promise.then(
+          (ok) => {
+            if (installed.get(pageKey) !== op) return;
+            if (ok && gen === this._generation) installed.set(pageKey, true);
+            else installed.delete(pageKey);
+          },
+          () => {
+            if (installed.get(pageKey) === op) installed.delete(pageKey);
+          },
+        );
+        await waitSharedOp(op, signal, () => {
+          if (!op.installing && installed.get(pageKey) === op) installed.delete(pageKey);
+        });
       }
     };
     await Promise.all(Array.from({length: Math.min(4, selected.length)}, next));
-    return selected.length;
+    return gen === this._generation ? selected.length : 0;
   }
 }
 
