@@ -83,9 +83,11 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
       return Promise.resolve(new Response(wasm, { headers: { "Content-Type": "application/wasm" } }));
     }
     const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
-    const req = new RangeRequest(Number(start), Math.min(Number(last) + 1, tiff.length), options.signal);
+    // Stop the probe before the tiles so their streams remain controllable.
+    const end = Math.min(Number(last) + 1, start === "0" ? first : tiff.length);
+    const req = new RangeRequest(Number(start), end, options.signal);
     requests.push(req);
-    if (auto || start === 0) req.finish();
+    if (auto || start === "0") req.finish();
     return req.headers.promise;
   });
   const scope = { location: workerUrl, postMessage: msg => events.push(msg) };

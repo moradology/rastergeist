@@ -155,7 +155,8 @@ test(`real worker handles an in-flight compressed GET through ${outcome}`, { tim
     timingEntries.push({name:url.href, initiatorType:"fetch", startTime:started, requestStart:started,
       responseStart:started+2, responseEnd:started+5, encodedBodySize:2048, transferSize:2300});
     const [, a, b] = opts.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
-    const end = Math.min(Number(b) + 1, tiff.length);
+    // Stop the probe at the first tile so prefetch still needs a range GET.
+    const end = Math.min(Number(b) + 1, a === "0" ? 418 : tiff.length);
     let body = tiff.subarray(Number(a), end);
     if (url.pathname === "/gate.tif" && Number(a) === 0) {
       const bytes = body;
