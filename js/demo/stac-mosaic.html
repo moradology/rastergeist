@@ -1076,7 +1076,8 @@
     }
     const showTiles = (p) => {
       if (!p) return;
-      $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
+      const resident = p.paged?.residentPages ?? p.pagedLedger?.resident ?? p.resident ?? 0;
+      $("mTiles").textContent = `${p.visible} / ${resident} (${fmtBytes(p.gpuBytes)})`;
       showTileSavings(p);
     };
 
