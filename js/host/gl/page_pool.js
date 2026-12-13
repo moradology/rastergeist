@@ -66,7 +66,8 @@ const pageKey = (group, ifd, px, py) => group + "/" + ifd + "/" + px + "/" + py;
 
 export class PagePool {
   /** `account(delta)` hears every GPU byte the pool and the page table hold. */
-  constructor(gl, account, pageChanged = null, accountCpu = null, accountStaging = account) {
+  constructor(gl, account, pageChanged = null, accountCpu = null, accountStaging = account, { rawCpuMirror = true } = {}) {
+    this.rawCpuMirror = rawCpuMirror;
     this.pageChanged = pageChanged;
     this.gl = gl;
     this.account = account;
@@ -549,7 +550,7 @@ export class PagePool {
             if (r0 < r1) {
               const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
               const [cellX, cellY, layer] = slotOrigin(g, slot);
-              if (g.poolId) {
+              if (g.poolId && this.rawCpuMirror) {
                 if (!page.samples) {
                   page.samples = new values.constructor(size * size);
                   this.sampleBytes += page.samples.byteLength;
@@ -663,7 +664,7 @@ export class PagePool {
   }
 
   rawWord(ifd, x, y, group) {
-    if (!this.locate(ifd, x, y, group)) return null;
+    if (!this.rawCpuMirror || !this.locate(ifd, x, y, group)) return null;
     const size = this.pageSize, slot = this.pages.get(pageKey(group, ifd, Math.floor(x/size), Math.floor(y/size)));
     const samples = this.slots[slot].samples, i = (y % size)*size + x % size;
     if (samples instanceof Float32Array) return new Uint32Array(samples.buffer)[i];

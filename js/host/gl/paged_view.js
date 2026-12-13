@@ -173,7 +173,8 @@ export class PagedView {
           if (!pool) {
             const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
             pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
-              delta => { if (delta > 0) this.fitPanBeforeAllocation(delta); this.accountFixed(delta); });
+              delta => { if (delta > 0) this.fitPanBeforeAllocation(delta); this.accountFixed(delta); },
+              { rawCpuMirror: this.rawCpuMirror });
             pool.privateUnpack = this.privateUnpack;
             this.pools.set(id, pool);
           }
@@ -577,11 +578,18 @@ export class PagedView {
       const tx = Math.floor(at[0] / tw), ty = Math.floor(at[1] / th);
       const hit = {ifd: level.ifd, tx, ty, col: at[0] - tx * tw, row: at[1] - ty * th};
       if (this.gpuLayer) {
-        const samples = scene.rawLayer.bindings.map(b =>
-          this.pools.get(b.poolId).rawWord(b.windows[l].ifd, at[0], at[1], 0));
-        if (samples.includes(null)) continue;
-        if (!this.evalLane) return null;
-        const words = this.evalLane(samples,scene);
+        const bindings = scene.rawLayer.bindings;
+        let words;
+        if (this.rawCpuMirror) {
+          const samples = bindings.map(b =>
+            this.pools.get(b.poolId).rawWord(b.windows[l].ifd, at[0], at[1], 0));
+          if (samples.includes(null)) continue;
+          words = this.evalLane?.(samples, scene);
+        } else {
+          // Rust may have emitted rows the host has not uploaded yet.
+          if (!bindings.every(b => this.pools.get(b.poolId).locate(b.windows[l].ifd, at[0], at[1], 0))) continue;
+          words = this.residentLane?.(scene.index, l, at[0], at[1]);
+        }
         if (!words) return null;
         const valid = words.every(Boolean);
         if (words.length === 1) return {...hit,valid,value:decodeR32ui(words[0])};

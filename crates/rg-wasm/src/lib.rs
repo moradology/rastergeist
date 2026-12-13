@@ -300,6 +300,31 @@ pub extern "C" fn rg_eval_lane(
     let Some(values) = evaluated else {
         return ERR_REJECTED;
     };
+    write_lane(&values, out, cap)
+}
+
+/// Like rg_eval_lane, but read the delivered native pages. Zero means a miss.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_resident_lane(
+    handle: *const EngineHandle,
+    query: u32,
+    scene: u32,
+    level: usize,
+    x: u32,
+    y: u32,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return ERR_BAD_ARGS;
+    };
+    let Some(values) = h.session.resident_lane(QueryId(query), scene, level, x, y) else {
+        return 0;
+    };
+    write_lane(&values, out, cap)
+}
+
+fn write_lane(values: &[u32], out: *mut u8, cap: usize) -> i32 {
     if cap < values.len() * 4 {
         return ERR_OUT_TOO_SMALL;
     }
