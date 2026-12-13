@@ -1345,7 +1345,7 @@ impl Engine {
                         {
                             self.seed_probe(source, &index, &bytes);
                         }
-                        self.sources.install(source, *index);
+                        self.sources.finish_parse(source, *index);
                     }
                     Ok(SparseParseResult::NeedsRanges(ranges)) => {
                         self.sources.queue_ranges(source, ranges);

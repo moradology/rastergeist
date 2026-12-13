@@ -73,12 +73,13 @@ impl ZarrSources {
     pub(super) fn discovering(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source)
     }
-    pub(super) fn remove(&mut self, source: SourceId) {
+    pub(super) fn remove(&mut self, source: SourceId) -> bool {
         self.bases.remove(&source);
         self.documents.retain(|(s, _), _| *s != source);
-        self.loading.remove(&source);
-        self.ready.remove(&source);
+        let had_loading = self.loading.remove(&source).is_some();
+        let had_ready = self.ready.remove(&source).is_some();
         self.objects.retain(|(s, _), _| *s != source);
+        had_loading || had_ready
     }
     pub(super) fn bind_geometry(
         &self,
@@ -327,12 +328,16 @@ impl Engine {
     }
 
     pub fn register_zarr_source(&mut self, source: SourceId, index: ZarrIndex) {
-        self.zarr.loading.remove(&source);
-        if self.zarr.ready.remove(&source).is_some() {
+        let had_loading = self.zarr.loading.remove(&source).is_some();
+        let had_ready = self.zarr.ready.remove(&source).is_some();
+        if had_ready {
             self.zarr.objects.retain(|(id, _), _| *id != source);
         }
         self.zarr.documents.retain(|(id, _), _| *id != source);
-        if self.sources.install(source, index.geometry().clone()) {
+        let replaced = self
+            .sources
+            .install_external(source, index.geometry().clone());
+        if had_loading || had_ready || replaced {
             self.source_replaced(source);
         }
         self.zarr.ready.insert(source, index);
