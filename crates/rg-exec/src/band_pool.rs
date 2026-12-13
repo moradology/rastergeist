@@ -454,7 +454,6 @@ impl BandPools {
         struct ActiveBand {
             desired_bytes: u64,
             regrow_bytes: Option<u64>,
-            severely_starved: bool,
             weight: u64,
             min_bytes: u64,
             existing_bytes: Option<u64>,
@@ -507,13 +506,10 @@ impl BandPools {
                     let regrow_bytes = existing
                         .filter(|&(_, slots)| demand > slots)
                         .map(|(_, slots)| cap_for((slots * 3).div_ceil(2)));
-                    let severely_starved = existing
-                        .is_some_and(|(_, slots)| slots <= root_pages.saturating_mul(2).max(8));
                     let target = root_pages.max(demand + SPARE_SLOTS).max(ZOOM_RESERVE_SLOTS);
                     ActiveBand {
                         desired_bytes: cap_for(target).max(regrow_bytes.unwrap_or(0)),
                         regrow_bytes,
-                        severely_starved,
                         weight: b.format.bytes_per_texel(),
                         min_bytes,
                         existing_bytes: existing.map(|(bytes, _)| bytes),
@@ -580,9 +576,8 @@ impl BandPools {
                     .saturating_add(kept_bytes)
                     .saturating_add(new_want_bytes),
             );
-            // Allow resolution-starved pools to regrow when zooming in without
-            // evicting warm off-screen pools (unless the pool is severely
-            // starved from a wide-view cap).
+            // Allow resolution-starved pools to regrow when zooming in strictly
+            // within free headroom so warm off-screen pools are never evicted.
             let candidates: Vec<_> = kept.iter().copied().collect();
             for k in candidates {
                 let a = &active[&k];
@@ -598,10 +593,7 @@ impl BandPools {
                 let next_active = (kept_bytes - cur)
                     .saturating_add(new_want_bytes)
                     .saturating_add(want);
-                if next_active > total_pool_cap {
-                    continue;
-                }
-                if delta > free_headroom && !a.severely_starved {
+                if next_active > total_pool_cap || delta > free_headroom {
                     continue;
                 }
                 kept.remove(&k);

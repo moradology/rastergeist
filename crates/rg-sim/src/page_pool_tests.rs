@@ -2473,7 +2473,7 @@ fn mosaic_zoom_in_regrowth_preserves_warm_pools_under_tight_cap() {
     let prog = Program::compile(&Expr::band(0)).unwrap();
     let mid = camera(256., 256., 128, 2.);
     let full = camera(256., 256., 512, 1.); // wants 65 pages > existing 16-24 slots
-    // 9 scenes x ~16-20 slots x 4 KiB + fixed (~64 KiB) ≈ 850 KiB cap
+    // 9 scenes x ~10-12 slots x 8 KiB + fixed/tables ≈ 850 KiB cap
     let cap = 1024 * 1024;
     let mut e = Engine::new(Config {
         gpu_expr: true,
