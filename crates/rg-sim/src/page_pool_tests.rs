@@ -2693,3 +2693,148 @@ fn mosaic_zoom_in_regrowth_preserves_warm_pools_under_tight_cap() {
     assert_eq!(run(&mut e, 2, full), (0, 0));
     assert_eq!(run(&mut e, 9, mid), (0, 0));
 }
+
+#[test]
+fn evaluated_mosaic_keeps_lower_pages_for_unconfirmed_geometry() {
+    let render = |packed| {
+        let mut e = Engine::new(Config {
+            gpu_expr: false,
+            dynamic_coverage: true,
+            page_size: 16,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        e.set_lut_opaque(true);
+        let mut net = SimNet::new(97, 64, 8192);
+        let scenes: Vec<_> = (1..=2)
+            .map(|i| {
+                let id = SourceId(i);
+                let file = make_cog(96, 16, false, |_, _| i as u16);
+                if packed && i == 1 {
+                    let (_, chunks) = rg_index::snapshot(&mut &file[..]).unwrap();
+                    assert_eq!(
+                        e.install_pack_snapshot(
+                            id,
+                            chunks,
+                            None,
+                            file.len() as u64,
+                            rg_exec::IndexOrigin::Pack { pack_rev: [7; 16] },
+                            None,
+                            rg_exec::PackTrust::Unverified
+                        ),
+                        rg_exec::InstallStatus::Installed
+                    );
+                } else {
+                    e.register_source_index(id, parse_cog(&file).unwrap());
+                }
+                net.add_source(id, file, "mosaic");
+                rg_exec::MosaicScene {
+                    inputs: vec![InputBinding::auto(id, 0)],
+                    bounds: None,
+                }
+            })
+            .collect();
+        let mut count_pixels = |scenes, value| {
+            e.submit_native_mosaic(
+                scenes,
+                camera(48., 48., 96, 1.),
+                Program::compile(&Expr::band(0)).unwrap(),
+                Default::default(),
+            );
+            let mut pixels = 0;
+            net.drive(&mut e, |e, action| {
+                match action {
+                    Action::NativeView(_) => {}
+                    Action::NativeStrip { data, token, .. } => {
+                        let expected = rg_core::r32ui::encode(value).to_le_bytes();
+                        pixels += data
+                            .chunks_exact(4)
+                            .filter(|word| *word == expected)
+                            .count();
+                        e.release(token);
+                    }
+                    other => panic!("{other:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+            pixels
+        };
+        // Warm the opaque upper scene, then count only the lower scene’s pixels.
+        assert_eq!(count_pixels(vec![scenes[1].clone()], 2.), 96 * 96);
+        count_pixels(scenes, 1.)
+    };
+    assert_eq!(render(false), 0);
+    assert_eq!(render(true), 96 * 96);
+}
+
+#[test]
+fn derived_to_evaluated_camera_clears_layer_and_matches_cold_pixels() {
+    let render = |derived| {
+        let mut e = Engine::new(Config {
+            gpu_expr: true,
+            page_size: 16,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(93, 64, 8192);
+        let id = SourceId(1);
+        let file = make_cog(16, 16, false, |x, y| (100 + x + y) as u16);
+        e.register_source_index(id, parse_cog(&file).unwrap());
+        net.add_source(id, file, "derived");
+        // Eight bindings exceed the GPU expression port's seven-input limit.
+        let inputs = vec![InputBinding::auto(id, 0); 8];
+        let cam = camera(8., 8., 16, 1.);
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        if derived {
+            e.submit_composite(
+                vec![rg_exec::MosaicScene {
+                    inputs: inputs.clone(),
+                    bounds: None,
+                }],
+                cam,
+                program.clone(),
+                rg_exec::CompositeOp::Count,
+                false,
+                false,
+                None,
+            );
+            let mut bytes = 0;
+            net.drive(&mut e, |e, a| {
+                if let Action::NativeStrip { token, data, .. } = a {
+                    bytes += data.len();
+                    e.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(bytes, 16 * 16 * 4);
+        }
+        e.submit_native_camera(inputs, cam, program, vec![]);
+        let mut clear = false;
+        let mut pixels = Vec::new();
+        net.drive(&mut e, |e, a| {
+            match a {
+                Action::NativeView(blob) => {
+                    clear |= decode(&blob)
+                        .unwrap()
+                        .commands
+                        .iter()
+                        .any(|cmd| cmd[0] == OP_CLEAR_LAYER);
+                }
+                Action::NativeStrip { token, data, .. } => {
+                    pixels.extend_from_slice(&data);
+                    e.release(token);
+                }
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(clear, derived);
+        pixels
+    };
+    let cold = render(false);
+    assert_eq!(cold.len(), 16 * 16 * 4);
+    assert_eq!(render(true), cold);
+}

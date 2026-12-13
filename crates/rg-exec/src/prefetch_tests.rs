@@ -800,3 +800,24 @@ fn lost_pin_or_precondition_failure_retires_the_index_and_fails_once() {
         assert_eq!(failures, 1);
     }
 }
+
+#[test]
+fn forecast_tick_discards_failed_predictions_before_probation() {
+    let mut e = engine();
+    let stale = block(0, 128 << 10);
+    let id = issued(&mut e, &[stale]);
+    let g = &mut e.prefetch.governor;
+    g.issue(512 << 10, 0.8);
+    g.resolve(512 << 10, 0.8, false, 0., 0.4);
+    assert_eq!(g.stats.state, GovernorState::Disabled);
+
+    e.set_clock_ms(5000.);
+    assert!(e.fetches.get(&id).is_some());
+    e.forecast_tick();
+    assert!(e.fetches.get(&id).is_none());
+    assert!(!e.prefetch.store.entries.contains_key(&stale.key));
+    let g = &e.prefetch.governor;
+    assert_eq!(g.stats.pending_bytes, 0);
+    assert_eq!(g.stats.state, GovernorState::Probation);
+    assert_eq!(g.allowance(), 256 << 10);
+}
