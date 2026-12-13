@@ -306,6 +306,7 @@ impl MeshLevel {
 
 pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;
 
+#[derive(Clone)]
 pub struct NativeView {
     pub tiles: Vec<TileMesh>,
     pub mesh_cells: u32,

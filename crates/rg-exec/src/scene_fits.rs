@@ -1,0 +1,349 @@
+//! Independent paged mosaic fits, before stack-local tile numbering and masking.
+use cogzilla_tiff::CogIndex;
+use rg_core::SourceId;
+use rg_kernel::ResampleMode;
+use rg_plan::{InputBinding, NativeView, PageCamera, PlanError, SceneMesh};
+use std::collections::{BTreeMap, VecDeque};
+
+const MAX_ENTRIES: usize = 256;
+// Charge the entire pointer queue even when empty after invalidation.
+const ENTRY_BUDGET: usize = (4 << 20) - MAX_ENTRIES * size_of::<Box<Entry>>();
+
+#[derive(PartialEq, Eq)]
+struct ViewKey {
+    bounds: [u64; 4],
+    size: [u32; 2],
+    projection: Option<([u64; 16], [u32; 2])>,
+    nearest: bool,
+    resample: ResampleMode,
+    masks: bool,
+}
+
+type Fit = (NativeView, Option<SceneMesh>);
+
+struct Entry {
+    key: ViewKey,
+    inputs: Box<[InputBinding]>,
+    fit: Fit,
+    bytes: usize,
+}
+
+// Measure the allocations actually retained, including unused vector capacity.
+fn weight(inputs: &[InputBinding], (view, mesh): &Fit) -> usize {
+    fn storage<T>(v: &Vec<T>) -> usize {
+        v.capacity() * size_of::<T>()
+    }
+    size_of::<Entry>()
+        + size_of_val(inputs)
+        + storage(&view.tiles)
+        + view
+            .tiles
+            .iter()
+            .map(|t| storage(&t.vertices) + storage(&t.indices))
+            .sum::<usize>()
+        + mesh.as_ref().map_or(0, |m| {
+            storage(&m.levels) + storage(&m.vertices) + storage(&m.indices)
+        })
+}
+
+pub(super) struct SceneFits {
+    budget: usize,
+    entries: VecDeque<Box<Entry>>,
+    bytes: usize,
+    #[cfg(test)]
+    fits: usize,
+}
+
+impl Default for SceneFits {
+    fn default() -> Self {
+        Self {
+            budget: ENTRY_BUDGET,
+            entries: VecDeque::with_capacity(MAX_ENTRIES),
+            bytes: 0,
+            #[cfg(test)]
+            fits: 0,
+        }
+    }
+}
+
+impl SceneFits {
+    // Source IDs are revision-scoped by Engine::invalidate_source_state.
+    // A secondary input can change the common grid too.
+    pub(super) fn invalidate(&mut self, source: SourceId) {
+        self.entries
+            .retain(|e| !e.inputs.iter().any(|i| i.source == source));
+        self.bytes = self.entries.iter().map(|e| e.bytes).sum();
+    }
+
+    pub(super) fn fit(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        display: PageCamera,
+        masks: bool,
+        resample: ResampleMode,
+    ) -> Result<Fit, PlanError> {
+        let camera = display.camera;
+        let key = ViewKey {
+            bounds: camera.bounds.map(f64::to_bits),
+            size: [camera.width, camera.height],
+            projection: display
+                .projection
+                .map(|p| (p.matrix.map(f64::to_bits), p.viewport)),
+            nearest: display.nearest,
+            resample,
+            masks,
+        };
+        // Bindings include fixed IFDs. Auto is deterministic for this exact
+        // camera and these source revisions, so a hit also skips level selection.
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.key == key && e.inputs.as_ref() == inputs)
+        {
+            let entry = self.entries.remove(i).unwrap();
+            let mut fit = entry.fit.clone();
+            self.entries.push_back(entry);
+            // Projection work is per query, not part of the geometry.
+            fit.0.proj_points = 0;
+            return Ok(fit);
+        }
+        #[cfg(test)]
+        {
+            self.fits += 1;
+        }
+        let fit = rg_plan::plan_paged_scene_with_masks(sources, inputs, camera, masks)?;
+        let bytes = weight(inputs, &fit);
+        if bytes > self.budget {
+            return Ok(fit);
+        }
+        while self.bytes > self.budget - bytes || self.entries.len() == MAX_ENTRIES {
+            self.bytes -= self.entries.pop_front().unwrap().bytes;
+        }
+        let result = fit.clone();
+        self.entries.push_back(Box::new(Entry {
+            key,
+            inputs: inputs.into(),
+            fit,
+            bytes,
+        }));
+        self.bytes += bytes;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Config, Engine, WorkBudget, manifest_v4};
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_expr::{Expr, Program};
+    use rg_mosaic::MosaicScene;
+    use rg_plan::{Camera3857, GroundProjection};
+
+    const CAMERA: Camera3857 = Camera3857 {
+        bounds: [0., 0., 256., 256.],
+        width: 256,
+        height: 256,
+    };
+
+    fn index() -> CogIndex {
+        let level = |side| {
+            IfdMetaBuilder::new(side, side)
+                .tile_size(side, side)
+                .bbox(CAMERA.bounds)
+                .offsets_and_counts(vec![4096], vec![side * side])
+                .build()
+        };
+        CogIndexBuilder::from_ifds(vec![level(256), level(128)])
+            .epsg(3857)
+            .build()
+    }
+
+    fn geometry(engine: &mut Engine, scenes: &[MosaicScene], camera: Camera3857) -> Vec<u8> {
+        engine.submit_native_mosaic_with_sketch(
+            scenes.to_vec(),
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            Default::default(),
+            true,
+            None,
+        );
+        for _ in 0..200 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Yield => continue,
+                Action::NativeView(bytes) => {
+                    let decoded = manifest_v4::decode(&bytes).unwrap();
+                    assert_eq!(decoded.scenes.len(), scenes.len());
+                    assert!(decoded.vertex_count > 0 && decoded.index_count > 0);
+                    // Skip sequence number and residency commands. Compare every
+                    // byte of the scene records, levels, vertices and indices.
+                    let start = manifest_v4::HEADER_BYTES
+                        + 4 * manifest_v4::COMMAND_WORDS * decoded.commands.len();
+                    return bytes[start..].to_vec();
+                }
+                other => panic!("expected geometry, got {other:?}"),
+            }
+        }
+        panic!("no geometry");
+    }
+
+    #[test]
+    fn warm_mosaic_has_identical_geometry_and_zero_refits() {
+        let mut engine = Engine::new(Config {
+            gpu_expr: false,
+            ..Default::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.set_paged_native(true, 256);
+        let scenes: Vec<_> = (0..64)
+            .map(|id| {
+                let source = SourceId(id);
+                engine.register_source_index(source, index());
+                MosaicScene {
+                    inputs: vec![InputBinding::auto(source, 0)],
+                    bounds: None,
+                }
+            })
+            .collect();
+        let cold = geometry(&mut engine, &scenes, CAMERA);
+        assert_eq!(engine.scene_fits.fits, 64);
+        let zoomed = Camera3857 {
+            width: 128,
+            height: 128,
+            ..CAMERA
+        };
+        assert_ne!(geometry(&mut engine, &scenes, zoomed), cold);
+        assert_eq!(engine.scene_fits.fits, 128);
+        assert_eq!(geometry(&mut engine, &scenes, CAMERA), cold);
+        assert_eq!(engine.scene_fits.fits, 128);
+        engine.supersede_active();
+        engine.register_source_index(SourceId(3), index());
+        assert_eq!(engine.scene_fits.entries.len(), 126);
+        geometry(&mut engine, &scenes, CAMERA);
+        assert_eq!(engine.scene_fits.fits, 129);
+
+        engine.supersede_active();
+        let source = SourceId(4);
+        engine
+            .replay_active_query(crate::ReplayCause::StalePack { source })
+            .unwrap();
+        assert!(engine.sources.index(source).is_none());
+        assert_eq!(engine.scene_fits.entries.len(), 125);
+        engine.register_source_index(source, index());
+        geometry(&mut engine, &scenes, CAMERA);
+        assert_eq!(engine.scene_fits.fits, 130);
+    }
+
+    #[test]
+    fn exact_view_and_overview_required() {
+        let id = SourceId(1);
+        let sources = BTreeMap::from([(id, index())]);
+        let mut cache = SceneFits::default();
+        let auto = InputBinding::auto(id, 0);
+        let base = PageCamera::from(CAMERA);
+        let mut check = |input, display, masks, mode| {
+            let before = cache.fits;
+            let (view, _) = cache.fit(&sources, &[input], display, masks, mode).unwrap();
+            assert_eq!(cache.fits, before + 1);
+            view.resolved_ifd
+        };
+        use ResampleMode::{Bilinear, Nearest};
+        assert_eq!(check(auto, base, true, Nearest), 0);
+        assert_eq!(check(InputBinding::fixed(id, 1, 0), base, true, Nearest), 1);
+        check(auto, base, false, Nearest);
+        check(auto, base, true, Bilinear);
+        check(
+            auto,
+            PageCamera {
+                nearest: true,
+                ..base
+            },
+            true,
+            Nearest,
+        );
+        let mut moved = base;
+        moved.camera.bounds[2] = 256.0_f64.next_up();
+        check(auto, moved, true, Nearest);
+        let mut resized = base;
+        resized.camera.width += 1;
+        check(auto, resized, true, Nearest);
+        let mut p = GroundProjection {
+            matrix: [0.; 16],
+            viewport: [256; 2],
+        };
+        for (scale, height) in [(1., 256), (2., 256), (2., 257)] {
+            p.matrix[0] = scale;
+            p.viewport[1] = height;
+            check(
+                auto,
+                PageCamera {
+                    projection: Some(p),
+                    ..base
+                },
+                true,
+                Nearest,
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_source_replacement_drops_fit_and_charge() {
+        let mut engine = Engine::new(Config::default());
+        let inputs = [1, 2].map(|id| {
+            engine.register_source_index(SourceId(id), index());
+            InputBinding::auto(SourceId(id), 0)
+        });
+        engine
+            .scene_fits
+            .fit(
+                engine.sources.indices(),
+                &inputs,
+                CAMERA.into(),
+                true,
+                ResampleMode::Nearest,
+            )
+            .unwrap();
+        assert!(engine.scene_fits.bytes > 0);
+        engine.register_source_index(SourceId(2), index());
+        assert!(engine.scene_fits.entries.is_empty());
+        assert_eq!(engine.scene_fits.bytes, 0);
+    }
+
+    #[test]
+    fn byte_limit_evicts_least_recently_used_and_bypasses_oversize() {
+        let sources = BTreeMap::from([1, 2, 3].map(|id| (SourceId(id), index())));
+        let mut cache = SceneFits::default();
+        let visit = |cache: &mut SceneFits, id| {
+            cache
+                .fit(
+                    &sources,
+                    &[InputBinding::auto(SourceId(id), 0)],
+                    CAMERA.into(),
+                    true,
+                    ResampleMode::Nearest,
+                )
+                .unwrap()
+        };
+        let mut first = visit(&mut cache, 1);
+        let bytes = cache.bytes;
+        assert!(bytes > size_of::<Entry>());
+        first.0.tiles[0].tile.tile_id = 99;
+        cache.budget = 2 * bytes;
+        visit(&mut cache, 2);
+        assert_ne!(visit(&mut cache, 1).0.tiles[0].tile.tile_id, 99);
+        visit(&mut cache, 3);
+        assert_eq!(cache.bytes, cache.budget);
+        visit(&mut cache, 1);
+        assert_eq!(cache.fits, 3);
+        visit(&mut cache, 2);
+        assert_eq!(cache.fits, 4);
+        let mut small = SceneFits {
+            budget: bytes - 1,
+            ..Default::default()
+        };
+        assert!(visit(&mut small, 1).1.is_some());
+        assert_eq!(small.bytes, 0);
+        assert!(small.entries.is_empty());
+    }
+}

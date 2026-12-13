@@ -55,6 +55,7 @@ use query::{
 };
 mod block_stats;
 mod coverage;
+mod scene_fits;
 mod sources;
 mod zarr;
 use coverage::ValidityCache;
@@ -476,6 +477,7 @@ pub struct Engine {
     query: Option<ActiveQuery>,
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
+    scene_fits: scene_fits::SceneFits,
     /// Validity of fully streamed mosaic textures, for later coverage proofs.
     validity: ValidityCache,
     /// The host's native tile residency and GPU budget: every eviction decision.
@@ -544,6 +546,7 @@ impl Engine {
             query: None,
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
+            scene_fits: scene_fits::SceneFits::default(),
             validity: ValidityCache::default(),
             residency,
             ledger_residency: cfg.gpu_expr,

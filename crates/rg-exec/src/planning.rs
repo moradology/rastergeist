@@ -246,6 +246,11 @@ impl Engine {
             } => {
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
+                let display = rg_plan::PageCamera {
+                    camera: *camera,
+                    nearest: !pixels.bilinear,
+                    projection: *projection,
+                };
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
                     q.program.scalar().map(|p| p.insns()),
@@ -280,7 +285,11 @@ impl Engine {
                         },
                     };
                     let outcome = match if paged {
-                        planner.step_paged(self.sources.indices(), scenes, budget)
+                        let sources = self.sources.indices();
+                        planner.step_paged_with(sources, scenes, budget, |inputs, _, masks| {
+                            self.scene_fits
+                                .fit(sources, inputs, display, masks, q.resample)
+                        })
                     } else {
                         planner.step_with_resident_pixels(
                             self.sources.indices(),
@@ -316,11 +325,6 @@ impl Engine {
                             .collect();
                         if paged {
                             let cap = self.residency.cap_or(self.native_gpu_bytes);
-                            let display = rg_plan::PageCamera {
-                                camera: *camera,
-                                nearest: !pixels.bilinear,
-                                projection: *projection,
-                            };
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
                             if self.cfg.gpu_expr && !planner.meshes().is_empty() {

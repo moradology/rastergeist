@@ -723,6 +723,7 @@ impl Engine {
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);
         self.histogram_cache.invalidate(source);
+        self.scene_fits.invalidate(source);
         self.validity.invalidate(source);
         // Evictions for the replaced tiles ride the next manifest. A manifest
         // the host has not received is dropped first, not resurrected later.

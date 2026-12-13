@@ -1481,6 +1481,24 @@ impl MosaicPlanner {
         scenes: &[MosaicScene],
         budget: u64,
     ) -> Result<StepOutcome, PlanError> {
+        self.step_paged_with(sources, scenes, budget, |inputs, camera, analytics| {
+            plan_paged_scene_with_masks(sources, inputs, camera, analytics)
+        })
+    }
+
+    /// As [`Self::step_paged`], with a caller-provided fit for each independent
+    /// scene. Tile IDs, painter order and masks are always resolved here.
+    pub fn step_paged_with(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        budget: u64,
+        mut fit: impl FnMut(
+            &[InputBinding],
+            Camera3857,
+            bool,
+        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+    ) -> Result<StepOutcome, PlanError> {
         let mut cost = 0u64;
         loop {
             let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
@@ -1491,12 +1509,8 @@ impl MosaicPlanner {
                         mut layout,
                     } => {
                         if let Some(id) = remaining.pop() {
-                            let (view, mesh) = plan_paged_scene_with_masks(
-                                sources,
-                                &scenes[id].inputs,
-                                self.camera,
-                                self.analytics,
-                            )?;
+                            let (view, mesh) =
+                                fit(&scenes[id].inputs, self.camera, self.analytics)?;
                             let step_cost = view.proj_points.max(tiles_area(&view.tiles));
                             if let Some(mesh) = mesh {
                                 layout.view.proj_points += view.proj_points;
