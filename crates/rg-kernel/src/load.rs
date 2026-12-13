@@ -295,8 +295,8 @@ pub(crate) fn summary_from_counts(valid_cnt: usize, len: usize) -> Summary {
     }
 }
 
-/// `raw` is the decoded source value widened to f64. All supported sample
-/// types widen exactly, so equality here cannot invent a rounded sentinel.
+/// `raw` is the decoded source value widened to f64. Comparing in `f64` before
+/// narrowing to `f32` avoids inventing rounded sentinel matches for wide types.
 #[inline]
 pub fn nodata_matches(_sample_type: SampleType, nodata: Option<f64>, raw: f64) -> bool {
     nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan())
@@ -347,6 +347,8 @@ impl RawBlockSummary {
 #[inline]
 pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
     match ty {
+        SampleType::Bool | SampleType::Uint1 => v == 0.0 || v == 1.0,
+        SampleType::Uint4 => v.is_finite() && v.fract() == 0.0 && (0.0..=15.0).contains(&v),
         SampleType::Uint8 => {
             v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u8::MAX)).contains(&v)
         }
@@ -355,6 +357,7 @@ pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
                 && v.fract() == 0.0
                 && (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&v)
         }
+        SampleType::Uint12 => v.is_finite() && v.fract() == 0.0 && (0.0..=4095.0).contains(&v),
         SampleType::Uint16 => {
             v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&v)
         }
@@ -371,9 +374,21 @@ pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
                 && v.fract() == 0.0
                 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v)
         }
+        SampleType::Uint64 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=(u64::MAX as f64)).contains(&v)
+        }
+        SampleType::Int64 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && ((i64::MIN as f64)..=(i64::MAX as f64)).contains(&v)
+        }
         SampleType::Float32 => v.is_nan() || f64::from(v as f32) == v,
         SampleType::Float64 => true,
-        _ => true,
+        SampleType::Float16
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => true,
     }
 }
 
@@ -453,38 +468,68 @@ pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 
 #[inline]
 fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
-    match (st, bo) {
-        (SampleType::Uint1 | SampleType::Uint8, _) => bytes[0] as f64,
-        (SampleType::Int8, _) => (bytes[0] as i8) as f64,
-        (SampleType::Uint16, ByteOrder::Little) => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
-        (SampleType::Uint16, ByteOrder::Big) => u16::from_be_bytes([bytes[0], bytes[1]]) as f64,
-        (SampleType::Int16, ByteOrder::Little) => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
-        (SampleType::Int16, ByteOrder::Big) => i16::from_be_bytes([bytes[0], bytes[1]]) as f64,
-        (SampleType::Uint32, ByteOrder::Little) => {
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+    match st {
+        SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
+            bytes[0] as f64
         }
-        (SampleType::Uint32, ByteOrder::Big) => {
-            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        SampleType::Int8 => (bytes[0] as i8) as f64,
+        SampleType::Uint12 | SampleType::Uint16 => match bo {
+            ByteOrder::Little => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+            ByteOrder::Big => u16::from_be_bytes([bytes[0], bytes[1]]) as f64,
+        },
+        SampleType::Int16 => match bo {
+            ByteOrder::Little => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+            ByteOrder::Big => i16::from_be_bytes([bytes[0], bytes[1]]) as f64,
+        },
+        SampleType::Uint32 => match bo {
+            ByteOrder::Little => {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+            }
+            ByteOrder::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+        },
+        SampleType::Int32 => match bo {
+            ByteOrder::Little => {
+                i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+            }
+            ByteOrder::Big => i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+        },
+        SampleType::Uint64 => match bo {
+            ByteOrder::Little => u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+            ByteOrder::Big => u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+        },
+        SampleType::Int64 => match bo {
+            ByteOrder::Little => i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+            ByteOrder::Big => i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+        },
+        SampleType::Float32 => match bo {
+            ByteOrder::Little => {
+                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+            }
+            ByteOrder::Big => f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+        },
+        SampleType::Float64 => match bo {
+            ByteOrder::Little => f64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            ByteOrder::Big => f64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        },
+        SampleType::Float16
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => {
+            unimplemented!("unsupported sample type for scalar f64 decode: {st:?}")
         }
-        (SampleType::Int32, ByteOrder::Little) => {
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-        }
-        (SampleType::Int32, ByteOrder::Big) => {
-            i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-        }
-        (SampleType::Float32, ByteOrder::Little) => {
-            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-        }
-        (SampleType::Float32, ByteOrder::Big) => {
-            f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-        }
-        (SampleType::Float64, ByteOrder::Little) => f64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]),
-        (SampleType::Float64, ByteOrder::Big) => f64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]),
-        _ => 0.0,
     }
 }
 
@@ -552,5 +597,284 @@ mod tests {
                 "f32 nodata={nd} must not invent match"
             );
         }
+    }
+
+    #[test]
+    fn int64_and_uint64_decode_little_and_big_endian() {
+        let i64_samples: [i64; 8] = [0, 1, -1, 42, -9999, 16_777_217, 1_000_000_000_000, i64::MIN];
+        for bo in [ByteOrder::Little, ByteOrder::Big] {
+            let bytes: Vec<u8> = i64_samples
+                .iter()
+                .flat_map(|v| match bo {
+                    ByteOrder::Little => v.to_le_bytes(),
+                    ByteOrder::Big => v.to_be_bytes(),
+                })
+                .collect();
+            for (i, &expected) in i64_samples.iter().enumerate() {
+                let decoded = decode_sample_f64(&bytes[i * 8..(i + 1) * 8], SampleType::Int64, bo);
+                assert_eq!(decoded, expected as f64, "i64 {bo:?} lane {i}");
+            }
+
+            let mut out_f = [0.0f32; LANES];
+            let mut out_m = [0x00u8; LANES];
+            let sum = load_band_chunk(
+                RowView::Raw {
+                    bytes: &bytes,
+                    sample_type: SampleType::Int64,
+                    byte_order: bo,
+                    samples_per_pixel: 1,
+                    band_offset: 0,
+                    nodata: None,
+                },
+                0,
+                i64_samples.len(),
+                1.0,
+                0.0,
+                &mut out_f,
+                &mut out_m,
+            );
+            assert_eq!(sum, Summary::AllValid);
+            for (i, &expected) in i64_samples.iter().enumerate() {
+                assert_eq!(out_f[i], expected as f64 as f32, "i64 load {bo:?} lane {i}");
+                assert_eq!(out_m[i], 0xFF);
+            }
+        }
+
+        let u64_samples: [u64; 7] = [
+            0,
+            1,
+            42,
+            16_777_217,
+            1_000_000_000_000,
+            (1u64 << 53) - 1,
+            u64::MAX,
+        ];
+        for bo in [ByteOrder::Little, ByteOrder::Big] {
+            let bytes: Vec<u8> = u64_samples
+                .iter()
+                .flat_map(|v| match bo {
+                    ByteOrder::Little => v.to_le_bytes(),
+                    ByteOrder::Big => v.to_be_bytes(),
+                })
+                .collect();
+            for (i, &expected) in u64_samples.iter().enumerate() {
+                let decoded = decode_sample_f64(&bytes[i * 8..(i + 1) * 8], SampleType::Uint64, bo);
+                assert_eq!(decoded, expected as f64, "u64 {bo:?} lane {i}");
+            }
+
+            let mut out_f = [0.0f32; LANES];
+            let mut out_m = [0x00u8; LANES];
+            let sum = load_band_chunk(
+                RowView::Raw {
+                    bytes: &bytes,
+                    sample_type: SampleType::Uint64,
+                    byte_order: bo,
+                    samples_per_pixel: 1,
+                    band_offset: 0,
+                    nodata: None,
+                },
+                0,
+                u64_samples.len(),
+                1.0,
+                0.0,
+                &mut out_f,
+                &mut out_m,
+            );
+            assert_eq!(sum, Summary::AllValid);
+            for (i, &expected) in u64_samples.iter().enumerate() {
+                assert_eq!(out_f[i], expected as f64 as f32, "u64 load {bo:?} lane {i}");
+                assert_eq!(out_m[i], 0xFF);
+            }
+        }
+    }
+
+    #[test]
+    fn int64_and_uint64_nodata_compares_in_f64_before_narrowing_to_f32() {
+        // 16_777_216 and 16_777_217 both narrow to 16_777_216.0f32, and
+        // 2^53 - 2 and 2^53 - 1 both narrow to 2^53 as f32, yet remain distinct in f64.
+        let i64_samples: [i64; 5] = [
+            -9999,
+            16_777_216,
+            16_777_217,
+            (1i64 << 53) - 2,
+            (1i64 << 53) - 1,
+        ];
+        let i64_bytes: Vec<u8> = i64_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut out_f = [0.0f32; LANES];
+        let mut out_m = [0x00u8; LANES];
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &i64_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(16_777_216.0),
+            },
+            0,
+            i64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::Mixed);
+        assert_eq!(&out_m[..5], &[0xFF, 0x00, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(out_f[0], -9999.0);
+        assert_eq!(out_f[1], 0.0);
+        assert_eq!(out_f[2], 16_777_217.0f64 as f32);
+
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &i64_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(((1i64 << 53) - 2) as f64),
+            },
+            0,
+            i64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::Mixed);
+        assert_eq!(&out_m[..5], &[0xFF, 0xFF, 0xFF, 0x00, 0xFF]);
+
+        let u64_samples: [u64; 4] = [0, 16_777_216, 16_777_217, (1u64 << 53) - 1];
+        let u64_bytes: Vec<u8> = u64_samples.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let sum = load_band_chunk(
+            RowView::Raw {
+                bytes: &u64_bytes,
+                sample_type: SampleType::Uint64,
+                byte_order: ByteOrder::Big,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(16_777_216.0),
+            },
+            0,
+            u64_samples.len(),
+            1.0,
+            0.0,
+            &mut out_f,
+            &mut out_m,
+        );
+        assert_eq!(sum, Summary::Mixed);
+        assert_eq!(&out_m[..4], &[0xFF, 0x00, 0xFF, 0xFF]);
+
+        // Unrepresentable sentinels must never match.
+        for nd in [-1.0, 0.5, f64::NAN, f64::INFINITY] {
+            assert!(!nodata_representable(SampleType::Uint64, nd));
+            let sum = load_band_chunk(
+                RowView::Raw {
+                    bytes: &u64_bytes,
+                    sample_type: SampleType::Uint64,
+                    byte_order: ByteOrder::Big,
+                    samples_per_pixel: 1,
+                    band_offset: 0,
+                    nodata: Some(nd),
+                },
+                0,
+                u64_samples.len(),
+                1.0,
+                0.0,
+                &mut out_f,
+                &mut out_m,
+            );
+            assert_eq!(sum, Summary::AllValid, "u64 nodata={nd}");
+        }
+        assert!(nodata_representable(SampleType::Uint64, 0.0));
+        assert!(nodata_representable(SampleType::Uint64, u64::MAX as f64));
+        assert!(nodata_representable(SampleType::Int64, i64::MIN as f64));
+        assert!(nodata_representable(SampleType::Int64, i64::MAX as f64));
+        assert!(!nodata_representable(SampleType::Int64, 0.5));
+        assert!(!nodata_representable(SampleType::Int64, f64::NAN));
+    }
+
+    #[test]
+    fn int64_and_uint64_band_math_norm_diff() {
+        use crate::{Frame, Validity};
+        use rg_expr::{Expr, Program};
+
+        // (b1 - b0) / (b1 + b0)
+        let expr = Expr::div(
+            Expr::sub(Expr::band(1), Expr::band(0)),
+            Expr::add(Expr::band(1), Expr::band(0)),
+        );
+        let program = Program::compile(&expr).unwrap();
+
+        // Int64 (little-endian): valid small, valid large, nodata in b0, zero denominator
+        let i64_b0: [i64; 4] = [100, 1_000_000_000, -9999, -50];
+        let i64_b1: [i64; 4] = [300, 3_000_000_000, 500, 50];
+        let b0_bytes: Vec<u8> = i64_b0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b1_bytes: Vec<u8> = i64_b1.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut frame = Frame::new();
+        let inputs = [
+            RowView::Raw {
+                bytes: &b0_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(-9999.0),
+            },
+            RowView::Raw {
+                bytes: &b1_bytes,
+                sample_type: SampleType::Int64,
+                byte_order: ByteOrder::Little,
+                samples_per_pixel: 1,
+                band_offset: 0,
+                nodata: Some(-9999.0),
+            },
+        ];
+        let out = frame.eval_chunk(&program, &inputs, 0, 4);
+        let Validity::Mixed(mask) = frame.validity(out) else {
+            panic!("expected mixed validity for i64 norm_diff");
+        };
+        assert_eq!(&mask[..4], &[0xFF, 0xFF, 0x00, 0x00]);
+        assert!((frame.f[out].0[0] - 0.5).abs() < 1e-6);
+        assert!((frame.f[out].0[1] - 0.5).abs() < 1e-6);
+
+        // Uint64 (big-endian, interleaved 2-band tile): valid small, valid large, nodata, 0/0
+        let u64_pairs: [(u64, u64); 4] = [
+            (200, 600),
+            (2_000_000_000, 6_000_000_000),
+            (9999, 500),
+            (0, 0),
+        ];
+        let interleaved: Vec<u8> = u64_pairs
+            .iter()
+            .flat_map(|(a, b)| [a.to_be_bytes(), b.to_be_bytes()])
+            .flatten()
+            .collect();
+        let inputs = [
+            RowView::Raw {
+                bytes: &interleaved,
+                sample_type: SampleType::Uint64,
+                byte_order: ByteOrder::Big,
+                samples_per_pixel: 2,
+                band_offset: 0,
+                nodata: Some(9999.0),
+            },
+            RowView::Raw {
+                bytes: &interleaved,
+                sample_type: SampleType::Uint64,
+                byte_order: ByteOrder::Big,
+                samples_per_pixel: 2,
+                band_offset: 1,
+                nodata: Some(9999.0),
+            },
+        ];
+        let out = frame.eval_chunk(&program, &inputs, 0, 4);
+        let Validity::Mixed(mask) = frame.validity(out) else {
+            panic!("expected mixed validity for u64 norm_diff");
+        };
+        assert_eq!(&mask[..4], &[0xFF, 0xFF, 0x00, 0x00]);
+        assert!((frame.f[out].0[0] - 0.5).abs() < 1e-6);
+        assert!((frame.f[out].0[1] - 0.5).abs() < 1e-6);
     }
 }

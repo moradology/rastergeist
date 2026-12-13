@@ -93,9 +93,11 @@ impl Block {
             SampleType::Int16,
             SampleType::Uint32,
             SampleType::Int32,
+            SampleType::Uint64,
+            SampleType::Int64,
             SampleType::Float32,
             SampleType::Float64,
-        ][rng.pick(8) as usize];
+        ][rng.pick(10) as usize];
         let indexed = rng.nodata();
         let runtime = if rng.pick(2) == 0 {
             indexed
@@ -125,9 +127,11 @@ impl Block {
                 SampleType::Int16 => bytes.extend((x as i16).to_le_bytes()),
                 SampleType::Uint32 => bytes.extend((x as u32).to_le_bytes()),
                 SampleType::Int32 => bytes.extend((x as i32).to_le_bytes()),
+                SampleType::Uint64 => bytes.extend((x as u64).to_le_bytes()),
+                SampleType::Int64 => bytes.extend((x as i64).to_le_bytes()),
                 SampleType::Float32 => bytes.extend((x as f32).to_le_bytes()),
                 SampleType::Float64 => bytes.extend(x.to_le_bytes()),
-                _ => unreachable!("generator uses the eight scalar VM types"),
+                _ => unreachable!("generator uses the ten scalar VM types"),
             }
             let raw = decode_sample_f64(&bytes[start..], ty, ByteOrder::Little);
             summary.record(ty, indexed, raw);
