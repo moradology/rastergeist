@@ -689,10 +689,14 @@ impl Engine {
     /// by the ledger). A change drops what the ledger believes the host
     /// holds: the host starts the new path empty.
     pub fn set_paged_native(&mut self, on: bool, page_size: u32) {
+        if (self.cfg.paged_native, self.cfg.page_size) == (on, page_size) {
+            return;
+        }
+        let owner = self.residency.view_query();
         self.cfg.paged_native = on;
         self.cfg.page_size = page_size;
         let dropped = self.residency.set_paged(on, page_size);
-        self.residency_event(dropped);
+        self.residency_wiped(owner, dropped);
     }
 
     /// The host could not install Manifest v4 `seq`: roll back exactly its delta.
@@ -731,8 +735,20 @@ impl Engine {
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     pub fn clear_native_residency(&mut self) {
         self.mask_cache.clear();
+        let owner = self.residency.view_query();
         let dropped = self.residency.clear();
-        self.residency_event(dropped);
+        self.residency_wiped(owner, dropped);
+    }
+
+    // A delivered view has no queued manifest to drop, but its running owner
+    // still depends on the pages. A viewport composite may be replacing it.
+    fn residency_wiped(&mut self, owner: Option<QueryId>, dropped: bool) {
+        if dropped {
+            self.clear_pending_manifests();
+        }
+        if self.query.as_ref().is_some_and(|q| Some(q.id) == owner) {
+            self.cancel_residency_run();
+        }
     }
 
     pub(crate) fn clear_pending_manifests(&mut self) {
@@ -756,6 +772,10 @@ impl Engine {
             return;
         }
         self.clear_pending_manifests();
+        self.cancel_residency_run();
+    }
+
+    fn cancel_residency_run(&mut self) {
         if let Some(q) = &self.query
             && q.phase.run().is_some()
         {

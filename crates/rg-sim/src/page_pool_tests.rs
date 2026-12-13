@@ -1891,9 +1891,9 @@ fn warm_count_composite_with_duplicate_stack_entries_preserves_multiplicity() {
 
     // Submit a Count composite with two identical (source, band) stack entries.
     e.submit_composite(
-        vec![scene.clone(), scene],
+        vec![scene.clone(), scene.clone()],
         cam,
-        prog,
+        prog.clone(),
         rg_exec::CompositeOp::Count,
         false,
         false,
@@ -1921,6 +1921,31 @@ fn warm_count_composite_with_duplicate_stack_entries_preserves_multiplicity() {
         .expect("two-entry duplicate Count readout");
     assert!(readout.valid);
     assert_eq!(readout.value, 2.0);
+
+    // The worker drops the previous view on the first viewport patch.
+    e.submit_composite(
+        vec![scene.clone(), scene.clone()],
+        cam,
+        prog.clone(),
+        rg_exec::CompositeOp::Count,
+        true,
+        false,
+        None,
+    );
+    let mut cleared = false;
+    net.drive(&mut e, |e, a| {
+        if let Action::Emit { token, .. } = a {
+            if !cleared {
+                e.clear_native_residency();
+                assert_eq!(e.take_residency_cancellation(), None);
+                cleared = true;
+            }
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(cleared);
 }
 
 #[test]
@@ -1988,6 +2013,135 @@ fn duplicate_scene_slot_formula_switch_matches_evaluated_histogram() {
 }
 
 #[test]
+fn replacing_retained_source_preserves_active_mirrors() {
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 64,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(98, 64, 8192);
+    let file = make_cog(128, 64, false, |_, _| 7);
+    let cam = camera(64., 64., 128, 1.);
+    for id in [SourceId(1), SourceId(2)] {
+        e.register_source_index(id, parse_cog(&file).unwrap());
+        net.add_source(id, file.clone(), "warm");
+        e.submit_native_camera(
+            vec![InputBinding::auto(id, 0)],
+            cam,
+            Program::compile(&Expr::band(0)).unwrap(),
+            vec![],
+        );
+        net.drive(&mut e, |e, a| {
+            if let Action::NativeBandStrip { token, .. } = a {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(e.band_pool_stats().count(), 2);
+    let q = e.submit_native_camera_with_sketch(
+        vec![InputBinding::auto(SourceId(2), 0)],
+        cam,
+        Program::compile(&Expr::band_scaled(0, 1., 1.)).unwrap(),
+        vec![],
+        Some((0., 16., 16)),
+    );
+    let mut replaced = false;
+    let stats = net
+        .drive(&mut e, |e, a| {
+            assert!(matches!(a, Action::GpuLayer(_)));
+            let before = e.resident_lane(q, 0, 0, 0, 0).unwrap();
+            e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+            assert_eq!(e.resident_lane(q, 0, 0, 0, 0), Some(before));
+            replaced = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(replaced);
+    assert_eq!(stats.histogram.unwrap().valid_count, 128 * 128);
+}
+
+#[test]
+fn raw_mosaic_prunes_only_with_dynamic_coverage() {
+    let render = |dynamic_coverage| {
+        let mut e = Engine::new(Config {
+            gpu_expr: true,
+            dynamic_coverage,
+            page_size: 16,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        e.set_lut_opaque(true);
+        let mut net = SimNet::new(97, 64, 8192);
+        let scenes: Vec<_> = (1..=2)
+            .map(|i| {
+                let id = SourceId(i);
+                let file = make_cog(96, 16, false, |x, y| (100 * i + x + y) as u16);
+                e.register_source_index(id, parse_cog(&file).unwrap());
+                net.add_source(id, file, "raw");
+                rg_exec::MosaicScene {
+                    inputs: vec![InputBinding::auto(id, 0)],
+                    bounds: None,
+                }
+            })
+            .collect();
+        let cam = camera(48., 48., 96, 1.);
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        // Warm just the opaque upper scene, then introduce a cold lower one.
+        e.submit_native_mosaic(
+            vec![scenes[1].clone()],
+            cam,
+            program.clone(),
+            Default::default(),
+        );
+        let mut drive = |e: &mut Engine| {
+            let mut strips = 0;
+            let stats = net
+                .drive(e, |e, action| {
+                    match action {
+                        Action::GpuLayer(_) => {}
+                        Action::NativeBandStrip { token, .. } => {
+                            strips += 1;
+                            e.release(token);
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (strips, stats)
+        };
+        assert!(drive(&mut e).0 > 0);
+        let q = e.submit_native_mosaic_with_pixels(
+            scenes,
+            cam,
+            program,
+            Default::default(),
+            rg_exec::ResidentPixels {
+                bilinear: false,
+                ..Default::default()
+            },
+            true,
+            Some((0., 400., 40)),
+        );
+        let (strips, stats) = drive(&mut e);
+        let pixels: Vec<_> = (0..96 * 96)
+            .map(|i| e.resident_lane(q, 1, 0, i % 96, i / 96).unwrap())
+            .collect();
+        let hist = stats.histogram.unwrap();
+        assert_eq!(hist.valid_count, 96 * 96);
+        (strips, pixels, hist)
+    };
+    let (all, pixels, hist) = render(false);
+    let (pruned, visible, actual) = render(true);
+    assert_eq!((all, pruned), (36, 0), "six by six cold lower tiles");
+    assert_eq!(visible, pixels);
+    assert_eq!(actual, hist);
+}
+
+#[test]
 fn clear_native_residency_after_gpu_layer_does_not_poison_histogram_cache() {
     let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
     let cam = camera(64., 64., 128, 1.);
@@ -2051,30 +2205,32 @@ fn clear_native_residency_after_gpu_layer_does_not_poison_histogram_cache() {
     })
     .unwrap();
 
-    // 2. Submit b0 + 1, consume GpuLayer, then clear_native_residency() before evaluation.
-    e.submit_native_camera_with_sketch(
-        inputs.clone(),
-        cam,
-        p_inc.clone(),
-        Vec::new(),
-        hist_spec,
-    );
-    let mut cleared = false;
-    net.drive(&mut e, |e, a| {
-        match a {
-            Action::GpuLayer(_) => {
-                e.clear_native_residency();
-                cleared = true;
+    // 2. Only a destructive change after GpuLayer delivery cancels the owner.
+    for change_paging in [false, true] {
+        let q = e.submit_native_camera_with_sketch(
+            inputs.clone(),
+            cam,
+            p_inc.clone(),
+            Vec::new(),
+            hist_spec,
+        );
+        loop {
+            match e.poll(WorkBudget::UNLIMITED) {
+                Action::GpuLayer(_) => break,
+                Action::Yield => {}
+                other => panic!("{other:?}"),
             }
-            Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
-                e.release(token);
-            }
-            _ => {}
         }
-        Ok(())
-    })
-    .unwrap();
-    assert!(cleared, "expected GpuLayer before clearing residency");
+        e.set_paged_native(true, 64);
+        assert_eq!(e.take_residency_cancellation(), None);
+        if change_paging {
+            e.set_paged_native(true, 32);
+        } else {
+            e.clear_native_residency();
+        }
+        assert_eq!(e.take_residency_cancellation(), Some(q));
+        assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Idle));
+    }
 
     // 3. Submit the exact same b0 + 1 again: must NOT return a cached 0-count histogram!
     e.submit_native_camera_with_sketch(inputs, cam, p_inc, Vec::new(), hist_spec);

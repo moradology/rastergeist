@@ -335,6 +335,11 @@ impl Engine {
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
                             if self.cfg.gpu_expr && !planner.meshes().is_empty() {
+                                let geometry_confirmed = scenes
+                                    .iter()
+                                    .flat_map(|s| &s.inputs)
+                                    .all(|b| self.sources.geometry_confirmed(b.source));
+                                let lut_opaque = self.residency.paged_limits(cap).lut_opaque;
                                 let views: Option<Vec<_>> = planner
                                     .meshes()
                                     .iter()
@@ -370,7 +375,26 @@ impl Engine {
                                                 tile: l.tile,
                                             })
                                             .collect();
+                                        // Only display pages are pruned. HistogramOnly work
+                                        // is scheduled separately from the full layout below.
+                                        let can_occlude = crate::occlusion::decide_occlusion(
+                                            crate::occlusion::OcclusionContext {
+                                                first_valid: layout.kind
+                                                    == rg_core::CompositeKind::FirstValid,
+                                                dynamic_coverage: self.cfg.dynamic_coverage,
+                                                lut_opaque: lut_opaque || expr.rgb(),
+                                                nearest_sampling: expr.nearest_only()
+                                                    || expr.opaque_by_domain(),
+                                                geometry_confirmed,
+                                                analytics_needs_tile: false,
+                                                evidence: Some(
+                                                    crate::occlusion::OpacityEvidence::RawBandEval,
+                                                ),
+                                            },
+                                        )
+                                        .should_prune();
                                         Some(crate::band_pool::BandScene {
+                                            can_occlude,
                                             index: *id as u32,
                                             group,
                                             mesh: Some(mesh),
@@ -862,6 +886,7 @@ impl Engine {
                                     .plan_bands(
                                         q.id,
                                         vec![crate::band_pool::BandScene {
+                                            can_occlude: false,
                                             index: 0,
                                             group: crate::residency::GroupId::ZERO,
                                             expr,

@@ -101,6 +101,7 @@ impl BandWork {
 
 pub(crate) struct BandScene<'a> {
     pub index: u32,
+    pub can_occlude: bool,
     pub group: GroupId,
     pub expr: Expression,
     pub mesh: Option<&'a SceneMesh>,
@@ -144,7 +145,13 @@ impl BandPools {
             }
         }
         if changed {
-            self.installed = None;
+            if self.installed.as_ref().is_some_and(|(_, _, scenes)| {
+                scenes
+                    .values()
+                    .any(|(_, expr)| expr.inputs.iter().any(|b| b.key.0 == source))
+            }) {
+                self.installed = None;
+            }
             self.proofs.clear();
         }
         changed
@@ -317,17 +324,7 @@ impl BandPools {
             ((py + 1) * page).min(dims[1]),
         );
         let by_domain = expr.opaque_by_domain();
-        if !crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
-            first_valid: true,
-            dynamic_coverage: true,
-            lut_opaque: true,
-            nearest_sampling: by_domain || expr.nearest_only(),
-            geometry_confirmed: true,
-            analytics_needs_tile: false,
-            evidence: Some(crate::occlusion::OpacityEvidence::RawBandEval),
-        })
-        .should_prune()
-        {
+        if !by_domain && !expr.nearest_only() {
             return false;
         }
         let mut sources = Vec::with_capacity(expr.inputs.len());
@@ -633,6 +630,7 @@ impl BandPools {
         for (view, desired) in views.into_iter().zip(footprints) {
             let BandScene {
                 index,
+                can_occlude,
                 group,
                 expr,
                 mesh,
@@ -844,17 +842,7 @@ impl BandPools {
             }
             payload.extend_from_slice(&words);
             if let Some(mesh) = mesh {
-                if crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
-                    first_valid: true,
-                    dynamic_coverage: true,
-                    lut_opaque: limits.lut_opaque || expr.rgb(),
-                    nearest_sampling: true,
-                    geometry_confirmed: true,
-                    analytics_needs_tile: false,
-                    evidence: Some(crate::occlusion::OpacityEvidence::RawBandEval),
-                })
-                .should_prune()
-                {
+                if can_occlude {
                     if scene_count > 1 && expr.nearest_only() && !expr.opaque_by_domain() {
                         if previous.get(&index).is_some_and(|p| p.words != words) {
                             previous.remove(&index);
@@ -1095,6 +1083,7 @@ mod tests {
         .enumerate()
         .map(|(i, expr)| BandScene {
             index: i as u32,
+            can_occlude: true,
             group: ledger.group(&[InputBinding::fixed(expr.inputs[0].key.0, 0, 0)]),
             expr,
             mesh: Some(&mesh),
