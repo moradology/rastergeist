@@ -783,6 +783,22 @@ impl Engine {
     pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
         self.residency.eval_lane(query, samples)
     }
+
+    /// Evaluate a texel from the delivered raw pages at the renderer's selected level.
+    pub fn resident_lane(
+        &self,
+        query: QueryId,
+        scene: u32,
+        level: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<Vec<u32>> {
+        self.residency
+            .host_pools()
+            .1
+            .resident_lane(query, scene, level, x, y)
+    }
+
     pub fn set_stack_limit(&mut self, k: u32) {
         self.stack_limit = k.min(16) as usize;
     }

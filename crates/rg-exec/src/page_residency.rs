@@ -388,6 +388,24 @@ impl PageState {
             })
             .map(|p| (p.slot, p.mapped))
     }
+    /// Resolve a cursor texel only within the mapped, uploaded row prefix.
+    pub fn ready_band_texel(&self, ifd: u16, x: u32, y: u32) -> Option<(Slot, usize)> {
+        let group = GroupId::ZERO;
+        let [width, height] = self.levels.get(&(group, ifd))?.dims;
+        if x >= width || y >= height {
+            return None;
+        }
+        let size = 1 << self.page_log2();
+        let page = self.pages.get(&PageKey {
+            group,
+            ifd,
+            px: x / size,
+            py: y / size,
+        })?;
+        (page.mapped && y % size < u32::from(page.ready))
+            .then_some((page.slot, ((y % size) * size + x % size) as usize))
+    }
+
     pub fn page_log2(&self) -> u8 {
         self.pool.map_or(PAGE_LOG2, |p| p.page_log2)
     }

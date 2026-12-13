@@ -2265,7 +2265,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: !singleViewport, pagedNative: pagedActive(), privateUnpack: true }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: !singleViewport, pagedNative: pagedActive(), privateUnpack: true, rawCpuMirror: false }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -2708,7 +2708,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // (which can grow and detach WASM memory).
         const bytes = abi.view(rec.query);
         native.rawQuery = rec.query;
-        if (code === 9 && !relay) native.evalLane = (samples,scene) => abi.evalLane(rec.query, native.mosaicClaims ? [scene.index,...samples] : samples);
+        if (code === 9 && !relay) {
+          const query = rec.query;
+          native.residentLane = (scene, level, x, y) => abi.residentLane(query, scene, level, x, y);
+        }
         const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
         run.to("installing", { view: rec.query, job: installJob(native.manifestSteps(bytes), seq) });
         if (!installManifest()) {

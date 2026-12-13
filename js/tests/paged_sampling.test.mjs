@@ -493,6 +493,11 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
       arenaBytes: 1 << 24, mesh: false, slowMo: "off" };
     return {
       ready,
+      inspect: (x, y) => receive("inspected", () => send("inspect", { x, y })),
+      async restore() {
+        await receive("done", () => send("testContextLoss"));
+        await receive("pixels", () => send("readPixels"));
+      },
       async render(view) {
         maxFrameDraws = 0;
         const done = await receive("done", () => send("nativeTiles3857", { ...query, ...view }));
@@ -569,6 +574,18 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
       gpuBytes: pan.frame.counters.gpuBytes, ledgerGpuBytes: pan.frame.counters.pagedLedger?.gpuBytes ?? null,
       panCacheBytes: pan.frame.counters.panCacheBytes ?? 0,
       divergences: pan.frame.counters.paged?.divergences ?? null, ...check(pan.frame, VIEWS.x8, true, 1) };
+    if (name === "a0") {
+      record.cursor = [];
+      const irBytes = compileFormula("b0*2+3", { b0: 0 });
+      for (const left of [1000, 1032, 1000]) {
+        const { frame } = await s.render({ bounds: [left, 1968, left + 32, 2000], width: 128, height: 128, resample: 0, irBytes });
+        const { gpu, exact } = await s.inspect(left + 7.5, 1990.5);
+        record.cursor.push([gpu?.value, exact?.value, frame.counters.paged.bandPools.map(p => p.cpuSampleBytes)]);
+      }
+      record.nodata = (await s.inspect(1031.5, 1968.5)).gpu?.valid;
+      await s.restore();
+      record.restored = (await s.inspect(1007.5, 1990.5)).gpu?.value;
+    }
     out.configs[name] = record;
     s.close();
   }
@@ -785,6 +802,10 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
     assert.ok(result, "Chrome exited before reporting the end-to-end run");
     assert.ok(!result.error, result.error);
     const { a0, a1, auto } = result.configs;
+    // (1 + col + 2 * row) * 2 + 3 at row 9 and columns 7, 39, 7.
+    assert.deepEqual(a0.cursor, [[55, 55, [0]], [119, 119, [0]], [55, 55, [0]]]);
+    assert.equal(a0.nodata, false);
+    assert.equal(a0.restored, 55);
     const brief = (c) => Object.fromEntries(Object.entries(c.views).map(([k, v]) => [k,
       { draws: v.draws, bad: v.bad, off1: v.off1, gpuBytes: v.gpuBytes, ledger: v.ledgerGpuBytes, pool: v.paged?.pool ?? null }]));
     t.diagnostic("v4 L_max=2048 " + JSON.stringify(brief(a0)));

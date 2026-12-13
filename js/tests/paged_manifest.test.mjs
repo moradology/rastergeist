@@ -579,7 +579,12 @@ test("scoped POOL words preserve native format and exact slot bytes", () => {
   }
 });
 
-test("multi-scene GPU-expression mosaic merges shared poolId level tables and binds per-scene UBO parameters", () => {
+for (const rawCpuMirror of [undefined, false]) {
+  test(`GPU mosaic shares a pool and binds per-scene UBOs (rawCpuMirror=${rawCpuMirror ?? "default"})`,
+    () => checkSharedBandPool(rawCpuMirror));
+}
+
+function checkSharedBandPool(rawCpuMirror) {
   const gl = new MockWebGL2();
   const uboUploads = [], uboBinds = [];
   gl.UNIFORM_BUFFER ??= 0x8a11;
@@ -604,7 +609,7 @@ test("multi-scene GPU-expression mosaic merges shared poolId level tables and bi
     if (target === gl.UNIFORM_BUFFER) uboBinds.push(offset);
     return origBindRange?.(target, index, buffer, offset, size);
   };
-  const r = direct(gl);
+  const r = direct(gl, { rawCpuMirror });
   const f0 = new PagedFixture({
     levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: () => 10 }],
     pageLog2: 4, atlasLog2: 1, origin: [0, 0], res: 10, group: 0,
@@ -662,10 +667,16 @@ test("multi-scene GPU-expression mosaic merges shared poolId level tables and bi
   assert.ok(bandPool.sceneLevels.get(0)?.has(1), "scene 1 IFD preserved in shared pool");
   assert.equal(r.rawPass.tiers.size, 1, "identical scene signatures share one tier-1 shader");
 
+  const meshBytes = r.cpuBytes;
   // Upload a U16 strip for each scene's IFD into the shared pool.
   assert.equal(r.upload(Uint32Array.from([1, 0, 0, 0, 0, 0, 16, 16, 16, 2, 1]), new Uint16Array(256).fill(10)), true);
   assert.equal(r.upload(Uint32Array.from([1, 0, 1, 0, 0, 0, 16, 16, 16, 2, 1]), new Uint16Array(256).fill(20)), true);
 
+  const expected = rawCpuMirror === false ? 0 : 2 * 256 * 2;
+  assert.equal(bandPool.sampleBytes, expected);
+  assert.equal(r.cpuBytes - meshBytes, expected);
+  assert.equal(bandPool.rawWord(1, 0, 0, 0), expected ? 20 : null);
+  assert.ok(bandPool.locate(1, 0, 0, 0));
   uboUploads.length = 0;
   uboBinds.length = 0;
   r.draw([-50, -200, 400, 50], 64, 64, false);
@@ -677,7 +688,8 @@ test("multi-scene GPU-expression mosaic merges shared poolId level tables and bi
   assert.equal(uboUploads[0][1][10], f32Bits(-5.0), "scene 1 addOffset uploaded");
   assert.notEqual(uboBinds[0], uboBinds.at(-1), "scene 0 and scene 1 bound distinct UBO ring offsets");
   r.dispose();
-});
+  assert.equal(r.cpuBytes, 0);
+}
 
 test("PagePool.read, PagePool.readRect and NativeRenderer.lookup return null on lost WebGL2 context", () => {
   const gl = new MockWebGL2();

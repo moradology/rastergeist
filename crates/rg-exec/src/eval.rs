@@ -352,6 +352,16 @@ impl Engine {
                 };
                 let mut windows = aligned(slots);
                 let mut physical = vec![RowView::Invalid; if companions { 0 } else { slots }];
+                let mut mirrored = if needs_mirrors {
+                    self.residency.bands().analytics_rows(
+                        q.id,
+                        scene.unwrap_or(0),
+                        tile.unwrap(),
+                        &unit.deps,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let mut masked = Vec::with_capacity(windows.len());
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -377,40 +387,20 @@ impl Engine {
                         physical[dep.input_idx as usize] =
                             band.view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
-                    let mirrored = if needs_mirrors {
-                        let tile = tile.unwrap();
-                        self.residency.bands().analytics_rows(
-                            q.id,
-                            scene.unwrap_or(0),
-                            tile,
-                            unit.output_rect.y0 + local_y as u32,
-                            &unit.deps,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    let mut combined;
                     let row_views = if companions {
                         read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
                         masked.extend(windows.iter().map(InputWindow::view));
                         &masked
-                    } else if mirrored.is_empty() {
-                        &physical
-                    } else {
-                        combined = physical.clone();
-                        for (slot, sample_type, nodata, bytes) in &mirrored {
-                            if *slot < combined.len() {
-                                combined[*slot] = RowView::Raw {
-                                    bytes,
-                                    sample_type: *sample_type,
-                                    nodata: *nodata,
-                                    byte_order: rg_core::ByteOrder::Little,
-                                    samples_per_pixel: 1,
-                                    band_offset: 0,
-                                };
+                    } else if !mirrored.is_empty() {
+                        masked.extend_from_slice(&physical);
+                        for input in &mut mirrored {
+                            if let Some(view) = masked.get_mut(input.slot) {
+                                *view = input.view(unit.output_rect.y0 + local_y as u32);
                             }
                         }
-                        &combined
+                        &masked
+                    } else {
+                        &physical
                     };
                     let row_out_base = local_y * w * bpp;
                     if let Some(plan) = &fused_camera {

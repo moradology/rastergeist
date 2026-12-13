@@ -411,6 +411,12 @@ export class Abi {
    */
   setStackLimit(k) { this.run(cmd(63).u32(k)); }
   setGpuExpr(on) { this.run(cmd(50).bool(on)); }
+  /** Evaluate the displayed raw texel without consulting the decoded block cache. */
+  residentLane(query, scene, level, x, y) {
+    const n = this.x.rg_resident_lane(this.handle, query, scene, level, x, y, this.outPtr, this.outCap);
+    if (n < 0) throw new AbiError("Invalid resident lane", n);
+    return n ? new Uint32Array(this.memory.buffer, this.outPtr, n).slice() : null;
+  }
   /** Raw native bit patterns in binding order; packed R32UI words per output channel. */
   evalLane(query, samples) {
     if (samples.length > 256) throw new RangeError("Too many lane inputs");

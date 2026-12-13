@@ -1556,6 +1556,18 @@ impl Session {
         self.engine.eval_lane(query, samples)
     }
 
+    /// Evaluate a texel from the delivered raw pages at the renderer's selected level.
+    pub fn resident_lane(
+        &self,
+        query: QueryId,
+        scene: u32,
+        level: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<Vec<u32>> {
+        self.engine.resident_lane(query, scene, level, x, y)
+    }
+
     /// The delivered manifest, or the still-queued proposal for the requested query.
     /// An unconsumed proposal never replaces the delivered mailbox.
     pub fn view(&self, query: QueryId) -> &[u8] {

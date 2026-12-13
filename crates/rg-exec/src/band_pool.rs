@@ -165,6 +165,36 @@ impl BandPools {
         let (&scene, samples) = samples.split_first()?;
         scenes.get(&scene)?.1.lane(samples)
     }
+
+    // Use the delivered scene's physical IFDs, including distinct overview
+    // numbering across inputs. Never interpret an unready or recycled slot.
+    pub fn resident_lane(
+        &self,
+        query: QueryId,
+        scene: u32,
+        level: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<Vec<u32>> {
+        let (q, _, scenes) = self.installed.as_ref()?;
+        if *q != query {
+            return None;
+        }
+        let (group, expr) = scenes.get(&scene)?;
+        let mut samples = Vec::with_capacity(expr.inputs.len());
+        for b in &expr.inputs {
+            let p = self.pools.get(&(*group, b.key))?;
+            let ifd = *b.levels.get(level)?;
+            let (slot, index) = p.pages.ready_band_texel(ifd, x, y)?;
+            let n = b.sample.bytes_per_sample();
+            let offset = index * n;
+            let mut word = [0; 4];
+            word[..n].copy_from_slice(&p.mirror.get(&slot)?.bytes[offset..offset + n]);
+            samples.push(u32::from_le_bytes(word));
+        }
+        expr.lane(&samples)
+    }
+
     pub fn observe(&mut self, pool: u32, id: u32, y0: u32, y1: u32, data: &[u8]) {
         let p = self
             .pools
@@ -241,37 +271,28 @@ impl BandPools {
             })
             .collect()
     }
+    // Resolve missing inputs once per strip. The physical block rows fill the other slots.
     pub fn analytics_rows(
         &self,
         query: QueryId,
         scene: u32,
         tile: NativeTileSpec,
-        y: u32,
         deps: &[rg_plan::BlockDep],
-    ) -> Vec<(usize, SampleType, Option<f64>, Vec<u8>)> {
-        let mut rows = Vec::new();
-        for (i, (b, p, ifd)) in self
-            .tile_inputs(query, scene, tile)
+    ) -> Vec<AnalyticsRow<'_>> {
+        self.tile_inputs(query, scene, tile)
             .into_iter()
             .flatten()
             .enumerate()
-        {
-            if deps.iter().any(|d| usize::from(d.input_idx) == i) {
-                continue;
-            }
-            let y = tile.valid_rect.y0 + y;
-            let bpp = b.sample.bytes_per_sample();
-            let mut row = Vec::with_capacity(tile.valid_rect.width() as usize * bpp);
-            for (x, n, offset) in page_runs(tile.valid_rect, y, 1 << p.pages.page_log2(), bpp) {
-                let (slot, _) = p
-                    .pages
-                    .band_slot(ifd, x, y)
-                    .expect("retained analytics input");
-                row.extend_from_slice(&p.mirror[&slot].bytes[offset..offset + n]);
-            }
-            rows.push((i, b.sample, b.nodata, row));
-        }
-        rows
+            .filter(|(i, _)| !deps.iter().any(|d| usize::from(d.input_idx) == *i))
+            .map(|(slot, (input, pool, ifd))| AnalyticsRow {
+                slot,
+                input,
+                pool,
+                ifd,
+                rect: tile.valid_rect,
+                scratch: Vec::new(),
+            })
+            .collect()
     }
 
     // A certificate is valid only for the current formula and currently mapped, fully
@@ -828,6 +849,71 @@ impl BandPools {
             work,
         })
     }
+}
+
+pub(crate) struct AnalyticsRow<'a> {
+    pub slot: usize,
+    input: &'a Input,
+    pool: &'a BandPool,
+    ifd: u16,
+    rect: Rect,
+    scratch: Vec<u8>,
+}
+
+impl AnalyticsRow<'_> {
+    pub fn view(&mut self, y: u32) -> RowView<'_> {
+        let y = self.rect.y0 + y;
+        let bpp = self.input.sample.bytes_per_sample();
+        let size = 1 << self.pool.pages.page_log2();
+        let runs = page_runs(self.rect, y, size, bpp).map(|(x, n, offset)| {
+            let (slot, _) = self
+                .pool
+                .pages
+                .band_slot(self.ifd, x, y)
+                .expect("retained analytics input");
+            &self.pool.mirror[&slot].bytes[offset..offset + n]
+        });
+        RowView::Raw {
+            bytes: resident_row(runs, &mut self.scratch),
+            sample_type: self.input.sample,
+            nodata: self.input.nodata,
+            byte_order: rg_core::ByteOrder::Little,
+            samples_per_pixel: 1,
+            band_offset: 0,
+        }
+    }
+}
+
+// Most rows fit one page. Only a seam needs contiguous scratch, reused
+// across the strip independently for each simultaneously borrowed input.
+fn resident_row<'a>(mut runs: impl Iterator<Item = &'a [u8]>, buf: &'a mut Vec<u8>) -> &'a [u8] {
+    let first = runs.next().unwrap_or_default();
+    let Some(second) = runs.next() else {
+        return first;
+    };
+    buf.clear();
+    buf.extend_from_slice(first);
+    buf.extend_from_slice(second);
+    for run in runs {
+        buf.extend_from_slice(run);
+    }
+    buf
+}
+
+#[test]
+fn resident_rows_borrow_one_page_and_reuse_seam_storage() {
+    let bytes = [0x80, 0, 0xff, 0x7f, 1, 2, 3, 4];
+    let mut scratch = Vec::new();
+    let row = resident_row(std::iter::once(bytes.as_slice()), &mut scratch);
+    assert_eq!(row.as_ptr(), bytes.as_ptr());
+    assert_eq!(scratch.capacity(), 0);
+    assert_eq!(resident_row(bytes.chunks(3), &mut scratch), bytes);
+    let ptr = scratch.as_ptr();
+    assert_eq!(
+        resident_row(bytes[2..].chunks(3), &mut scratch),
+        &bytes[2..]
+    );
+    assert_eq!(ptr, scratch.as_ptr());
 }
 
 /// Horizontal pieces of a tile row and their byte ranges within individual slots.

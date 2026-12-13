@@ -78,6 +78,8 @@ export class NativeRenderer {
     this.overlay = this.origins = this.pagedData = this.pagedRgbaData = null;
     // Only the local worker owns its unpack state. A shared host (e.g. MapLibre)
     // may change it behind the renderer's back, even between two strips.
+    // Direct and MapLibre renderers need synchronous samples without the worker's session.
+    this.rawCpuMirror = options.rawCpuMirror !== false;
     this.privateUnpack = options.privateUnpack === true;
     this.pagedEnabled = options.pagedNative !== false;
     if (this.pagedEnabled && caps.pagedNative === false) {

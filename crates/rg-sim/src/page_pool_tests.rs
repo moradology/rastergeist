@@ -1294,6 +1294,17 @@ fn native_band_strips_cursor_and_analytics_match_cpu() {
             })
             .unwrap();
         assert!(seen.iter().all(|v| *v));
+        for (i, px) in raw.chunks_exact(bpp).enumerate() {
+            let mut word = [0; 4];
+            word[..bpp].copy_from_slice(px);
+            let expected = engine.eval_lane(q, &[u32::from_le_bytes(word)]).unwrap();
+            assert_eq!(
+                engine.resident_lane(q, 0, 0, i as u32 % width, i as u32 / width),
+                Some(expected),
+                "{sample:?} at {i}"
+            );
+        }
+        assert_eq!(engine.resident_lane(q, 0, 0, width, 0), None);
         engine.set_gpu_expr(false);
         render(&mut engine);
         let cpu = net
@@ -1400,6 +1411,65 @@ fn native_band_pool_byte_ratios_on_one_view() {
         );
         assert!(all as f64 / total as f64 <= limit);
     }
+}
+
+#[test]
+fn resident_lane_tracks_recycled_slots_and_context_loss() {
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 128,
+        retain_warm: false,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_native_residency_cap(400_000);
+    let file = cog(1024, 128);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    let mut net = SimNet::new(91, 64, 8192);
+    net.add_source(SourceId(1), file, "cursor");
+    let mut previous = None;
+    let mut recycled = false;
+    for x in [192, 832, 192] {
+        let y = 192;
+        let q = e.submit_native_camera(
+            vec![InputBinding::auto(SourceId(1), 0)],
+            camera(x as f64, 1024. - y as f64, 192, 1.),
+            Program::compile(&Expr::band_scaled(0, 2., 3.)).unwrap(),
+            vec![],
+        );
+        net.drive(&mut e, |e, a| {
+            match a {
+                Action::GpuLayer(blob) => {
+                    let view = manifest_v4::decode(&blob).unwrap();
+                    let mut freed = BTreeSet::new();
+                    for w in view.commands {
+                        match w[0] & 255 {
+                            OP_EVICT => {
+                                freed.insert(w[1]);
+                            }
+                            OP_MAP => recycled |= freed.contains(&(w[4] & 0xffff)),
+                            _ => {}
+                        }
+                    }
+                    if let Some(old) = previous {
+                        assert_eq!(e.resident_lane(old, 0, 0, x, y), None);
+                    }
+                    assert_eq!(e.resident_lane(q, 0, 0, x, y), None);
+                }
+                Action::NativeBandStrip { token, .. } => e.release(token),
+                a => panic!("{a:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let raw = (x * 7 + y * 13) % 4000 + 1;
+        let hit = e.resident_lane(q, 0, 0, x, y).unwrap();
+        assert_eq!(hit, e.eval_lane(q, &[raw]).unwrap());
+        previous = Some(q);
+    }
+    assert!(recycled);
+    e.clear_native_residency();
+    assert_eq!(e.resident_lane(previous.unwrap(), 0, 0, 192, 192), None);
 }
 
 #[test]
@@ -1586,10 +1656,10 @@ fn scalar_mosaic_gpu_expr_with_analytics_and_warm_formula_switch() {
     let hist_spec = Some((-1., 1., 16));
 
     let run =
-        |gpu_expr: bool| {
+        |gpu_expr: bool, page_size| {
             let mut e = Engine::new(Config {
                 gpu_expr,
-                page_size: 128,
+                page_size,
                 retain_warm: false,
                 ..Default::default()
             });
@@ -1653,13 +1723,21 @@ fn scalar_mosaic_gpu_expr_with_analytics_and_warm_formula_switch() {
             (gpu_layers_1, stats1, gpu_layers_2, stats2)
         };
 
-    let (_, ref1, _, ref2) = run(false);
-    let (layers1, raw1, layers2, raw2) = run(true);
-    assert_eq!(layers1, 1);
-    assert_eq!(layers2, 1);
-    assert_eq!(raw1.histogram, ref1.histogram);
-    assert_eq!(raw2.histogram, ref2.histogram);
-    assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+    let (_, ref1, _, ref2) = run(false, 128);
+    // A warm 128-wide tile borrows one page or joins four runs per row.
+    for page_size in [128, 32] {
+        let (layers1, raw1, layers2, raw2) = run(true, page_size);
+        assert_eq!((layers1, layers2), (1, 1));
+        assert_eq!(raw1.histogram, ref1.histogram);
+        assert_eq!(raw2.histogram, ref2.histogram);
+        assert_eq!(
+            raw2.histogram.as_ref().unwrap().sum.to_bits(),
+            ref2.histogram.as_ref().unwrap().sum.to_bits()
+        );
+        assert!(raw2.sketch.is_some());
+        assert_eq!(raw2.sketch, ref2.sketch);
+        assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+    }
 }
 
 #[test]
