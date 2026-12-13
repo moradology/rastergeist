@@ -171,20 +171,27 @@ impl SourceTable {
         self.indices.keys().next().copied()
     }
 
-    /// Install `index` as `Ready` with fresh derived caches, replacing any previous
-    /// entry. Returns whether a `Ready` entry was replaced (a `SourceReplaced`).
-    /// A pending parse's validator pin is kept; a replaced ready entry's is dropped.
-    pub(crate) fn install(&mut self, id: SourceId, index: CogIndex) -> bool {
-        let prev = self.entries.remove(&id);
-        let replaced = matches!(prev, Some(SourceEntry::Ready { .. }));
+    /// Only the parser that observed the object can carry its identity into Ready.
+    pub(super) fn finish_parse(&mut self, id: SourceId, index: CogIndex) {
+        let Some(SourceEntry::Parsing { validator, .. }) = self.entries.get_mut(&id) else {
+            unreachable!("only a parsing source can complete");
+        };
+        let validator = validator.take();
+        self.set_ready(id, index, validator);
+    }
+
+    /// External registration supersedes both in-flight parses and ready indices.
+    pub(super) fn install_external(&mut self, id: SourceId, index: CogIndex) -> bool {
+        let replaced = self.entries.contains_key(&id);
         if replaced {
             self.identities.remove(&id);
             self.stats.remove(&id);
         }
-        let validator = match prev {
-            Some(SourceEntry::Parsing { validator, .. }) => validator,
-            _ => None,
-        };
+        self.set_ready(id, index, None);
+        replaced
+    }
+
+    fn set_ready(&mut self, id: SourceId, index: CogIndex, validator: Option<String>) {
         self.entries.insert(
             id,
             SourceEntry::Ready {
@@ -196,7 +203,6 @@ impl SourceTable {
             },
         );
         self.indices.insert(id, index);
-        replaced
     }
 
     /// Ensure a not-yet-ready source is parsing and due for a poll.
@@ -434,7 +440,7 @@ impl SourceTable {
         );
         match parsed {
             SparseParseResult::Complete(index) => {
-                self.install(id, *index);
+                self.finish_parse(id, *index);
                 InstallStatus::Installed
             }
             // Poll again on demand. A spatial page may contain assets outside the query.
@@ -688,8 +694,9 @@ impl Engine {
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
-        self.zarr.remove(source);
-        if self.sources.install(source, index) {
+        let had_zarr = self.zarr.remove(source);
+        let replaced = self.sources.install_external(source, index);
+        if had_zarr || replaced {
             self.source_replaced(source);
         }
     }
@@ -753,3 +760,6 @@ impl Engine {
         self.assert_arena_accounting();
     }
 }
+
+#[cfg(test)]
+mod tests;

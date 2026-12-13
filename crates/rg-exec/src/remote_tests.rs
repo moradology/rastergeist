@@ -494,8 +494,9 @@ fn mosaic_http_ranges_are_identical_with_decode_workers_enabled_vs_disabled() {
             for w in 0..workers {
                 assert!(e.activate_decoder(w, 2 << 20, 4096, 2, 16));
             }
+            // Simulate completion of the parsers started by submit_native_mosaic.
             for (source, index) in indices {
-                e.register_source_index(source, index);
+                e.sources.finish_parse(source, index);
             }
         }
         let mut ranges = Vec::new();
