@@ -362,3 +362,270 @@ test("concurrent cold reads coalesce to 1 prefix GET, 1 page GET, and 1 install"
   assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
   assert.equal(installs, 1);
 });
+
+test("#14: invalidation during directory load does not populate new generation pageCache or install", async () => {
+  const bytes = directory();
+  let releasePrefix;
+  let prefixCalls = 0;
+  const prefixGate = new Promise(resolve => { releasePrefix = resolve; });
+
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    if (start === 0) {
+      prefixCalls++;
+      if (prefixCalls === 1) await prefixGate;
+    }
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: '"v1"',
+      },
+    });
+  };
+
+  let installs = 0;
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: () => { installs++; return true; },
+  });
+
+  const staleRead = client.read(viewport, { datetime });
+  for (let i = 0; i < 5 && prefixCalls === 0; i++) await Promise.resolve();
+  assert.equal(prefixCalls, 1);
+
+  // Invalidate while directory prefix load is in flight.
+  client.invalidate();
+  releasePrefix();
+  assert.equal(await staleRead, 0);
+  assert.equal(client.pageCache.size, 0);
+  assert.equal(installs, 0);
+
+  // Subsequent read in the new generation populates cache and installs cleanly.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.equal(client.pageCache.size, 1);
+  assert.equal(installs, 1);
+});
+
+test("#14: aborting first of two shared readers does not abort second reader", async () => {
+  const bytes = directory();
+  let releasePrefix, releasePage;
+  const prefixGate = new Promise(resolve => { releasePrefix = resolve; });
+  const pageGate = new Promise(resolve => { releasePage = resolve; });
+  const signals = [];
+
+  const fetchImpl = async (_url, {headers, signal}) => {
+    signals.push(signal);
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    if (start === 0) await prefixGate;
+    else await pageGate;
+    signal?.throwIfAborted();
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: '"v1"',
+      },
+    });
+  };
+
+  let installs = 0;
+  const session = { id: "shared-abort" };
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    session,
+    install: async () => { installs++; return true; },
+  });
+
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const reason1 = new Error("reader 1 cancelled");
+
+  const p1 = client.read(viewport, { datetime, signal: ac1.signal });
+  const p2 = client.read(viewport, { datetime, signal: ac2.signal });
+  for (let i = 0; i < 5 && signals.length === 0; i++) await Promise.resolve();
+  assert.equal(signals.length, 1);
+
+  // Abort reader 1 while directory load is in flight: reader 1 rejects, shared fetch stays alive.
+  ac1.abort(reason1);
+  await assert.rejects(p1, (err) => err === reason1);
+  assert.equal(signals[0].aborted, false);
+
+  releasePrefix();
+  releasePage();
+  assert.equal(await p2, 1);
+  assert.equal(installs, 1);
+
+  // Also verify independent waiter cancellation during shared page transfer + install.
+  let releasePage0;
+  const page0Gate = new Promise(resolve => { releasePage0 = resolve; });
+  let page0Signal = null;
+  client.fetchImpl = async (_url, {headers, signal}) => {
+    page0Signal = signal;
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    await page0Gate;
+    signal?.throwIfAborted();
+    return new Response(bytes.slice(start, end + 1), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end}/${bytes.length}`,
+        ETag: '"v1"',
+      },
+    });
+  };
+
+  const ac3 = new AbortController();
+  const ac4 = new AbortController();
+  const reason3 = new Error("reader 3 cancelled");
+  const p3 = client.read([-1, -1, 1, 1], { datetime, revision: '"v1"', signal: ac3.signal });
+  const p4 = client.read([-1, -1, 1, 1], { datetime, revision: '"v1"', signal: ac4.signal });
+  for (let i = 0; i < 10 && !page0Signal; i++) await Promise.resolve();
+  assert.ok(page0Signal);
+
+  ac3.abort(reason3);
+  await assert.rejects(p3, (err) => err === reason3);
+  assert.equal(page0Signal.aborted, false);
+
+  releasePage0();
+  assert.equal(await p4, 1);
+  assert.equal(installs, 2);
+});
+
+test("#14: installer returning false is treated as unsuccessful and retried on next read", async () => {
+  const {reads, fetchImpl} = store();
+  let calls = 0;
+  const session = { id: "false-install-retry" };
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    revision: '"v1"',
+    session,
+    install: () => {
+      calls++;
+      return calls > 1;
+    },
+  });
+
+  // First read: installer returns false -> must NOT cache installed=true.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.equal(calls, 1);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+
+  // Second read: retried from warm caches with 0 extra HTTP fetches, succeeds and caches true.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.equal(calls, 2);
+  assert.deepEqual(reads, [[0, 16383], [32848, 32927]]);
+
+  // Third read: now deduped.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.equal(calls, 2);
+});
+
+test("#14: abandoned directory and page fetches resolving late cannot overwrite a successful retry", async () => {
+  const makePack = (revByte) => {
+    const b = directory();
+    b[48] = revByte;
+    b[32848] = 20 + revByte;
+    const v = new DataView(b.buffer);
+    v.setUint32(128 + 64 + 52, crc(b.subarray(32848, 32928)), true);
+    v.setUint32(124, crc(b.subarray(0, 124)), true);
+    return b;
+  };
+  const packV1 = makePack(1);
+  const packV2 = makePack(2);
+
+  let releaseStalePrefix;
+  const stalePrefixGate = new Promise(resolve => { releaseStalePrefix = resolve; });
+  let prefixAttempt = 0;
+
+  // Fetch implementation deliberately ignores AbortSignal on attempt 1 so it resolves late.
+  const fetchImpl = async (_url, {headers}) => {
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(headers.Range);
+    const start = Number(s), end = Math.min(Number(e), packV1.length - 1);
+    if (start === 0) {
+      prefixAttempt++;
+      if (prefixAttempt === 1) {
+        await stalePrefixGate;
+        return new Response(packV1.slice(start, end + 1), {
+          status: 206,
+          headers: { "Content-Range": `bytes ${start}-${end}/${packV1.length}`, ETag: '"v1"' },
+        });
+      }
+    }
+    return new Response(packV2.slice(start, end + 1), {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end}/${packV2.length}`, ETag: '"v2"' },
+    });
+  };
+
+  const installedRevs = [];
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    install: (bytes) => { installedRevs.push(bytes[48]); return true; },
+  });
+
+  // Start reader 1 and abort it (last waiter abandoned -> opSignal aborts, removed from _directoryInFlight).
+  const ac1 = new AbortController();
+  const p1 = client.read(viewport, { datetime, signal: ac1.signal });
+  for (let i = 0; i < 5 && prefixAttempt === 0; i++) await Promise.resolve();
+  assert.equal(prefixAttempt, 1);
+  ac1.abort(new Error("abandoned"));
+  await assert.rejects(p1, /abandoned/);
+
+  // Retry succeeds with v2 and caches v2 directory + page.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.deepEqual(installedRevs, [2]);
+  assert.equal(client._directoryCache.get("pack").validator, '"v2"');
+
+  // Now release the abandoned v1 prefix fetch that ignored abort: must NOT overwrite v2 cache.
+  releaseStalePrefix();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(client._directoryCache.get("pack").validator, '"v2"');
+  assert.equal(client.pageCache.size, 1);
+  const cachedKey = [...client.pageCache.keys()][0];
+  assert.ok(cachedKey.startsWith('"v2":'));
+});
+
+test("#14: aborting during in-flight install rejects waiter immediately without allowing duplicate concurrent installs", async () => {
+  const {fetchImpl} = store();
+  let releaseInstall;
+  const installGate = new Promise(resolve => { releaseInstall = resolve; });
+  let installCalls = 0;
+  const session = { id: "cancel-during-install" };
+
+  const client = new HeaderPackClient("pack", {
+    fetchImpl,
+    revision: '"v1"',
+    session,
+    install: async () => {
+      installCalls++;
+      await installGate;
+      return true;
+    },
+  });
+
+  const ac1 = new AbortController();
+  const reason1 = new Error("abort during install");
+  const p1 = client.read(viewport, { datetime, signal: ac1.signal });
+  for (let i = 0; i < 20 && installCalls === 0; i++) await Promise.resolve();
+  assert.equal(installCalls, 1);
+
+  // Abort waiter 1 while install() is already running: rejects immediately, keeps install pending.
+  ac1.abort(reason1);
+  await assert.rejects(p1, (err) => err === reason1);
+
+  // Reader 2 arrives while install #1 is still in flight: must join it rather than starting install #2.
+  const p2 = client.read(viewport, { datetime });
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(installCalls, 1);
+
+  releaseInstall();
+  assert.equal(await p2, 1);
+  assert.equal(installCalls, 1);
+
+  // Subsequent read is deduped.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.equal(installCalls, 1);
+});
