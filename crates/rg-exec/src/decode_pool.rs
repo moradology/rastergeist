@@ -66,7 +66,10 @@ impl DecodePool {
     pub(super) fn invalidate_tables(&mut self, source: SourceId) {
         for w in &mut self.workers {
             for (_, revision) in w.tables.range_mut((source, 0)..=(source, u16::MAX)) {
-                *revision = TableRevision::Replaced;
+                // Keep queued reservations intact for withdraw to refund.
+                if matches!(revision, TableRevision::Current) {
+                    *revision = TableRevision::Replaced;
+                }
             }
         }
     }
@@ -671,13 +674,22 @@ mod tests {
         p.withdraw(d.fetch);
         assert_eq!(p.workers()[0].used(), base);
         assert_eq!(p.assign(&d, &tables).unwrap().ok().unwrap().1.len(), 1);
+        p.invalidate_tables(d.source);
+        p.withdraw(d.fetch);
+        assert_eq!(p.workers()[0].used(), base);
+
+        assert_eq!(p.assign(&d, &tables).unwrap().ok().unwrap().1.len(), 1);
         p.issued(d.fetch);
-        p.finish(d.fetch);
+        let issued = p.workers()[0].used();
+        p.invalidate_tables(d.source);
+        p.cancel(d.fetch);
+        p.acknowledge(0, d.epoch + 1, d.fetch);
+        assert_eq!(p.workers()[0].used(), issued);
+        p.acknowledge(0, d.epoch, d.fetch);
         assert_eq!(
             p.workers()[0].used(),
             base + rg_decode::table_overhead(3).unwrap()
         );
-        p.invalidate_tables(d.source);
         assert!(p.assign(&d, &tables).is_none());
     }
 }
