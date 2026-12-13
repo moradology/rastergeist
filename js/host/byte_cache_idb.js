@@ -15,8 +15,8 @@ function request(req) {
 }
 
 async function budget(meta) {
-  return await request(meta.get("budget")) ??
-    { key: "budget", committedBytes: 0, reservedBytes: 0, sequence: 0 };
+  const b = await request(meta.get("budget"));
+  return b ? { epoch: 1, ...b } : { key: "budget", committedBytes: 0, reservedBytes: 0, sequence: 0, epoch: 1 };
 }
 
 async function retire(db, segment) {
@@ -27,7 +27,7 @@ async function retire(db, segment) {
   db.segments.put({ ...segment, state: "retiring", expiresAt: 0 });
 }
 
-export async function openByteCacheDB(env = globalThis) {
+export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
   const open = env.indexedDB.open("rastergeist-byte-cache", 1);
   open.onupgradeneeded = () => {
     const db = open.result;
@@ -40,8 +40,29 @@ export async function openByteCacheDB(env = globalThis) {
     db.createObjectStore("blobs", { keyPath: "segmentId" });
     db.createObjectStore("meta", { keyPath: "key" });
   };
-  const db = await request(open);
-  db.onversionchange = () => db.close();
+  const db = await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const done = (fn, val) => {
+      if (settled) {
+        if (fn === resolve && val) try { val.close?.(); } catch {}
+        return;
+      }
+      settled = true;
+      if (timer != null) clearTimeout(timer);
+      fn(val);
+    };
+    if (openTimeoutMs > 0) {
+      timer = setTimeout(() => done(reject, new Error("IndexedDB open timed out")), openTimeoutMs);
+      timer.unref?.();
+    }
+    open.onsuccess = () => done(resolve, open.result);
+    open.onerror = () => done(reject, open.error ?? new Error("IndexedDB open failed"));
+    open.onblocked = () => {
+      if (!(openTimeoutMs > 0)) done(reject, new Error("IndexedDB open blocked"));
+    };
+  });
+  db.onversionchange = () => db.close?.();
   const range = env.IDBKeyRange ?? globalThis.IDBKeyRange;
   const uuid = () => (env.crypto ?? globalThis.crypto).randomUUID();
 
@@ -65,22 +86,36 @@ export async function openByteCacheDB(env = globalThis) {
   const write = work => run(stores, "readwrite", work);
 
   return {
+    close: () => db.close?.(),
     getBudget: () => run(["meta"], "readonly", db => budget(db.meta)),
     readBlob: id => run(["blobs"], "readonly", db => request(db.blobs.get(id))),
     recordObjectVersion(objectKey, meta) {
-      return run(["objects"], "readwrite", async ({ objects }) => {
+      return run(["objects", "meta"], "readwrite", async ({ objects, meta: metaStore }) => {
+        const b = await budget(metaStore);
         const old = await request(objects.get(objectKey));
         const same = old?.validator === meta.validator && old?.completeLength === meta.completeLength;
         const generation = same ? old.generation : (old?.generation ?? 0) + 1;
         objects.put({ ...meta, objectKey, generation });
-        return generation;
+        return { generation, epoch: b.epoch };
       });
     },
-    reserveSegment(segmentId, bytes, ttlMs, effectiveCap) {
+    reserveSegment(segmentId, bytes, ttlMs, effectiveCap, now = Date.now()) {
       return write(async db => {
         const b = await budget(db.meta);
-        if (bytes + b.reservedBytes > effectiveCap) return null;
         const retired = [];
+        if (b.committedBytes + b.reservedBytes + bytes > effectiveCap) {
+          const expired = await request(db.segments.index("byExpiry").getAll(
+            range.bound(["reserved", 0], ["reserved", now])));
+          for (const s of expired) {
+            b.reservedBytes -= s.bytes;
+            await retire(db, s);
+            retired.push(s.segmentId);
+          }
+        }
+        if (bytes + b.reservedBytes > effectiveCap) {
+          if (retired.length) db.meta.put(b);
+          return null;
+        }
         const oldest = db.segments.index("byAge");
         const published = range.bound(["published", 0], ["published", Infinity]);
         while (b.committedBytes + b.reservedBytes + bytes > effectiveCap) {
@@ -91,7 +126,7 @@ export async function openByteCacheDB(env = globalThis) {
           b.committedBytes -= victim.bytes;
         }
         const token = uuid();
-        db.segments.add({ segmentId, bytes, token, state: "reserved", expiresAt: Date.now() + ttlMs });
+        db.segments.add({ segmentId, bytes, token, state: "reserved", expiresAt: now + ttlMs });
         b.reservedBytes += bytes;
         db.meta.put(b);
         return { token, retired };
@@ -102,15 +137,17 @@ export async function openByteCacheDB(env = globalThis) {
         const segment = await request(db.segments.get(segmentId));
         if (segment?.state !== "reserved" || segment.token !== token || segment.expiresAt <= Date.now())
           return false;
+        const b = await budget(db.meta);
         const versions = new Map();
         for (const r of records) {
+          if (r.epoch !== b.epoch) return false;
           if (!versions.has(r.objectKey))
             versions.set(r.objectKey, await request(db.objects.get(r.objectKey)));
           const current = versions.get(r.objectKey);
-          if (!current || current.generation !== r.generation || current.versionKey !== r.versionKey)
+          if (!current || current.generation !== r.generation || current.versionKey !== r.versionKey ||
+              current.completeLength !== r.completeLength)
             return false;
         }
-        const b = await budget(db.meta);
         if (backend === "idb") db.blobs.put({ segmentId, bytes: payload });
         for (const r of records) db.spans.put({ ...r, segmentId, backend });
         db.segments.put({ segmentId, bytes: segment.bytes, backend, state: "published", sequence: ++b.sequence });
@@ -191,8 +228,20 @@ export async function openByteCacheDB(env = globalThis) {
     },
     clearAll() {
       return write(async db => {
-        const ids = await request(db.segments.getAllKeys());
-        for (const name of stores) db[name].clear();
+        const b = await budget(db.meta);
+        const allSegments = await request(db.segments.getAll());
+        const ids = [];
+        for (const s of allSegments) {
+          db.segments.put({ ...s, state: "retiring", expiresAt: 0 });
+          ids.push(s.segmentId);
+        }
+        db.objects.clear();
+        db.spans.clear();
+        db.blobs.clear();
+        b.committedBytes = 0;
+        b.reservedBytes = 0;
+        b.epoch = (b.epoch ?? 1) + 1;
+        db.meta.put(b);
         return ids;
       });
     },

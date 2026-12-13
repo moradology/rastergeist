@@ -56,6 +56,7 @@ export class DecodePool {
     this.firstSample = 0;
     this.priming = null;
     this.generation = 0;
+    this.clearSeq = 0;
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
   }
 
@@ -160,6 +161,7 @@ export class DecodePool {
       ready: false,
       held: 0,
       queue: Promise.resolve(),
+      clearWaiters: new Map(),
     };
     this.lanes.set(worker, lane);
     try {
@@ -209,6 +211,14 @@ export class DecodePool {
     const fresh = () => current() && m.epoch === this.epoch;
     try {
       if (!current()) return;
+      if (m.type === "diskCacheCleared") {
+        const waiter = lane.clearWaiters?.get(m.seq);
+        if (waiter) {
+          lane.clearWaiters.delete(m.seq);
+          waiter();
+        }
+        return;
+      }
       if (m.type === "ready") {
         if (!current() || lane.ready || lane.generation !== this.generation) {
           if (!lane.ready) this.drop(lane);
@@ -284,11 +294,40 @@ export class DecodePool {
     }
     return { l2Hits, l2BytesServed, l2Misses, l2Corruptions, backend };
   }
-  clearDiskCache() {
+  async clearDiskCache(timeoutMs = 5000) {
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
+    const seq = ++this.clearSeq;
+    const waits = [];
+    const tracked = [];
     for (const lane of this.lanes.values()) {
       lane.l2 = null;
-      lane.port?.postMessage({ type: "clearDiskCache", epoch: this.epoch });
+      if (!lane.port) continue;
+      const p = new Promise((resolve) => {
+        lane.clearWaiters.set(seq, resolve);
+      });
+      tracked.push(lane);
+      waits.push(p);
+      try {
+        lane.port.postMessage({ type: "clearDiskCache", seq, epoch: this.epoch });
+      } catch {
+        lane.clearWaiters.delete(seq);
+      }
+    }
+    if (!waits.length) return;
+    let timer;
+    try {
+      if (timeoutMs > 0) {
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        });
+        await Promise.race([Promise.all(waits), timeout]);
+      } else {
+        await Promise.all(waits);
+      }
+    } finally {
+      clearTimeout(timer);
+      for (const lane of tracked) lane.clearWaiters.delete(seq);
     }
   }
   returnSlab(lane, slab) {
@@ -366,6 +405,10 @@ export class DecodePool {
       lane.l2 = null;
     }
     this.lanes.delete(lane.worker);
+    if (lane.clearWaiters) {
+      for (const resolve of lane.clearWaiters.values()) resolve();
+      lane.clearWaiters.clear();
+    }
     const onReady = lane.onReady;
     lane.onReady = undefined;
     lane.resolveReady?.(false);
