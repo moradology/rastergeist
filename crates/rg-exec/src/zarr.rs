@@ -52,6 +52,15 @@ struct PackedObject {
     trust: PackTrust,
 }
 
+// Query ownership drops unconfirmed bytes and pins on cancellation or replay.
+pub(super) type StagedShards = BTreeMap<(SourceId, ObjectId), StagedShard>;
+
+pub(super) struct StagedShard {
+    meta: ObjectMeta,
+    bytes: Vec<u8>,
+    confirmed: bool,
+}
+
 #[derive(Default)]
 struct ObjectMeta {
     size: Option<u64>,
@@ -74,9 +83,6 @@ pub(super) struct ZarrSources {
 impl ZarrSources {
     pub(super) fn contains(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source) || self.ready.contains_key(&source)
-    }
-    pub(super) fn validator(&self, source: SourceId, object: ObjectId) -> Option<&str> {
-        self.objects.get(&(source, object))?.validator.as_deref()
     }
     pub(super) fn discovering(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source)
@@ -360,47 +366,59 @@ impl Engine {
         self.zarr.objects.entry((source, object)).or_default().size = Some(size);
     }
 
-    /// Replays a bounded range snapshot against the index location declared by
-    /// the array. Both ends must match, even for a checksum-free index.
-    fn install_zarr_shard_snapshot(
+    pub(super) fn zarr_validator(&self, source: SourceId, object: ObjectId) -> Option<&str> {
+        self.shard_meta(source, object)?.validator.as_deref()
+    }
+
+    fn shard_meta(&self, source: SourceId, object: ObjectId) -> Option<&ObjectMeta> {
+        self.query
+            .as_ref()
+            .and_then(|q| q.staged_shards.get(&(source, object)))
+            .map(|s| &s.meta)
+            .or_else(|| self.zarr.objects.get(&(source, object)))
+    }
+
+    /// Return whether the validated snapshot still needs a confirming HEAD.
+    fn prepare_zarr_shard_snapshot(
         &mut self,
         source: SourceId,
-        key: &str,
-        size: u64,
-        offset: u64,
-        bytes: &[u8],
-        validator: Option<String>,
-        trust: PackTrust,
-    ) -> bool {
-        if trust == PackTrust::Verified && validator.is_none() {
-            return false;
-        }
-        let Some(index) = self.zarr.ready.get_mut(&source) else {
-            return false;
-        };
-        let Some(object) = index.object_for_key(key) else {
-            return false;
-        };
-        let Ok(expected) = index.index_range(object, size) else {
-            return false;
-        };
-        if offset != expected.start
-            || bytes.len() as u64 != expected.end - expected.start
-            || index.install_shard(object, size, bytes).is_err()
+        object: ObjectId,
+        snap: PackedObject,
+    ) -> Option<bool> {
+        let index = self.zarr.ready.get_mut(&source)?;
+        let expected = index.index_range(object, snap.size).ok()?;
+        if snap.offset != expected.start || snap.bytes.len() as u64 != expected.end - expected.start
         {
-            return false;
+            return None;
         }
-        self.zarr.objects.insert(
-            (source, object),
-            ObjectMeta {
-                size: Some(size),
-                validator,
-                packed: true,
-                pending_prefix: None,
-                require_validator: trust == PackTrust::Verified,
-            },
-        );
-        true
+        let verified = snap.trust == PackTrust::Verified;
+        let meta = ObjectMeta {
+            size: Some(snap.size),
+            validator: snap.validator,
+            packed: true,
+            require_validator: verified,
+            pending_prefix: None,
+        };
+        if verified {
+            if !index
+                .install_dense_shard(object, snap.size, &snap.bytes)
+                .ok()?
+            {
+                self.query.as_mut()?.staged_shards.insert(
+                    (source, object),
+                    StagedShard {
+                        meta,
+                        bytes: snap.bytes,
+                        confirmed: false,
+                    },
+                );
+                return Some(true);
+            }
+        } else {
+            index.install_shard(object, snap.size, &snap.bytes).ok()?;
+        }
+        self.zarr.objects.insert((source, object), meta);
+        Some(false)
     }
 
     fn issue_zarr_metadata(
@@ -494,27 +512,8 @@ impl Engine {
             if let Some(base) = self.zarr.bases.get(&source)
                 && let Some(key) = index.object_key(object)
                 && let Some(snap) = self.zarr.snapshots.remove(&format!("{base}/{key}"))
-                && self.install_zarr_shard_snapshot(
-                    source,
-                    &key,
-                    snap.size,
-                    snap.offset,
-                    &snap.bytes,
-                    snap.validator,
-                    snap.trust,
-                )
+                && let Some(must_confirm) = self.prepare_zarr_shard_snapshot(source, object, snap)
             {
-                // A verified all-fill plan may perform no data reads at all.
-                // Verify its shard identity before allowing those samples to paint.
-                let must_confirm = snap.trust == PackTrust::Verified
-                    && self.query.as_ref()?.shard_pages[&(source, object)]
-                        .iter()
-                        .any(|k| {
-                            matches!(
-                                self.zarr.ready[&source].block_by_index(k.ifd, k.block_idx),
-                                Some(BlockLocation::Fill { .. })
-                            )
-                        });
                 if must_confirm {
                     return Some(self.issue_zarr_metadata(source, object, 0..0));
                 }
@@ -625,6 +624,9 @@ impl Engine {
         }
         if !loading && meta.status == 404 {
             let was_data = !f.is_metadata();
+            if let Some(q) = &mut self.query {
+                q.staged_shards.remove(&(source, object));
+            }
             self.zarr
                 .ready
                 .get_mut(&source)
@@ -633,7 +635,7 @@ impl Engine {
             if was_data {
                 // A replayed index (or a shard removed after its index GET)
                 // can be the first place the runtime learns this object is absent.
-                self.restart_zarr_query(source)?;
+                self.restart_zarr_query(id, source)?;
             } else {
                 self.fetches.remove(&id);
                 self.resolve_page(source, object)?;
@@ -663,7 +665,7 @@ impl Engine {
         };
         if !loading {
             let empty = ObjectMeta::default();
-            let obj = self.zarr.objects.get(&(source, object)).unwrap_or(&empty);
+            let obj = self.shard_meta(source, object).unwrap_or(&empty);
             if meta.status == 412
                 || obj.packed && meta.status == 416
                 || obj.size.zip(size).is_some_and(|(a, b)| a != b)
@@ -682,7 +684,7 @@ impl Engine {
                     .forget_shard(object);
                 self.zarr.objects.remove(&(source, object));
                 if packed {
-                    self.restart_zarr_query(source)?;
+                    self.restart_zarr_query(id, source)?;
                     return Ok(());
                 }
                 let message = "Zarr shard validator or size changed";
@@ -703,7 +705,14 @@ impl Engine {
                 .response_begin(id, meta, |_, _| Ok(()))
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
         }
-        if !loading {
+        if head
+            && let Some(staged) = self
+                .query
+                .as_mut()
+                .and_then(|q| q.staged_shards.get_mut(&(source, object)))
+        {
+            staged.confirmed = true;
+        } else if !loading {
             let obj = self.zarr.objects.entry((source, object)).or_default();
             if obj.size.is_none() {
                 obj.size = size;
@@ -715,8 +724,16 @@ impl Engine {
         self.network.begin(id, source);
         Ok(())
     }
-    fn restart_zarr_query(&mut self, source: SourceId) -> Result<(), ExecError> {
-        self.replay_active_query(ReplayCause::StaleZarrShard { source })?;
+    fn restart_zarr_query(&mut self, id: FetchId, source: SourceId) -> Result<(), ExecError> {
+        if let Err(err) = self.replay_active_query(ReplayCause::StaleZarrShard { source }) {
+            self.invalidate_source_state(source);
+            let message = err.to_string();
+            if self.query.is_some() {
+                let failed = self.fail_query(err);
+                self.pending_actions.push_back(failed);
+            }
+            return Err(ExecError::RangeContract(id, message));
+        }
         Ok(())
     }
 
@@ -813,6 +830,20 @@ impl Engine {
             }
             return Ok(());
         }
+        if range.is_empty()
+            && let Some(staged) = self
+                .query
+                .as_mut()
+                .and_then(|q| q.staged_shards.remove(&(source, object)))
+        {
+            if !staged.confirmed {
+                return Err(ExecError::DecodeProtocol("unconfirmed packed shard"));
+            }
+            let size = staged.meta.size.ok_or(FormatError::FailedBlock)?;
+            self.install_visible_index(source, object, size, &staged.bytes)?;
+            self.zarr.objects.insert((source, object), staged.meta);
+            return Ok(());
+        }
         let meta = self.zarr.objects.entry((source, object)).or_default();
         let Some(size) = meta.size else {
             if range.is_empty() {
@@ -827,9 +858,6 @@ impl Engine {
             if let Some(prefix) = meta.pending_prefix.take() {
                 return self.install_visible_index(source, object, size, &prefix);
             }
-            if meta.packed {
-                self.resolve_page(source, object)?;
-            }
             return Ok(());
         }
         self.install_visible_index(source, object, size, &buf)
@@ -840,8 +868,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    #[test]
-    fn live_shard_reopens_after_validator_change() {
+    fn shard_engine() -> Engine {
         let source = SourceId(1);
         let index = ZarrIndex::parse(
             br#"{
@@ -858,22 +885,154 @@ mod tests {
         )
         .unwrap();
         let mut engine = Engine::new(Config::default());
+        engine.declare_zarr_url(source, "https://example.test/array");
         engine.register_zarr_source(source, index);
+        engine
+    }
+
+    fn submit(engine: &mut Engine) -> QueryId {
+        let source = SourceId(1);
+        engine.submit(QuerySpec {
+            inputs: vec![InputBinding::fixed(source, 0, 0)],
+            window: Rect::new(0, 0, 1, 1),
+            reproj: None,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            resample: ResampleMode::Nearest,
+            output: OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+        })
+    }
+
+    fn next_fetch(engine: &mut Engine, expected: (u64, u64)) -> FetchId {
+        for _ in 0..30 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
+                    assert_eq!((offset, len), expected);
+                    return id;
+                }
+                Action::Yield | Action::Cancel { .. } => (),
+                other => panic!("expected fetch, got {other:?}"),
+            }
+        }
+        panic!("no fetch");
+    }
+
+    fn packed_shard(bytes: Vec<u8>) -> Engine {
+        let mut engine = shard_engine();
+        assert!(engine.offer_zarr_shard_snapshot(
+            "https://example.test/array/0.0",
+            18,
+            0,
+            bytes,
+            Some("v1".into()),
+            PackTrust::Verified,
+        ));
+        submit(&mut engine);
+        engine
+    }
+
+    #[test]
+    fn superseded_verified_fill_requires_live_index() {
+        let mut engine = packed_shard(vec![0xff; 16]);
+        let head = next_fetch(&mut engine, (0, 0));
+        assert_eq!(engine.fetch_validator(head), Some("v1"));
+        submit(&mut engine);
+        let live = next_fetch(&mut engine, (0, 16));
+        assert_eq!(engine.fetch_validator(live), None);
+        assert!(engine.fetches.get(&head).is_none());
+    }
+
+    fn head_meta(size: u64, validator: &str) -> ResponseMeta {
+        ResponseMeta {
+            status: 200,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: Some(size),
+            complete_length: None,
+            validator: Some(validator.into()),
+        }
+    }
+
+    #[test]
+    fn verified_fill_head_mismatch_replays_without_staged_pin() {
+        for meta in [head_meta(19, "v1"), head_meta(18, "v2")] {
+            let mut engine = packed_shard(vec![0xff; 16]);
+            let head = next_fetch(&mut engine, (0, 0));
+            engine.response_begin(head, &meta).unwrap();
+            let live = next_fetch(&mut engine, (0, 16));
+            assert_eq!(engine.fetch_validator(live), None);
+            assert!(engine.query.as_ref().unwrap().retry_target.is_some());
+        }
+    }
+
+    #[test]
+    fn verified_fill_failed_head_does_not_publish() {
+        let mut engine = packed_shard(vec![0xff; 16]);
+        let head = next_fetch(&mut engine, (0, 0));
+        engine.response_begin(head, &head_meta(18, "v1")).unwrap();
+        engine.fetch_end(head, Err("interrupted".into()));
+        assert!(matches!(
+            engine.poll(WorkBudget::UNLIMITED),
+            Action::Failed { .. }
+        ));
+        submit(&mut engine);
+        let live = next_fetch(&mut engine, (0, 16));
+        assert_eq!(engine.fetch_validator(live), None);
+    }
+
+    #[test]
+    fn verified_fill_publishes_only_after_matching_head_completes() {
+        let mut engine = packed_shard(vec![0xff; 16]);
+        let head = next_fetch(&mut engine, (0, 0));
+        engine.response_begin(head, &head_meta(18, "v1")).unwrap();
+        let location = |e: &Engine| e.zarr.ready[&SourceId(1)].block_by_index(0, 0).unwrap();
+        assert!(matches!(
+            location(&engine),
+            BlockLocation::Unresolved { .. }
+        ));
+        engine.fetch_end(head, Ok(()));
+        assert!(matches!(
+            location(&engine),
+            BlockLocation::Fill { value: Some(0.0) }
+        ));
+    }
+
+    #[test]
+    fn dense_verified_shard_skips_head_and_failed_replay_terminalizes() {
+        for status in [404, 412] {
+            let mut engine = packed_shard([16u64.to_le_bytes(), 2u64.to_le_bytes()].concat());
+            let data = next_fetch(&mut engine, (16, 2));
+            assert_eq!(engine.fetch_validator(data), Some("v1"));
+            let active = engine.query.as_mut().unwrap();
+            let expected = active.id;
+            active.retry_target = None;
+            let mut meta = ResponseMeta::partial(16..18, 18);
+            meta.status = status;
+            assert!(engine.response_begin(data, &meta).is_err());
+            assert!(engine.fetches.get(&data).is_none());
+            loop {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::Cancel { .. } => continue,
+                    Action::Failed {
+                        query,
+                        err: ExecError::DecodeProtocol(_),
+                    } if query == expected => break,
+                    other => panic!("expected failed query, got {other:?}"),
+                }
+            }
+            assert!(engine.query.is_none());
+        }
+    }
+
+    #[test]
+    fn live_shard_reopens_after_validator_change() {
+        let mut engine = shard_engine();
         let shard = [16u64.to_le_bytes(), 2u64.to_le_bytes()].concat();
-        let submit = |engine: &mut Engine| {
-            engine.submit(QuerySpec {
-                inputs: vec![InputBinding::fixed(source, 0, 0)],
-                window: Rect::new(0, 0, 1, 1),
-                reproj: None,
-                program: Program::compile(&Expr::band(0)).unwrap(),
-                resample: ResampleMode::Nearest,
-                output: OutputSpec {
-                    format: PixelFormat::F32,
-                    ramp: None,
-                    histogram: None,
-                },
-            });
-        };
         for failure in [Some(206), Some(412), None] {
             let etag = if failure.is_some() { "\"a\"" } else { "\"b\"" };
             submit(&mut engine);

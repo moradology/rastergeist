@@ -381,11 +381,12 @@ impl DecodeWorker {
         if r.ended || f.phase == FetchPhase::Streaming {
             return Err(RangeContract("response already begun or ended".into()));
         }
-        self.transport
-            .response_begin(id, meta, |_, v| match r.validator.as_deref() {
-                Some(pinned) if pinned != v => Err(pinned.to_owned()),
-                _ => Ok(()),
-            })?;
+        if let Some(pinned) = r.validator.as_deref()
+            && meta.validator.as_deref() != Some(pinned)
+        {
+            return Err(RangeContract("missing or changed pinned validator".into()));
+        }
+        self.transport.response_begin(id, meta, |_, _| Ok(()))?;
         Ok(())
     }
 

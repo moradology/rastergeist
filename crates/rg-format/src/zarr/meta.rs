@@ -419,7 +419,7 @@ impl ZarrIndex {
         index.at_start.then(|| index.len() as u32)
     }
 
-    pub fn install_shard(&mut self, object: ObjectId, size: u64, bytes: &[u8]) -> Result<()> {
+    fn parse_shard(&self, object: ObjectId, size: u64, bytes: &[u8]) -> Result<Entries> {
         let array = self.array_for(object).ok_or(Zarr("unknown shard"))?;
         let entries = match array.index {
             Some(index) => index.parse(size, bytes)?,
@@ -429,6 +429,27 @@ impl ZarrIndex {
             ))],
             None => return Err(Zarr("invalid unsharded chunk")),
         };
+        Ok(entries)
+    }
+
+    /// Publish only if every chunk has data. A later window may read any
+    /// fill entry without issuing a data request to validate the snapshot.
+    pub fn install_dense_shard(
+        &mut self,
+        object: ObjectId,
+        size: u64,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let entries = self.parse_shard(object, size, bytes)?;
+        if entries.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        self.shards.insert(object, Shard::Present(entries));
+        Ok(true)
+    }
+
+    pub fn install_shard(&mut self, object: ObjectId, size: u64, bytes: &[u8]) -> Result<()> {
+        let entries = self.parse_shard(object, size, bytes)?;
         self.shards.insert(object, Shard::Present(entries));
         Ok(())
     }

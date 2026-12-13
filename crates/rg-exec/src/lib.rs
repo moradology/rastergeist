@@ -971,7 +971,7 @@ impl Engine {
     pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
         let f = self.fetches.get(&id)?;
         if self.zarr.contains(f.source) {
-            self.zarr.validator(f.source, f.object)
+            self.zarr_validator(f.source, f.object)
         } else {
             self.sources.validator(f.source)
         }

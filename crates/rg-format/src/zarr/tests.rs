@@ -74,6 +74,8 @@ fn checked_index_geometry_and_plane_groups() {
         let mut bad = bytes.clone();
         bad[8] = 53;
         assert!(z.install_shard(object, size, &bad).is_err());
+        assert!(!z.install_dense_shard(object, size, &bytes).unwrap());
+        assert_eq!(z.block(0, 2, 0, 2).unwrap(), idx);
         z.install_shard(object, size, &bytes).unwrap();
         assert_eq!(
             z.block(0, 2, 0, 2).unwrap().1,
