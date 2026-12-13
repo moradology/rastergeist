@@ -17,7 +17,7 @@ pub struct MaskCache {
 impl Default for MaskCache {
     fn default() -> Self {
         Self {
-            entries: VecDeque::with_capacity(LIMIT),
+            entries: VecDeque::new(),
             bytes: 0,
             budget: BUDGET,
             #[cfg(test)]
@@ -27,12 +27,27 @@ impl Default for MaskCache {
 }
 
 struct Entry {
+    hash: u64,
     camera: Camera3857,
     ifd: u16,
     sources: Box<[(SourceId, bool)]>,
     mesh: TileMesh,
     mask: ClipMask,
     bytes: usize,
+}
+
+fn key_hash(camera: Camera3857, ifd: u16, sources: &[(SourceId, bool)], mesh: &TileMesh) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    camera.width.hash(&mut h);
+    camera.height.hash(&mut h);
+    for b in camera.bounds {
+        b.to_bits().hash(&mut h);
+    }
+    ifd.hash(&mut h);
+    mesh.tile.coord().hash(&mut h);
+    sources.hash(&mut h);
+    h.finish()
 }
 
 // A legacy fit can change with the stack or residency. Compare all geometry
@@ -59,11 +74,15 @@ impl MaskCache {
     pub fn invalidate(&mut self, source: SourceId) {
         self.entries
             .retain(|e| !e.sources.iter().any(|&(id, _)| id == source));
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        }
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.bytes = 0;
     }
 
@@ -78,8 +97,10 @@ impl MaskCache {
         sources: &[(SourceId, bool)],
         mesh: &TileMesh,
     ) -> Option<ClipMask> {
+        let hash = key_hash(camera, ifd, sources, mesh);
         let hit = self.entries.iter().position(|e| {
-            e.ifd == ifd
+            e.hash == hash
+                && e.ifd == ifd
                 && e.sources.as_ref() == sources
                 && e.camera.width == camera.width
                 && e.camera.height == camera.height
@@ -117,7 +138,9 @@ impl MaskCache {
         while self.entries.len() == LIMIT || self.bytes > self.budget - bytes {
             self.bytes -= self.entries.pop_front().unwrap().bytes;
         }
+        let hash = key_hash(camera, ifd, sources, &mesh);
         self.entries.push_back(Box::new(Entry {
+            hash,
             camera,
             ifd,
             sources: sources.into(),
@@ -183,6 +206,8 @@ mod tests {
         assert_eq!(cache.bytes, cache.budget);
         assert!(cache.get(camera, 0, &key(2), &mesh).is_none());
         assert!(cache.get(camera, 1, &key(1), &mesh).is_none());
+        // Primary vs secondary binding flag must not alias.
+        assert!(cache.get(camera, 0, &[(SourceId(1), true), (SourceId(9), true)], &mesh).is_none());
         let mut moved = camera;
         moved.bounds[2] = moved.bounds[2].next_up();
         assert!(cache.get(moved, 0, &key(1), &mesh).is_none());
