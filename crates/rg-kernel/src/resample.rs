@@ -95,10 +95,21 @@ impl SourceWindow {
                 for i in 0..u_row.len() {
                     let x = u_row[i] - x0;
                     let y = v_row[i] - y0;
-                    // Only the footprint is a hard boundary. All missing taps
-                    // participate in the same half-weight test below.
+                    // The mesh owns this fragment only inside its half-open pixel-edge
+                    // footprint, and the owning texel owns the validity mask (matching
+                    // the native WebGL2 shader). On an exact shared edge either equally
+                    // near texel can supply the required half weight.
                     if !(0.0..self.width as f32).contains(&x)
                         || !(0.0..self.height as f32).contains(&y)
+                    {
+                        out_f[i] = 0.0;
+                        out_m[i] = 0;
+                        continue;
+                    }
+                    let own = (y as usize) * self.width + (x as usize);
+                    if (self.valid[own] == 0 || !self.values[own].is_finite())
+                        && x.fract() != 0.0
+                        && y.fract() != 0.0
                     {
                         out_f[i] = 0.0;
                         out_m[i] = 0;
@@ -161,7 +172,7 @@ impl SourceWindow {
 mod tests {
     use super::*;
     #[test]
-    fn bilinear_accepts_missing_nearest_tap_with_enough_valid_neighbors() {
+    fn bilinear_masks_invalid_owning_texel_matching_gpu_shader() {
         let mut win = SourceWindow::new(0, 0, 2, 2);
         for (value, mask) in [(90., 0), (f32::NAN, 255)] {
             win.values.copy_from_slice(&[value, 10., 10., 10.]);
@@ -169,8 +180,8 @@ mod tests {
             let mut f = [0.];
             let mut m = [0];
             win.resample_row(ResampleMode::Bilinear, &[0.9], &[0.9], &mut f, &mut m);
-            assert_eq!(m, [255]); // 1 - 0.6² = 0.64
-            assert!((f[0] - 10.).abs() < 1e-5);
+            assert_eq!(m, [0]);
+            assert_eq!(f, [0.]);
         }
     }
 

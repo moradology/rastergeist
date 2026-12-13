@@ -1287,20 +1287,20 @@ describe("renderer installation availability", () => {
     r.dispose();
   });
 
-  test("residentPages sums resident pages across evaluated and raw band pools", () => {
+  test("usedPages sums used pages across evaluated and raw band pools", () => {
     const r = direct();
-    assert.equal(r.residentPages, 0);
+    assert.equal(r.usedPages, 0);
     const f = fixture({ seq: 1 });
     r.manifest(f.manifest());
-    assert.ok(r.residentPages > 0, "mapped evaluated pool pages are counted");
-    const evaluatedCount = r.residentPages;
-    // Clearing drops all pools and resets residentPages to 0.
+    assert.ok(r.usedPages > 0, "mapped evaluated pool pages are counted");
+    const evaluatedCount = r.usedPages;
+    // Clearing drops all pools and resets usedPages to 0.
     r.clear();
-    assert.equal(r.residentPages, 0);
+    assert.equal(r.usedPages, 0);
     // Re-installing restores the same count.
     r.manifest(fixture({ seq: 2 }).manifest());
-    assert.equal(r.residentPages, evaluatedCount);
+    assert.equal(r.usedPages, evaluatedCount);
     r.dispose();
-    assert.equal(r.residentPages, 0);
+    assert.equal(r.usedPages, 0);
   });
 });
