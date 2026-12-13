@@ -418,6 +418,18 @@ test("single viewport batches streaming paints, skips pan cache, and reports pai
     h.frame(8);
     assert.deepEqual(h.events.findLast(m => m.type === "manifestLabels").bounds, next);
   }
+  // Same-bounds camera repaint still reports painted bounds immediately.
+  const same = bounds.map((v, i) => i % 2 ? v : v + 2);
+  const labelCount = h.count("manifestLabels");
+  await h.send({ type: "camera", bounds: same });
+  h.frame(8);
+  assert.equal(h.count("manifestLabels"), labelCount + 1);
+  assert.deepEqual(h.events.findLast(m => m.type === "manifestLabels").bounds, same);
+  // Clearing the frame posts cleared: true after the blank draw runs on the animation frame.
+  await h.send({ type: "cancel", clear: true });
+  assert.equal(h.events.findLast(m => m.type === "manifestLabels").cleared, undefined);
+  h.frame(8);
+  assert.equal(h.events.findLast(m => m.type === "manifestLabels").cleared, true);
 });
 
 test("multi-scene desktop mosaics prime decode workers while 1-4 scene views skip startup", async (t) => {
