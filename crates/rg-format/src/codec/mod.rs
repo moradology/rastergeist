@@ -19,6 +19,10 @@ use cogzilla_raster::SampleType;
 use crate::sink::RowSink;
 use crate::{BlockSpec, DecodedBlock, FormatError, SinkMode};
 
+/// Fixed ceiling on unpacked decoded block bytes (128 MiB), enforced before any
+/// output buffer allocation or reservation.
+pub const MAX_DECODED_TILE_BYTES: usize = 128 * 1024 * 1024;
+
 /// What a codec does with input following the end of its compressed stream.
 ///
 /// This is separate from oversized output (a stream expanding past the block):
@@ -106,6 +110,9 @@ impl StreamBlockDecoder {
             && (mode != SinkMode::Full || spec.predictor != Predictor::None || spec.width == 0)
         {
             return Err(FormatError::InvalidWindow);
+        }
+        if spec.total_decoded_bytes()? > MAX_DECODED_TILE_BYTES {
+            return Err(FormatError::BlockTooLarge);
         }
         let sink = RowSink::new(spec, buf, mode)?;
         let unsupported = || FormatError::UnsupportedCodec {
