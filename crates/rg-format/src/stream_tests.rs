@@ -1657,7 +1657,10 @@ fn oversized_unpacked_block_rejected_before_allocation() {
     // Multi-GiB block that does not overflow usize on 64-bit targets must fail
     // immediately at construction time without attempting to allocate.
     let four_gib = spec(Compression::None, 65_536, 65_536);
-    assert_eq!(four_gib.total_decoded_bytes().unwrap(), 4 * 1024 * 1024 * 1024);
+    assert_eq!(
+        four_gib.total_decoded_bytes().unwrap(),
+        4 * 1024 * 1024 * 1024
+    );
     assert!(matches!(
         StreamBlockDecoder::new(four_gib),
         Err(FormatError::BlockTooLarge)
@@ -1730,5 +1733,143 @@ fn ambiguous_raw_deflate_with_valid_zlib_header_falls_back_cleanly() {
             dec.ack_rows(rows.end);
         }
         assert_eq!(decoded, b"A", "window mode chunk_size={chunk_size}");
+    }
+}
+
+#[test]
+fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
+    let shapes = [(257u32, 16u32), (65, 7), (64, 64), (17, 19)];
+    let cases = [
+        (Predictor::None, SampleType::Uint8),
+        (Predictor::HorizontalInt, SampleType::Uint8),
+        (Predictor::HorizontalInt, SampleType::Int8),
+        (Predictor::HorizontalInt, SampleType::Uint16),
+        (Predictor::HorizontalInt, SampleType::Int16),
+        (Predictor::HorizontalInt, SampleType::Uint32),
+        (Predictor::HorizontalInt, SampleType::Int32),
+        (Predictor::HorizontalInt, SampleType::Float32),
+        (Predictor::FloatingPoint, SampleType::Float32),
+        (Predictor::FloatingPoint, SampleType::Float64),
+    ];
+    for &(width, height) in &shapes {
+        for &(predictor, sample_type) in &cases {
+            for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+                for spp in [1u16, 3, 4] {
+                    let block = BlockSpec {
+                        sample_type,
+                        samples_per_pixel: spp,
+                        layout: crate::SampleLayout::Interleaved { spp },
+                        planar_config: if spp == 1 {
+                            PlanarConfig::Planar
+                        } else {
+                            PlanarConfig::Chunky
+                        },
+                        predictor,
+                        byte_order,
+                        ..spec(Compression::Lzw, width, height)
+                    };
+                    let raw = samples(block.total_decoded_bytes().unwrap());
+                    let compressed = encode(Compression::Lzw, &predict(block, &raw));
+
+                    let mut dec = StreamBlockDecoder::new(block).unwrap();
+                    let consumed = dec.push_partial_chunk(&compressed, true).unwrap();
+                    assert_eq!(consumed, compressed.len());
+                    assert_eq!(dec.watermark(), height);
+                    let decoded = dec.finish().unwrap();
+                    assert_eq!(
+                        decoded.buf, raw,
+                        "tifflzw fast path mismatch: {width}x{height} {predictor:?} {sample_type:?} {byte_order:?} spp={spp}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tifflzw_whole_block_early_stop_and_hostile_streams() {
+    // Early-stop horizon cutting across long LZW phrases on the whole-block fast path.
+    for (predictor, sample_type) in [
+        (Predictor::None, SampleType::Uint8),
+        (Predictor::HorizontalInt, SampleType::Uint16),
+        (Predictor::FloatingPoint, SampleType::Float32),
+    ] {
+        let block = BlockSpec {
+            predictor,
+            sample_type,
+            ..spec(Compression::Lzw, 61, 64)
+        };
+        let stride = block.row_stride_bytes().unwrap();
+        let raw: Vec<u8> = (0..block.total_decoded_bytes().unwrap())
+            .map(|i| (i % 251) as u8 + 1)
+            .collect();
+        let compressed = encode(Compression::Lzw, &predict(block, &raw));
+        for stop in [1u32, 7, 31, 63] {
+            let mut dec = StreamBlockDecoder::new(block)
+                .unwrap()
+                .with_stop_row(Some(stop));
+            assert_eq!(
+                dec.push_partial_chunk(&compressed, true).unwrap(),
+                compressed.len()
+            );
+            assert_eq!(dec.watermark(), stop);
+            let decoded = dec.finish().unwrap();
+            let limit = stop as usize * stride;
+            assert_eq!(decoded.rows, stop);
+            assert_eq!(&decoded.buf[..limit], &raw[..limit]);
+            assert!(
+                decoded.buf[limit..].iter().all(|&b| b == 0),
+                "{predictor:?} stop={stop}: bytes past horizon were modified"
+            );
+        }
+    }
+
+    // Trailing garbage after EOI is ignored.
+    let mut with_trailing = pack(&[256, 65, 66, 257].map(|c| (c, 9)));
+    with_trailing.extend_from_slice(&[0xff; 24]);
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+    assert_eq!(
+        dec.push_partial_chunk(&with_trailing, true).unwrap(),
+        with_trailing.len()
+    );
+    assert_eq!(dec.finish().unwrap().buf, b"AB");
+
+    // Complete block without EOI is accepted; truncated block (with or without EOI) is rejected.
+    let no_eoi_complete = pack(&[(256, 9), (65, 9), (66, 9)]);
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+    dec.push_partial_chunk(&no_eoi_complete, true).unwrap();
+    assert_eq!(dec.finish().unwrap().buf, b"AB");
+
+    for truncated in [
+        pack(&[(256, 9), (65, 9)]),
+        pack(&[(256, 9), (65, 9), (257, 9)]),
+    ] {
+        let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+        dec.push_partial_chunk(&truncated, true).unwrap();
+        assert!(matches!(
+            dec.finish(),
+            Err(FormatError::TruncatedBlock {
+                decoded_rows: 1,
+                expected_rows: 2
+            })
+        ));
+    }
+
+    // Hostile streams: undefined code, non-literal after CLEAR, output overflow -> 0 rows published.
+    for (width, codes) in [
+        (1, vec![256, 258, 257]),
+        (1, vec![256, 65, 300, 257]),
+        (2, vec![256, 65, 66, 67, 257]),
+        (2, vec![256, 65, 66, 67]),
+        (1, vec![256, 65, 256, 258, 257]),
+    ] {
+        let hostile = pack(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
+        let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, width, 1)).unwrap();
+        assert!(matches!(
+            dec.push_partial_chunk(&hostile, true),
+            Err(FormatError::Lzw(_))
+        ));
+        assert_eq!(dec.watermark(), 0);
+        assert!(dec.finish().is_err());
     }
 }

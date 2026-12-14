@@ -15,9 +15,11 @@ rg-core.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-tiff = { workspace = true, optional = true }
 cogzilla-codec.workspace = true
+deltiff.workspace = true
 zune-jpeg.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
+tifflzw.workspace = true
 ruzstd.workspace = true
 twox-hash.workspace = true
 

@@ -5,7 +5,6 @@ mod block;
 mod codec;
 #[cfg(feature = "metadata")]
 mod cog;
-mod predictor;
 mod sink;
 #[cfg(feature = "metadata")]
 pub mod source;
@@ -22,8 +21,7 @@ pub use codec::{
 };
 #[cfg(feature = "metadata")]
 pub use cog::{SparseCogParser, block_byte_range, tile_block_index};
-pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
-pub use sink::{DecodedBlock, SinkMode};
+pub use sink::{DecodedBlock, SinkMode, undo_float_predictor, undo_horizontal_predictor};
 
 use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
