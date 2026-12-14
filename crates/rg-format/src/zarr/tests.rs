@@ -224,3 +224,29 @@ fn invalid_numeric_fill_is_never_published_as_zero() {
     v.as_object_mut().unwrap().remove("fill_value");
     assert!(ZarrIndex::parse(v.to_string().as_bytes()).is_err());
 }
+
+#[test]
+fn zarr_zstd_enforces_forwarded_window_limit() {
+    let mut doc = array();
+    doc["shape"] = json!([1, 64, 64]);
+    doc["chunk_grid"]["configuration"]["chunk_shape"] = json!([1, 64, 64]);
+    doc["data_type"] = json!("uint8");
+    doc["codecs"] = json!([
+        {"name": "bytes", "configuration": {"endian": "little"}},
+        {"name": "zstd"}
+    ]);
+    let spec = parse(&doc).block_spec(0, 0, None).unwrap();
+    let payload = zstd::stream::encode_all(&vec![0u8; 4096][..], 1).unwrap();
+
+    let mut limited = StreamBlockDecoder::new(spec).unwrap();
+    limited.set_zstd_window_limit(512);
+    assert!(matches!(
+        limited.push_bytes(&payload),
+        Err(crate::FormatError::ZstdDecode(_))
+    ));
+
+    let mut allowed = StreamBlockDecoder::new(spec).unwrap();
+    allowed.set_zstd_window_limit(1 << 20);
+    allowed.push_bytes(&payload).unwrap();
+    assert_eq!(allowed.finish().unwrap().buf.len(), 4096);
+}

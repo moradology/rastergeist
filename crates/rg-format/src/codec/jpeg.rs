@@ -240,7 +240,8 @@ impl BlockCodec for JpegBlockDecoder {
                 out_cs.num_components()
             )));
         }
-        jw.checked_mul(jh)
+        let decoded_bytes = jw
+            .checked_mul(jh)
             .and_then(|px| px.checked_mul(spp))
             .filter(|&b| b > 0 && b <= MAX_DECODED_BLOCK_BYTES)
             .ok_or_else(|| {
@@ -248,16 +249,30 @@ impl BlockCodec for JpegBlockDecoder {
                     "JPEG dimensions {jw}x{jh}x{spp} exceed max decoded block size"
                 ))
             })?;
+        if jw < tile_w || jh < tile_h {
+            return Err(jpeg_err(format!(
+                "JPEG dimensions {jw}x{jh} are smaller than tile {tile_w}x{tile_h}"
+            )));
+        }
         dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
 
         let expected = tile_w * tile_h * spp;
         let dst = &mut sink.spare()[..expected];
-        if jw == tile_w {
-            let out_len = dec.output_buffer_size().unwrap_or(expected);
-            if out_len <= expected {
-                dec.decode_into(&mut dst[..out_len])
+        let copied = if jw == tile_w {
+            let out_len = dec
+                .output_buffer_size()
+                .ok_or_else(|| jpeg_err("JPEG decoder missing output buffer size"))?;
+            if out_len < expected {
+                return Err(jpeg_err(format!(
+                    "JPEG output buffer {out_len} bytes is smaller than expected {expected}"
+                )));
+            }
+            if out_len == expected {
+                // Lenient zune-jpeg mode can succeed on truncated entropy without writing
+                // every pixel; zero `dst` so stale reused-buffer bytes can never leak.
+                dst.fill(0);
+                dec.decode_into(dst)
                     .map_err(|e| jpeg_err(e.to_string()))?;
-                dst[out_len..].fill(0);
             } else {
                 let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
                 if pixels.len() < expected {
@@ -268,26 +283,29 @@ impl BlockCodec for JpegBlockDecoder {
                 }
                 dst.copy_from_slice(&pixels[..expected]);
             }
+            expected
         } else {
-            // MCU-padded or narrower stream: copy row-by-row so rows don't shear.
+            // MCU-padded stream: copy row-by-row so rows don't shear.
             let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
             let src_stride = jw * spp;
             let dst_stride = tile_w * spp;
-            let copy_bytes = jw.min(tile_w) * spp;
-            dst.fill(0);
-            for y in 0..jh.min(tile_h) {
-                let so = y * src_stride;
-                if so + copy_bytes > pixels.len() {
-                    break;
-                }
-                dst[y * dst_stride..y * dst_stride + copy_bytes]
-                    .copy_from_slice(&pixels[so..so + copy_bytes]);
+            if pixels.len() < decoded_bytes {
+                return Err(jpeg_err(format!(
+                    "JPEG decoded {} bytes, expected at least {decoded_bytes}",
+                    pixels.len()
+                )));
             }
-        }
+            for y in 0..tile_h {
+                let so = y * src_stride;
+                dst[y * dst_stride..y * dst_stride + dst_stride]
+                    .copy_from_slice(&pixels[so..so + dst_stride]);
+            }
+            tile_h * dst_stride
+        };
         self.compressed.clear();
         self.compressed.shrink_to_fit();
 
-        sink.commit(sink.capacity())?;
+        sink.commit(copied)?;
         Ok(())
     }
 }
@@ -624,18 +642,42 @@ mod jpeg_tests {
             let pixels = decode(gray_spec(16), payload).unwrap();
             assert!(pixels.iter().all(|&v| v.abs_diff(180) <= 1));
         }
-        // Lenient: cut entropy data still reports a complete block.
-        assert!(decode(gray_spec(16), &full[..full.len() - 6]).is_ok());
+        // Lenient: cut entropy data still reports a complete block, and never leaks
+        // stale bytes from a reused destination buffer.
+        let mut dec =
+            StreamBlockDecoder::with_buffer(gray_spec(16), vec![0xAA; 16 * 16]).unwrap();
+        dec.push_bytes(&full[..full.len() - 6]).unwrap();
+        let pixels = dec.finish().unwrap().buf;
+        assert!(pixels.iter().all(|&v| v != 0xAA));
     }
 
     #[test]
-    fn jpeg_rejects_oversized_images_but_accepts_undersized_ones() {
+    fn jpeg_rejects_oversized_and_undersized_images_but_accepts_mcu_padded() {
         let (large, _, _) = make_dc_jpeg(24, 24, &[180]);
         assert!(matches!(
             decode(gray_spec(16), &large),
             Err(FormatError::Codec(_))
         ));
-        let (small, _, _) = make_dc_jpeg(8, 8, &[180]);
-        assert!(decode(gray_spec(16), &small).is_ok());
+        for (w, h) in [(8, 8), (8, 16), (16, 8)] {
+            let (small, _, _) = make_dc_jpeg(w, h, &[180]);
+            assert!(
+                matches!(decode(gray_spec(16), &small), Err(FormatError::Codec(_))),
+                "expected undersized {w}x{h} JPEG to fail for 16x16 tile"
+            );
+        }
+        // MCU-padded images larger than the tile (within next_multiple_of(16)) succeed.
+        let padded_xy = decode(gray_spec(17), &large).unwrap();
+        assert_eq!(padded_xy.len(), 17 * 17);
+        assert!(padded_xy.iter().all(|&v| v.abs_diff(180) <= 1));
+
+        let (tall, _, _) = make_dc_jpeg(16, 24, &[180]);
+        let tall_spec = BlockSpec {
+            width: 16,
+            height: 17,
+            ..gray_spec(16)
+        };
+        let padded_y = decode(tall_spec, &tall).unwrap();
+        assert_eq!(padded_y.len(), 16 * 17);
+        assert!(padded_y.iter().all(|&v| v.abs_diff(180) <= 1));
     }
 }

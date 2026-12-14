@@ -1006,6 +1006,28 @@ fn assemble(views: Vec<SceneView>, kind: CompositeKind) -> MosaicLayout {
     }
 }
 
+fn recompute_paged_flags(layout: &mut MosaicLayout) {
+    // Match `assemble()`: a coarse-only preview paints nothing of a scene that
+    // keeps fine tiles without any underlay.
+    let mut coarse_holes = false;
+    let mut i = 0;
+    while i < layout.scene_ids.len() {
+        let id = layout.scene_ids[i];
+        let mut fine = false;
+        let mut underlay = false;
+        while i < layout.scene_ids.len() && layout.scene_ids[i] == id {
+            match layout.view.tiles[i].level {
+                MeshLevel::Fine => fine = true,
+                MeshLevel::Underlay => underlay = true,
+            }
+            i += 1;
+        }
+        coarse_holes |= fine && !underlay;
+    }
+    layout.needs_draw_floor = false;
+    layout.coarse_preview = !coarse_holes;
+}
+
 /// Removes centers owned by upper footprints from one lower tile's mask.
 type ExcludeOccluded = fn(
     ClipMask,
@@ -1586,48 +1608,8 @@ impl MosaicPlanner {
             let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
             let (unit, fitted, ready) =
                 match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
-                    PlannerStage::Paged {
-                        mut remaining,
-                        mut layout,
-                    } => {
-                        if let Some(id) = remaining.pop() {
-                            let (view, mesh) =
-                                fit(&scenes[id].inputs, self.camera, self.analytics)?;
-                            let step_cost = view.proj_points.max(tiles_area(&view.tiles));
-                            if let Some(mesh) = mesh {
-                                layout.view.proj_points += view.proj_points;
-                                layout.view.row_streaming &= view.row_streaming;
-                                layout.resolved.insert(id, view.resolved_ifd);
-                                layout.view.mesh_cells =
-                                    layout.view.mesh_cells.max(u32::from(mesh.cells));
-                                layout.view.max_err_micro_px = layout
-                                    .view
-                                    .max_err_micro_px
-                                    .max((mesh.error * 1e6).ceil() as u32);
-                                self.meshes.push((id, mesh));
-                                for mut tile in view.tiles {
-                                    tile.tile.tile_id = layout.scene_ids.len() as u32;
-                                    layout.scene_ids.push(id);
-                                    layout.view.tiles.push(tile);
-                                }
-                            }
-                            self.stage = PlannerStage::Paged { remaining, layout };
-                            (step_cost.max(1), false, None)
-                        } else if self.analytics {
-                            let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
-                            self.stage = PlannerStage::Masks { layout, job };
-                            (1, true, None)
-                        } else {
-                            (
-                                1,
-                                true,
-                                Some(MosaicReady {
-                                    layout,
-                                    masks: None,
-                                    overlap: None,
-                                }),
-                            )
-                        }
+                    PlannerStage::Paged { remaining, layout } => {
+                        self.paged_unit(remaining, layout, sources, scenes, &mut fit)?
                     }
                     PlannerStage::Masks {
                         mut layout,
@@ -1642,16 +1624,11 @@ impl MosaicPlanner {
                         } else {
                             let (masks, proj_points) = job.finish();
                             layout.view.proj_points += proj_points;
-                            (
-                                step_cost,
-                                false,
-                                Some(MosaicReady {
-                                    layout,
-                                    masks: Some(masks),
-                                    overlap: None,
-                                }),
-                            )
+                            (step_cost, false, Self::finish_paged(layout, Some(masks)))
                         }
+                    }
+                    PlannerStage::Finished => {
+                        panic!("MosaicPlanner::step_paged after completion")
                     }
                     _ => panic!("MosaicPlanner::step_paged called on non-paged planner"),
                 };
@@ -1705,6 +1682,60 @@ impl MosaicPlanner {
         }
     }
 
+    // Paged planners never build an overlap DAG, so finish directly without
+    // referencing `OverlapDagBuilder` (preserving WASM dead-code elimination).
+    fn finish_paged(layout: MosaicLayout, masks: Option<Vec<ClipMask>>) -> Option<MosaicReady> {
+        Some(MosaicReady {
+            layout,
+            masks,
+            overlap: None,
+        })
+    }
+
+    fn paged_unit(
+        &mut self,
+        mut remaining: Vec<usize>,
+        mut layout: MosaicLayout,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        fit: &mut impl FnMut(
+            &[InputBinding],
+            Camera3857,
+            bool,
+        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+    ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
+        if let Some(id) = remaining.pop() {
+            let (view, mesh) = fit(&scenes[id].inputs, self.camera, self.analytics)?;
+            let step_cost = view.proj_points.max(tiles_area(&view.tiles));
+            if let Some(mesh) = mesh {
+                layout.view.proj_points += view.proj_points;
+                layout.view.row_streaming &= view.row_streaming;
+                layout.resolved.insert(id, view.resolved_ifd);
+                layout.view.mesh_cells = layout.view.mesh_cells.max(u32::from(mesh.cells));
+                layout.view.max_err_micro_px = layout
+                    .view
+                    .max_err_micro_px
+                    .max((mesh.error * 1e6).ceil() as u32);
+                self.meshes.push((id, mesh));
+                for mut tile in view.tiles {
+                    tile.tile.tile_id = layout.scene_ids.len() as u32;
+                    layout.scene_ids.push(id);
+                    layout.view.tiles.push(tile);
+                }
+            }
+            self.stage = PlannerStage::Paged { remaining, layout };
+            return Ok((step_cost.max(1), false, None));
+        }
+        recompute_paged_flags(&mut layout);
+        if self.analytics {
+            let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
+            self.stage = PlannerStage::Masks { layout, job };
+            Ok((1, true, None))
+        } else {
+            Ok((1, true, Self::finish_paged(layout, None)))
+        }
+    }
+
     fn unit(
         &mut self,
         sources: &BTreeMap<SourceId, CogIndex>,
@@ -1715,45 +1746,15 @@ impl MosaicPlanner {
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
             PlannerStage::Finished => panic!("MosaicPlanner::step after completion"),
-            PlannerStage::Paged {
-                mut remaining,
-                mut layout,
-            } => {
-                if let Some(id) = remaining.pop() {
-                    let (view, mesh) = plan_paged_scene_with_masks(
-                        sources,
-                        &scenes[id].inputs,
-                        self.camera,
-                        self.analytics,
-                    )?;
-                    let cost = view.proj_points.max(tiles_area(&view.tiles));
-                    if let Some(mesh) = mesh {
-                        layout.view.proj_points += view.proj_points;
-                        layout.view.row_streaming &= view.row_streaming;
-                        layout.resolved.insert(id, view.resolved_ifd);
-                        layout.view.mesh_cells = layout.view.mesh_cells.max(u32::from(mesh.cells));
-                        layout.view.max_err_micro_px = layout
-                            .view
-                            .max_err_micro_px
-                            .max((mesh.error * 1e6).ceil() as u32);
-                        self.meshes.push((id, mesh));
-                        for mut tile in view.tiles {
-                            tile.tile.tile_id = layout.scene_ids.len() as u32;
-                            layout.scene_ids.push(id);
-                            layout.view.tiles.push(tile);
-                        }
-                    }
-                    self.stage = PlannerStage::Paged { remaining, layout };
-                    return Ok((cost.max(1), false, None));
-                }
-                if self.analytics {
-                    let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
-                    self.stage = PlannerStage::Masks { layout, job };
-                    Ok((1, true, None))
-                } else {
-                    Ok((1, true, self.after_masks(layout, None)))
-                }
-            }
+            PlannerStage::Paged { remaining, layout } => self.paged_unit(
+                remaining,
+                layout,
+                sources,
+                scenes,
+                &mut |inputs, camera, analytics| {
+                    plan_paged_scene_with_masks(sources, inputs, camera, analytics)
+                },
+            ),
             PlannerStage::Fit(mut fit) => {
                 let advanced = fit.advance_with_resident_pixels(sources, scenes, have, pixels)?;
                 let cost = fit.last_step_cost();
@@ -3076,5 +3077,159 @@ mod tests {
         let built = MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &have).unwrap();
         assert_eq!(layout.scene_ids, built.scene_ids);
         assert_eq!(layout.view, built.view);
+    }
+
+    #[test]
+    fn paged_planner_recomputes_derived_flags_and_panics_distinctly_after_finish() {
+        let camera = flat_camera();
+        let sources = BTreeMap::from([
+            (SourceId(0), raster(3857, [0., 1000.], 64, 16, 15.625, 2)),
+            (SourceId(1), raster(3857, [0., 1000.], 64, 16, 15.625, 1)),
+        ]);
+        // Single-IFD upper scene has fine tiles with no underlay -> coarse_preview must be false.
+        let scenes_no_underlay = vec![
+            MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(0), 0)],
+                bounds: None,
+            },
+            MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(1), 0)],
+                bounds: None,
+            },
+        ];
+        let run_paged = |scenes: &[MosaicScene], analytics: bool, use_step_paged: bool| {
+            let mut planner = MosaicPlanner::paged(scenes, camera, analytics).unwrap();
+            let have = Default::default();
+            let ready = loop {
+                let out = if use_step_paged {
+                    planner.step_paged(&sources, scenes, 1).unwrap()
+                } else {
+                    planner.step(&sources, scenes, &have, 1).unwrap()
+                };
+                if let Some(ready) = out.ready {
+                    break ready;
+                }
+            };
+            (planner, ready)
+        };
+
+        for use_step_paged in [true, false] {
+            // Analytics populates fine tiles with no underlay -> coarse_preview must be false.
+            let (mut planner, ready) = run_paged(&scenes_no_underlay, true, use_step_paged);
+            assert!(!ready.layout.view.tiles.is_empty());
+            assert!(!ready.layout.needs_draw_floor);
+            assert!(!ready.layout.coarse_preview);
+
+            // Stepping after completion panics with the distinct post-finish message.
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = planner.step_paged(&sources, &scenes_no_underlay, 1);
+            }))
+            .expect_err("step_paged after completion must panic");
+            let msg = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("after completion"),
+                "unexpected panic message: {msg}"
+            );
+
+            // Without analytics, paged layout carries no fine tiles -> coarse_preview stays true.
+            let (_, no_analytics) = run_paged(&scenes_no_underlay, false, use_step_paged);
+            assert!(no_analytics.layout.view.tiles.is_empty());
+            assert!(!no_analytics.layout.needs_draw_floor);
+            assert!(no_analytics.layout.coarse_preview);
+        }
+
+        // Calling step_paged on a non-paged planner still panics with the non-paged message.
+        let mut non_paged = MosaicPlanner::new(
+            &scenes_no_underlay,
+            camera,
+            1 << 20,
+            false,
+            false,
+            false,
+            CompositeKind::FirstValid,
+        )
+        .unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = non_paged.step_paged(&sources, &scenes_no_underlay, 1);
+        }))
+        .expect_err("step_paged on non-paged planner must panic");
+        let msg = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("non-paged"),
+            "unexpected panic message: {msg}"
+        );
+
+        // Empty mosaic keeps coarse_preview = true.
+        let (_, empty_ready) = run_paged(&[], true, true);
+        assert!(!empty_ready.layout.needs_draw_floor);
+        assert!(empty_ready.layout.coarse_preview);
+    }
+
+    #[test]
+    fn step_cached_mask_cache_matches_uncached_clip_masks() {
+        let camera = flat_camera();
+        let sources = BTreeMap::from([
+            // Lower scene covers [0, 1000] x [0, 1000]
+            (SourceId(0), raster(3857, [0., 1000.], 64, 16, 15.625, 1)),
+            // Upper scene 1 overlaps the left half
+            (SourceId(1), raster(3857, [0., 1000.], 32, 16, 15.625, 1)),
+            // Upper scene 2 is disjoint to the right-bottom corner
+            (SourceId(2), raster(3857, [600., 400.], 16, 16, 15.625, 1)),
+        ]);
+        let scenes = vec![
+            MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(0), 0)],
+                bounds: None,
+            },
+            MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(1), 0)],
+                bounds: None,
+            },
+            MosaicScene {
+                inputs: vec![InputBinding::auto(SourceId(2), 0)],
+                bounds: None,
+            },
+        ];
+        let have = Default::default();
+        let pixels = ResidentPixels::default();
+        let mut cache = MaskCache::default();
+
+        for pass in 0..2 {
+            let mut planner = MosaicPlanner::new(
+                &scenes,
+                camera,
+                1 << 30,
+                false,
+                true,
+                false,
+                CompositeKind::FirstValid,
+            )
+            .unwrap();
+            let mut ready = loop {
+                let out = planner
+                    .step_cached(&sources, &scenes, &have, &pixels, 1, Some(&mut cache))
+                    .unwrap();
+                if let Some(ready) = out.ready {
+                    break ready;
+                }
+            };
+            let cached_masks = ready.masks.expect("analytics masks");
+            let uncached_masks = ready
+                .layout
+                .clip_masks(camera, &sources, &scenes)
+                .unwrap();
+            assert_eq!(
+                cached_masks, uncached_masks,
+                "cached vs uncached masks differed on pass {pass}"
+            );
+        }
     }
 }

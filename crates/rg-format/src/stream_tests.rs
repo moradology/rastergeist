@@ -710,30 +710,129 @@ fn unsupported_predictor_errors_report_block_compression() {
             (Predictor::HorizontalInt, SampleType::Float64),
             (Predictor::FloatingPoint, SampleType::Uint8),
         ] {
-            let spec = BlockSpec {
-                predictor,
-                sample_type,
-                ..spec(codec, 4, 1)
-            };
-            let raw = vec![0; spec.total_decoded_bytes().unwrap()];
-            let input = match codec {
-                Compression::None => raw,
-                _ => encode(codec, &raw),
-            };
-            let mut dec = StreamBlockDecoder::new(spec).unwrap();
-            let result = dec.push_bytes(&input).and_then(|_| dec.finish());
-            assert!(
-                matches!(
-                    result,
-                    Err(FormatError::UnsupportedCodec {
-                        compression,
-                        predictor: p,
-                        sample_type: t,
-                    }) if compression == codec && p == predictor && t == sample_type
-                ),
-                "{codec:?} {predictor:?}: {result:?}"
-            );
+            for height in [0, 1] {
+                let spec = BlockSpec {
+                    predictor,
+                    sample_type,
+                    ..spec(codec, 4, height)
+                };
+                let result = StreamBlockDecoder::new(spec);
+                assert!(
+                    matches!(
+                        result,
+                        Err(FormatError::UnsupportedCodec {
+                            compression,
+                            predictor: p,
+                            sample_type: t,
+                        }) if compression == codec && p == predictor && t == sample_type
+                    ),
+                    "{codec:?} {predictor:?} h={height}: {}",
+                    result.is_ok()
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn window_push_bytes_short_consumption_poisons_decoder() {
+    for codec in [Compression::None, Compression::Deflate] {
+        let spec = spec(codec, 16, 64);
+        let raw = samples(16 * 64);
+        let input = match codec {
+            Compression::None => raw.clone(),
+            Compression::Deflate => zlib(&raw),
+            _ => unreachable!(),
+        };
+        let mut dec =
+            StreamBlockDecoder::with_mode(spec, vec![], None, SinkMode::Window { rows: 1 })
+                .unwrap();
+        assert!(
+            matches!(dec.push_bytes(&input), Err(FormatError::InvalidWindow)),
+            "{codec:?} should fail with InvalidWindow"
+        );
+        dec.ack_rows(dec.watermark());
+        assert!(matches!(dec.push_bytes(&[]), Err(FormatError::FailedBlock)));
+        assert!(matches!(
+            dec.push_partial(&[]),
+            Err(FormatError::FailedBlock)
+        ));
+        assert!(matches!(
+            dec.finish_in_place(),
+            Err(FormatError::FailedBlock)
+        ));
+    }
+    // Zstd emits on block/frame boundaries, so fill the window with a first frame and
+    // deliver a second frame via push_bytes while the window is full.
+    let zspec = spec(Compression::Zstd, 16, 64);
+    let zraw = samples(16 * 64);
+    let zfirst = encode(Compression::Zstd, &zraw[..512]);
+    let zsecond = encode(Compression::Zstd, &zraw[512..]);
+    let mut zdec =
+        StreamBlockDecoder::with_mode(zspec, vec![], None, SinkMode::Window { rows: 1 }).unwrap();
+    let _ = zdec.push_partial(&zfirst).unwrap();
+    assert!(zdec.window_full());
+    assert!(matches!(
+        zdec.push_bytes(&zsecond),
+        Err(FormatError::InvalidWindow)
+    ));
+    zdec.ack_rows(zdec.watermark());
+    assert!(matches!(
+        zdec.push_partial(&[]),
+        Err(FormatError::FailedBlock)
+    ));
+    assert!(matches!(
+        zdec.finish_in_place(),
+        Err(FormatError::FailedBlock)
+    ));
+
+    // When input fits within the window, push_bytes succeeds normally.
+    let mut dec = StreamBlockDecoder::with_mode(
+        spec(Compression::None, 4, 2),
+        vec![],
+        None,
+        SinkMode::Window { rows: 1 },
+    )
+    .unwrap();
+    assert_eq!(dec.push_bytes(&[1, 2, 3, 4]).unwrap(), 1);
+    dec.ack_rows(1);
+    assert_eq!(dec.push_bytes(&[5, 6, 7, 8]).unwrap(), 2);
+    dec.finish_in_place().unwrap();
+}
+
+#[test]
+fn with_stop_row_zero_then_nonzero_resets_stopped_state() {
+    for codec in [Compression::None, Compression::Deflate, Compression::Zstd] {
+        let spec = spec(codec, 8, 8);
+        let raw = samples(64);
+        let input = match codec {
+            Compression::None => raw.clone(),
+            Compression::Deflate => zlib(&raw),
+            _ => encode(codec, &raw),
+        };
+        let mut dec = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(0))
+            .with_stop_row(Some(5));
+        assert!(!dec.is_stopped());
+        assert_eq!(dec.stop_row(), 5);
+        assert_eq!(dec.push_bytes(&input).unwrap(), 5);
+        assert!(dec.is_stopped());
+        let block = dec.finish().unwrap();
+        assert_eq!(block.rows, 5);
+        assert_eq!(block.rows_bytes(0..5), &raw[..40]);
+
+        let mut full = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(0))
+            .with_stop_row(None);
+        assert!(!full.is_stopped());
+        assert_eq!(full.stop_row(), 8);
+        assert_eq!(full.push_bytes(&input).unwrap(), 8);
+        assert!(!full.is_stopped());
+        let block = full.finish().unwrap();
+        assert_eq!(block.rows, 8);
+        assert_eq!(block.rows_bytes(0..8), &raw[..]);
     }
 }
 

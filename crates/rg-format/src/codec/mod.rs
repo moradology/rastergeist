@@ -59,9 +59,6 @@ enum Codec {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Decoding,
-    /// The sink reached a row horizon short of the block height. Further input is
-    /// ignored and no more rows are ever published. Set by `step` after each push.
-    Stopped,
     Failed,
     Finished,
 }
@@ -124,12 +121,15 @@ impl StreamBlockDecoder {
         if resident_bytes > MAX_DECODED_TILE_BYTES {
             return Err(FormatError::BlockTooLarge);
         }
-        let sink = RowSink::new(spec, buf, mode)?;
         let unsupported = || FormatError::UnsupportedCodec {
             compression: spec.compression,
             predictor: spec.predictor,
             sample_type: spec.sample_type,
         };
+        if !crate::predictor::supports_predictor(spec.predictor, spec.sample_type) {
+            return Err(unsupported());
+        }
+        let sink = RowSink::new(spec, buf, mode)?;
         let codec = if let Some(chunk) = spec.zarr_codec {
             if mode != SinkMode::Full {
                 return Err(FormatError::InvalidWindow);
@@ -153,14 +153,11 @@ impl StreamBlockDecoder {
                 _ => return Err(unsupported()),
             }
         };
-        let mut decoder = Self {
+        Ok(Self {
             sink,
             codec,
             state: Lifecycle::Decoding,
-        };
-        // A horizon of zero rows is stopped before any byte arrives.
-        decoder.settle_lifecycle();
-        Ok(decoder)
+        })
     }
 
     /// Set the initial row horizon before any bytes are pushed. `None`, or any value
@@ -176,7 +173,6 @@ impl StreamBlockDecoder {
             );
             self.sink
                 .set_stop_row(stop_row.map(|r| r.max(self.sink.watermark())));
-            self.settle_lifecycle();
         }
         self
     }
@@ -190,20 +186,13 @@ impl StreamBlockDecoder {
         if wanted <= self.sink.stop_row() {
             return true;
         }
-        if self.state == Lifecycle::Stopped
+        if self.is_stopped()
             || matches!(&self.codec, Codec::Zstd(c) if c.cut_at_horizon(&self.sink))
         {
             return false;
         }
         self.sink.set_stop_row(Some(wanted));
         true
-    }
-
-    /// `Decoding` becomes `Stopped` once the sink sits at a short horizon.
-    fn settle_lifecycle(&mut self) {
-        if self.state == Lifecycle::Decoding && self.sink.is_stopped() {
-            self.state = Lifecycle::Stopped;
-        }
     }
 
     /// Effective row horizon, clamped to `spec.height`.
@@ -216,7 +205,7 @@ impl StreamBlockDecoder {
     /// decoder ignores further input and can never publish more rows.
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        self.state == Lifecycle::Stopped
+        self.state == Lifecycle::Decoding && self.sink.is_stopped()
     }
 
     /// Bytes the Zstd frame decoder regenerated, or `None` for other codecs.
@@ -235,10 +224,11 @@ impl StreamBlockDecoder {
             return if self.push_partial(input)? == input.len() {
                 Ok(self.watermark())
             } else {
+                self.state = Lifecycle::Failed;
                 Err(FormatError::InvalidWindow)
             };
         }
-        if self.state == Lifecycle::Stopped {
+        if self.is_stopped() {
             return Ok(self.sink.watermark());
         }
         self.step(|codec, sink| {
@@ -265,7 +255,7 @@ impl StreamBlockDecoder {
     /// A known final compressed chunk lets a full Deflate sink finish without
     /// saving its output as history for another network chunk.
     pub fn push_partial_chunk(&mut self, input: &[u8], last: bool) -> Result<usize, FormatError> {
-        if self.state == Lifecycle::Stopped {
+        if self.is_stopped() {
             return Ok(input.len());
         }
         self.step(|codec, sink| {
@@ -317,8 +307,10 @@ impl StreamBlockDecoder {
 
     /// Constrain frame history before the worker decodes the first Zstd header.
     pub fn set_zstd_window_limit(&mut self, bytes: u64) {
-        if let Codec::Zstd(c) = &mut self.codec {
-            c.window_limit = bytes;
+        match &mut self.codec {
+            Codec::Zstd(c) => c.window_limit = bytes,
+            Codec::Zarr(c) => c.set_zstd_window_limit(bytes),
+            _ => {}
         }
     }
 
@@ -339,7 +331,7 @@ impl StreamBlockDecoder {
 
     /// Validate end-of-input while retaining the final rows for strip export.
     pub fn finish_in_place(&mut self) -> Result<(), FormatError> {
-        if self.state == Lifecycle::Stopped || self.state == Lifecycle::Finished {
+        if self.is_stopped() || self.state == Lifecycle::Finished {
             return self.sink.validate();
         }
         self.step(|codec, sink| {
@@ -375,8 +367,6 @@ impl StreamBlockDecoder {
         let result = run(&mut self.codec, &mut self.sink);
         if result.is_err() {
             self.state = Lifecycle::Failed;
-        } else {
-            self.settle_lifecycle();
         }
         result
     }

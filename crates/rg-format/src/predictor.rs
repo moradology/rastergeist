@@ -4,6 +4,23 @@ use rg_core::ByteOrder;
 
 use crate::FormatError;
 
+pub(crate) fn supports_predictor(predictor: Predictor, sample_type: SampleType) -> bool {
+    match predictor {
+        Predictor::None => true,
+        Predictor::HorizontalInt => matches!(
+            sample_type,
+            SampleType::Uint8
+                | SampleType::Int8
+                | SampleType::Uint16
+                | SampleType::Int16
+                | SampleType::Uint32
+                | SampleType::Int32
+                | SampleType::Float32
+        ),
+        Predictor::FloatingPoint => sample_type.bytes_per_sample() >= 2,
+    }
+}
+
 // Predictor 3 with one channel is an inclusive scan of the row's bytes.
 fn prefix_sum_bytes(input: &[u8], output: &mut [u8]) {
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
