@@ -108,9 +108,6 @@ opt-level = 3
 [profile.wasm-release.package.deltiff]
 opt-level = 3
 
-[profile.wasm-release.package.tifflzw]
-opt-level = 3
-
 # Decode events cross this ABI for every published slab.
 [profile.wasm-release.package.rg-wasm]
 opt-level = 3

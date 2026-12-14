@@ -219,12 +219,18 @@ fn lzw_kwkwk_resets_and_trailing_padding() {
     for chunk in CHUNKS {
         check_chunks(spec(Compression::Lzw, 1, 7), &mixed, b"ABABABA", chunk);
     }
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 7)).unwrap();
+    dec.push_partial_chunk(&mixed, true).unwrap();
+    assert_eq!(dec.finish().unwrap().buf, b"ABABABA");
     // AAA, then BBBBBB after two consecutive clear codes.
     let mut bytes = pack(&[256, 65, 258, 256, 256, 66, 258, 259, 257].map(|c| (c, 9)));
     bytes.extend_from_slice(&[0xff; 24]);
     for chunk in CHUNKS {
         check_chunks(spec(Compression::Lzw, 1, 9), &bytes, b"AAABBBBBB", chunk);
     }
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 9)).unwrap();
+    dec.push_partial_chunk(&bytes, true).unwrap();
+    assert_eq!(dec.finish().unwrap().buf, b"AAABBBBBB");
 }
 
 #[test]
@@ -256,14 +262,18 @@ fn lzw_early_change_full_table_and_last_two_entries() {
         expected.extend([(idx % 251) as u8, ((idx + 1) % 251) as u8]);
     }
     expected.push(90);
+    let packed = pack(&codes);
     for chunk in CHUNKS {
         check_chunks(
             spec(Compression::Lzw, 1, expected.len() as u32),
-            &pack(&codes),
+            &packed,
             &expected,
             chunk,
         );
     }
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, expected.len() as u32)).unwrap();
+    dec.push_partial_chunk(&packed, true).unwrap();
+    assert_eq!(dec.finish().unwrap().buf, expected);
 }
 
 fn rejects(spec: BlockSpec, bytes: &[u8]) {
@@ -1738,7 +1748,7 @@ fn ambiguous_raw_deflate_with_valid_zlib_header_falls_back_cleanly() {
 
 #[test]
 fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
-    let shapes = [(257u32, 16u32), (65, 7), (64, 64), (17, 19)];
+    let shapes = [(5u32, 7u32), (257, 16), (65, 7), (64, 64), (17, 19)];
     let cases = [
         (Predictor::None, SampleType::Uint8),
         (Predictor::HorizontalInt, SampleType::Uint8),
@@ -1748,13 +1758,16 @@ fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
         (Predictor::HorizontalInt, SampleType::Uint32),
         (Predictor::HorizontalInt, SampleType::Int32),
         (Predictor::HorizontalInt, SampleType::Float32),
+        (Predictor::FloatingPoint, SampleType::Float16),
         (Predictor::FloatingPoint, SampleType::Float32),
         (Predictor::FloatingPoint, SampleType::Float64),
+        (Predictor::FloatingPoint, SampleType::CFloat32),
+        (Predictor::FloatingPoint, SampleType::CFloat64),
     ];
     for &(width, height) in &shapes {
         for &(predictor, sample_type) in &cases {
             for byte_order in [ByteOrder::Little, ByteOrder::Big] {
-                for spp in [1u16, 3, 4] {
+                for spp in [1u16, 2, 3, 4] {
                     let block = BlockSpec {
                         sample_type,
                         samples_per_pixel: spp,
@@ -1782,6 +1795,53 @@ fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn cfloat64_predictor3_round_trips_streaming_and_direct() {
+    for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+        for spp in [1u16, 3] {
+            let block = BlockSpec {
+                sample_type: SampleType::CFloat64,
+                samples_per_pixel: spp,
+                layout: crate::SampleLayout::Interleaved { spp },
+                planar_config: if spp == 1 {
+                    PlanarConfig::Planar
+                } else {
+                    PlanarConfig::Chunky
+                },
+                predictor: Predictor::FloatingPoint,
+                byte_order,
+                ..spec(Compression::Lzw, 13, 5)
+            };
+            let raw = samples(block.total_decoded_bytes().unwrap());
+            let predicted = predict(block, &raw);
+            let compressed = encode(Compression::Lzw, &predicted);
+
+            // Streaming chunked decode
+            check_chunks(block, &compressed, &raw, 17);
+
+            // Direct `undo_float_predictor` per-row call
+            let stride = block.row_stride_bytes().unwrap();
+            let mut direct = predicted.clone();
+            let mut scratch = vec![0u8; stride];
+            for row in direct.chunks_exact_mut(stride) {
+                undo_float_predictor(
+                    row,
+                    &mut scratch,
+                    SampleType::CFloat64,
+                    usize::from(spp),
+                    byte_order,
+                    Compression::Lzw,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                direct, raw,
+                "direct CFloat64 P3 mismatch: {byte_order:?} spp={spp}"
+            );
         }
     }
 }
