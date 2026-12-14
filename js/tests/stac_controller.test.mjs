@@ -929,4 +929,44 @@ describe("single-owner rerank", () => {
     assert.equal(draws.at(-1).reason, "rerank");
     assert.equal(controller._rerankPending, false);
   });
+
+  test("pipelines page-1 preview render while gap-fill follow-up STAC request is still in flight", async () => {
+    const net = deferredFetch();
+    // limit: 1 forces page 1 to be truncated and trigger a gap-fill follow-up for the eastern half.
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, limit: 1, padFraction: 0 });
+    const westHalf = makeItem("W", [-120.6, 38.7, -120.1, 39.4], 5);
+    const eastHalf = makeItem("E", [-120.1, 38.7, -119.6, 39.4], 5);
+    const draws = [];
+    const controller = new StacViewportController({
+      catalog,
+      getBounds: () => VIEW_A,
+      getFilter: () => ({ maxCloudCover: 50, maxScenes: 8, requiredAssets: ["red", "nir"], fillViewport: true }),
+      render: (mosaic, info) => draws.push({
+        phase: info.phase,
+        searched: info.searched,
+        ids: mosaic.scenes.map((s) => s.id),
+      }),
+    });
+
+    const pending = controller.refresh();
+    await flush();
+    assert.equal(net.calls.length, 1, "page 1 STAC request started");
+    assert.equal(draws.length, 0, "no empty preview before page 1 arrives");
+
+    // Page 1 arrives -> triggers gap-fill page 2 AND immediately emits a page-1 preview render!
+    net.calls[0].respond([westHalf]);
+    await flush();
+    assert.equal(net.calls.length, 2, "gap-fill follow-up STAC request started");
+    assert.equal(draws.length, 1, "page-1 preview must render before page 2 settles");
+    assert.deepEqual(draws[0], { phase: "preview", searched: false, ids: ["W"] });
+    assert.equal(catalog.isCovered(VIEW_A, controller.stacQuery()), false, "region must not be marked covered yet");
+
+    // Page 2 arrives -> emits final render with both scenes.
+    net.calls[1].respond([eastHalf]);
+    await pending;
+    assert.equal(draws.length, 2);
+    assert.equal(draws[1].phase, "final");
+    assert.equal(draws[1].searched, true);
+    assert.deepEqual(draws[1].ids.slice().sort(), ["E", "W"]);
+  });
 });

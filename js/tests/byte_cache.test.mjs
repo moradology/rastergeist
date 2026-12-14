@@ -1521,3 +1521,101 @@ test("init FSM: onversionchange and onclose reset ready -> uninit and reopen cle
   assert.equal(conns.length, 3);
   await hit(c, 4, 8, "exact");
 });
+
+test("unvalidated header freshness: imagery ranges never resurrect no-cache, no-store expires prior v1, and Age subtracts from max-age", async () => {
+  // 1. no-cache header (start=0) + subsequent imagery range (start=2) must NOT resurrect freshness.
+  {
+    const env = environment();
+    let clock = 100_000;
+    const c = createByteCache({ mode: "idb", now: () => clock }, env);
+    await put(c, 0, 2, '"v1"', {
+      headers: new Headers({ ETag: '"v1"', "Cache-Control": "no-cache" }),
+      responseHeaders: { validator: '"v1"', completeLength: 1000n },
+    });
+    await c.flush();
+    assert.equal(await c.lookup({ url, start: 0n, end: 2n, validator: null, allowUnvalidated: true }), null);
+
+    // Imagery range (start=2) with no Cache-Control must NOT resurrect header freshness!
+    await put(c, 2, 4, '"v1"', {
+      headers: new Headers({ ETag: '"v1"' }),
+      responseHeaders: { validator: '"v1"', completeLength: 1000n },
+    });
+    await c.flush();
+    assert.equal(
+      await c.lookup({ url, start: 0n, end: 2n, validator: null, allowUnvalidated: true }),
+      null,
+      "imagery range write must not resurrect no-cache header freshness",
+    );
+  }
+
+  // 2. Fresh v1 header + subsequent no-store v2 response expires v1 so unvalidated lookup misses.
+  {
+    const env = environment();
+    let clock = 100_000;
+    const c = createByteCache({ mode: "idb", now: () => clock }, env);
+    await put(c, 0, 4, '"v1"', {
+      headers: new Headers({ ETag: '"v1"', "Cache-Control": "public, max-age=3600" }),
+      responseHeaders: { validator: '"v1"', completeLength: 1000n },
+    });
+    await c.flush();
+    const h1 = await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true });
+    assert.equal(h1?.headers?.validator, '"v1"');
+
+    // v2 arrives with Cache-Control: no-store -> begin returns null AND expires v1.
+    const w = await c.begin({
+      ...input(0, 4, '"v2"'),
+      headers: new Headers({ ETag: '"v2"', "Cache-Control": "no-store" }),
+      responseHeaders: { validator: '"v2"', completeLength: 1000n },
+    });
+    assert.equal(w, null);
+    assert.equal(
+      await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true }),
+      null,
+      "no-store v2 must expire previously fresh v1 header",
+    );
+  }
+
+  // 3. Age header subtracts from max-age; max-age=60 + Age:60 and quoted max-age="0" are immediately stale.
+  {
+    const env = environment();
+    let clock = 100_000;
+    const c = createByteCache({ mode: "idb", now: () => clock }, env);
+
+    await put(c, 0, 4, '"v1"', {
+      headers: new Headers({ ETag: '"v1"', "Cache-Control": 'max-age="0"' }),
+      responseHeaders: { validator: '"v1"', completeLength: 1000n },
+    });
+    await c.flush();
+    assert.equal(
+      await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true }),
+      null,
+      'quoted max-age="0" must not be fresh',
+    );
+
+    await put(c, 0, 4, '"v2"', {
+      headers: new Headers({ ETag: '"v2"', "Cache-Control": "public, max-age=60", Age: "60" }),
+      responseHeaders: { validator: '"v2"', completeLength: 1000n },
+    });
+    await c.flush();
+    assert.equal(
+      await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true }),
+      null,
+      "max-age=60 with Age: 60 must not be fresh",
+    );
+
+    await put(c, 0, 4, '"v3"', {
+      headers: new Headers({ ETag: '"v3"', "Cache-Control": "public, max-age=60", Age: "20" }),
+      responseHeaders: { validator: '"v3"', completeLength: 1000n },
+    });
+    await c.flush();
+    clock += 39_000;
+    const fresh = await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true });
+    assert.equal(fresh?.headers?.validator, '"v3"', "max-age=60 with Age: 20 should be fresh at +39s");
+    clock += 2_000;
+    assert.equal(
+      await c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true }),
+      null,
+      "max-age=60 with Age: 20 must expire at +41s",
+    );
+  }
+});

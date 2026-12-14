@@ -1332,8 +1332,10 @@ impl Engine {
         calibration: (Vec<Program>, Vec<Program>),
     ) -> QueryId {
         // The previous query settles (and a manifest that never reached the
-        // host is undone) before the new one reads the ledger.
-        self.detach_query();
+        // host is undone) before the new one reads the ledger. Preserve
+        // in-flight metadata fetches for sources still needed by this query.
+        let keep_sources: BTreeSet<SourceId> = inputs.iter().map(|i| i.source).collect();
+        self.detach_query_keeping(&keep_sources);
         self.run_incarnation = self.run_incarnation.wrapping_add(1);
         if self.residency_cancellation == Some(id) {
             self.residency_cancellation = None;

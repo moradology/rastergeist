@@ -108,6 +108,36 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
   }
   const write = work => run(stores, "readwrite", work);
 
+  async function scanSpans(spans, current, objectKey, startHex, lookbackHex, endHex, limit) {
+    const prefix = [objectKey, current.versionKey];
+    const key = offset => [...prefix, offset];
+    const exact = await request(spans.get([...key(startHex), endHex]));
+    if (exact?.generation === current.generation) return [exact];
+    // Walk backwards from the requested start. A forward scan from the
+    // lookback boundary can spend its entire limit on unrelated old tiles.
+    const rows = [];
+    const split = [...key(startHex), "ffffffffffffffff"];
+    const before = range.bound(key(lookbackHex), split);
+    await new Promise((resolve, reject) => {
+      const cursor = spans.openCursor(before, "prev");
+      let scanned = 0;
+      cursor.onerror = () => reject(cursor.error);
+      cursor.onsuccess = () => {
+        const entry = cursor.result;
+        if (!entry) return resolve();
+        const r = entry.value;
+        if (r.generation === current.generation && r.endHex > startHex) rows.push(r);
+        if (++scanned >= limit) resolve();
+        else entry.continue();
+      };
+    });
+    if (!current.strong || !rows.length || rows.some(r => r.endHex >= endHex) || rows.length >= limit)
+      return rows;
+    const after = range.bound(split, key(endHex), true);
+    const next = await request(spans.getAll(after, limit - rows.length));
+    return rows.concat(next.filter(r => r.generation === current.generation));
+  }
+
   return {
     get closed() { return closed; },
     close: () => { try { db.close?.(); } finally { markClosed(); } },
@@ -119,7 +149,10 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
         const old = await request(objects.get(objectKey));
         const same = old?.validator === meta.validator && old?.completeLength === meta.completeLength;
         const generation = same ? old.generation : (old?.generation ?? 0) + 1;
-        objects.put({ ...meta, objectKey, generation });
+        const freshUntil = meta.freshUntil !== undefined
+          ? meta.freshUntil
+          : (same ? (old?.freshUntil ?? 0) : 0);
+        objects.put({ ...meta, objectKey, generation, freshUntil });
         return { generation, epoch: b.epoch };
       });
     },
@@ -177,33 +210,32 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
       return run(["objects", "spans"], "readonly", async ({ objects, spans }) => {
         const current = await request(objects.get(objectKey));
         if (current?.versionKey !== versionKey) return [];
-        const prefix = [objectKey, versionKey];
-        const key = offset => [...prefix, offset];
-        const exact = await request(spans.get([...key(startHex), endHex]));
-        if (exact?.generation === current.generation) return [exact];
-        // Walk backwards from the requested start. A forward scan from the
-        // lookback boundary can spend its entire limit on unrelated old tiles.
-        const rows = [];
-        const split = [...key(startHex), "ffffffffffffffff"];
-        const before = range.bound(key(lookbackHex), split);
-        await new Promise((resolve, reject) => {
-          const cursor = spans.openCursor(before, "prev");
-          let scanned = 0;
-          cursor.onerror = () => reject(cursor.error);
-          cursor.onsuccess = () => {
-            const entry = cursor.result;
-            if (!entry) return resolve();
-            const r = entry.value;
-            if (r.generation === current.generation && r.endHex > startHex) rows.push(r);
-            if (++scanned >= limit) resolve();
-            else entry.continue();
-          };
-        });
-        if (!current.strong || !rows.length || rows.some(r => r.endHex >= endHex) || rows.length >= limit)
-          return rows;
-        const after = range.bound(split, key(endHex), true);
-        const next = await request(spans.getAll(after, limit - rows.length));
-        return rows.concat(next.filter(r => r.generation === current.generation));
+        return scanSpans(spans, current, objectKey, startHex, lookbackHex, endHex, limit);
+      });
+    },
+    lookupFreshCandidates(objectKey, startHex, lookbackHex, endHex, now = Date.now(), limit = 64) {
+      return run(["objects", "spans"], "readonly", async ({ objects, spans }) => {
+        const current = await request(objects.get(objectKey));
+        if (!current || !(current.freshUntil > now)) return null;
+        let targetEndHex = endHex;
+        if (current.completeLength != null) {
+          const eofHex = hex64(current.completeLength);
+          if (startHex >= eofHex) return null;
+          if (targetEndHex > eofHex) targetEndHex = eofHex;
+        }
+        const rows = await scanSpans(spans, current, objectKey, startHex, lookbackHex, targetEndHex, limit);
+        return {
+          rows,
+          validator: current.validator,
+          strong: Boolean(current.strong),
+          completeLength: current.completeLength ?? null,
+        };
+      });
+    },
+    expireObject(objectKey) {
+      return run(["objects"], "readwrite", async ({ objects }) => {
+        const current = await request(objects.get(objectKey));
+        if (current && current.freshUntil > 0) objects.put({ ...current, freshUntil: 0 });
       });
     },
     invalidateSpan(key, segmentId, position) {

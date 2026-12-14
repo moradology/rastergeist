@@ -280,6 +280,10 @@ export function serveDecoder(port, env = globalThis) {
       headersAt = performance.now();
       const headers = responseHeaders(response, fetchId, start, end - 1n);
       const { crStart, crEnd, len, validator } = headers;
+      if (response.status === 412 || (m.validator && validator && validator !== m.validator)) {
+        await byteCache.expire?.({ url: href.href, revision: m.revision ?? null });
+        if (requests.get(fetchId) !== r) return;
+      }
       const proto = performance.getEntriesByName?.(href.href, "resource")?.at(-1)?.nextHopProtocol;
       post({ type: "headers", ...headers, transportSource: "http", proto, t: headersAt + performance.timeOrigin - plannerOrigin });
       if (
@@ -318,6 +322,7 @@ export function serveDecoder(port, env = globalThis) {
         changed: meta => {
           writer?.abort();
           writer = null;
+          void byteCache.expire?.({ url: href.href, revision: m.revision ?? null });
           post({ type: "headers", ...meta, transportSource: "http", proto, t: performance.now() + performance.timeOrigin - plannerOrigin });
         },
       });

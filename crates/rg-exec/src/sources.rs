@@ -152,6 +152,10 @@ impl SourceTable {
         self.indices.contains_key(&id)
     }
 
+    pub(crate) fn is_parsing(&self, id: SourceId) -> bool {
+        matches!(self.entries.get(&id), Some(SourceEntry::Parsing { .. }))
+    }
+
     /// Cache once per source revision, so a warm formula edit never scans a
     /// full COG tile directory while negotiating the in-band validity port.
     pub fn dense_level(&self, id: SourceId, ifd: u16) -> bool {
@@ -585,7 +589,9 @@ impl SourceTable {
 
     /// Keep recorded bytes across view changes. An abandoned partial source becomes
     /// dormant until a new query requests it, so it never holds up unrelated sources.
-    pub(crate) fn drop_parsing(&mut self) {
+    /// Sources in `keep` also retain their in-progress `Parsing` state so in-flight
+    /// metadata fetches survive a superseding query that still references them.
+    pub(crate) fn drop_parsing_except(&mut self, keep: Option<&std::collections::BTreeSet<SourceId>>) {
         self.entries.retain(|id, e| {
             if let SourceEntry::Ready {
                 identity_queued, ..
@@ -594,15 +600,16 @@ impl SourceTable {
                 *identity_queued = false;
                 return true;
             }
-            if self
-                .identities
-                .get(id)
-                .is_some_and(|i| matches!(i.origin, IndexOrigin::Pack { .. }))
-                && let SourceEntry::Parsing {
-                    queued,
-                    poll_needed,
-                    ..
-                } = e
+            if let SourceEntry::Parsing {
+                queued,
+                poll_needed,
+                ..
+            } = e
+                && (keep.is_some_and(|k| k.contains(id))
+                    || self
+                        .identities
+                        .get(id)
+                        .is_some_and(|i| matches!(i.origin, IndexOrigin::Pack { .. })))
             {
                 queued.clear();
                 *poll_needed = false;

@@ -364,6 +364,12 @@ export interface EnsureCoverageOptions extends CoverageQuery {
      * first page has arrived, expiry keeps what was found instead of rejecting.
      */
     timeoutMs?: number;
+    /**
+     * Called after page 1 arrives when gap-fill follow-ups are about to run. Page-1 items are
+     * staged into the cache (without marking the region covered yet) before invoking `onPage`,
+     * allowing callers to pipeline COG header fetches during follow-up STAC RTTs.
+     */
+    onPage?: (features: readonly StacItem[]) => void;
 }
 export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
     /** Pin visible scenes above newcomers (default: false for direct builds, true in the viewport controller). */

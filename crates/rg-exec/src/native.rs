@@ -692,10 +692,33 @@ fn probe_shares(
     shares
 }
 
+/// Build `(highest_scene_idx, declared_band_idx)` for each source so Phase 1
+/// header discovery finishes top-most scenes first in declared band order, even
+/// when sources are shared across scenes or have non-monotonic `SourceId`s.
+fn header_priority<'a>(
+    scenes: impl IntoIterator<Item = &'a rg_mosaic::MosaicScene>,
+) -> BTreeMap<SourceId, (usize, usize)> {
+    let mut map = BTreeMap::new();
+    for (scene_idx, scene) in scenes.into_iter().enumerate() {
+        for (band_idx, input) in scene.inputs.iter().enumerate() {
+            map.entry(input.source)
+                .and_modify(|(best_scene, best_band)| {
+                    if scene_idx > *best_scene {
+                        *best_scene = scene_idx;
+                        *best_band = band_idx;
+                    }
+                })
+                .or_insert((scene_idx, band_idx));
+        }
+    }
+    map
+}
+
 /// Fair HTTP slots across the visible mosaic scenes plus their discovery-probe shares.
 pub(super) struct MosaicSlots {
     slots: rg_transport::SceneSlots,
     probe_shares: BTreeMap<SourceId, usize>,
+    header_priority: BTreeMap<SourceId, (usize, usize)>,
 }
 
 impl MosaicSlots {
@@ -712,18 +735,28 @@ impl MosaicSlots {
                     .map(|scene| scene.inputs.iter().map(|b| b.source)),
             ),
             probe_shares: sources.into_iter().map(|id| (id, count)).collect(),
+            header_priority: header_priority(scenes.iter()),
         }
     }
     pub fn new(scenes: &[rg_mosaic::MosaicScene], camera: rg_plan::Camera3857) -> Self {
-        let visible = scenes
+        let visible: Vec<_> = scenes
             .iter()
-            .filter(|scene| scene.intersects(camera).unwrap_or(true));
+            .filter(|scene| scene.intersects(camera).unwrap_or(true))
+            .collect();
         Self {
             slots: rg_transport::SceneSlots::new(
-                visible.map(|scene| scene.inputs.iter().map(|i| i.source)),
+                visible
+                    .iter()
+                    .map(|scene| scene.inputs.iter().map(|i| i.source)),
             ),
             probe_shares: probe_shares(scenes, camera),
+            header_priority: header_priority(visible),
         }
+    }
+
+    /// `(highest_scene_idx, declared_band_idx)` for top-first header dispatch.
+    pub fn header_rank(&self, source: SourceId) -> Option<(usize, usize)> {
+        self.header_priority.get(&source).copied()
     }
 
     pub fn probe_bytes(&self, source: SourceId, budget: u64) -> u64 {

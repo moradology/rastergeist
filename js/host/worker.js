@@ -3295,6 +3295,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         start: offset,
         end: offset + len,
         validator: reqValidator,
+        allowUnvalidated: reqValidator == null && offset === 0n,
         signal: ctrl.signal,
       });
       if (stale()) return;
@@ -3374,6 +3375,12 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
     const headers = responseHeaders(resp, fetchId, offset, last);
+    if (!sourceCacheOff && diskCacheOptions.diskCache !== "off" &&
+        (resp.status === 412 || (reqValidator && headers.validator && headers.validator !== reqValidator) ||
+         (noStore && offset === 0n))) {
+      await byteCache.expire?.({ url: href.href, revision });
+      if (stale()) return;
+    }
     try {
       abi.responseHeaders(headers);
     } catch (err) {
@@ -3422,6 +3429,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       changed: meta => {
         writer?.abort();
         writer = null;
+        void byteCache.expire?.({ url: href.href, revision });
         abi.responseHeaders(meta);
       },
     });
