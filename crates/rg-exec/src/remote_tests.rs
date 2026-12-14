@@ -1,7 +1,7 @@
 //! Protocol regressions through the normal submit / poll / response loop.
 use super::*;
 use cogzilla_codec::Compression;
-use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_decode::{DecodeWorker, Event, FetchDescriptor};
 
 fn setup(codec: Compression, tile: u32, lengths: &[u32], workers: u8) -> Engine {

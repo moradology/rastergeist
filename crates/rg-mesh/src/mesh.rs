@@ -1109,7 +1109,7 @@ mod tests {
         size: Option<[u32; 4]>,
         f: impl FnOnce(&Projection) -> R,
     ) -> R {
-        let mut cog = cogzilla_tiff::parse_cog(include_bytes!(
+        let mut cog = rg_format::parse_cog(include_bytes!(
             "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
         ))
         .unwrap();
@@ -1408,7 +1408,7 @@ mod tests {
 
     #[test]
     fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
-        let cog = cogzilla_tiff::parse_cog(include_bytes!(
+        let cog = rg_format::parse_cog(include_bytes!(
             "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
         ))
         .unwrap();

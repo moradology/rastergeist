@@ -29,7 +29,7 @@
 //! smooth curves at tile scale, which cannot enclose a block's interior
 //! without crossing its stencil. Results are identical to the per-pixel
 //! reference (`exclude_occluded_reference`, used by the differential tests).
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::Rect;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend};

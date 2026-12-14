@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-use cogzilla_tiff::{CogIndex, Compression, parse_cog};
+use cogzilla_tiff::Compression;
+use rg_format::{CogIndex, parse_cog};
 use rg_core::{FetchId, PixelFormat, Rect, SourceId, WorkBudget};
 use rg_exec::{
     Action, Config, Engine, NativeQuerySpec, OutputSpec, QuerySpec, ResponseMeta, Transport,

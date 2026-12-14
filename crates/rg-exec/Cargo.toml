@@ -22,10 +22,9 @@ rg-mosaic = { workspace = true, default-features = false }
 rg-transport.workspace = true
 cogzilla-raster.workspace = true
 pure-proj.workspace = true
-cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 rg-mosaic = { workspace = true, features = ["test-util"] }
-cogzilla-tiff = { workspace = true, features = ["test-util"] }
+rg-format = { workspace = true, features = ["test-util"] }

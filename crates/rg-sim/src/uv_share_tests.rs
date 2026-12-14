@@ -5,7 +5,7 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
 };
-use cogzilla_tiff::parse_cog;
+use rg_format::parse_cog;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, OutputSpec};

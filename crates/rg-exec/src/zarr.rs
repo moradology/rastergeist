@@ -118,10 +118,10 @@ impl ZarrSources {
                 if let Some(index) = self.ready.get(&k.source) {
                     let level = &index.geometry().ifds[k.ifd as usize];
                     let band = match level.planar_config {
-                        cogzilla_tiff::PlanarConfig::Planar => {
+                        rg_format::PlanarConfig::Planar => {
                             (k.block_idx / (level.tiles_across * level.tiles_down)) as u16
                         }
-                        cogzilla_tiff::PlanarConfig::Chunky => dep.band_offset,
+                        rg_format::PlanarConfig::Chunky => dep.band_offset,
                     };
                     dep.band_offset = index
                         .plane_for(k.ifd, band)

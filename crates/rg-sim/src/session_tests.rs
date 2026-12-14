@@ -154,7 +154,7 @@ fn superseded_held_native_strip_is_discarded_and_reemitted_by_replacement() {
     use rg_session::RunKind;
 
     let file = cog();
-    let index = cogzilla_tiff::parse_cog(&file).unwrap();
+    let index = rg_format::parse_cog(&file).unwrap();
     let mut s = Session::new(SessionConfig::default());
     s.command(Cmd::SetGpuExpr(false));
     s.command(Cmd::SetBudget {
@@ -354,7 +354,7 @@ fn manifest_failed_after_delivery_cancels_session_run_immediately() {
     use rg_session::{Reply, RunKind, Terminal};
 
     let file = cog();
-    let index = cogzilla_tiff::parse_cog(&file).unwrap();
+    let index = rg_format::parse_cog(&file).unwrap();
     let mut s = Session::new(SessionConfig::default());
     s.command(Cmd::SetGpuExpr(false));
     s.command(Cmd::RegisterSource {

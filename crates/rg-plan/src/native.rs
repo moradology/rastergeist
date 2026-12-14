@@ -1,6 +1,6 @@
 use crate::{NativeLevel, NativeTileMode, NativeTileSpec, Plan, PlanBuilder, PlanError, PlanKind};
 use crate::{NativeOutput, UnitKind};
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use rg_core::{PixelFormat, Rect, SourceId, TileCoord};
 use rg_georef::{InputBinding, SourceGrids, resolve_cached_grid};
 use std::collections::btree_map::Entry;

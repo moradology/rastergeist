@@ -1,13 +1,13 @@
 use super::*;
 use cogzilla_codec::PlanarConfig;
 use cogzilla_raster::{Affine2D, SampleType};
-use cogzilla_tiff::{
+use rg_format::{
     Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
 };
 
 fn render(
-    ifd: cogzilla_tiff::IfdMeta,
+    ifd: rg_format::IfdMeta,
     bytes: &[u8],
     rgb: bool,
     scale: Option<f64>,
@@ -106,7 +106,7 @@ fn tile() -> IfdMetaBuilder {
         .bbox([0., 0., 2., 1.])
 }
 
-fn masked_tile(bits_per_sample: u16, len: u32) -> cogzilla_tiff::IfdMeta {
+fn masked_tile(bits_per_sample: u16, len: u32) -> rg_format::IfdMeta {
     let mut ifd = tile().offsets_and_counts(vec![1], vec![2]).build();
     ifd.mask_ifd = Some(Box::new(MaskIfdMeta {
         width: 2,

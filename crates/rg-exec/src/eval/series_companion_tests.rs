@@ -2,7 +2,7 @@
 //! a pixel render shows transparent is never a valid drill value, fetched or warm.
 use super::*;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::{
+use rg_format::{
     Compression, IfdMeta, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
 };

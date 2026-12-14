@@ -8,13 +8,13 @@ license.workspace = true
 [dependencies]
 rg-core.workspace = true
 rg-decode.workspace = true
-rg-format.workspace = true
+rg-format = { workspace = true, features = ["test-util"] }
 rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-plan.workspace = true
 rg-mosaic.workspace = true
 rg-exec.workspace = true
-cogzilla-tiff.workspace = true
+cogzilla-codec.workspace = true
 cogzilla-raster.workspace = true
 pure-proj.workspace = true
 

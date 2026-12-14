@@ -11,7 +11,7 @@ pub(crate) mod shader;
 use super::*;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-use cogzilla_tiff::{CogIndex, parse_cog};
+use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
@@ -833,9 +833,10 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
         // Build the shader texture oracle from physical overview texels, excluding TIFF padding.
         let (w, h) = (ifd.width as usize, ifd.height as usize);
         let mut texture = vec![0.; w * h];
+        let oracle_cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
         for ty in 0..ifd.tiles_down {
             for tx in 0..ifd.tiles_across {
-                let block = cog
+                let block = oracle_cog
                     .block(1, (tx, ty), BandIndex::new(1).unwrap())
                     .unwrap()
                     .unwrap()

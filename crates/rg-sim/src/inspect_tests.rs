@@ -2,7 +2,8 @@
 //! checked against a dense independent projection oracle, rendered output, and cogzilla-tiff.
 use super::*;
 use cogzilla_raster::{BandIndex, SampleValue};
-use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{
@@ -458,7 +459,8 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
             let (x, y) = pixel_center_3857(&cog, ifd, px, py);
             let hit: PointInspection = engine.inspect_point_3857(x, y).expect("resident overview");
             assert_eq!((hit.ifd as usize, hit.src_x, hit.src_y), (ifd, px, py));
-            let block = cog
+            let block = cogzilla_tiff::parse_cog(&bytes)
+                .unwrap()
                 .block(ifd, (px / tw, py / th), BandIndex::new(1).unwrap())
                 .unwrap()
                 .unwrap()

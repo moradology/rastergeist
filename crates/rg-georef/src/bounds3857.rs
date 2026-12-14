@@ -1,6 +1,6 @@
 //! Geographic footprint of a source in `EPSG:3857`.
 use crate::crs_from_geo_keys;
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::mercator::{CAP as MERCATOR_CAP, EARTH_RADIUS, MAX_LAT as MERCATOR_MAX_LAT};
 use std::f64::consts::FRAC_PI_4;

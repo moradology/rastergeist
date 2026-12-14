@@ -76,7 +76,7 @@ fn sentinel2_l1c_predicate_pushdown_matches_reference_ndvi() {
     let mut optimal = 0;
     let mut metrics = [[0u64; 3]; 2];
     for (file, expected) in samples {
-        let cog = cogzilla_tiff::parse_cog(file).unwrap();
+        let cog = rg_format::parse_cog(file).unwrap();
         let bytes = rg_index::index_stats(&mut &*file, &cog, file.len() as u64, ETAG, 5).unwrap();
         let table = BlockStatsTable::parse(bytes).unwrap();
         let (control, live) = run(file, None, &program);

@@ -1,6 +1,6 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
 use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport};
-use cogzilla_tiff::Compression;
+use rg_format::Compression;
 use std::collections::VecDeque;
 
 impl Engine {

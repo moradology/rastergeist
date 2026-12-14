@@ -68,7 +68,7 @@ pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
 
 /// Internal mask of `ifd` covering the same raster with a decodable depth and codec.
 /// Its tiling may differ from the data IFD's (see [`internal_mask_block`]).
-pub(super) fn eligible_mask(ifd: &cogzilla_tiff::IfdMeta) -> Option<&cogzilla_tiff::MaskIfdMeta> {
+pub(super) fn eligible_mask(ifd: &rg_format::IfdMeta) -> Option<&rg_format::MaskIfdMeta> {
     let mask = ifd.mask_ifd.as_deref()?;
     if (mask.width, mask.height) != (ifd.width, ifd.height)
         || !matches!(mask.bits_per_sample, 1 | 8)
@@ -92,7 +92,7 @@ pub(super) fn eligible_mask(ifd: &cogzilla_tiff::IfdMeta) -> Option<&cogzilla_ti
 pub fn internal_mask_block(
     cog: &CogIndex,
     data: BlockKey,
-) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+) -> Option<(BlockKey, &rg_format::MaskIfdMeta)> {
     if data.block_idx & MASK_INDEX != 0 {
         return None;
     }
@@ -108,7 +108,7 @@ pub fn internal_mask_block(
     Some((mask_block_key(data, data.block_idx % tiles), mask))
 }
 
-pub(super) fn mask_spec(mask: &cogzilla_tiff::MaskIfdMeta, idx: u32, data: BlockSpec) -> BlockSpec {
+pub(super) fn mask_spec(mask: &rg_format::MaskIfdMeta, idx: u32, data: BlockSpec) -> BlockSpec {
     BlockSpec {
         width: mask.tile_width,
         height: mask.block_height(idx as usize),
@@ -132,7 +132,7 @@ pub(super) fn mask_spec(mask: &cogzilla_tiff::MaskIfdMeta, idx: u32, data: Block
 pub fn count_mask_block(
     cog: &CogIndex,
     data: BlockKey,
-) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+) -> Option<(BlockKey, &rg_format::MaskIfdMeta)> {
     let ifd = cog.ifds.get(usize::from(data.ifd))?;
     if !matches!(
         ifd.sample_type,
@@ -1313,9 +1313,9 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 
-    fn level(n: u32) -> cogzilla_tiff::IfdMeta {
+    fn level(n: u32) -> rg_format::IfdMeta {
         let scale = 64.0 / f64::from(n);
         IfdMetaBuilder::new(n, n)
             .tile_size(16, 16)

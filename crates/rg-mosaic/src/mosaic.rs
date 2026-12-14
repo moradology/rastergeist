@@ -1,5 +1,5 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 use rg_core::{CompositeKind, PixelFormat, SourceId, TileCoord};
 use rg_mesh::*;
@@ -1881,7 +1881,7 @@ impl MosaicPlan {
 mod tests {
     use super::*;
     use cogzilla_raster::Affine2D;
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use pure_proj::CrsModel;
     use std::ops::Range;
 

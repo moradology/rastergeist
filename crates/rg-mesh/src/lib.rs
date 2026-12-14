@@ -1,7 +1,7 @@
 //! Native image selection in the periodic Web Mercator display domain.
 use std::collections::{BTreeMap, BTreeSet};
 
-use cogzilla_tiff::{CogIndex, IfdMeta};
+use rg_format::{CogIndex, IfdMeta};
 use pure_proj::{CrsModel, Projection as CrsProjection};
 use rg_core::mercator::{Bounds, CAP, EMPTY, MAX_LAT, WORLD, extend, wrap_near};
 use rg_core::{PixelFormat, SourceId, TileCoord};
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn continuous_footprint_edge_resolves_beyond_eight_bisections() {
         let bytes = include_bytes!("../../../js/demo/fixtures/svalbard_deflate_3413.tif");
-        let mut cog = cogzilla_tiff::parse_cog(bytes).unwrap();
+        let mut cog = rg_format::parse_cog(bytes).unwrap();
         let ifd = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
         // A continuous Mercator meridian sampled in a high-resolution
         // geographic image. At depth eight its chord still misses by pixels.

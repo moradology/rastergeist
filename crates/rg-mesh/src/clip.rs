@@ -725,7 +725,7 @@ mod tests {
     // must include that pixel.
     #[test]
     fn inclusive_camera_edge_follows_geogrid_not_the_overview_affine() {
-        let mut cog = cogzilla_tiff::parse_cog(include_bytes!(
+        let mut cog = rg_format::parse_cog(include_bytes!(
             "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
         ))
         .unwrap();

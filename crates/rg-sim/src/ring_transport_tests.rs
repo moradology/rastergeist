@@ -9,7 +9,7 @@ use rg_plan::InputBinding;
 
 fn run(
     side: u32,
-    index: cogzilla_tiff::CogIndex,
+    index: rg_format::CogIndex,
     bytes: Vec<u8>,
     streams: usize,
     budget: usize,
@@ -99,7 +99,7 @@ fn saturated_rings_resume_on_multiplexed_and_single_connection_transports() {
         TiffCompression::None,
         TiffPredictor::None,
     );
-    let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+    let index = rg_format::parse_cog(&bytes).unwrap();
     for streams in [4, 1] {
         let stats = run(
             side,
@@ -123,7 +123,7 @@ fn bounded_zstd_frame_prefix_is_used_for_planning_and_decode() {
         TiffCompression::Deflate,
         TiffPredictor::None,
     );
-    let mut index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+    let mut index = rg_format::parse_cog(&bytes).unwrap();
     let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
     // Standard non-single-segment frame, 1 KiB Window_Descriptor, RLE blocks.
     let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x80, 0, 0, 0, 8, 0];

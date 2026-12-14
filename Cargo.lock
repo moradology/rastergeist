@@ -102,6 +102,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
 
 [[package]]
+name = "cog-header"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7abd125bcfdb62fd8f2a402d2fcecf48e224e3c5ce6f4fb33c1cba70104aa7d"
+dependencies = [
+ "libm",
+ "pure-proj-core",
+ "pure-proj-sensor",
+ "thiserror",
+]
+
+[[package]]
 name = "cogzilla-codec"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -388,7 +400,6 @@ version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
- "cogzilla-tiff",
  "pure-proj",
  "rg-core",
  "rg-decode",
@@ -414,9 +425,9 @@ name = "rg-format"
 version = "0.1.0"
 dependencies = [
  "blosc-decode",
+ "cog-header",
  "cogzilla-codec",
  "cogzilla-raster",
- "cogzilla-tiff",
  "deltiff",
  "flate2",
  "rg-core",
@@ -437,7 +448,6 @@ version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
- "cogzilla-tiff",
  "pure-proj",
  "rg-core",
  "rg-format",
@@ -476,9 +486,9 @@ name = "rg-mesh"
 version = "0.1.0"
 dependencies = [
  "cogzilla-raster",
- "cogzilla-tiff",
  "pure-proj",
  "rg-core",
+ "rg-format",
  "rg-georef",
 ]
 
@@ -488,10 +498,10 @@ version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
- "cogzilla-tiff",
  "parqour",
  "pure-proj",
  "rg-core",
+ "rg-format",
  "rg-georef",
  "rg-mesh",
  "rg-plan",
@@ -504,7 +514,6 @@ version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
- "cogzilla-tiff",
  "pure-proj",
  "rg-core",
  "rg-expr",
@@ -535,6 +544,7 @@ dependencies = [
 name = "rg-sim"
 version = "0.1.0"
 dependencies = [
+ "cogzilla-codec",
  "cogzilla-raster",
  "cogzilla-tiff",
  "flate2",

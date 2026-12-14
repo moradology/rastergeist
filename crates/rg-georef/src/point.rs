@@ -1,7 +1,7 @@
 //! Registration and physical block address of one pixel.
 use crate::{InputBinding, source_point_to_pixel};
 use cogzilla_codec::PlanarConfig;
-use cogzilla_tiff::{CogIndex, TileLocation};
+use rg_format::{CogIndex, TileLocation};
 use pure_proj::CrsModel;
 use rg_core::BlockKey;
 use rg_format::source::geometry_tile_block_index;

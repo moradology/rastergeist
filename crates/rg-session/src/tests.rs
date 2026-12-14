@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use cogzilla_tiff::{geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::parse_cog;
 use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_format::TiffCompression;
 

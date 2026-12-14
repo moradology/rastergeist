@@ -5,7 +5,7 @@ use super::{
     TargetProjection, overview_scale, resolve_tile_blocks,
 };
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::{BlockKey, ObjectId, SourceId};
 use rg_georef::{Footprint, SourceGrids, ViewProjection, corners, overview_levels};
@@ -550,7 +550,7 @@ fn predict(
 mod tests {
     use super::*;
     use crate::Plan;
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 
     fn forecast() -> CameraForecast {
         CameraForecast {

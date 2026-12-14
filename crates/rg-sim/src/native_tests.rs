@@ -1,7 +1,8 @@
 //! Native output is compared with cogzilla-tiff's whole-block decoder and scalar expressions.
 use super::*;
 use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
-use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
@@ -172,6 +173,10 @@ fn compare(
     seed: u64,
     scalar: impl Fn(&[Option<f32>]) -> Option<f32>,
 ) -> QueryStats {
+    let oracle_indices: Vec<_> = files
+        .iter()
+        .map(|file| cogzilla_tiff::parse_cog(file).unwrap())
+        .collect();
     let indices: Vec<_> = files.iter().map(|file| parse_cog(file).unwrap()).collect();
     let (results, stats) = native_strips(files, spec, seed);
     for tile in &spec.tiles {
@@ -180,7 +185,7 @@ fn compare(
             .iter()
             .map(|b| {
                 let src = b.source.0 as usize;
-                indices[src]
+                oracle_indices[src]
                     .block(0, (tile.tx, tile.ty), BandIndex::new(b.band + 1).unwrap())
                     .unwrap()
                     .map(|block| block.decode_from_slice(&files[src]).unwrap())
@@ -1501,7 +1506,8 @@ fn multiplexed_first_tile_matches_whole_block_pixels_in_both_body_orders() {
                         token,
                         ..
                     } => {
-                        let oracle = cog
+                        let oracle = cogzilla_tiff::parse_cog(&files[0])
+                            .unwrap()
                             .block(0, (tx, 0), BandIndex::new(1).unwrap())
                             .unwrap()
                             .unwrap()
@@ -1831,7 +1837,7 @@ fn failed_or_over_budget_background_decoders_are_reclaimed() {
 fn multiplexed_cold_window_and_pan_match_every_source_pixel() {
     let source = SourceId(0);
     let file = single(256, 64, 13, Compression::Deflate);
-    let cog = parse_cog(&file).unwrap();
+    let _cog = parse_cog(&file).unwrap();
     for seed in [4, 13, 29] {
         let mut engine = Engine::new(cold_block_config());
         engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
@@ -1859,7 +1865,8 @@ fn multiplexed_cold_window_and_pan_match_every_source_pixel() {
             assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
             for ty in 0..2 {
                 for tx in 0..3 {
-                    let oracle = cog
+                    let oracle = cogzilla_tiff::parse_cog(&file)
+                        .unwrap()
                         .block(0, (tx, ty + y0 / 64), BandIndex::new(1).unwrap())
                         .unwrap()
                         .unwrap()

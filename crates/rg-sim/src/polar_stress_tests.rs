@@ -7,7 +7,7 @@
 
 use super::*;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{CogIndex, parse_cog};
+use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};

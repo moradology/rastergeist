@@ -85,7 +85,7 @@ fn ewma_cold_start_guards_clamping_and_pool_isolation() {
 fn dispatch_head_start_concurrency_cap_and_cancellation() {
     // Four separate 800 KiB bodies, each exceeding twice the 300 kB cold BDP.
     let mut index =
-        cogzilla_tiff::parse_cog(include_bytes!("../../../js/demo/fixtures/seam_3857.tif"))
+        rg_format::parse_cog(include_bytes!("../../../js/demo/fixtures/seam_3857.tif"))
             .unwrap();
     let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
     ifd.tile_offsets = vec![4096, 1 << 20, 2 << 20, 3 << 20].into();

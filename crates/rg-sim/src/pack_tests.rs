@@ -150,7 +150,7 @@ fn session_replays_signed_href_and_tops_up_partial_or_rejected_pages() {
         };
         match want {
             Some(InstallStatus::Installed) => assert!(
-                offset == cogzilla_tiff::parse_cog(TIFF).unwrap().ifds[0].tile_offsets[0],
+                offset == rg_format::parse_cog(TIFF).unwrap().ifds[0].tile_offsets[0],
                 "first GET must be a data block"
             ),
             Some(InstallStatus::Partial) => assert!(
@@ -273,7 +273,7 @@ fn stale_packed_sparse_tile_cannot_suppress_the_only_data_read() {
     let offset = tag_payload(TIFF, 324);
     sparse[count..count + 2].fill(0);
     sparse[offset..offset + 4].fill(0);
-    let old = cogzilla_tiff::parse_cog(&sparse).unwrap();
+    let old = rg_format::parse_cog(&sparse).unwrap();
     assert_eq!(old.ifds[0].tile_byte_counts[0], 0);
     let mut engine = Engine::new(cold_block_config());
     install(&mut engine, 1, &sparse, "\"old\"");
@@ -319,7 +319,7 @@ fn stale_geometry_cannot_fail_a_valid_multi_input_plan() {
 #[test]
 fn bounds_only_probe_checks_packed_geometry_once_without_pixel_reads() {
     let old = old_geometry();
-    let live_bounds = rg_exec::footprint_3857(&cogzilla_tiff::parse_cog(TIFF).unwrap()).unwrap();
+    let live_bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
     let mut net = SimNet::new(6, 100, 2048);
     net.add_source(SourceId(1), TIFF.to_vec(), TAG);
     for (bytes, tag, stale) in [(&old[..], "\"old\"", true), (TIFF, TAG, false)] {
@@ -351,7 +351,7 @@ fn stale_offscreen_geometry_is_verified_before_publishing_the_manifest() {
     let x = tag_payload(TIFF, 33922) + 3 * 8;
     let live_x = f64::from_le_bytes(TIFF[x..x + 8].try_into().unwrap());
     old[x..x + 8].copy_from_slice(&(live_x - 5_000_000.).to_le_bytes());
-    let bounds = rg_exec::footprint_3857(&cogzilla_tiff::parse_cog(TIFF).unwrap()).unwrap();
+    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
     let camera = rg_plan::Camera3857 {
         bounds: [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y],
         width: 64,
@@ -402,7 +402,7 @@ fn stale_offscreen_geometry_is_verified_before_publishing_the_manifest() {
 
 #[test]
 fn stale_pack_retry_preserves_point_series_per_scene_calibration() {
-    let bounds = rg_exec::footprint_3857(&cogzilla_tiff::parse_cog(TIFF).unwrap()).unwrap();
+    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
     let cx = (bounds.min_x + bounds.max_x) * 0.5;
     let cy = (bounds.min_y + bounds.max_y) * 0.5;
     let scenes = vec![
@@ -452,7 +452,7 @@ fn stale_pack_retry_preserves_point_series_per_scene_calibration() {
 
 #[test]
 fn stale_pack_retry_clears_target_native_have() {
-    let idx = cogzilla_tiff::parse_cog(TIFF).unwrap();
+    let idx = rg_format::parse_cog(TIFF).unwrap();
     let ifd = &idx.ifds[0];
     let tile_w = ifd.tile_width.min(ifd.width);
     let tile_h = ifd.tile_height.min(ifd.height);

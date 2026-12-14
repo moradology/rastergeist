@@ -125,8 +125,10 @@ impl Scene {
                 let decoded: Vec<_> = self
                     .sources
                     .iter()
-                    .map(|(c, file)| {
-                        c.block(level, (tx, ty), BandIndex::new(1).unwrap())
+                    .map(|(_, file)| {
+                        cogzilla_tiff::parse_cog(file)
+                            .unwrap()
+                            .block(level, (tx, ty), BandIndex::new(1).unwrap())
                             .unwrap()
                             .unwrap()
                             .decode_from_slice(file)

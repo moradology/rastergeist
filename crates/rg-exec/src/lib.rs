@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_tiff::{CogIndex, SparseParseResult};
+use rg_format::{CogIndex, SparseParseResult};
 use pure_proj::CrsModel;
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, TileCoord, UnitId,
@@ -1481,16 +1481,16 @@ impl Engine {
                 };
                 match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
-                        let prefix = std::mem::take(parser).into_prefix();
+                        let parser = std::mem::take(parser);
                         if !self.sources.packed_index_fits(source, &index) {
                             self.retry_stale_pack(source);
                             return Action::Yield;
                         }
                         if self.draining_enabled
                             && !self.sources.packed(source)
-                            && let Some(bytes) = prefix
+                            && let Some(bytes) = parser.prefix()
                         {
-                            self.seed_probe(source, &index, &bytes);
+                            self.seed_probe(source, &index, bytes);
                         }
                         self.sources.finish_parse(source, *index);
                     }

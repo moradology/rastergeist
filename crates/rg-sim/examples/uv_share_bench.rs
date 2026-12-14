@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-use cogzilla_tiff::parse_cog;
+use rg_format::parse_cog;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect, SourceId};
 use rg_exec::{Config, Engine, OutputSpec, QuerySpec};

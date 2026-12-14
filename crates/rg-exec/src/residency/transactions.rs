@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     QueryProgram, band_pool::BandScene, gpu_layer::Expression, manifest_v4::*, sources::SourceTable,
 };
-use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_core::QueryId;
 use rg_expr::Expr;
 use rg_plan::Camera3857;
@@ -312,14 +312,14 @@ fn composite_planning_residency_overflow_rolls_back_derived_reset() {
     e.set_ledger_residency(true);
     e.set_paged_native(true, 256);
     let source = SourceId(1);
-    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+    let ifd = rg_format::fixture::IfdMetaBuilder::new(256, 256)
         .tile_size(256, 256)
         .bbox([0., 0., 256., 256.])
         .offsets_and_counts(vec![4096], vec![256 * 256])
         .build();
     e.register_source_index(
         source,
-        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        rg_format::fixture::CogIndexBuilder::from_ifd(ifd)
             .epsg(3857)
             .build(),
     );
@@ -399,14 +399,14 @@ fn composite_planning_simulate_min_failure_rolls_back_derived_reset() {
     e.set_ledger_residency(true);
     e.set_paged_native(true, 256);
     let source = SourceId(1);
-    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+    let ifd = rg_format::fixture::IfdMetaBuilder::new(256, 256)
         .tile_size(256, 256)
         .bbox([0., 0., 256., 256.])
         .offsets_and_counts(vec![4096], vec![256 * 256])
         .build();
     e.register_source_index(
         source,
-        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        rg_format::fixture::CogIndexBuilder::from_ifd(ifd)
             .epsg(3857)
             .build(),
     );
@@ -781,14 +781,14 @@ fn composite_engine(arena_bytes: usize) -> (crate::Engine, Vec<InputBinding>, Pr
     e.set_ledger_residency(true);
     e.set_paged_native(true, 256);
     let source = SourceId(1);
-    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+    let ifd = rg_format::fixture::IfdMetaBuilder::new(256, 256)
         .tile_size(256, 256)
         .bbox([0., 0., 256., 256.])
         .offsets_and_counts(vec![4096], vec![256 * 256])
         .build();
     e.register_source_index(
         source,
-        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        rg_format::fixture::CogIndexBuilder::from_ifd(ifd)
             .epsg(3857)
             .build(),
     );
