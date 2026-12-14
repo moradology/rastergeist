@@ -23,9 +23,10 @@ import { Abi } from "../host/abi.js";
 import { DecodeWorkerBridge } from "../host/decode_pool.js";
 import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
+import { StripCoverage, drawnCopy, gridRect, keepNewest, worldRectMeets } from "../host/gl/coverage.js";
 import {
   CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
-  SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, frameGuardScope, lightVector, normalizeColormap, normalizeHillshade,
+  SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, frameGuardScope, frustumRegion, lightVector, normalizeColormap, normalizeHillshade,
   normalizeRange, normalizeSource, resolveSceneUrls, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
 } from "./internals.js";
 
@@ -35,7 +36,7 @@ export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
 // The custom layer
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "view", "progress", "done", "styled", "error", "telemetry", "context"];
+const EVENTS = ["ready", "view", "progress", "firstPaint", "done", "styled", "error", "telemetry", "context"];
 
 // Layer lifecycle: state -> states it may move to (`onAdd` starts over from "detached").
 // "ready" means the worker and WASM engine are up. A WebGL context loss overlaps every other
@@ -190,6 +191,51 @@ export class RastergeistLayer {
     };
     // Network counters of the query in flight (folded into the totals when it completes or is superseded).
     this._run = { bytes: 0, gets: 0 };
+    // First paint of the latest plan: `ms` from its post to the first frame that drew its pixels
+    // inside the frustum. Until then (or the plan's end) what its query `qid` uploaded is kept,
+    // bounded: `strips` and, for a viewport composite, the pixel rectangles of its `patches`.
+    this._paint = this._newPaint(0);
+  }
+
+  _newPaint(at) {
+    return { at, qid: null, ms: null, strips: new StripCoverage(), patches: [] };
+  }
+
+  /** The plan's query `qid` may report a first paint (null: nothing may, e.g. after its error). */
+  _trackPaint(qid) {
+    const paint = this._paint;
+    if (paint.qid === qid) return;
+    // Another query (a resync's resubmission) re-uploads: the previous one's rows are gone.
+    paint.qid = qid;
+    paint.strips.clear();
+    paint.patches.length = 0;
+  }
+
+  /** After a frame that drew: report the plan's first paint if its uploaded pixels are in view. */
+  _probePaint(stats, u64, center, drawnAt) {
+    const paint = this._paint, r = this._renderer;
+    if (paint.ms !== null || paint.qid === null || !(stats.draws > 0)) return;
+    if (!paint.strips.size && !paint.patches.length) return;
+    let visible = false;
+    const grid = r.viewportComposite;
+    if (grid && !r.stale) {
+      // Drawn once, at the world copy nearest the camera (NativeRenderer.drawComposite).
+      const region = frustumRegion(u64, center, []), shift = drawnCopy(grid.bounds, center[0]);
+      for (let i = 0; i < paint.patches.length && !visible; i++) {
+        const rect = gridRect(grid.bounds, grid.width, grid.height, paint.patches[i]);
+        rect[0] += shift;
+        rect[2] += shift;
+        visible = worldRectMeets(rect, region.at(rect[0], rect[3]));
+      }
+    } else if (paint.strips.size) {
+      const region = frustumRegion(u64, center, stats.copies);
+      visible = paint.strips.some(desc => r.stripVisible(desc, region));
+    }
+    if (!visible) return;
+    paint.ms = drawnAt - paint.at;
+    paint.strips.clear();
+    paint.patches.length = 0;
+    this._emit("firstPaint", { type: "firstPaint", viewportId: this._viewportId, firstPaintMs: paint.ms });
   }
 
   // ------------------------------------------------------------------ lifecycle state
@@ -627,6 +673,7 @@ export class RastergeistLayer {
       uploadBudget: { ...this._uploadBudget },
       lastUploadMs: t.lastUploadMs,
       lastDrawMs: t.lastDrawMs,
+      firstPaintMs: this._paint.ms,
       gpuBytes: r ? r.gpuBytes : 0,
       gpuBudgetBytes: this._caps?.gpuBudgetBytes ?? null,
       frames: t.frames,
@@ -658,8 +705,9 @@ export class RastergeistLayer {
   _runProbe() {
     const gl = this._gl;
     return this._guard.run(() => {
-      // The probe uploads texels and reads one back: MapLibre may have left FLIP_Y / ROW_LENGTH /
-      // an unpack or pack buffer set.
+      // The probe uploads texels, draws into an FBO, and reads back: MapLibre may have left
+      // FLIP_Y / ROW_LENGTH / colorMask / culling / blend / samplers / unpack or pack buffers set.
+      this._guard.prepareDraw();
       this._guard.prepareUploads();
       this._guard.prepareReadback();
       gl.activeTexture(gl.TEXTURE0);
@@ -897,7 +945,14 @@ export class RastergeistLayer {
         if (!words) throw Object.assign(new Error("Analytics readback failed"), { analyticsReadback: true });
         this._analyticsFails = 0;
         this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
-      } else renderer.apply(item.op);
+      } else {
+        const applied = renderer.apply(item.op), paint = this._paint;
+        // Only the latest plan's own query counts: a superseded plan's straggler does not.
+        if (paint.ms === null && paint.qid !== null && applied) {
+          if (item.op.op === "strip" && item.op.desc[0] === paint.qid) paint.strips.add(item.op.desc);
+          else if (item.op.op === "compositePatch" && item.op.query === paint.qid) keepNewest(paint.patches, item.op.rect);
+        }
+      }
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip" || item.op.op === "compositePatch") sawPixels = true;
       bytes += item.cost;
@@ -948,9 +1003,12 @@ export class RastergeistLayer {
       showMesh: this._showMesh,
       maxCopies: this.map?.getRenderWorldCopies?.() === false ? -1 : this._maxCopies,
     });
+    // The frame's draw ends here: the first-paint probes below are not part of its time.
+    const drawnAt = performance.now();
     this._stats = stats;
     this._t.drawFrames++;
-    this._t.lastDrawMs = performance.now() - start;
+    this._t.lastDrawMs = drawnAt - start;
+    this._probePaint(stats, u64, center, drawnAt);
     return stats.flashing || (this._renderer.drawsPaged && this._renderer.gpuLayer && this._renderer.rawPass.pending);
   }
 
@@ -998,6 +1056,7 @@ export class RastergeistLayer {
     if (!force && sameBounds) return false;
     this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
+    this._paint = this._newPaint(this._lastPlanAt);
     const s = this._source, st = this._style;
     const msg = {
       type: s.scenes ? "nativeMosaic3857" : "nativeTiles3857",
@@ -1183,6 +1242,7 @@ export class RastergeistLayer {
       case "nativeView":
         if (!this._isCurrent(m, true)) return; // superseded plan or source
         this._claimBudgetExceeded = false;
+        this._trackPaint(m.qid ?? null);
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
@@ -1277,6 +1337,7 @@ export class RastergeistLayer {
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;
+        if (m.viewportId !== undefined) this._trackPaint(null); // a failed plan paints nothing more
         this._claimBudgetExceeded = m.claimTarget === "budget-exceeded";
         this._emit("error", { message: m.message, fatal: false });
         this._emitTelemetry();

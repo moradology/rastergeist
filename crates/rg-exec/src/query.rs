@@ -1166,6 +1166,7 @@ impl Engine {
                 self.invalidate_source_state(source);
             }
             ReplayCause::StaleZarrShard { .. } => {
+                self.finish_query(QueryExit::Cancelled);
                 self.invalidate_source_state(source);
             }
         }
@@ -1248,6 +1249,9 @@ impl Engine {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
         self.detach_query();
+        if self.residency_cancellation == Some(id) {
+            self.residency_cancellation = None;
+        }
         let retry_target = (self.prefetch.policy.enabled
             || inputs.iter().any(|input| {
                 self.sources.packed(input.source) || self.zarr.contains(input.source)

@@ -16,7 +16,7 @@
 // cells need no padding and pages need no gutters.
 import { GpuAllocationError, createTexture } from "./programs.js";
 import { V4_FORMATS, V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
-import { withReadFbo, withUnpackState } from "./gl_scope.js";
+import { withPackState, withReadFbo, withUnpackState } from "./gl_scope.js";
 
 /** Page-table entry: slot in bits 0..14, ready rows in bits 15..23, VALID in bit 24. */
 export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
@@ -87,8 +87,12 @@ export class PagePool {
     this.pages = new Map();
     // Per window: { group, ifd, ox, oy } or null, and the rows of its block that changed.
     this.windows = [];
-    this.dirty = [];
+    this.dirty = this.firstRow = this.bounds = null;
     this.scratch = null;
+    // Readback: the pixel format the driver reads the R32UI attachment in (0 until probed)
+    // and, only when that is RGBA_INTEGER, one reusable page of 4-word texels.
+    this.readFormat = 0;
+    this.readScratch = null;
     // Levels of the installed scene by IFD ({ dims, tile }) and its binding group: they
     // locate a strip's tile and bound a page's rows.
     this.group = 0;
@@ -153,7 +157,12 @@ export class PagePool {
     const windows = geometry.rows << geometry.colsLog2;
     this.slots = Array(geometry.layers << (2 * geometry.atlasLog2)).fill(null);
     this.windows = Array(windows).fill(null);
-    this.dirty = Array(windows).fill(null);
+    // Exclusive last dirty row per window. Zero is clean, -1 is a full clear.
+    this.dirty = new Int32Array(windows);
+    this.firstRow = new Uint16Array(windows);
+    // Two [start, end) pairs per physical row, one per half. An end of
+    // zero means empty. Opposite edges stay sparse across a toroidal seam.
+    this.bounds = new Uint16Array(windows * (1 << geometry.sideLog2) * 4);
     this.pages.clear();
     this.prefix.clear();
     this.stats.pools++;
@@ -172,13 +181,15 @@ export class PagePool {
       this.account(-pageTableBytes(this.geometry));
     }
     this.releaseBitmap();
+    this.releaseReadScratch();
     if (this.readFbo) gl.deleteFramebuffer(this.readFbo);
     this.tex = this.table = this.readFbo = this.mirror = this.scratch = this.geometry = null;
+    this.readFormat = 0;
     this.accountCpu?.(-this.sampleBytes);
     this.sampleBytes = 0;
     this.slots = [];
     this.windows = [];
-    this.dirty = [];
+    this.dirty = this.firstRow = this.bounds = null;
     this.pages.clear();
     this.prefix.clear();
     this.version++;
@@ -243,12 +254,15 @@ export class PagePool {
     const first = ((old ^ entry) & 0x7fff) ? 0 : Math.min(prevRows, nextRows);
     const end = Math.max(prevRows, nextRows);
     if (first < end) this.pageChanged?.(win, px, py, first, end, this.version + 1);
-    const row = py & ((1 << this.geometry.sideLog2) - 1), span = this.dirty[win];
-    if (span) {
-      span[0] = Math.min(span[0], row);
-      span[1] = Math.max(span[1], row);
-    } else {
-      this.dirty[win] = [row, row];
+    const last = this.dirty[win];
+    if (last >= 0) {
+      const side = 1 << this.geometry.sideLog2, x = px & (side - 1), y = py & (side - 1);
+      if (!last || y < this.firstRow[win]) this.firstRow[win] = y;
+      if (y >= last) this.dirty[win] = y + 1;
+      const offset = (win * side + y) * 4 + (x < side / 2 ? 0 : 2);
+      const bounds = this.bounds;
+      if (!bounds[offset + 1] || x < bounds[offset]) bounds[offset] = x;
+      if (x >= bounds[offset + 1]) bounds[offset + 1] = x + 1;
     }
     this.version++;
   }
@@ -257,7 +271,8 @@ export class PagePool {
     const g = this.geometry, side = 1 << g.sideLog2;
     const first = this.texel(win, 0, 0);
     for (let row = 0; row < side; row++) this.mirror.fill(0, first + row * this.tableWidth, first + row * this.tableWidth + side);
-    this.dirty[win] = [0, side - 1];
+    // A full upload subsumes both earlier changes and subsequent remaps.
+    this.dirty[win] = -1;
     this.version++;
   }
 
@@ -606,30 +621,70 @@ export class PagePool {
 
   // ---- Drawing -----------------------------------------------------------------------
 
-  // Upload the page-table rows that changed since the last flush: one texSubImage2D per
-  // dirty window, before the frame's first draw and never in the middle of one.
+  // Pack into reusable storage. WebGL consumes just width * height words,
+  // so even a single texel needs no temporary views or unpack state changes.
+  uploadRect(win, x, y, width, height) {
+    const gl = this.gl, first = this.texel(win, x, y);
+    let dst = 0;
+    for (let row = 0; row < height; row++) {
+      const src = first + row * this.tableWidth;
+      for (let col = 0; col < width; col++) this.scratch[dst++] = this.mirror[src + col];
+    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, first % this.tableWidth, Math.floor(first / this.tableWidth),
+      width, height, gl.RED_INTEGER, gl.UNSIGNED_INT, this.scratch);
+    return dst * 4;
+  }
+
   flush() {
-    const gl = this.gl, g = this.geometry;
+    const gl = this.gl, g = this.geometry, bounds = this.bounds;
     if (!g) return 0;
     const side = 1 << g.sideLog2;
     let bytes = 0;
     for (let win = 0; win < this.dirty.length; win++) {
-      const span = this.dirty[win];
-      if (!span) continue;
-      this.dirty[win] = null;
-      const rows = span[1] - span[0] + 1, first = this.texel(win, 0, span[0]);
-      const block = this.scratch.subarray(0, rows * side);
-      for (let row = 0; row < rows; row++) {
-        block.set(this.mirror.subarray(first + row * this.tableWidth, first + row * this.tableWidth + side), row * side);
-      }
+      const last = this.dirty[win];
+      if (!last) continue;
       if (!bytes) {
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, this.table);
       }
-      const col = win & ((1 << g.colsLog2) - 1), row = win >> g.colsLog2;
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, col << g.sideLog2, (row << g.sideLog2) + span[0], side, rows,
-        gl.RED_INTEGER, gl.UNSIGNED_INT, block);
-      bytes += block.byteLength;
+      const first = last < 0 ? 0 : this.firstRow[win];
+      const base = (win * side + first) * 4, end = (win * side + (last < 0 ? side : last)) * 4;
+      if (last < 0) {
+        bytes += this.uploadRect(win, 0, 0, side, side);
+      } else {
+        // Join touching halves before stacking identical spans vertically.
+        for (let i = base; i < end; i += 4) {
+          if (bounds[i + 1] && bounds[i + 3] && bounds[i + 1] === bounds[i + 2]) {
+            bounds[i + 1] = bounds[i + 3];
+            bounds[i + 3] = 0;
+          }
+        }
+        const rects = [];
+        collect: for (let half = 0; half < 4; half += 2) {
+          for (let i = base + half; i < end;) {
+            const left = bounds[i], right = bounds[i + 1];
+            const y = first + (i - base - half) / 4;
+            i += 4;
+            if (!right) continue;
+            let height = 1;
+            while (i < end && bounds[i] === left && bounds[i + 1] === right) {
+              height++;
+              i += 4;
+            }
+            if (rects.length === 32) {
+              rects.length = 0;
+              bytes += this.uploadRect(win, 0, first, side, last - first);
+              break collect;
+            }
+            rects.push(left, y, right - left, height);
+          }
+        }
+        for (let r = 0; r < rects.length; r += 4) {
+          bytes += this.uploadRect(win, rects[r], rects[r + 1], rects[r + 2], rects[r + 3]);
+        }
+      }
+      bounds.fill(0, base, end);
+      this.dirty[win] = 0;
     }
     if (bytes) {
       this.stats.ptFlushes++;
@@ -671,31 +726,93 @@ export class PagePool {
     return samples[i] >>> 0;
   }
 
-  // Read a Rust-requested band of a complete tile in page-sized rectangles.
-  readRect(group, ifd, x, y, width, height) {
+  // How the driver reads the R32UI attachment bound to READ_FRAMEBUFFER. RGBA_INTEGER +
+  // UNSIGNED_INT is the one integer read every WebGL2 implementation must accept; many
+  // also offer RED_INTEGER + UNSIGNED_INT as the implementation-chosen pair, which moves a
+  // quarter of the bytes and lands each word where it belongs. Probed once per pool on
+  // the real attachment; a probe that a lost or incomplete framebuffer answers with null
+  // is not cached.
+  probeReadFormat() {
+    if (this.readFormat) return this.readFormat;
+    const gl = this.gl, g = this.geometry;
+    if (g.rgba || (g.format ?? "R32UI") !== "R32UI" || gl.IMPLEMENTATION_COLOR_READ_FORMAT === undefined) {
+      return this.readFormat = gl.RGBA_INTEGER;
+    }
+    const format = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT);
+    const type = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE);
+    if (format == null || type == null || gl.isContextLost?.()) return gl.RGBA_INTEGER;
+    return this.readFormat = format === gl.RED_INTEGER && type === gl.UNSIGNED_INT ? gl.RED_INTEGER : gl.RGBA_INTEGER;
+  }
+
+  releaseReadScratch() {
+    if (!this.readScratch) return;
+    this.accountCpu?.(-this.readScratch.byteLength);
+    this.readScratch = null;
+  }
+
+  // Read a Rust-requested band of a complete tile in page-sized rectangles into
+  // `out[offset ..]` (a new array when `out` is null), row-major with stride `width`.
+  // RED_INTEGER reads straight into `out` (PACK_ROW_LENGTH = width, dstOffset at the
+  // rectangle); the RGBA_INTEGER fallback reads one rectangle at a time into a scratch
+  // page that is reused across calls and freed with the pool or on context loss.
+  readRect(group, ifd, x, y, width, height, out = null, offset = 0) {
     const gl = this.gl, size = this.pageSize;
-    if (gl.isContextLost?.()) return null;
-    const words = new Uint32Array(width * height);
+    if (gl.isContextLost?.()) {
+      this.releaseReadScratch();
+      return null;
+    }
+    if (out && out.length < offset + width * height) throw RangeError("readRect output is too short");
+    const words = out ?? new Uint32Array(width * height);
+    if (!width || !height) return words;
     this.readFbo ??= gl.createFramebuffer();
     if (!this.readFbo) return null;
     withReadFbo(gl, this.readFbo, () => {
-      for (let j = 0; j < height;) {
-        const h = Math.min(height - j, size - (y + j) % size);
-        for (let i = 0; i < width;) {
-          const w = Math.min(width - i, size - (x + i) % size);
-          const at = this.locate(ifd, x + i, y + j, group);
-          if (!at) throw Error("Analytics requested an unmapped page");
-          const rgba = new Uint32Array(4 * w * h);
-          gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
-          gl.readPixels(at[0], at[1], w, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, rgba);
-          for (let row = 0; row < h; row++)
-            for (let col = 0; col < w; col++)
-              words[(j + row) * width + i + col] = rgba[4 * (row * w + col)];
-          i += w;
+      let layer = -1, red = false;
+      const attach = (at) => {
+        if (at[2] === layer) return;
+        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, layer = at[2]);
+      };
+      const first = this.locate(ifd, x, y, group);
+      if (!first) throw Error("Analytics requested an unmapped page");
+      attach(first);
+      red = this.probeReadFormat() === gl.RED_INTEGER;
+      // Client-memory reads need no PIXEL_PACK_BUFFER, no skips, and 4-byte alignment; RED rows are `width` apart.
+      withPackState(gl, { packBuffer: null, alignment: 4, rowLength: red ? width : 0, skipPixels: 0, skipRows: 0 }, () => {
+        for (let j = 0; j < height;) {
+          const h = Math.min(height - j, size - (y + j) % size);
+          for (let i = 0; i < width;) {
+            const w = Math.min(width - i, size - (x + i) % size);
+            const at = this.locate(ifd, x + i, y + j, group);
+            if (!at) throw Error("Analytics requested an unmapped page");
+            attach(at);
+            const base = offset + j * width + i;
+            if (red) {
+              gl.readPixels(at[0], at[1], w, h, gl.RED_INTEGER, gl.UNSIGNED_INT, words, base);
+            } else {
+              const need = 4 * w * h;
+              if (!this.readScratch || this.readScratch.length < need) {
+                this.releaseReadScratch();
+                this.readScratch = new Uint32Array(need);
+                this.accountCpu?.(this.readScratch.byteLength);
+              }
+              const rgba = this.readScratch;
+              gl.readPixels(at[0], at[1], w, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, rgba);
+              for (let row = 0, src = 0; row < h; row++) {
+                const dst = base + row * width;
+                for (let col = 0; col < w; col++, src += 4) words[dst + col] = rgba[src];
+              }
+            }
+            i += w;
+          }
+          j += h;
         }
-        j += h;
-      }
+      });
     });
+    // A context lost between reads leaves zeros in `words`: never hand those to a reduction.
+    if (gl.isContextLost?.()) {
+      this.releaseReadScratch();
+      return null;
+    }
     return words;
   }
 
@@ -706,10 +823,11 @@ export class PagePool {
     if (!at || this.geometry.rgba || gl.isContextLost?.()) return null;
     this.readFbo ??= gl.createFramebuffer();
     if (!this.readFbo) return null;
-    const out = new Uint32Array(4);
     return withReadFbo(gl, this.readFbo, gl.TEXTURE_2D_ARRAY, this.tex, at[2], () => {
-      gl.readPixels(at[0], at[1], 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
-      return out[0];
+      const format = this.probeReadFormat(), out = new Uint32Array(format === gl.RED_INTEGER ? 1 : 4);
+      withPackState(gl, { packBuffer: null, alignment: 4, skipPixels: 0, skipRows: 0 },
+        () => gl.readPixels(at[0], at[1], 1, 1, format, gl.UNSIGNED_INT, out));
+      return gl.isContextLost?.() ? null : out[0];
     });
   }
 

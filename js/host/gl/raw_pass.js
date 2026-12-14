@@ -182,6 +182,7 @@ export class RawPass {
     this.meta = new WeakMap();
     this.shapes = new Set();
     this._seenShapes = new Set();
+    this._requested = new Set();
     this.boundLayer = null;
   }
 
@@ -197,6 +198,7 @@ export class RawPass {
   install(layer, layers = null) {
     this.layer = layer;
     this._seenShapes.clear();
+    this._requested.clear();
     const primary = this._meta(layer);
     this.rgb = primary.rgb;
     this.signature = primary.signature;
@@ -224,9 +226,15 @@ export class RawPass {
     return this.sources[rgb ? 2 : 1].replace(chunk, () => rawSampling(layer, compiled, rgb));
   }
 
+  beginFrame() {
+    this._requested.clear();
+  }
+
   get pending() {
     if (!this.cache.ext) return false;
-    for (const shape of this.shapes.size ? this.shapes : [this.shape]) {
+    let checked = 0;
+    for (const shape of this._requested) {
+      if (checked++ >= this.cache.limit) break;
       const entry = this.cache.entries.get(shape);
       if (!entry || (entry.program && !entry.ready)) return true;
     }
@@ -235,12 +243,17 @@ export class RawPass {
 
   pass(layer = this.layer) {
     const { rgb, signature, shape } = layer === this.layer ? this : this._meta(layer);
+    this._requested.add(shape);
     const first = !this._seenShapes.has(shape);
     this._seenShapes.add(shape);
     if (!this.tiers.has(signature)) {
       this.tiers.set(signature, program(this.gl, this.fragment(false, layer, rgb), this.sources[0]));
     }
-    if (first && !this.cache.entries.has(shape)) return this.tiers.get(signature);
+    // A stable draw order larger than the LRU would otherwise evict every
+    // specialization before its next poll. Overflow misses can use Tier 1.
+    if ((first || this._requested.size > this.cache.limit) && !this.cache.entries.has(shape)) {
+      return this.tiers.get(signature);
+    }
     return (
       this.cache.get(shape, this.sources[0], () => this.fragment(true, layer, rgb)) ??
       this.tiers.get(signature)

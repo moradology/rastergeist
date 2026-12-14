@@ -455,35 +455,13 @@ fn contribute(
 
                         let dst_v = &mut masked_values[slot * w..(slot + 1) * w];
                         let dst_m = &mut masked_valid[slot * w..(slot + 1) * w];
-                        for i in 0..w {
-                            let moff = mband.byte_offset(i, mbps);
-                            let mraw = decode_sample_f64(
-                                &mband.bytes[moff..moff + mbps],
-                                mspec.sample_type,
-                                mspec.byte_order,
-                            );
-                            if mraw == 0.0 {
-                                dst_v[i] = 0.0;
-                                dst_m[i] = 0;
-                                continue;
-                            }
-                            let voff = vband.byte_offset(i, vbps);
-                            let raw = decode_sample_f64(
-                                &vband.bytes[voff..voff + vbps],
-                                vspec.sample_type,
-                                vspec.byte_order,
-                            );
-                            if vspec
-                                .nodata
-                                .is_some_and(|nd| raw == nd || (raw.is_nan() && nd.is_nan()))
-                            {
-                                dst_v[i] = 0.0;
-                                dst_m[i] = 0;
-                            } else {
-                                dst_v[i] = raw as f32;
-                                dst_m[i] = 0xff;
-                            }
-                        }
+                        rg_kernel::composite::load_masked_row(
+                            (vband, vspec.sample_type, vspec.byte_order),
+                            (mband, mspec.sample_type, mspec.byte_order),
+                            vspec.nodata,
+                            dst_v,
+                            dst_m,
+                        );
                     }
                     let mut views = vec![RowView::Invalid; slots];
                     for slot in 0..slots {
@@ -1174,7 +1152,7 @@ impl Engine {
                 break;
             }
         }
-        let mut values = self.inspect_series_3857(x, y, SeriesLevel::Render);
+        let mut values = self.inspect_series_with(x, y, SeriesLevel::Render, false);
         if self.composite_mask_only {
             for (s, inputs) in values.iter_mut().zip(&self.last_rendered_levels) {
                 let mut slot = rg_plan::SeriesSlot::locate(
@@ -1207,6 +1185,7 @@ impl Engine {
                         &self.blocks,
                         &mut self.frame,
                         &slot,
+                        &[],
                         s.scene,
                         &QueryProgram::Scalar(self.identity_program.clone()),
                     );
@@ -1240,6 +1219,7 @@ impl Engine {
                         &self.blocks,
                         &mut self.frame,
                         &slot,
+                        &[],
                         s.scene,
                         calibrated.as_ref().unwrap_or(base_program),
                     );
@@ -1257,14 +1237,15 @@ impl Engine {
                 })
                 .collect();
             if self.scene_keys.is_empty() {
-                self.inspect_stack_3857(&scenes, x, y, SeriesLevel::Render, program)
+                self.inspect_stack_with(&scenes, x, y, SeriesLevel::Render, program, false)
             } else {
-                self.inspect_stack_programs_3857(
+                self.inspect_stack_programs_with(
                     &scenes,
                     x,
                     y,
                     SeriesLevel::Render,
                     &self.scene_keys.clone(),
+                    false,
                 )
             }
         } else {
@@ -1296,6 +1277,7 @@ impl Engine {
                         &self.blocks,
                         &mut self.frame,
                         &slot,
+                        &[],
                         k.scene,
                         &key_prog,
                     );

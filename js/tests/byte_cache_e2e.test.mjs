@@ -332,14 +332,16 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   const mem = createMemoryIDB();
   const httpRequests = [];
 
-  async function runWithDecodeWorker() {
+  async function runWithDecodeWorker(cancelAtEnd = false) {
     const wasm = (await WebAssembly.instantiate(compiledWasm, {})).exports;
     const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
     abi.setDrainingEnabled(false);
-    const size = 64;
+    // Request the full 512-row height of Tile 0 so the foreground query genuinely
+    // consumes the whole tile and never triggers early-stop POLL.cancel mid-stream.
+    const width = 64, height = 512;
     const stage = wasm.rg_alloc(65536);
-    const output = new Uint8Array(size * size * 4);
-    let done = null, failure = null, l2Responses = 0, httpCounted = 0, overrunsSeen = 0;
+    const output = new Uint8Array(width * height * 4);
+    let done = null, cancelled = false, failure = null, l2Responses = 0, httpCounted = 0, overrunsSeen = 0;
 
     const decoderEnv = {
       location: { href: "https://app.example.test/", origin: "https://app.example.test" },
@@ -373,6 +375,26 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
       diskCacheBytes: 64 << 20,
       spawn: () => {
         const { port1, port2 } = new MessageChannel();
+        if (cancelAtEnd) {
+          const instantiate = WebAssembly.instantiate;
+          t.mock.method(WebAssembly, "instantiate", async (...args) => {
+            const { exports: x } = await instantiate(...args);
+            return {
+              exports: {
+                ...x,
+                rg_dec_end(dec, fetchId, ok) {
+                  const rc = x.rg_dec_end(dec, fetchId, ok);
+                  if (rc === 0) {
+                    // Schedule cancel right after the synchronous w.commit() while
+                    // the final async drain() is still in flight.
+                    port2.onmessage({ data: { type: "cancel", epoch: pool.epoch, fetchId } });
+                  }
+                  return rc;
+                },
+              },
+            };
+          }, { times: 1 });
+        }
         serveDecoder(port2, decoderEnv);
         return port1;
       },
@@ -391,11 +413,12 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
           }
           if (m.type === "headers") abi.remoteResponse(m);
           else if (m.type === "strip") {
-            new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
-            abi.ingestRows(m, stage, m.byteLen);
+            abi.ingestRows(m, new Uint8Array(m.slab, 0, m.byteLen));
           } else if (m.type === "block") abi.remoteBlock(m);
-          else if (m.type === "cancelled") abi.remoteCancelled(m);
-          else if (m.type === "end") {
+          else if (m.type === "cancelled") {
+            cancelled = true;
+            abi.remoteCancelled(m);
+          } else if (m.type === "end") {
             overrunsSeen += m.overruns ?? 0;
             if (m.ok) abi.fetchEnd(m.fetchId, true);
             else abi.fetchFail(m.fetchId, m.cause);
@@ -414,6 +437,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
     });
 
     await pool.prime(1, 5000);
+    assert.equal(pool.readyCount(), 1, "expected an active decode worker");
     const src = abi.resolveSource("https://tiles.example.test/svalbard.tif", null);
     abi.setTransport(src, abi.resolveOrigin("https://tiles.example.test"), 0);
     const ir = compileFormula("b0", { b0: 0 });
@@ -421,7 +445,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
       sources: [src],
       numInputs: 1,
       ifd: 0,
-      window: [0, 0, size, size],
+      window: [0, 0, width, height],
       vmin: 0,
       vmax: 256,
       ramp: 0,
@@ -476,7 +500,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
           const [x, y, w, h] = rec.rect;
           const bytes = new Uint8Array(wasm.memory.buffer, abi.fragmentPtr(rec.token), rec.len);
           for (let row = 0; row < h; row++) {
-            output.set(bytes.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * size + x) * 4);
+            output.set(bytes.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * width + x) * 4);
           }
           abi.releaseFrag(rec.token);
         } else if (rec.code === 3) {
@@ -490,7 +514,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
     }
 
     pump();
-    await waitFor(() => failure || (done && pool.routes.size === 0));
+    await waitFor(() => failure || ((cancelAtEnd ? cancelled : done) && pool.routes.size === 0));
     assert.equal(failure, null);
     assert.ok(qid > 0);
     return { output, l2Responses, httpCounted, overrunsSeen, l2Stats: pool.l2Stats() };
@@ -501,6 +525,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   assert.ok(httpRequests.length > 0, "expected cold decode_worker to fetch imagery over HTTP");
   assert.equal(first.httpCounted, httpRequests.length);
   assert.equal(first.l2Responses, 0);
+  assert.ok(first.overrunsSeen > 0, "expected cold HTTP ingest to exercise rc===1 backpressure retries");
   await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
 
   // Second render: brand-new decode_worker serves imagery from IDB with 0 HTTP GETs and identical pixels!
@@ -510,6 +535,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   assert.equal(second.httpCounted, 0, "L2 hits in decode_worker must not be counted as HTTP GETs");
   assert.ok(second.l2Responses > 0, "expected decode_worker to mark responses with transportSource: 'l2'");
   assert.ok(second.l2Stats.l2Hits > 0, "expected decodePool.l2Stats().l2Hits > 0");
+  assert.ok(second.overrunsSeen > 0, "expected warm L2 ingest to exercise rc===1 backpressure retries");
   assert.deepEqual(second.output, first.output, "warm decode_worker L2 render must produce identical RGBA output");
 
   // DecodePool.clearDiskCache() awaits explicit ack from live decode worker and clears IDB.
@@ -542,4 +568,12 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   await clearPool.clearDiskCache(2000);
   assert.equal(mem.rows("spans").length, 0);
   assert.equal(mem.rows("segments").length, 0);
+
+  // Post-commit cancellation regression: a committed span must still flush and publish
+  // to IDB if cancel arrives during the final drain() after rg_dec_end() + w.commit().
+  httpRequests.length = 0;
+  await runWithDecodeWorker(true);
+  assert.ok(httpRequests.length > 0, "expected a fresh HTTP imagery range after clearDiskCache");
+  await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
+  assert.ok(mem.rows("spans").length > 0);
 });

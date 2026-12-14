@@ -860,7 +860,7 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
 
   const fakeWasm = {
     memory: mem,
-    rg_abi_version: () => 5,
+    rg_abi_version: () => 6,
     rg_alloc: (n) => { const p = allocPtr; allocPtr = (allocPtr + n + 7) & ~7; return p; },
     rg_free: () => {},
     rg_engine_new: () => 1,
@@ -1128,4 +1128,106 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
   const clearReply = events.find((e) => e.type === "diskCacheCleared" && e.seq === 77);
   assert.ok(clearReply?.error, "worker must report error on diskCacheCleared when persistent clear fails");
   env.faults.fullStore = null;
+});
+
+test("stalled storage.estimate() in capacity() does not hang flush() or clear()", async () => {
+  const env = environment();
+  // storage.estimate() never resolves.
+  env.navigator.storage.estimate = () => new Promise(() => {});
+  const c = createByteCache({ mode: "idb", opTimeoutMs: 15 }, env);
+  await put(c, 0, 4);
+  const t0 = performance.now();
+  // flush() calls seal() -> capacity() -> storage.estimate(), which must time out and fall back to maxBytes.
+  await c.flush();
+  await c.clear();
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `stalled storage.estimate() must not hang flush()/clear(), took ${elapsed.toFixed(1)}ms`);
+  assert.deepEqual(env.rows("spans"), []);
+});
+
+test("clear() rejects within opTimeoutMs when queued behind a stalled flush on tail", async () => {
+  const env = environment();
+  const c = createByteCache({ mode: "idb", opTimeoutMs: 15 }, env);
+  await put(c, 0, 4);
+  // Stall db.reserveSegment indirectly by hanging the next IDB transaction during seal().
+  await c.flush();
+  await put(c, 4, 8);
+  const origOpen = env.indexedDB.open.bind(env.indexedDB);
+  const req = origOpen("rastergeist-byte-cache", 1);
+  await new Promise((r) => { req.onsuccess = r; });
+  const dbInst = req.result;
+  const origTx = dbInst.transaction.bind(dbInst);
+  let releaseHang;
+  dbInst.transaction = (...args) => {
+    const tx = origTx(...args);
+    // Stall the first transaction (during flush/seal) forever until released.
+    if (!releaseHang) {
+      return {
+        oncomplete: null,
+        onabort: null,
+        abort() {},
+        objectStore: () => ({
+          get: () => ({}),
+          getAll: () => ({}),
+          put: () => ({}),
+          clear: () => ({}),
+          delete: () => ({}),
+        }),
+      };
+    }
+    return tx;
+  };
+  releaseHang = false;
+  const stalledFlush = c.flush();
+  const t0 = performance.now();
+  await assert.rejects(c.clear(), /byte cache timeout/);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `clear() behind stalled tail must time out promptly, took ${elapsed.toFixed(1)}ms`);
+  await stalledFlush;
+});
+
+test("stalled reserveSegment in seal() times out and frees tail for subsequent flush()", async () => {
+  const env = environment();
+  const c = createByteCache({ mode: "idb", opTimeoutMs: 15 }, env);
+  await put(c, 0, 4);
+  await c.flush();
+
+  // Stall the next IDB transaction during seal()'s reserveSegment().
+  const origOpen = env.indexedDB.open.bind(env.indexedDB);
+  const req = origOpen("rastergeist-byte-cache", 1);
+  await new Promise((r) => { req.onsuccess = r; });
+  const dbInst = req.result;
+  const origTx = dbInst.transaction.bind(dbInst);
+  let stall = false;
+  dbInst.transaction = (...args) => {
+    if (stall) {
+      return {
+        oncomplete: null,
+        onabort: null,
+        abort() {},
+        objectStore: () => ({
+          get: () => ({}),
+          getAll: () => ({}),
+          put: () => ({}),
+          clear: () => ({}),
+          delete: () => ({}),
+        }),
+      };
+    }
+    return origTx(...args);
+  };
+
+  await put(c, 4, 8);
+  stall = true;
+  const t0 = performance.now();
+  await c.flush();
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `stalled seal() must time out promptly, took ${elapsed.toFixed(1)}ms`);
+  assert.ok(c.stats().l2WriteDrops >= 1, "timed-out seal() must record dropped write");
+
+  // Un-stall IDB: a subsequent put + flush() must resolve cleanly because tail was freed!
+  stall = false;
+  await put(c, 8, 12);
+  await c.flush();
+  await hit(c, 8, 12, "exact");
 });

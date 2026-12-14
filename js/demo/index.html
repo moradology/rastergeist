@@ -393,8 +393,11 @@
         activeRenderer = m.renderer || "2d";
         $("status").textContent = `Worker ready (${activeRenderer.toUpperCase()}). Auto-launching live S3 NDVI…`;
         runSelected();
+      } else if (m.type === "firstPaint") {
+        $("mTtfp").textContent = m.firstPaintMs.toFixed(1) + " ms";
       } else if (m.type === "progress") {
-        if (m.firstEmitMs !== null) $("mTtfp").textContent = m.firstEmitMs.toFixed(1) + " ms";
+        // The first presented frame, not the worker's first emit (`firstEmitMs`).
+        if (m.firstPaintMs != null) $("mTtfp").textContent = m.firstPaintMs.toFixed(1) + " ms";
         $("mElapsed").textContent = m.elapsedMs.toFixed(0) + " ms";
         $("mArena").textContent = fmtBytes(m.arenaPeak);
         $("mGets").textContent = `${m.httpGets} GETs`;
@@ -408,7 +411,7 @@
           : s.totalPlannedBytes > 0
             ? ((s.firstEmitBlockBytes / s.totalPlannedBytes) * 100).toFixed(1) + "%"
             : "0%";
-        $("mTtfp").textContent = (m.firstEmitMs ?? 0).toFixed(1) + " ms";
+        if (m.firstPaintMs != null) $("mTtfp").textContent = m.firstPaintMs.toFixed(1) + " ms";
         $("mFirstPct").textContent = pct;
         $("mElapsed").textContent = m.elapsedMs.toFixed(1) + " ms";
         $("mArena").textContent = fmtBytes(s.peakArenaBytes);

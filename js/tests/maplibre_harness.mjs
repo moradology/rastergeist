@@ -38,7 +38,7 @@ export const GL = {
   UNPACK_IMAGE_HEIGHT: 0x806e, UNPACK_SKIP_IMAGES: 0x806d, UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
   MAX_ARRAY_TEXTURE_LAYERS: 0x88ff, MAX_3D_TEXTURE_SIZE: 0x8073, TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_BINDING_2D_ARRAY: 0x8c1d,
-  RGBA_INTEGER: 0x8d99,
+  RGBA_INTEGER: 0x8d99, IMPLEMENTATION_COLOR_READ_TYPE: 0x8b9a, IMPLEMENTATION_COLOR_READ_FORMAT: 0x8b9b,
   MAX_TEXTURE_SIZE: 0x0d33, TEXTURE_2D: 0x0de1, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403, UNSIGNED_INT: 0x1405,
   FLOAT: 0x1406, RGBA: 0x1908, RED: 0x1903, RED_INTEGER: 0x8d94, R32UI: 0x8236, R8UI: 0x8232, R16UI: 0x8234, R16I: 0x8233, R32F: 0x822e, RGBA8: 0x8058, R8: 0x8229,
   FRAGMENT_SHADER: 0x8b30, VERTEX_SHADER: 0x8b31, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82, ACTIVE_UNIFORMS: 0x8b86,
@@ -119,8 +119,13 @@ class MockObject {
  */
 export class MockWebGL2 {
   constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], pagedPixel = [201, 83, 19, 255],
-    maxArrayTextureLayers = 2048, df64 = true, failLink = 0, rawInputs = false } = {}) {
+    maxArrayTextureLayers = 2048, df64 = true, failLink = 0, rawInputs = false, readFormat = GL.RGBA_INTEGER } = {}) {
     Object.assign(this, GL);
+    // The implementation-chosen integer read pair of an R32UI read framebuffer: RGBA_INTEGER
+    // (the mandatory pair only) or RED_INTEGER (single-component reads accepted too).
+    this.readFormat = readFormat;
+    // Every integer pool readback: { format, w, h, bytes, rowLength, offset }.
+    this.readbacks = [];
     this.rawInputs = rawInputs;
     if (rawInputs) {
       this.getIndexedParameter = (pname, index) => {
@@ -262,6 +267,12 @@ export class MockWebGL2 {
       case GL.READ_FRAMEBUFFER_BINDING: return s.readFbo;
       case GL.TRANSFORM_FEEDBACK_BINDING: return s.tf;
       case GL.TRANSFORM_FEEDBACK_ACTIVE: return false;
+      case GL.IMPLEMENTATION_COLOR_READ_FORMAT:
+      case GL.IMPLEMENTATION_COLOR_READ_TYPE: {
+        const t = s.readFbo?.texture;
+        if (!t || t.format !== GL.R32UI) { this.violate("IMPLEMENTATION_COLOR_READ_* without an R32UI read attachment"); return null; }
+        return p === GL.IMPLEMENTATION_COLOR_READ_TYPE ? GL.UNSIGNED_INT : this.readFormat;
+      }
       default: {
         const name = PIXEL_STORE.find((k) => GL[k] === p);
         if (name) return s.pixel[name];
@@ -614,16 +625,36 @@ export class MockWebGL2 {
     if (f) Object.assign(f, { texture, layer });
   }
   checkFramebufferStatus() { return GL.FRAMEBUFFER_COMPLETE; }
-  readPixels(x, y, w, h, f, t, out) {
+  readPixels(x, y, w, h, f, t, out, dstOffset = 0) {
     this.log("readPixels", [x, y, w, h]);
     const p = this.s.pixel;
     // WebGL2: readPixels into an ArrayBufferView with a PIXEL_PACK_BUFFER bound is INVALID_OPERATION;
-    // PACK_ROW_LENGTH / SKIP_* would scatter the pixel into the wrong bytes.
+    // SKIP_* would scatter the pixels into the wrong bytes. PACK_ROW_LENGTH is honoured below
+    // for integer pool reads (the row stride of a rectangle read into a wider band).
     if (this.s.packBuffer) return this.violate("readPixels into a client array with PIXEL_PACK_BUFFER bound (INVALID_OPERATION)");
-    if (p.PACK_ROW_LENGTH || p.PACK_SKIP_PIXELS || p.PACK_SKIP_ROWS) return this.violate(`readPixels with dirty pack state ${JSON.stringify(p)}`);
-    // One texel of a pool layer attached for value inspection.
+    if (p.PACK_SKIP_PIXELS || p.PACK_SKIP_ROWS) return this.violate(`readPixels with dirty pack state ${JSON.stringify(p)}`);
+    // A rectangle of a pool layer: value inspection and analytics readback.
     const pool = this.s.readFbo?.texture;
-    if (f === GL.RGBA_INTEGER && pool?.image) return out.set([pool.image[(this.s.readFbo.layer * pool.h + y) * pool.w + x], 0, 0, 1]);
+    if ((f === GL.RGBA_INTEGER || f === GL.RED_INTEGER) && pool?.image) {
+      if (t !== GL.UNSIGNED_INT) return this.violate("integer readPixels without UNSIGNED_INT");
+      if (f === GL.RED_INTEGER && this.readFormat !== GL.RED_INTEGER) {
+        return this.violate("readPixels RED_INTEGER on an implementation that only reads RGBA_INTEGER (INVALID_OPERATION)");
+      }
+      const comps = f === GL.RGBA_INTEGER ? 4 : 1, align = p.PACK_ALIGNMENT || 4;
+      const rowBytes = (p.PACK_ROW_LENGTH || w) * comps * 4;
+      const stride = Math.ceil(rowBytes / align) * align / 4;
+      if (x < 0 || y < 0 || x + w > pool.w || y + h > pool.h) return this.violate(`readPixels out of bounds ${[x, y, w, h]}`);
+      if (out.length < dstOffset + (h - 1) * stride + w * comps) return this.violate("readPixels destination too short (INVALID_OPERATION)");
+      const layer = this.s.readFbo.layer;
+      for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+        const word = pool.image[(layer * pool.h + y + j) * pool.w + x + i], at = dstOffset + j * stride + i * comps;
+        if (comps === 1) out[at] = word;
+        else out.set([word, 0, 0, 1], at);
+      }
+      this.readbacks.push({ format: f, w, h, bytes: w * h * comps * 4, rowLength: p.PACK_ROW_LENGTH, offset: dstOffset });
+      return;
+    }
+    if (p.PACK_ROW_LENGTH) return this.violate(`readPixels with dirty pack state ${JSON.stringify(p)}`);
     // The self-tests: the per-tile decode probe, the paged addressing probe, and the raw inputs probe.
     if (this.s.program?.uniformList.includes("s0")) out.set([109, 255, 0, 255]);
     else out.set(this.s.program?.uniformList.includes("u_pool") ? this.pagedPixel : this.selfTestPixel);

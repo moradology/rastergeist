@@ -7,6 +7,7 @@ import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
+import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, rectsMeet } from "./gl/coverage.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
@@ -67,6 +68,9 @@ let ingestPtr = 0;
 
 // Source ids come from the engine's registry (URL + revision -> SourceId).
 const sourceMeta = new Map();
+function sourceOwner(id) {
+  return sourceMeta.has(id) ? id : (abi?.sourceParent(id) || id);
+}
 const resolveSource = (url, revision) => {
   const id = abi.resolveSource(url, revision);
   const prev = sourceMeta.get(id);
@@ -149,6 +153,8 @@ class Run {
     this.turn = null;      // a pending next-turn pump
     this.onEnd = null;     // called once with the terminal state
     this.filter = null;
+    this.viewportId = undefined;
+    this.abort = new AbortController();
   }
   get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
   /** Live and not being retired: the only state in which a pump or slice wait may proceed. */
@@ -169,6 +175,7 @@ class Run {
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
+      this.abort.abort(`run ${state}`);
       decodePool?.armIdle();
       if (diskCacheOptions.diskCache !== "off") void byteCache.flush().catch(() => {});
       this.gate?.open("retire");
@@ -239,7 +246,7 @@ function pumpBackground() {
   while (true) {
     const rec = abi.poll(0);
     if (rec.code === POLL.fetch && rec.class === "speculative") {
-      const bypassL2 = Boolean(sourceMeta.get(rec.source)?.cacheOff);
+      const bypassL2 = Boolean(sourceMeta.get(sourceOwner(rec.source))?.cacheOff);
       void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, { bypassL2 });
     } else if (rec.code === POLL.cancel) {
       activeControllers.get(rec.fetchId)?.abort();
@@ -709,7 +716,10 @@ function drawFrame(epoch, requested) {
     return;
   }
   if (!nativeMode || !native || !curBounds) {
-    if (gl && (patches.front || patches.back)) presentFrame(false);
+    if (gl && (patches.front || patches.back)) {
+      presentFrame(false);
+      current.framePresented?.();
+    }
     return;
   }
   // Mid-install the previous draw list may reference evicted tiles. The
@@ -747,6 +757,7 @@ function drawFrame(epoch, requested) {
     if (frame.kind !== "lost") {
       display.presented({ painted, camera: curBounds });
       if (current.viewed && current.hasSamples) current.paintedData = true;
+      current.framePresented?.();
     }
   } finally {
     if (query) {
@@ -995,7 +1006,10 @@ function requestDecodePort(url) {
     self.postMessage({type:"requestDecodePort",token,url:String(url)});
   });
 }
-function stageRows(m, bytes) {
+// Decoded strips go straight into their reserved block rows. Only compressed
+// tee bytes still pass through the staging slab.
+function deliverSlab(m, bytes) {
+  if (m.type !== "tee") return abi.ingestRows(m, bytes);
   if (stageCap < bytes.length) {
     const cap = Math.max(128 << 10, bytes.length);
     const ptr = wasm.rg_alloc(cap);
@@ -1004,14 +1018,14 @@ function stageRows(m, bytes) {
     stagePtr = ptr; stageCap = cap;
   }
   new Uint8Array(memory.buffer, stagePtr, bytes.length).set(bytes);
-  return m.type === "tee" ? abi.remoteTee(m, stagePtr, bytes.length) : abi.ingestRows(m, stagePtr, bytes.length);
+  return abi.remoteTee(m, stagePtr, bytes.length);
 }
 
 async function drainStrips(m, bytes, fresh) {
   while (slice.exhausted) await slice.turn();
   if (!fresh()) return false;
   const start = performance.now();
-  const accepted = slice.measure(() => stageRows(m, bytes));
+  const accepted = slice.measure(() => deliverSlab(m, bytes));
   if (m.type === "strip") decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
   return accepted;
 }
@@ -1078,9 +1092,9 @@ function configureDecoders() {
 
 async function externalDecode(rec) {
   const owner = abi.handle, {spec} = rec;
+  const run = current;
   const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
   try {
-    const run = current;
     const canUpload = () => fresh() && run === current && run.active && run.state === "streaming" &&
       !run.gated && isLocal() && native?.isRgba && !native.installing;
     const uploadBitmap = decodeOptions.decoders?.jpegBitmap && canUpload() && abi.bitmapTile(run.qid, rec)
@@ -1099,7 +1113,7 @@ async function externalDecode(rec) {
         }
         return true;
       } : undefined;
-    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap});
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap, signal: run.abort.signal});
     if (pixels === null || !fresh()) return;
     const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
     for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
@@ -1108,7 +1122,7 @@ async function externalDecode(rec) {
     }
     if (fresh()) abi.remoteBlock({...rec, worker:255, end:0, rows:spec.height});
   } catch {
-    if (fresh()) abi.externalFailed(rec);
+    if (!run.abort.signal.aborted && fresh()) abi.externalFailed(rec);
   } finally { current.pump?.(); }
 }
 
@@ -1151,9 +1165,29 @@ function ensureWasm() {
 // finishes an interrupted manifest installation so the renderer's tile set and draw list stay
 // consistent for the next query (rare: a retire mid-install), settles streaming tiles and opens
 // the pace gate. The run itself ends only on the session's terminal event.
+function finishManifestInstall(run) {
+  if (relay && native && abi?.handle) {
+    abi.setNativeResidencyCap(native.byteCap);
+    syncFixedGpuBytes();
+  }
+  clock.expireLabels();
+  requestDraw();
+  if (native && abi?.handle) {
+    self.postMessage({
+      type: "nativeView",
+      ...(relay && { epoch: relay.epoch }),
+      qid: run.view,
+      viewportId: run.viewportId,
+      rowStreaming: native.rowStreaming,
+      proof: liveCounters(),
+    });
+  }
+}
+
 function retire(kind) {
   const run = current;
   if (run.live) run.retiring = true;
+  run.abort.abort("retire");
   const job = run.job;
   run.job = null;
   if (job) {
@@ -1161,6 +1195,7 @@ function retire(kind) {
       for (const _ of job) display.touch();
       display.touch();
       // The finished tiles are drawable: they bring their plan's floor.
+      finishManifestInstall(run);
     } catch {
       dropAllTiles("retire: interrupted install failed");
     }
@@ -1284,10 +1319,11 @@ function needsReplan(planned, desired) {
     return { replan: false, filterUpgrade: false };
   }
   const mosaic = planned.kind === "mosaic";
-  const filterUpgrade = mosaic && current.filter === "nearestPending" && desired.bilinear;
+  const upgradingBilinear = current.live && current.filter === "upgrading" && desired.bilinear;
+  const filterUpgrade = mosaic && !planned.bilinear && desired.bilinear && !upgradingBilinear;
   const needsPages = !mosaic || !isLocal() || (native?.pagedScenes?.some(scene => scene.levels.length > 1) ?? false);
   const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
-  const filterChanged = desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
+  const filterChanged = !upgradingBilinear && desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
   return { replan: filterChanged || lutExposed, filterUpgrade };
 }
 
@@ -1447,13 +1483,22 @@ async function probe(msg) {
       self.postMessage({type:"inspectedSeries",seq:msg.seq,result:{x:msg.x,y:msg.y,samples:samples.map(label),
         bytesFetched,httpGets,fromCache,ms:performance.now()-started}});
     };
+    let warm = null, warmReady = null;
     if (series) {
-      const warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      warmReady = [];
+      const warmScenes = new Set();
       for (const sample of warm) {
-        if (!["not-resident","error"].includes(sample.status)) publish(sample);
-        if (["ok","nodata"].includes(sample.status)) fromCache++;
+        if (!["not-resident", "error"].includes(sample.status) && !warmScenes.has(sample.scene)) {
+          warmScenes.add(sample.scene);
+          warmReady.push(sample);
+        }
+        if (["ok", "nodata"].includes(sample.status)) fromCache++;
       }
-      if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
+      if (!msg.fetch || (warm.length && warmScenes.size === warm.length)) {
+        warmReady.forEach(publish);
+        return done(warm, 0, 0);
+      }
     }
     if (stack?.inputs) {
       for (const id of srcIds) {
@@ -1469,7 +1514,10 @@ async function probe(msg) {
       return current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
     });
     run.series = series;
-    if (series) self.postMessage({type:"seriesStarted",seq:msg.seq});
+    if (series) {
+      self.postMessage({ type: "seriesStarted", seq: msg.seq });
+      warmReady.forEach(publish);
+    }
     let completed = [], httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
       if (series) {
@@ -1483,6 +1531,9 @@ async function probe(msg) {
         self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets });
       } else if (state === "failed" || run.error) {
         fail(run.error ?? run.message);
+      } else if (state === "cancelled") {
+        const message = "Probe cancelled";
+        self.postMessage({ type: "probeError", seq: msg.seq, superseded: false, cancelled: true, message, error: message });
       } else {
         const message = "Probe superseded by a newer request";
         self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
@@ -1499,7 +1550,7 @@ async function probe(msg) {
           if (code === 1) {
             const onHttpGet = rec.class !== "speculative" ? () => { httpGets++; totals.httpGets++; } : null;
             void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, {
-              bypassL2: cacheOffSources.has(rec.source),
+              bypassL2: cacheOffSources.has(sourceOwner(rec.source)),
               onHttpGet,
             });
           } else if (code === POLL.seriesSample && series) {
@@ -1517,11 +1568,12 @@ async function probe(msg) {
             void externalDecode(rec);
           } else if (code === POLL.decodeFetch) {
             const onHttpGet = () => { httpGets++; totals.httpGets++; };
+            const owner = sourceOwner(rec.source);
             decodePool.dispatch(rec, {
               validator: abi.fetchValidator(rec.fetchId),
               url: abi.sourceUrl(rec.source),
-              revision: sourceMeta.get(rec.source)?.revision ?? null,
-              bypassL2: cacheOffSources.has(rec.source),
+              revision: sourceMeta.get(owner)?.revision ?? null,
+              bypassL2: cacheOffSources.has(owner),
               onHttpGet,
               measure: true,
               ...fetchTimeouts,
@@ -1729,6 +1781,7 @@ function restoreContext(restoring) {
     setContext(ACTIVE);
     reportReady("restored");
     if (replayToken) void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+    else if (frameCleared) requestDraw();
   } catch (error) {
     if (glProg) gl?.deleteProgram(glProg);
     glProg = gl = null;
@@ -2011,6 +2064,7 @@ self.onmessage = async (ev) => {
       transition(under);
       if (under.name === "restoring") return restoreContext(under);
       if (under.name === "active" && resumeQuery) await submit(resumeQuery, { camera: replayCamera(), resubmit: true });
+      else if (under.name === "active" && frameCleared) requestDraw();
     }
     return;
   }
@@ -2258,6 +2312,16 @@ function configureTransport(url, sourceId, fetchId) {
 // A replay (filter refresh, visibility, restore) plans the submitted view, but keeps the
 // display state (`camera`) that camera messages have moved since.
 function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
+  // Consume one-shot reload/force flags once execution actually begins so deferred submits
+  // (while hidden, restoring context, relay-suspended, or falling back) still execute cold once,
+  // while subsequent replays (tab hide/show, context restore, fallback, relay resync) stay warm.
+  if (replayToken && (replayToken.msg.coldReload || replayToken.msg.forceReplay || replayToken.msg.force)) {
+    const cleaned = { ...replayToken.msg };
+    delete cleaned.coldReload;
+    delete cleaned.forceReplay;
+    delete cleaned.force;
+    replayToken = Object.freeze({ ...replayToken, msg: cleaned });
+  }
   // The host's current style for this submit: restyles replace `replay`, not `msg`.
   const style = () => replayToken?.msg ?? msg;
   const slowMo = msg.slowMo ?? "off";
@@ -2460,7 +2524,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
     width = canvas.width;
     height = canvas.height;
-    if (cold) patches.dropFront();
+    if (cold && !patches.dropFront()) {
+      throw new Error(`WebGL2 texture clear failed for ${width}x${height}`);
+    }
     curBounds = isMap ? bounds : null;
     patches.stream(curBounds);
     presentFrame(!isMap);
@@ -2504,6 +2570,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       : abi.submit("viewportRgb", {
         bindings, bounds, width, height, resample, ir: rgbIrBytes, vmin, vmax, gamma,
       });
+    if (mosaic && filterUpgrade) updateStyle({ ...style(), resample: 0 });
   } else {
     let effectiveRampKind = rampKind;
     let palette = null;
@@ -2553,18 +2620,73 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   submittedQid = qid;
-  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned });
+  const upgrading = Boolean(filterUpgrade && mosaic && !msg.composite);
+  const tokenEpoch = replayToken?.epoch ?? null;
+  const initialPlanned = upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned;
+  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned: initialPlanned });
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
+  run.viewportId = msg.viewportId;
   if (mosaic && !msg.composite) {
-    run.filter = filterUpgrade ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
+    run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = state => {
-      if (filterUpgrade && state !== "superseded" && native && surface.name === "active") {
+      if (upgrading && state === "done" && replayToken?.epoch === tokenEpoch) {
+        replayToken = Object.freeze({ ...replayToken, planned });
+      }
+      if (upgrading && (state !== "superseded" || submittedQid === 0) && native && surface.name === "active") {
         updateStyle(style());
-        run.filter = "exact";
+        run.filter = state === "done" ? "exact" : "nearestPending";
       }
     };
   }
   let firstEmitMs = null;
+  // `firstEmitMs` is the engine's first emit: it precedes any draw and may be rows the camera
+  // does not show (issue #60). `firstPaintMs` is the first presented frame holding this run's
+  // pixels inside the camera. What the run has uploaded is kept (bounded) until that frame or
+  // the run's end, so a camera that looks away before the frame and comes back still counts:
+  // `paintStrips` for native strips, `paintRects` for patches (composite and map screen patches
+  // as EPSG:3857 rectangles, window patches as canvas pixels).
+  let firstPaintMs = null;
+  const paintStrips = new StripCoverage(), paintRects = [];
+  const georeferenced = isMap || Boolean(msg.composite);
+  // Only the current run reports, while it streams or after its `done` (a render that completes
+  // before its frame). A cancelled, retiring, failed or superseded run never does.
+  const paintable = () => run === current && (run.active || run.state === "done");
+  const notePatch = (rect) => {
+    if (firstPaintMs !== null || !paintable()) return;
+    const [x, y, w, h] = rect;
+    keepNewest(paintRects, georeferenced ? gridRect(bounds, width, height, rect) : [x, y, x + w, y + h]);
+  };
+  const paintVisible = () => {
+    const camera = curBounds;
+    if (paintRects.length) {
+      if (!georeferenced) return paintRects.some((rect) => rectsMeet(rect, [0, 0, canvas.width, canvas.height]));
+      if (!camera) return false;
+      // A composite is drawn once, at the world copy nearest the camera; screen patches never wrap.
+      if (msg.composite && !(native?.viewportComposite && !native.stale)) return false;
+      const shift = msg.composite ? drawnCopy(bounds, (camera[0] + camera[2]) / 2) : 0;
+      const view = [camera[0] - shift, camera[1], camera[2] - shift, camera[3]];
+      return paintRects.some((rect) => rectsMeet(rect, view));
+    }
+    if (!paintStrips.size || !camera || !native?.stripVisible) return false;
+    const region = boundsRegion(camera);
+    return paintStrips.some((desc) => native.stripVisible(desc, region));
+  };
+  // Called after every presented frame of this run.
+  run.framePresented = () => {
+    if (firstPaintMs !== null) return;
+    // The frame is on screen now: the probes below are not part of the time it took.
+    const presentedAt = performance.now();
+    if (paintable() && !paintVisible()) return;
+    paintStrips.clear();
+    paintRects.length = 0;
+    if (!paintable()) return;
+    firstPaintMs = presentedAt - t0;
+    self.postMessage({ type: "firstPaint", qid, viewportId: msg.viewportId, firstPaintMs, firstEmitMs });
+  };
+  const present = (backOnly) => {
+    presentFrame(backOnly);
+    if (surface.name === "active") run.framePresented();
+  };
   let totalBytesIn = 0;
   let httpGets = 0;
   let fragsEmitted = 0;
@@ -2589,7 +2711,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     gate.close();
     requestDraw();
   }
-  function finishNativeUpload(queryId) {
+  function finishNativeUpload(desc) {
+    const queryId = desc[0];
+    // The host draws relayed strips: it measures its own first paint.
+    if (firstPaintMs === null && !relay && paintable()) paintStrips.add(desc);
     run.hasSamples = true;
     fragsEmitted++;
     const now = performance.now();
@@ -2602,6 +2727,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         qid: queryId,
         viewportId: msg.viewportId,
         firstEmitMs,
+        firstPaintMs,
         elapsedMs: now - t0,
         bytesIn: totalBytesIn,
         fragsEmitted,
@@ -2624,7 +2750,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     frameUploads++;
     totals.stripUploads++;
     totals.rows += desc[6];
-    finishNativeUpload(desc[0]);
+    finishNativeUpload(desc);
   };
   // Resume pumping on the next macrotask (deduplicated).
   function queuePump() {
@@ -2669,13 +2795,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
       if (step.done) {
         if (run.live) run.to("streaming", { job: null }); else run.job = null;
-        if (relay) {
-          abi.setNativeResidencyCap(native.byteCap);
-          syncFixedGpuBytes();
-        }
-        clock.expireLabels();
-        requestDraw();
-        self.postMessage({ type: "nativeView", ...(relay && { epoch: relay.epoch }), qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        finishManifestInstall(run);
         // A restyle may have arrived before this nearest plan published its footprint.
         // Only now can the planner tell whether it omitted a bilinear donor.
 
@@ -2718,7 +2838,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
-          if (dirty) presentFrame(!isMap);
+          if (dirty) present(!isMap);
           dirty = false;
           queuePump();
         }
@@ -2747,6 +2867,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         slice.measure(() => {
           const words = native.readAnalytics(rec.address, first, width, rows);
+          if (!words) throw new Error("Analytics readback failed");
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
       } else if (code === POLL.emit && msg.composite) {
@@ -2755,17 +2876,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             // Viewport reductions publish patch rectangles directly. The first patch establishes
             // one derived R32UI texture that will also receive subsequent style changes.
             dropAllTiles("viewport composite");
-            native.beginViewportComposite(bounds,width,height);
+            native.beginViewportComposite(bounds,width,height,rec.query);
             syncFixedGpuBytes();
             run.manifests = false;
             run.to("streaming",{view:rec.query});
             self.postMessage({type:"nativeView",qid:rec.query,viewportId:msg.viewportId,rowStreaming:false,proof:liveCounters()});
           }
           const ptr = abi.fragmentPtr(rec.token);
-          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4));
+          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4),rec.query);
           stripBytes += rec.len;
           fragsEmitted++;
           firstEmitMs ??= performance.now() - t0;
+          // A composite patch is a rectangle of the planned viewport; the host measures relayed ones.
+          if (!relay) notePatch(rec.rect);
           display.touch();
           requestDraw();
         } finally {abi.releaseFrag(rec.token);}
@@ -2779,13 +2902,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         dirty = true;
 
         fragsEmitted++;
+        notePatch(rec.rect);
         const now = performance.now();
         if (firstEmitMs === null) {
           firstEmitMs = now - t0;
         }
         if (now - lastProgressPost > 30) {
           lastProgressPost = now;
-          presentFrame(!isMap);
+          present(!isMap);
           dirty = false;
           self.postMessage({
             proof:liveCounters(),
@@ -2794,6 +2918,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             viewportId: msg.viewportId,
             elapsedMs: now - t0,
             firstEmitMs,
+            firstPaintMs,
             bytesIn: totalBytesIn,
             httpGets,
             fragsEmitted,
@@ -2819,8 +2944,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
       } else if (code === 7 || code === 10) {
         const token = rec.token;
+        let desc;
         try {
-          const desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
+          desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
             rec.rowCount,rec.tileWidth,rec.tileHeight,rec.dtype,rec.poolId];
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = rec.len;
@@ -2858,7 +2984,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         } finally {
           abi.releaseFrag(token);
         }
-        if (finishNativeUpload(rec.query)) break;
+        if (finishNativeUpload(desc)) break;
       } else if (code === 3) {
         // Done is atomic: everything that can fail (a GL allocation in the commit, the sketch
         // read) runs while the run is still live, so a failure ends it Failed through the
@@ -2871,10 +2997,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         else if (isMap && gl && patches.back) {
           // Swap first, then present with the active curBounds so nothing ever snaps back!
-          patches.swap();
-          presentFrame(false);
+          if (!patches.swap()) throw new Error("WebGL2 patch mask clear failed");
+          present(false);
         } else {
-          presentFrame(true);
+          present(true);
         }
         const elapsedMs = performance.now() - t0;
         const { histogram } = rec;
@@ -2889,6 +3015,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
+          // Null while the frame showing the first visible rows is still to come (`firstPaint`).
+          firstPaintMs,
           totalBytesIn,
           httpGets,
           fetchedUrls: [...fetchedUrls],
@@ -2901,7 +3029,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // More CPU work (a planning step or decoding) is ready. Keep going
         // while this turn's slice has room; otherwise resume next turn.
         if (!slice.exhausted) continue;
-        if (dirty) presentFrame(!isMap);
+        if (dirty) present(!isMap);
         dirty = false;
         queuePump();
         break;
@@ -2913,7 +3041,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
     }
     if (dirty && run.live) {
-      presentFrame(!isMap);
+      present(!isMap);
     }
   };
 
@@ -2924,8 +3052,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       totals.httpGets++;
       fetchedUrls.add(url);
     } : null;
-    const meta = sourceMeta.get(rec.source);
-    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(rec.source) || Boolean(meta?.cacheOff);
+    const owner = sourceOwner(rec.source);
+    const meta = sourceMeta.get(owner);
+    const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(owner) || Boolean(meta?.cacheOff);
     const revision = meta?.revision ?? null;
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
@@ -3074,7 +3203,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const href = new URL(url, self.location.href);
     href.hash = "";
     const head = len === 0n;
-    const meta = sourceMeta.get(sourceId);
+    const meta = sourceMeta.get(sourceOwner(sourceId));
     const revision = meta?.revision ?? null;
     const sourceCacheOff = Boolean(meta?.cacheOff);
     const reqValidator = abi.fetchValidator(fetchId);

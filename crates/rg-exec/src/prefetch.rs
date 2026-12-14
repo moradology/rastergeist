@@ -665,10 +665,16 @@ impl Engine {
             }
             // Also retire unresolved prediction accounting on entries whose
             // producer was promoted to foreground, without disturbing the fetch.
-            for entry in self.prefetch.store.entries.values_mut() {
-                if !entry.resolved {
-                    entry.resolved = true;
-                }
+            let unresolved: Vec<_> = self
+                .prefetch
+                .store
+                .entries
+                .iter()
+                .filter(|(_, e)| !e.resolved)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in unresolved {
+                self.resolve_compressed(key, false);
             }
         }
     }

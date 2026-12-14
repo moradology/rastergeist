@@ -10,11 +10,13 @@ const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const wasm = instance.exports;
-test("ABI 5 exposes planner and shared-nothing decoder entry points", () => {
-  assert.equal(wasm.rg_abi_version(), 5);
-  for (const name of ["ingest_rows","action_blob_ptr","action_blob_len","dec_new","dec_free","dec_tables",
+test("ABI 6 exposes planner and shared-nothing decoder entry points", () => {
+  assert.equal(wasm.rg_abi_version(), 6);
+  for (const name of ["remote_reserve","remote_commit","remote_tee","action_blob_ptr","action_blob_len","dec_new","dec_free","dec_tables",
     "dec_begin","dec_response","dec_ingest","dec_next","dec_rows_ptr","dec_rows_len","dec_ack","dec_extend",
     "dec_cancel","dec_end","dec_fallback_zune","dec_ycbcr_to_rgb"]) assert.equal(typeof wasm["rg_" + name], "function", name);
+  // Decoded strips have no copying entry point: reserve/commit is the only way in.
+  assert.equal(wasm.rg_ingest_rows, undefined);
 });
 const ir = compileFormula("b0", { b0: 0 });
 
@@ -244,7 +246,7 @@ test("typed native strips and scalar/RGB cursor evaluation through WASM", async 
   }
 });
 
-test("ABI 5 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
+test("ABI 6 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
   const abi = engine(t);
   const id = abi.resolveSource("https://test/series.tif");
   const args = {bindings:[id,0,id,0],counts:[1,1],nScenes:2,x:1020.5,y:1980.5,level:0,ir};
@@ -365,4 +367,13 @@ test("failed input scratch growth preserves inPtr/inCap and never writes to WASM
     mem0Before,
     "WASM memory at address 0 is never written",
   );
+});
+
+test("sourceParent returns 0 for root sources and degrades when export is absent", (t) => {
+  const abi = engine(t);
+  const root = abi.resolveSource("https://example.com/store.zarr", "v1");
+  assert.equal(abi.sourceParent(root), 0);
+  assert.equal(abi.sourceParent(999999), 0);
+  const withoutExport = new Abi({ ...wasm, rg_source_parent: undefined }, abi.handle);
+  assert.equal(withoutExport.sourceParent(root), 0);
 });

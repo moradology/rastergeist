@@ -273,13 +273,15 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
   quality: "quality",
   context: "context",
   progress: "progress",
+  // The first frame holding the render's pixels inside the camera (worker-drawn renders).
+  firstPaint: "firstPaint",
   done: "done",
   fallback: "fallback",
   error: "error",
@@ -294,7 +296,7 @@ const WORKER_EVENT = {
   statsError: "statsError",
   provisionalStretch: "provisionalStretch",
 };
-const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
+const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
 const DEFAULT_DISK_CACHE_BYTES = 256 * 1024 * 1024;
@@ -418,9 +420,17 @@ function objectKey(obj, skip) {
   return s + "}";
 }
 
+function clonePaletteBytes(bytes) {
+  if (bytes == null) return bytes;
+  if (ArrayBuffer.isView(bytes) || Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return bytes;
+}
+
 function pickStyle(msg) {
   const out = {};
-  for (const k of STYLE_MSG_KEYS) if (msg[k] !== undefined) out[k] = msg[k];
+  for (const k of STYLE_MSG_KEYS) {
+    if (msg[k] !== undefined) out[k] = k === "paletteBytes" ? clonePaletteBytes(msg[k]) : msg[k];
+  }
   return out;
 }
 
@@ -437,6 +447,7 @@ function sameKey(a, b) {
 /** `key` after the worker merges a posted `nativeStyle` into its query. */
 function restyledKey(key, posted) {
   const styleObj = { ...key.styleObj, ...posted };
+  if (hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = clonePaletteBytes(posted.paletteBytes);
   if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
   if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
   return { ...key, styleObj, style: objectKey(styleObj, null) };
@@ -593,6 +604,8 @@ export class RastergeistClient {
     this._sketch = null;
     // Render id blanked by `cancel({ clear: true })`: its late analytics are ignored.
     this._clearedId = 0;
+    // Renders up to this id may no longer report a first paint: cancelled, failed or already reported.
+    this._paintClosedId = 0;
     this._requestSeq = 0;
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
@@ -773,6 +786,15 @@ export class RastergeistClient {
       if (m.type === "nativeStyled" && m.seq !== undefined) this._restyles = this._restyles.filter((r) => r.seq !== m.seq);
       return;
     }
+    // One first paint per render, and none once it was cancelled or failed: a `firstPaint` the
+    // worker posted before it saw the cancel must not follow the host's own `cancel()`.
+    if (m.type === "firstPaint") {
+      const id = m.viewportId ?? this._renderSeq;
+      if (id <= this._paintClosedId) return;
+      this._paintClosedId = id;
+    } else if (m.type === "error" && m.viewportId !== undefined) {
+      this._paintClosedId = Math.max(this._paintClosedId, m.viewportId);
+    }
     if (m.type === "pixelsUnavailable") {
       this._pixelWaiters.shift()?.reject(new Error(m.reason));
       return;
@@ -834,6 +856,7 @@ export class RastergeistClient {
       else {
         const error = new Error(m.message);
         if (m.superseded) error.superseded = true;
+        if (m.cancelled) error.cancelled = true;
         w.reject(error);
       }
       return;
@@ -1085,8 +1108,11 @@ export class RastergeistClient {
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
     const key = renderKey(msg);
     this._mode = mode;
-    this.lastStyle = style;
+    this.lastStyle = hasOwn(style, "paletteBytes")
+      ? { ...style, paletteBytes: clonePaletteBytes(style.paletteBytes) }
+      : style;
     const saved = { ...opts, mode };
+    if (hasOwn(saved, "paletteBytes")) saved.paletteBytes = clonePaletteBytes(saved.paletteBytes);
     delete saved.forceReplay;
     delete saved.coldReload;
     delete saved.force;
@@ -1158,9 +1184,15 @@ export class RastergeistClient {
     }
     // An explicit force anywhere in the batch survives later unforced calls.
     pending.force ||= Boolean(o.force);
-    pending.task = () => {
+    pending.task = (styleOverride) => {
       const opts = typeof optsOrFactory === "function" ? optsOrFactory() : optsOrFactory;
       if (!opts) return { status: "skipped", renderId: this._renderSeq };
+      if (styleOverride) {
+        const next = { ...opts };
+        for (const k of STYLE_KEYS) delete next[k];
+        Object.assign(next, styleOverride);
+        return this._submit(next, pending.force);
+      }
       return this._submit(opts, pending.force);
     };
     const fire = () => { if (this._pending === pending) this._runPending(); };
@@ -1181,17 +1213,21 @@ export class RastergeistClient {
     return p;
   }
 
-  _runPending() {
+  _execPending(styleOverride) {
     const p = this._takePending();
-    if (!p) return false;
+    if (!p) return null;
     let result;
     try {
-      result = p.task();
+      result = p.task(styleOverride);
     } catch (error) {
       result = { status: "error", renderId: this._renderSeq, error };
     }
     p.resolve(result);
-    return true;
+    return result;
+  }
+
+  _runPending() {
+    return this._execPending() !== null;
   }
 
   /** Runs any pending scheduled render now; returns false if none was pending. */
@@ -1231,30 +1267,42 @@ export class RastergeistClient {
     const patch = normalizeStyle(style);
     const prev = this.lastStyle;
     const merged = mergeStyle(prev, patch, rgb);
-    this.lastStyle = merged;
+    const stored = hasOwn(merged, "paletteBytes")
+      ? { ...merged, paletteBytes: clonePaletteBytes(merged.paletteBytes) }
+      : merged;
+    this.lastStyle = stored;
     if (this.lastRenderOpts) {
       const next = { ...this.lastRenderOpts };
       for (const k of STYLE_KEYS) delete next[k];
-      Object.assign(next, merged);
+      Object.assign(next, stored);
       this.lastRenderOpts = next;
     }
     // RGB stretch is applied on the CPU when strips are packed to RGBA8, so a changed
     // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
     const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
+    const rerender = () => {
+      const pending = this._execPending(stored);
+      if (!pending || pending.status === "skipped" || pending.status === "error") {
+        this.render(this.lastRenderOpts);
+      }
+    };
     if (this._mode === "native" && !restretch) {
       if (this.ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
+        const snapshot = hasOwn(posted, "paletteBytes")
+          ? { ...posted, paletteBytes: clonePaletteBytes(posted.paletteBytes) }
+          : posted;
         const seq = ++this._requestSeq;
         this._restyles = this._restyles.filter((r) => r.renderId === this._renderSeq);
-        this._restyles.push({ seq, posted, renderId: this._renderSeq });
+        this._restyles.push({ seq, posted: snapshot, renderId: this._renderSeq });
         this._post({ type: "nativeStyle", seq, style: posted });
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the
         // first posted frame uses it instead of the pre-edit stretch.
-        this.render(this.lastRenderOpts);
+        rerender();
       }
     } else if (this.lastRenderOpts) {
-      this.render(this.lastRenderOpts);
+      rerender();
     }
     return merged;
   }
@@ -1305,6 +1353,7 @@ export class RastergeistClient {
     this._queued = null;
     this._lastKey = null;
     this._restyles = [];
+    this._paintClosedId = this._renderSeq;
     const clear = Boolean(opts?.clear);
     if (clear) {
       this._sketch = null;

@@ -50,8 +50,27 @@ impl Engine {
         if let Some(slot) = run.series_slots.get_mut(unit_pos) {
             // Use the physical keys installed by the planner (sharded sources remap
             // logical geometry addresses to the block and plane actually decoded).
+            // Mask and alpha deps follow their value, as in render tile rows.
+            let mut companions = Vec::new();
             if let rg_plan::SeriesSlot::Covered(locs) = slot {
                 for dep in &unit.deps {
+                    if dep.role != rg_plan::DepRole::Value {
+                        let block = &run.plan.blocks[&dep.block];
+                        companions.push(rg_plan::PointCompanion {
+                            input_idx: dep.input_idx,
+                            role: dep.role,
+                            read: rg_georef::PointRead {
+                                key: dep.block,
+                                row: dep.row_start,
+                                col: dep.tile_x_off,
+                                band_offset: dep.band_offset,
+                                offset: block.offset,
+                                len: block.compressed_len,
+                            },
+                            spec: block.spec,
+                        });
+                        continue;
+                    }
                     let read = locs[dep.input_idx as usize]
                         .as_mut()
                         .and_then(|l| l.block.as_mut())
@@ -68,6 +87,7 @@ impl Engine {
                 &self.blocks,
                 &mut self.frame,
                 slot,
+                &companions,
                 unit.scene,
                 calibrated.as_ref().unwrap_or(&q.program),
             );
@@ -959,3 +979,6 @@ fn late_camera_fallback_discards_staged_lane_count() {
 
 #[cfg(test)]
 mod validity_tests;
+
+#[cfg(test)]
+mod series_companion_tests;

@@ -52,6 +52,49 @@ export function withUnpackState(gl, state, fn) {
   }
 }
 
+const PACK_PNAME = [
+  ["alignment", "PACK_ALIGNMENT"],
+  ["rowLength", "PACK_ROW_LENGTH"],
+  ["skipPixels", "PACK_SKIP_PIXELS"],
+  ["skipRows", "PACK_SKIP_ROWS"],
+];
+
+/**
+ * The pack-side twin of `withUnpackState`: apply the `PACK_*` parameters and/or the
+ * `PIXEL_PACK_BUFFER` binding (`packBuffer`) named in `state` for `fn`, restoring each
+ * one that changed in `finally`. Keys absent from `state` are neither queried nor touched.
+ */
+export function withPackState(gl, state, fn) {
+  const changes = [];
+  for (const [key, pnameKey] of PACK_PNAME) {
+    if (!Object.hasOwn(state, key)) continue;
+    const pname = gl[pnameKey];
+    if (pname === undefined) continue;
+    const prior = gl.getParameter(pname);
+    if (prior === state[key]) continue;
+    changes.push([pname, prior ?? (key === "alignment" ? 4 : 0), state[key]]);
+  }
+  const manageBuffer = Object.hasOwn(state, "packBuffer") && gl.PIXEL_PACK_BUFFER !== undefined;
+  const priorBuffer = manageBuffer ? (gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) ?? null) : null;
+  const changeBuffer = manageBuffer && priorBuffer !== state.packBuffer;
+  const applied = [];
+  let boundBuffer = false;
+  try {
+    for (const [pname, prior, next] of changes) {
+      gl.pixelStorei(pname, next);
+      applied.push([pname, prior]);
+    }
+    if (changeBuffer) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, state.packBuffer);
+      boundBuffer = true;
+    }
+    return fn();
+  } finally {
+    if (boundBuffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, priorBuffer);
+    for (let i = applied.length - 1; i >= 0; i--) gl.pixelStorei(applied[i][0], applied[i][1]);
+  }
+}
+
 /**
  * Bind `fbo` to `READ_FRAMEBUFFER` (optionally attaching `tex` at `target`/`layer`),
  * run `fn`, and restore the prior `READ_FRAMEBUFFER_BINDING` in `finally`.

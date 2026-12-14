@@ -7,4 +7,3 @@ license.workspace = true
 
 [dependencies]
 cogzilla-raster.workspace = true
-thiserror.workspace = true

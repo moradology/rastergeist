@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId, WorkBudget};
-use rg_exec::{Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, StripData, Transport};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, StripData, StripId, Transport,
+};
 use rg_kernel::ColorRamp;
 
 use crate::cmd::{
@@ -154,6 +156,9 @@ pub struct Session {
     /// A polled record the host's buffer could not hold yet (see [`Session::peek_len`]); the
     /// next [`Session::poll`] returns it before advancing the engine.
     held: Option<PollRecord>,
+    /// Terminal events produced alongside a `Rejected` command, held until the
+    /// next accepted command so wire encoding (`Err(msg)`) never drops them.
+    pending_terminals: Vec<Terminal>,
     registry: Registry,
 }
 
@@ -199,6 +204,7 @@ impl Session {
             held_view: None,
             latest: None,
             held: None,
+            pending_terminals: Vec::new(),
             registry: Registry::default(),
         }
     }
@@ -556,6 +562,25 @@ impl Session {
             .ingest_rows(worker, epoch, key, generation, row_start, bytes)
     }
 
+    /// See [`rg_exec::Engine::reserve_rows`].
+    pub fn reserve_rows(
+        &mut self,
+        strip: StripId,
+        len: usize,
+    ) -> Result<Option<&mut [u8]>, rg_exec::ExecError> {
+        self.engine.reserve_rows(strip, len)
+    }
+
+    /// See [`rg_exec::Engine::clear_strip_reservation`].
+    pub fn clear_strip_reservation(&mut self) {
+        self.engine.clear_strip_reservation();
+    }
+
+    /// See [`rg_exec::Engine::commit_rows`].
+    pub fn commit_rows(&mut self, strip: StripId, len: usize) -> Result<bool, rg_exec::ExecError> {
+        self.engine.commit_rows(strip, len)
+    }
+
     pub fn with_decoder_host_scratch(mut self, bytes: usize) -> Self {
         self.engine.set_decoder_host_scratch(bytes);
         self
@@ -624,13 +649,43 @@ impl Session {
         self.engine.finish_bitmap(query, key, gen_id, epoch)
     }
 
+    /// Parent source for an interned child object (e.g. a Zarr chunk), if any.
+    pub fn source_parent(&self, source: SourceId) -> Option<SourceId> {
+        self.registry.parent(source)
+    }
+
     /// Enable external JPEG jobs for a Rust host that can consume decode attachments.
     pub fn set_external_jpeg(&mut self, enabled: bool) {
         self.engine.set_external_jpeg(enabled);
     }
 
+    /// Release an emitted fragment buffer directly without draining pending terminal events.
+    pub fn release_frag(&mut self, token: FragToken) {
+        match self.frags.remove(&token.0) {
+            Some(Frag::Pixels(buf)) => self.engine.release_with_buf(token, buf),
+            Some(Frag::Strip(_)) | None => self.engine.release(token),
+        }
+    }
+
+    /// Requeue any `Event::Terminal` events that could not be delivered to the host
+    /// (for example, because an FFI reply buffer was too small), preserving order.
+    pub fn requeue_terminals(&mut self, events: &[Event]) {
+        let mut restored: Vec<Terminal> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Terminal(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        if !restored.is_empty() {
+            restored.append(&mut self.pending_terminals);
+            self.pending_terminals = restored;
+        }
+    }
+
     /// Apply one command and return the events it caused.
     pub fn command(&mut self, cmd: Cmd) -> Vec<Event> {
+        let is_release = matches!(cmd, Cmd::ReleaseFrag(_));
         let mut events = self.apply_command(cmd);
         if let Some(q) = self.engine.take_residency_cancellation()
             && let Some(t) = self.finish(q, RunOutcome::Cancelled)
@@ -647,6 +702,24 @@ impl Session {
             && !self.engine.external_pending(key, generation, epoch)
         {
             self.discard_external_attachment();
+        }
+        if events.iter().any(|e| matches!(e, Event::Rejected { .. })) {
+            events.retain(|e| {
+                if let Event::Terminal(t) = e {
+                    self.pending_terminals.push(t.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        } else if !is_release && !self.pending_terminals.is_empty() {
+            let mut out: Vec<Event> = self
+                .pending_terminals
+                .drain(..)
+                .map(Event::Terminal)
+                .collect();
+            out.extend(events);
+            events = out;
         }
         events
     }
@@ -1096,10 +1169,7 @@ impl Session {
                 };
                 self.engine.fetch_end(fetch, Err(reason));
             }
-            Cmd::ReleaseFrag(token) => match self.frags.remove(&token.0) {
-                Some(Frag::Pixels(buf)) => self.engine.release_with_buf(token, buf),
-                Some(Frag::Strip(_)) | None => self.engine.release(token),
-            },
+            Cmd::ReleaseFrag(token) => self.release_frag(token),
         }
         Vec::new()
     }

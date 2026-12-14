@@ -137,9 +137,9 @@ export function serveDecoder(port, env = globalThis) {
         x.rg_dec_ack(dec);
         let pixels;
         try {
-          pixels = await jpeg.decode(key, bytes, spec, { env, wasm: x });
+          pixels = await jpeg.decode(key, bytes, spec, { env, wasm: x, signal: r.ctrl.signal });
         } catch {
-          if (requests.get(fetchId) === r) {
+          if (requests.get(fetchId) === r && !r.ctrl.signal.aborted && r.epoch === epoch) {
             post({ type: "jpegFallback", ...msg });
             x.rg_dec_fallback_zune(dec, keyPtr(key), gen);
           }
@@ -391,16 +391,20 @@ export function serveDecoder(port, env = globalThis) {
   }
   function cancel(id, oldEpoch) {
     requests.get(id)?.ctrl.abort();
-    requests.delete(id);
+    const removed = requests.delete(id);
+    credits.wake();
     const freed = x.rg_dec_cancel(dec, id);
     post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.stats() });
+    // Cancellation can retire the last request while its committed span is
+    // awaiting the final drain (or after an earlier request committed).
+    if (removed && !requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});
   }
   async function receive(m) {
     if (m.type === "hello") {
       x = (await WebAssembly.instantiate(m.module, {})).exports;
       if (!(x.memory.buffer instanceof ArrayBuffer))
         throw new Error("decoder requires ordinary linear memory");
-      if (x.rg_abi_version() !== 5) throw new Error("decoder ABI mismatch");
+      if (x.rg_abi_version() !== 6) throw new Error("decoder ABI mismatch");
       worker = m.worker;
       epoch = m.epoch;
       plannerOrigin = m.timeOrigin;

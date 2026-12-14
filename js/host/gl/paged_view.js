@@ -11,7 +11,7 @@ import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FLAG_COMPOSITE, V4_FREE_POOL, V4_POOL
 import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, poolBytes, pageTableBytes, poolGeometry } from "./page_pool.js";
 import { RawPass } from "./raw_pass.js";
 import { SceneGeometry, sceneGeometryBytes } from "./scene_geometry.js";
-import { decodeR32ui, meshFromVertices, meshPixel } from "./coverage.js";
+import { decodeR32ui, meshFromVertices, meshPixel, meshRectMeets } from "./coverage.js";
 
 const RGBA8_FORMAT = 0, R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
 
@@ -337,10 +337,9 @@ export class PagedView {
     if (this.availability !== RENDERER_STATE.INSTALLED || !this.pool?.geometry) return null;
     if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
     const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
+    // Each scene reads straight into its slice: no per-scene array, no copy.
     for (const [t, scene] of this.pagedScenes.entries()) {
-      const part = this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows);
-      if (!part) return null;
-      words.set(part, t * n);
+      if (!this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows, words, t * n)) return null;
     }
     return words;
   }
@@ -378,6 +377,36 @@ export class PagedView {
       }
     }
     return uploaded;
+  }
+
+  /**
+   * Whether the rows of a strip (`desc` as upload() takes it) are drawn inside a view. The
+   * strip's rectangle on its own level is carried to the scene's reference pixels and tested
+   * against the scene mesh, the geometry the data pass rasterizes. `region(ox, oy, left,
+   * right)` lists, per world copy of a scene, the planes [a, b, c] bounding the view in the
+   * scene's origin-relative coordinates (see boundsRegion in ./coverage.js).
+   */
+  stripVisible(desc, region) {
+    if (!this.drawsPaged) return false;
+    const [, , ifd, tx, ty, start, count, w] = desc, id = desc[10];
+    for (const scene of this.pagedScenes) {
+      let level;
+      if (this.gpuLayer) {
+        const binding = scene.rawLayer?.bindings.find(b => b.poolId === id);
+        level = binding ? scene.levels[binding.windows.findIndex(win => win.ifd === ifd)] : undefined;
+      } else if (scene.group === (id ?? this.paged.group)) {
+        level = scene.levels.find(l => l.ifd === ifd);
+      }
+      if (!level) continue;
+      const u0 = (tx * level.tile[0] - level.anchor[0] - level.phase[0]) / level.scale[0];
+      const v0 = (ty * level.tile[1] + start - level.anchor[1] - level.phase[1]) / level.scale[1];
+      const rect = [u0, v0, u0 + w / level.scale[0], v0 + count / level.scale[1]];
+      const [left, , right] = scene.bbox;
+      for (const planes of region(scene.origin[0], scene.origin[1], left, right)) {
+        if (meshRectMeets(scene.mesh, scene.indices, scene.ni, rect, planes)) return true;
+      }
+    }
+    return false;
   }
 
   /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */

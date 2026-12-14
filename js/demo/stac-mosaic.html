@@ -250,7 +250,17 @@
       </div>
 
       <div>
-        <label for="exprInput">Expression (Sentinel-2 red + nir)</label>
+        <label for="renderMode">Band Mode</label>
+        <select id="renderMode">
+          <option value="ndvi" selected>NDVI (red + nir · scalar)</option>
+          <option value="visual">True Color (visual · 3-band COG)</option>
+          <option value="rgb">True Color Raw (red + green + blue)</option>
+          <option value="cir">False Color IR (nir + red + green)</option>
+        </select>
+      </div>
+
+      <div>
+        <label id="exprLabel" for="exprInput">Expression (Sentinel-2 red + nir)</label>
         <input id="exprInput" class="mono" type="text" value="(nir - red) / (nir + red)" spellcheck="false" />
       </div>
 
@@ -356,7 +366,52 @@
       everest: { name: "Himalayas / Everest", lon: 86.92, lat: 27.99, res: 240 },
       patagonia: { name: "Patagonia", lon: -73.0, lat: -50.94, res: 260 },
     };
-    const DEFAULT_EXPR = "(nir - red) / (nir + red)";
+    const RENDER_MODES = {
+      ndvi: {
+        key: "ndvi",
+        rgb: false,
+        assets: ["red", "nir"],
+        expr: "(nir - red) / (nir + red)",
+        label: "Expression (Sentinel-2 red + nir)",
+        rampKind: 1,
+        vmin: -0.25,
+        vmax: 0.75,
+      },
+      visual: {
+        key: "visual",
+        rgb: true,
+        gamma: 1.0,
+        assets: [
+          { asset: "visual", band: 0, name: "r" },
+          { asset: "visual", band: 1, name: "g" },
+          { asset: "visual", band: 2, name: "b" },
+        ],
+        expr: "r, g, b",
+        label: "RGB Channels (visual 3-band COG · r, g, b)",
+        vmin: 0,
+        vmax: 255,
+      },
+      rgb: {
+        key: "rgb",
+        rgb: true,
+        gamma: 2.0,
+        assets: ["red", "green", "blue"],
+        expr: "red, green, blue",
+        label: "RGB Channels (red, green, blue reflectance)",
+        vmin: 0,
+        vmax: 0.3,
+      },
+      cir: {
+        key: "cir",
+        rgb: true,
+        gamma: 1.8,
+        assets: ["nir", "red", "green"],
+        expr: "nir, red, green",
+        label: "RGB Channels (nir, red, green reflectance)",
+        vmin: 0,
+        vmax: 0.35,
+      },
+    };
     const MAX_TILE_LABELS = 80; // overlay label cap; overlapping labels are skipped first
 
     const $ = (id) => document.getElementById(id);
@@ -384,7 +439,12 @@
     const [initX, initY] = lonLatTo3857(initPreset.lon, initPreset.lat);
     const cam = { cx: initX, cy: initY, res: initPreset.res };
 
-    const currentFormula = () => $("exprInput").value.trim() || DEFAULT_EXPR;
+    const activeMode = () => RENDER_MODES[$("renderMode")?.value] ?? RENDER_MODES.ndvi;
+    const unwrapRgbExpr = (src) => {
+      const m = /^rgb\s*\(([\s\S]*)\)$/i.exec(src);
+      return m ? m[1].trim() : src;
+    };
+    const currentFormula = () => $("exprInput").value.trim() || activeMode().expr;
     const catalog = new LazyStacCatalog({
       endpoint: EARTH_SEARCH_V1_ENDPOINT,
       collections: ["sentinel-2-l2a"],
@@ -399,7 +459,7 @@
     let gpuMiB = 32;
     let labels = [];
     let currentMosaic = null;
-    let acceptedMosaic = null; // { renderId, mosaic } bound to the last render accepted by client.requestRender()
+    let acceptedMosaic = null; // { renderId, mosaic, modeKey, rgb, gamma, expr } bound to the last render accepted by client.requestRender()
     // True after `client.cancel({ clear: true })` until the next render is posted: the worker
     // draws only the background, so late HUD events of the blanked render are ignored.
     let frameCleared = false;
@@ -415,20 +475,29 @@
     const esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
     const setStatus = (text) => { $("status").textContent = text; };
 
-    // Persistent HUD alerts (context loss, init/render failures) that 20 Hz progress text
-    // cannot overwrite. `kind` lets a later event clear only its own alert.
-    let alertKind = null;
-    function showAlert(kind, text, info = false) {
-      alertKind = kind;
+    // Persistent HUD alerts (context loss, init/render/formula/STAC failures) that 20 Hz progress
+    // text cannot overwrite. Each kind owns its own slot; the highest-priority active alert wins.
+    const ALERT_PRIORITY = ["context", "init", "render", "formula", "stac"];
+    const alerts = new Map();
+    function syncAlert() {
       const el = $("alert");
+      const active = ALERT_PRIORITY.find((k) => alerts.has(k)) ?? alerts.keys().next().value;
+      if (!active) {
+        el.hidden = true;
+        return;
+      }
+      const { text, info } = alerts.get(active);
       el.textContent = text;
       el.classList.toggle("info", info);
       el.hidden = false;
     }
+    function showAlert(kind, text, info = false) {
+      alerts.set(kind, { text, info });
+      syncAlert();
+    }
     function clearAlert(kind) {
-      if (alertKind !== kind) return;
-      alertKind = null;
-      $("alert").hidden = true;
+      if (!alerts.delete(kind)) return;
+      syncAlert();
     }
 
     // ---- View size: cached by ResizeObserver, never read in input handlers ----
@@ -450,12 +519,16 @@
     const getBounds = () => viewportBounds(cam.cx, cam.cy, cam.res, viewW, viewH);
 
     // ---- Style: transiently empty/invalid vmin/vmax keep the last valid stretch ----
-    const readStyle = () => ({
-      rampKind: Number($("ramp").value),
-      vmin: $("vmin").valueAsNumber,
-      vmax: $("vmax").valueAsNumber,
-      resample: 1,
-    });
+    const readStyle = () => {
+      const mode = activeMode();
+      return {
+        rampKind: Number($("ramp").value),
+        vmin: $("vmin").valueAsNumber,
+        vmax: $("vmax").valueAsNumber,
+        resample: 1,
+        ...(mode.rgb ? { gamma: mode.gamma ?? 1.0 } : {}),
+      };
+    };
     const styleKeeper = createStyleKeeper(readStyle());
     /** Resolved style (the last valid stretch while vmin/vmax are invalid); flags bad inputs. */
     function currentStyle() {
@@ -484,6 +557,9 @@
 
     const filling = () => $("maxScenes").value === "auto";
     function currentFilter() {
+      const requiredAssets = Array.from(new Set(
+        activeMode().assets.map((a) => (typeof a === "string" ? a : a.asset)),
+      ));
       return {
         maxCloudCover: Number($("maxCloud").value),
         sortBy: $("sortBy").value,
@@ -491,7 +567,7 @@
         fillViewport: filling(),
         // Leave room for the claim surface and overlapping two-band scenes (~2.65 MiB/scene root minimum).
         maxScenes: filling() ? Math.floor(gpuMiB / 3) : Number($("maxScenes").value),
-        requiredAssets: ["red", "nir"],
+        requiredAssets,
         requireCogHttps: true,
       };
     }
@@ -673,7 +749,7 @@
      * Scene stack UI + render options for `mosaic`, or null when there is nothing to render.
      * `stale`: a STAC search for this viewport is still running.
      */
-    function prepare(mosaic, stale = false) {
+    function prepare(mosaic, stale = false, exprOverride = null) {
       currentMosaic = mosaic;
       renderSceneStack(mosaic, stale);
       if (!mosaic.mosaic.length) {
@@ -689,11 +765,15 @@
         setStatus("vmax must be greater than vmin");
         return null;
       }
+      const mode = activeMode();
+      const expr = exprOverride ?? currentFormula();
       const [w, h] = getViewSize();
       return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
         mosaic: mosaic.mosaic,
-        formula: currentFormula(),
+        ...(mode.rgb
+          ? { rgb: unwrapRgbExpr(expr), gamma: mode.gamma ?? 1.0 }
+          : { formula: expr }),
         env: mosaic.formulaEnv,
         bounds: getBounds(),
         width: w,
@@ -714,36 +794,55 @@
     }
 
     const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
-    function onRenderResult(result, mosaic, info = null, bounds = null) {
+    function onRenderResult(result, mosaic, info = null, opts = null, mode = null) {
       const n = mosaic?.scenes.length ?? 0;
+      const formulaOk = result.status === "submitted" || result.status === "queued" || result.status === "deduped";
+      const hadFormulaError = alerts.has("formula");
+      if (formulaOk) clearAlert("formula");
       if (result.status === "submitted" || result.status === "queued") {
         if (mosaic && (result.renderId === undefined || result.renderId === client.renderId)) {
-          acceptedMosaic = { renderId: result.renderId ?? client.renderId, mosaic };
+          const rgb = Boolean(opts?.rgb);
+          acceptedMosaic = {
+            renderId: result.renderId ?? client.renderId,
+            mosaic,
+            modeKey: mode?.key ?? activeMode().key,
+            rgb,
+            gamma: rgb ? (opts?.gamma ?? mode?.gamma ?? 1.0) : undefined,
+            expr: rgb ? opts?.rgb : opts?.formula,
+          };
         }
-        if (bounds) lastRenderedBounds = bounds;
+        if (opts?.bounds) lastRenderedBounds = opts.bounds;
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
-        clearAlert("formula");
         setStatus(result.status === "queued"
           ? `Queued ${n}-scene mosaic until the worker is ready…`
           : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`);
       } else if (result.status === "error") {
-        showFormulaError(result.error);
-      } else if (result.status === "deduped" && info?.searched) {
-        // The settled search changed nothing: that exact request is already streaming or complete.
-        // Replace the "querying STAC…" text so the status never describes a finished search.
+        if (client.failed) {
+          clearAlert("formula");
+          if (!alerts.has("context") && !alerts.has("init")) {
+            showAlert("init", "Renderer unavailable: " + (result.error?.message ?? String(result.error)));
+          }
+          setStatus("Renderer unavailable.");
+        } else {
+          showFormulaError(result.error);
+        }
+      } else if (result.status === "deduped" && (info?.searched || hadFormulaError)) {
+        // The settled search changed nothing (or a reverted formula matched the live render):
+        // replace any stale "querying STAC…" or "Formula error…" status text.
         const shown = lastDone?.renderId === client.renderId
           ? lastDone.text
           : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`;
-        setStatus(`${shown} · STAC search done: no new scenes for this view`);
+        setStatus(info?.searched ? `${shown} · STAC search done: no new scenes for this view` : shown);
       }
       // Any other "deduped": that exact request is already streaming or complete; keep its HUD.
     }
 
     /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
-    let localBuilt = null, localOpts = null, localPending = false, localSeq = 0, localFactorySeq = 0;
-    function submitMosaic(mosaic, info = null) {
-      const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching);
+    let localBuilt = null, localOpts = null, localMode = null, localPending = false, localSeq = 0, localFactorySeq = 0;
+    function submitMosaic(mosaic, info = null, exprOverride = null) {
+      const mode = activeMode();
+      const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching, exprOverride);
       if (!opts) return;
       localSeq++; // invalidate any superseded scheduled local render's bounds capture
       let result;
@@ -753,7 +852,7 @@
         showFormulaError(err);
         return;
       }
-      onRenderResult(result, mosaic, info, opts.bounds);
+      onRenderResult(result, mosaic, info, opts, mode);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
@@ -762,6 +861,7 @@
       if (catalog.size === 0) return;
       const burst = client.scheduleRender(() => {
         localFactorySeq = ++localSeq;
+        localMode = activeMode();
         return (localOpts = prepare(localBuilt = controller.build(), controller.searching));
       }, { frame: true });
       if (localPending) return;
@@ -771,7 +871,7 @@
         const isCurrent = localFactorySeq > 0 && localFactorySeq === localSeq &&
           (result.renderId === undefined || result.renderId === client.renderId);
         if (!isCurrent) return;
-        onRenderResult(result, localBuilt, null, localOpts?.bounds ?? null);
+        onRenderResult(result, localBuilt, null, localOpts, localMode);
       });
     }
 
@@ -794,8 +894,11 @@
         clearAlert("stac");
       }
       if (e.error) {
-        // Failed or abandoned search: show what the cache has for this viewport, unmarked.
-        renderSceneStack(controller.build(), false, "No cached scenes for this viewport — press Query STAC to retry.");
+        // Failed or abandoned search: inspect cached scenes without advancing the sticky stack,
+        // and submit them if non-empty so the canvas stays in sync (deduped if already previewed).
+        const cached = controller.preview();
+        if (cached.scenes.length) submitMosaic(cached);
+        else renderSceneStack(cached, false, "No cached scenes for this viewport — press Query STAC to retry.");
       } else {
         setStackStale(false);
       }
@@ -805,15 +908,15 @@
       catalog,
       getBounds,
       getFilter: currentFilter,
+      getAssets: () => activeMode().assets,
       fillGapRequests: 6,
-      getRankKey: currentFormula,
+      getRankKey: () => `${activeMode().key}:${currentFormula()}`,
       sticky: () => $("stickyStack").checked,
       render: (mosaic, info) => submitMosaic(mosaic, info),
       autoFetch: () => $("autoFetchOnPan").checked,
       queryButton: $("queryBtn"),
       setStatus,
       onDiscovery,
-      assets: ["red", "nir"],
       stacCloudFloor: 50, // fixed counts use the full slider range for local filtering
       fillCloudFloor: 0, // Auto already refreshes on slider changes, so request only eligible scenes
     });
@@ -905,6 +1008,25 @@
       const x = cam.cx + (clientX - viewLeft - viewW / 2) * cam.res;
       const y = cam.cy - (clientY - viewTop - viewH / 2) * cam.res;
       const plot = $("seriesPlot"), summary = $("seriesSummary");
+      if (snapshot.rgb) {
+        plot.style.display = "none";
+        summary.textContent = "Inspecting RGB pixel…";
+        try {
+          const hit = await client.inspect(x, y);
+          if (!current()) return;
+          if (!hit?.valid || !hit.rgb) {
+            summary.textContent = "No valid RGB sample at this point.";
+            return;
+          }
+          const [r, g, b] = hit.rgb.map((v) => fmt.format(v));
+          const shown = hit.rgba ? ` · shown rgb(${hit.rgba.slice(0, 3).join(", ")})` : "";
+          const scene = hit.scene != null ? mosaic.scenes[hit.scene]?.id : null;
+          summary.textContent = `R ${r} · G ${g} · B ${b}${shown}` + (scene ? ` · ${scene}` : "");
+        } catch (err) {
+          if (current()) summary.textContent = err.message;
+        }
+        return;
+      }
       const acquired = mosaic.scenes.map(s => Date.parse(s.datetime));
       const samples = new Map();
       const draw = () => {
@@ -1029,14 +1151,45 @@
       client.setMeshOverlay($("showMesh").checked);
     };
 
+    function syncModeUi() {
+      seriesGeneration++;
+      const mode = activeMode();
+      if ($("exprLabel")) $("exprLabel").textContent = mode.label;
+      $("exprInput").value = mode.expr;
+      $("vmin").value = String(mode.vmin);
+      $("vmax").value = String(mode.vmax);
+      $("ramp").disabled = mode.rgb;
+      if (!mode.rgb && mode.rampKind !== undefined) $("ramp").value = String(mode.rampKind);
+      currentStyle(); // record the preset's stretch as the last valid one
+      showStats(null);
+      $("seriesPlot").style.display = "none";
+      $("seriesSummary").textContent = mode.rgb
+        ? "Click a point on the map to inspect its RGB values."
+        : "Click a point on the map to sample the scene stack.";
+    }
+    if ($("renderMode")) {
+      $("renderMode").onchange = () => {
+        syncModeUi();
+        scheduleLocalRender();
+      };
+    }
+
     function styleChanged() {
       const style = currentStyle(); // flags invalid inputs; falls back to the last valid stretch
       if (!style || !client.lastRenderOpts || frameCleared) return;
       // An invalid vmin/vmax resolves to the stretch already applied: post nothing for it.
       const live = client.lastStyle;
       if (style.rampKind === live.rampKind && style.vmin === live.vmin && style.vmax === live.vmax &&
-          style.resample === live.resample) return;
-      client.setStyle(style); // zero-GET GPU restyle; the sketch is re-binned, not recounted
+          style.resample === live.resample && style.gamma === live.gamma) return;
+      if (client.rgb || !client.ready) {
+        if (!localPending && acceptedMosaic && acceptedMosaic.modeKey === activeMode().key) {
+          submitMosaic(acceptedMosaic.mosaic, null, acceptedMosaic.expr);
+        } else {
+          scheduleLocalRender();
+        }
+        return;
+      }
+      client.setStyle(style); // zero-GET GPU restyle for scalar
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
@@ -1050,7 +1203,17 @@
     // location counts as invalid even though a lower scene may show through.
     const fmt = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
     function showStats(s) {
-      $("autoStretchBtn").disabled = !s?.valid || !(s.p2 < s.p98);
+      const rendered = acceptedMosaic?.renderId === client.renderId ? acceptedMosaic : null;
+      const mode = activeMode();
+      const rgb = rendered ? rendered.rgb : mode.rgb;
+      const gamma = rendered ? rendered.gamma : mode.gamma;
+      if (rgb) {
+        $("autoStretchBtn").disabled = true;
+        $("statsLine").textContent = `True color · RGBA8 (γ ${gamma ?? 1})`;
+        return;
+      }
+      const modeMismatch = Boolean(rendered) && rendered.modeKey !== mode.key;
+      $("autoStretchBtn").disabled = mode.rgb || modeMismatch || !s?.valid || !(s.p2 < s.p98);
       if (!s) {
         $("statsLine").textContent = "Waiting for viewport…";
         return;
@@ -1091,13 +1254,25 @@
       showTileSavings(p);
     };
 
+    // TTFP is `firstPaintMs`: the first frame showing this render's rows inside the viewport.
+    // (`firstEmitMs`, the worker's first emit, precedes any draw and may be off-screen rows.)
+    // A warm render can complete before that frame; `firstPaint` then follows `done`.
+    const timing = { id: undefined, paintMs: null, elapsedMs: 0, done: false };
+    const showTiming = (m, done = false) => {
+      if (m.viewportId !== timing.id) Object.assign(timing, { id: m.viewportId, paintMs: null, elapsedMs: 0, done: false });
+      timing.paintMs = m.firstPaintMs ?? timing.paintMs;
+      timing.elapsedMs = m.elapsedMs ?? timing.elapsedMs;
+      timing.done ||= done;
+      const ttfp = timing.paintMs !== null ? timing.paintMs.toFixed(0) : timing.done ? "—" : "…";
+      $("mTime").textContent = `${ttfp} / ${timing.elapsedMs.toFixed(0)} ms`;
+    };
+
     // Progress arrives at up to ~20 Hz; the HUD shows the latest once per frame.
     const progressFrame = createFrameBatcher(() => {
       const m = lastProgress;
       if (!m) return;
       showTiles(m.proof);
-      const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
-      $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
+      showTiming(m);
       $("mGets").textContent = `${m.httpGets} GETs`;
       setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})` +
         (controller.searching ? " · querying STAC for this viewport…" : ""));
@@ -1128,6 +1303,9 @@
       pushCamera();
       void controller.refresh();
     });
+    client.on("firstPaint", (m) => {
+      if (!isStale(m)) showTiming(m);
+    });
     client.on("progress", (m) => {
       if (isStale(m)) return;
       lastProgress = m;
@@ -1141,7 +1319,7 @@
       const s = m.stats;
       const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
       const scenes = (acceptedMosaic?.renderId === client.renderId ? acceptedMosaic.mosaic : currentMosaic)?.scenes.length ?? 0;
-      $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
+      showTiming(m, true);
       $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
       // Warm: decoded from the block cache (units emitted) or every tile already GPU-resident.
       const text = !isWarm

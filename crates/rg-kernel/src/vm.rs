@@ -57,41 +57,39 @@ impl Frame {
         };
     }
 
-    /// Materialize a register's mask bytes, ignoring stale storage.
-    #[inline]
-    fn mask_bytes(&self, r: usize) -> [u8; LANES] {
-        match self.validity(r) {
-            Validity::All => [0xFF; LANES],
-            Validity::None => [0x00; LANES],
-            Validity::Mixed(mask) => *mask,
-        }
-    }
-
     /// Give `d` the validity of `a`. Returns false if no lane needs a value.
     #[inline]
-    fn propagate_validity(&mut self, d: usize, a: usize) -> bool {
+    fn propagate_validity(&mut self, d: usize, a: usize, len: usize) -> bool {
         self.s[d] = self.s[a];
-        if d != a && self.s[d] == Summary::Mixed {
-            self.m[d] = self.m[a];
+        if self.s[d] == Summary::Mixed {
+            copy_mask(&mut self.m, d, a, len);
         }
         self.s[d] != Summary::NoneValid
     }
 
-    /// A lane-wise binary op, valid where both operands are. It computes all
-    /// `LANES` for a fixed-width loop; tail results are garbage nobody reads.
+    /// A lane-wise binary op, valid where both operands are.
     #[inline(always)]
-    fn binary_lanes(&mut self, d: usize, a: usize, b: usize, op: impl Fn(f32, f32) -> f32) {
+    fn binary_lanes(
+        &mut self,
+        d: usize,
+        a: usize,
+        b: usize,
+        len: usize,
+        op: impl Fn(f32, f32) -> f32,
+    ) {
         let (sa, sb) = (self.s[a], self.s[b]);
         let sum = sa.and(sb);
         self.s[d] = sum;
         if sum == Summary::NoneValid {
             return;
         }
-        for i in 0..LANES {
+        // Pure arithmetic can touch the last partial quad. Only active
+        // lanes participate in validity summaries.
+        for i in 0..len.next_multiple_of(4) {
             self.f[d].0[i] = op(self.f[a].0[i], self.f[b].0[i]);
         }
         if sum == Summary::Mixed {
-            combine_and_mask(&mut self.m, d, a, b, sa, sb);
+            combine_and_mask(&mut self.m, d, a, b, sa, sb, len);
         }
     }
 
@@ -180,13 +178,13 @@ impl Frame {
                 self.set_validity(d, Validity::All);
             }
             Op::Add(a, b) => {
-                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x + y);
+                self.binary_lanes(dst.into(), a.into(), b.into(), len, |x, y| x + y);
             }
             Op::Sub(a, b) => {
-                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x - y);
+                self.binary_lanes(dst.into(), a.into(), b.into(), len, |x, y| x - y);
             }
             Op::Mul(a, b) => {
-                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x * y);
+                self.binary_lanes(dst.into(), a.into(), b.into(), len, |x, y| x * y);
             }
             Op::Div(a, b) => {
                 let (d, a, b) = (dst as usize, a as usize, b as usize);
@@ -194,8 +192,8 @@ impl Frame {
             }
             Op::Abs(a) => {
                 let (d, a) = (dst as usize, a as usize);
-                if self.propagate_validity(d, a) {
-                    for i in 0..LANES {
+                if self.propagate_validity(d, a, len) {
+                    for i in 0..len.next_multiple_of(4) {
                         self.f[d].0[i] = self.f[a].0[i].abs();
                     }
                 }
@@ -211,17 +209,17 @@ impl Frame {
             }
             Op::Clamp { x: a, lo, hi } => {
                 let (d, a) = (dst as usize, a as usize);
-                if self.propagate_validity(d, a) {
-                    quad::frame_clamp(self, d, a, lo.get(), hi.get());
+                if self.propagate_validity(d, a, len) {
+                    quad::frame_clamp(self, d, a, lo.get(), hi.get(), len);
                 }
             }
             Op::CmpGt(a, b) => {
                 let gt = |x, y| if x > y { 1.0 } else { 0.0 };
-                self.binary_lanes(dst.into(), a.into(), b.into(), gt);
+                self.binary_lanes(dst.into(), a.into(), b.into(), len, gt);
             }
             Op::CmpLt(a, b) => {
                 let lt = |x, y| if x < y { 1.0 } else { 0.0 };
-                self.binary_lanes(dst.into(), a.into(), b.into(), lt);
+                self.binary_lanes(dst.into(), a.into(), b.into(), len, lt);
             }
             Op::Select {
                 cond,
@@ -234,43 +232,16 @@ impl Frame {
                     then_v as usize,
                     else_v as usize,
                 );
-                let (sc, st, se) = (self.s[c], self.s[t], self.s[e]);
-                if sc == Summary::NoneValid {
-                    self.set_validity(d, Validity::None);
-                    return;
-                }
-                // Capture selector once BEFORE writing f[d] (fixes dst == cond aliasing!).
-                let fc = self.f[c].0;
-                let ft = self.f[t].0;
-                let fe = self.f[e].0;
-                let mut sel = [0u8; LANES];
-                for i in 0..LANES {
-                    let pick_then = fc[i] != 0.0;
-                    self.f[d].0[i] = if pick_then { ft[i] } else { fe[i] };
-                    sel[i] = (pick_then as u8).wrapping_neg();
-                }
-                if sc == Summary::AllValid && st == Summary::AllValid && se == Summary::AllValid {
-                    self.set_validity(d, Validity::All);
-                } else {
-                    let mc_buf = self.mask_bytes(c);
-                    let mt_buf = self.mask_bytes(t);
-                    let me_buf = self.mask_bytes(e);
-                    for i in 0..LANES {
-                        let chosen_m = (sel[i] & mt_buf[i]) | (!sel[i] & me_buf[i]);
-                        self.m[d].0[i] = mc_buf[i] & chosen_m;
-                    }
-                    self.s[d] = Summary::from_mask(&self.m[d], len);
-                }
+                quad::frame_select(self, d, c, t, e, len);
             }
             Op::IsValid(a) => {
                 let (d, a) = (dst as usize, a as usize);
-                match self.validity(a) {
-                    Validity::All => self.f[d].0[..len].fill(1.0),
-                    Validity::None => self.f[d].0[..len].fill(0.0),
-                    Validity::Mixed(mask) => {
-                        let mask = *mask;
+                match self.s[a] {
+                    Summary::AllValid => self.f[d].0[..len].fill(1.0),
+                    Summary::NoneValid => self.f[d].0[..len].fill(0.0),
+                    Summary::Mixed => {
                         for i in 0..len {
-                            self.f[d].0[i] = if mask[i] != 0 { 1.0 } else { 0.0 };
+                            self.f[d].0[i] = if self.m[a].0[i] != 0 { 1.0 } else { 0.0 };
                         }
                     }
                 }
@@ -279,45 +250,27 @@ impl Frame {
             Op::Coalesce(a, b) => {
                 let (d, a, b) = (dst as usize, a as usize, b as usize);
                 let (sa, sb) = (self.s[a], self.s[b]);
-                match (sa, sb) {
-                    (Summary::AllValid, _) => {
-                        if d != a {
-                            self.f[d] = self.f[a];
+                if sa != Summary::Mixed || sb == Summary::NoneValid {
+                    let src = if sa == Summary::NoneValid { b } else { a };
+                    if d != src {
+                        for i in 0..len {
+                            self.f[d].0[i] = self.f[src].0[i];
                         }
-                        self.set_validity(d, Validity::All);
                     }
-                    (Summary::NoneValid, _) => {
-                        if d != b {
-                            self.f[d] = self.f[b];
-                            self.m[d] = self.m[b];
-                        }
-                        self.s[d] = sb;
-                    }
-                    (_, Summary::NoneValid) => {
-                        if d != a {
-                            self.f[d] = self.f[a];
-                            self.m[d] = self.m[a];
-                        }
-                        self.s[d] = sa;
-                    }
-                    _ => {
-                        let fa = self.f[a].0;
-                        let fb = self.f[b].0;
-                        let ma_buf = self.m[a].0;
-                        let mb_buf = self.mask_bytes(b);
-                        for i in 0..LANES {
-                            if ma_buf[i] != 0 {
-                                self.f[d].0[i] = fa[i];
-                                self.m[d].0[i] = 0xFF;
-                            } else {
-                                self.f[d].0[i] = fb[i];
-                                self.m[d].0[i] = mb_buf[i];
-                            }
-                        }
-                        self.s[d] = Summary::from_mask(&self.m[d], len);
-                    }
+                    self.propagate_validity(d, src, len);
+                } else {
+                    quad::frame_coalesce(self, d, a, b, len);
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn copy_mask(masks: &mut [Mask; MAX_REGS], dst: usize, src: usize, len: usize) {
+    if dst != src {
+        for i in 0..len {
+            masks[dst].0[i] = masks[src].0[i];
         }
     }
 }
@@ -330,12 +283,13 @@ fn combine_and_mask(
     b: usize,
     sa: Summary,
     sb: Summary,
+    len: usize,
 ) {
     match (sa, sb) {
-        (Summary::AllValid, Summary::Mixed) => masks[dst] = masks[b],
-        (Summary::Mixed, Summary::AllValid) => masks[dst] = masks[a],
+        (Summary::AllValid, Summary::Mixed) => copy_mask(masks, dst, b, len),
+        (Summary::Mixed, Summary::AllValid) => copy_mask(masks, dst, a, len),
         _ => {
-            for i in 0..LANES {
+            for i in 0..len {
                 masks[dst].0[i] = masks[a].0[i] & masks[b].0[i];
             }
         }
@@ -528,7 +482,7 @@ mod tests {
     ];
     mod gpu;
 
-    const LENS: [usize; 7] = [1, 3, 4, 5, 13, 255, 256];
+    const LENS: [usize; 10] = [1, 3, 4, 5, 13, 15, 16, 17, 255, 256];
     const STATES: [Summary; 3] = [Summary::AllValid, Summary::NoneValid, Summary::Mixed];
     type Lane = Option<f32>;
 
@@ -599,7 +553,14 @@ mod tests {
     /// Run one instruction over seeded registers. This bypasses `Program`, which
     /// rejects operands that no instruction defines.
     fn run(frame: &mut Frame, insn: Insn, inputs: &[RowView<'_>], len: usize) {
+        // The last quad may contain padding, but no later quad should be written.
+        let d = usize::from(insn.dst);
+        let tail = len.next_multiple_of(4);
+        let before = frame.f[d].0.map(f32::to_bits);
+        let masks = frame.m[d].0;
         frame.step(insn, inputs, 0, len);
+        assert_eq!(&frame.f[d].0.map(f32::to_bits)[tail..], &before[tail..]);
+        assert_eq!(&frame.m[d].0[tail..], &masks[tail..]);
     }
 
     type BinaryCase = (

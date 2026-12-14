@@ -437,6 +437,34 @@ impl PageState {
         self.levels.clear();
     }
 
+    /// Build a fresh `PageState` representing `self` after `clear_layer()`,
+    /// without cloning resident pages, LRU maps, or level geometry.
+    pub(crate) fn cleared_layer(&self) -> Self {
+        let mut slots = SlotAllocator::default();
+        if let Some(pool) = self.pool {
+            slots.reset(pool.slots());
+        }
+        let mut table = PageTable::default();
+        table.reset(self.table.geometry);
+        Self {
+            pool: self.pool,
+            slots,
+            pages: BTreeMap::new(),
+            lru: BTreeMap::new(),
+            clock: self.clock,
+            table,
+            levels: BTreeMap::new(),
+            view: Vec::new(),
+            streaming: BTreeMap::new(),
+            commits: Vec::new(),
+            mesh_bytes: self.mesh_bytes,
+            truncated: 0,
+            hidden_tiles: self.hidden_tiles,
+            evidence_revision: self.evidence_revision,
+            pending_witnesses: BTreeMap::new(),
+        }
+    }
+
     /// The host holds no pool any more (it dropped everything, or the layer
     /// left the paged path): the next paged view starts with `POOL`.
     pub fn clear(&mut self) {

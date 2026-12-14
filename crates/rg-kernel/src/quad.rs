@@ -2,6 +2,7 @@
 //! infinity and NaN can still participate in clamp, comparisons, and is_valid.
 use super::{ByteOrder, Frame, LANES, RowView, SampleType, Summary, exact_f32};
 
+pub(crate) mod masked;
 #[cfg_attr(
     all(target_arch = "wasm32", target_feature = "simd128"),
     path = "quad/wasm.rs"
@@ -62,14 +63,69 @@ fn clamp_values(v: V, lo: f32, hi: f32) -> V {
 
 // The VM permits destination/source register aliasing. Read both source quads
 // before writing the destination, with no whole-register snapshots.
-pub(super) fn frame_clamp(frame: &mut Frame, d: usize, a: usize, lo: f32, hi: f32) {
-    for i in 0..LANES / 4 {
+pub(super) fn frame_clamp(frame: &mut Frame, d: usize, a: usize, lo: f32, hi: f32, len: usize) {
+    for i in 0..len.div_ceil(4) {
         let v = values(&frame.f[a].0.as_chunks::<4>().0[i]);
         store_values(
             clamp_values(v, lo, hi),
             &mut frame.f[d].0.as_chunks_mut::<4>().0[i],
         );
     }
+}
+
+#[inline]
+fn mask_word(frame: &Frame, r: usize, i: usize) -> u32 {
+    match frame.s[r] {
+        Summary::AllValid => u32::MAX,
+        Summary::NoneValid => 0,
+        Summary::Mixed => u32::from_le_bytes(frame.m[r].0.as_chunks::<4>().0[i]),
+    }
+}
+
+#[inline]
+fn select_values(frame: &mut Frame, d: usize, t: usize, e: usize, i: usize, pick: M) {
+    let yes = values(&frame.f[t].0.as_chunks::<4>().0[i]);
+    let no = values(&frame.f[e].0.as_chunks::<4>().0[i]);
+    store_values(
+        select(yes, no, pick),
+        &mut frame.f[d].0.as_chunks_mut::<4>().0[i],
+    );
+}
+
+pub(super) fn frame_select(frame: &mut Frame, d: usize, c: usize, t: usize, e: usize, len: usize) {
+    if frame.s[c] == Summary::NoneValid {
+        frame.s[d] = Summary::NoneValid;
+        return;
+    }
+    let all = [c, t, e].iter().all(|&r| frame.s[r] == Summary::AllValid);
+    for i in 0..len.div_ceil(4) {
+        // Capture the selector before writing: d may alias any operand.
+        let pick = ne(values(&frame.f[c].0.as_chunks::<4>().0[i]), splat(0.));
+        select_values(frame, d, t, e, i, pick);
+        if !all {
+            let bits = packed_mask(pick);
+            let chosen = (bits & mask_word(frame, t, i)) | (!bits & mask_word(frame, e, i));
+            frame.m[d].0.as_chunks_mut::<4>().0[i] =
+                (mask_word(frame, c, i) & chosen).to_le_bytes();
+        }
+    }
+    frame.s[d] = if all {
+        Summary::AllValid
+    } else {
+        Summary::from_mask(&frame.m[d], len)
+    };
+}
+
+/// The caller has already handled uniform left operands.
+pub(super) fn frame_coalesce(frame: &mut Frame, d: usize, a: usize, b: usize, len: usize) {
+    debug_assert_eq!(frame.s[a], Summary::Mixed);
+    for i in 0..len.div_ceil(4) {
+        let pick = validity(&frame.m[a].0.as_chunks::<4>().0[i]);
+        select_values(frame, d, a, b, i, pick);
+        frame.m[d].0.as_chunks_mut::<4>().0[i] =
+            (packed_mask(pick) | mask_word(frame, b, i)).to_le_bytes();
+    }
+    frame.s[d] = Summary::from_mask(&frame.m[d], len);
 }
 
 pub(super) fn frame_div(frame: &mut Frame, d: usize, a: usize, b: usize, len: usize) {

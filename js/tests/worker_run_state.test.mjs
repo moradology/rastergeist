@@ -11,6 +11,10 @@ import { RelayForwarder } from "../../dist/host/relay.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
 const source = await readFile(workerUrl, "utf8");
+const [, abiPath] = source.match(/import \{[^}]*Abi[^}]*\} from "([^"]+)"/);
+const { Abi, POLL } = await import(new URL(abiPath, workerUrl));
+const [, rendererPath] = source.match(/import \{ NativeRenderer \} from "([^"]+)"/);
+const { NativeRenderer } = await import(new URL(rendererPath, workerUrl));
 const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 
@@ -77,8 +81,9 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     return req.headers.promise;
   });
   const scope = { location, postMessage: msg => events.push(msg) };
+  const frames = [];
   globalThis.self = scope;
-  globalThis.requestAnimationFrame = () => {};
+  globalThis.requestAnimationFrame = cb => { frames.push(cb); return frames.length; };
   await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
   const send = msg => scope.onmessage({ data: msg });
   t.after(async () => {
@@ -110,7 +115,7 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     await send({ type: "rendererState" });
     return events.splice(before).find(e => e.type === "rendererState");
   }
-  return { send, events, view, probe, log, states, requests, rendererState, setFailCommand(fn) { failCommand = fn; } };
+  return { send, events, view, probe, log, states, requests, frames, rendererState, setFailCommand(fn) { failCommand = fn; } };
 }
 
 test("render supersession ends the first run Superseded and the second Done", async t => {
@@ -854,3 +859,293 @@ for (const [strong, sameOrigin] of [[true, true], [true, false], [false, false]]
     assert.equal((await h.states("render")).at(-1), "failed");
   });
 }
+
+test("one-shot coldReload/forceReplay applies to initial run but is stripped from replayToken", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view();
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  const warmGets = h.requests.length;
+  assert.ok(warmGets > 0);
+
+  // Initial clearCache-style submit with coldReload + forceReplay MUST re-fetch.
+  await h.view({ coldReload: true, forceReplay: true });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  const afterColdGets = h.requests.length;
+  assert.ok(afterColdGets > warmGets, "initial coldReload submit must re-fetch from network");
+
+  // Subsequent tab hide/show replay uses replayToken.msg and must NOT trigger another cold reload.
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ type: "visibility", hidden: false });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  assert.equal(h.requests.length, afterColdGets, "tab hide/show replay must not re-trigger coldReload");
+});
+
+test("deferred coldReload submitted while hidden executes cold once on show, then stays warm", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view();
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  const warmGets = h.requests.length;
+  assert.ok(warmGets > 0);
+
+  // Hide the tab, then submit a clearCache-style coldReload while hidden.
+  await h.send({ type: "visibility", hidden: true });
+  await h.view({ coldReload: true, forceReplay: true });
+  assert.equal(h.requests.length, warmGets, "hidden submit must stay deferred");
+
+  // Showing the tab must execute the deferred coldReload ONCE (re-fetching from network).
+  await h.send({ type: "visibility", hidden: false });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  const afterDeferredColdGets = h.requests.length;
+  assert.ok(afterDeferredColdGets > warmGets, "deferred coldReload must still execute cold on show");
+
+  // A second hide/show must stay warm (one-shot flags consumed when runQuery started).
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ type: "visibility", hidden: false });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  assert.equal(h.requests.length, afterDeferredColdGets, "second hide/show must stay warm");
+});
+
+test("cancelled probe reports superseded: false, cancelled: true and preserves replayToken", async t => {
+  const h = await setup(t, { hold: true });
+  await h.view();
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) {
+    for (const req of h.requests) {
+      if (!req.resolved) {
+        req.resolved = true;
+        req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
+      }
+    }
+    await flush();
+  }
+  assert.equal(h.events.filter(e => e.type === "done").length, 1);
+
+  // Start a probe for a different URL; hold: true keeps its fetch in-flight.
+  await h.send({ type: "probe", seq: 77, sources: ["https://tiles.s3.amazonaws.com/other.tif"] });
+  await flush();
+  await h.send({ type: "visibility", hidden: true });
+
+  const err = h.events.find(e => e.type === "probeError" && e.seq === 77);
+  assert.ok(err, "cancelled probe must emit probeError");
+  assert.equal(err.superseded, false, "cancelled probe must not claim superseded: true");
+  assert.equal(err.cancelled, true, "cancelled probe must report cancelled: true");
+  assert.match(err.message, /cancel/i);
+
+  // Showing the tab again must still replay the previously displayed layer (replayToken preserved).
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.send({ type: "visibility", hidden: false });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
+    for (const req of h.requests) {
+      if (!req.resolved) {
+        req.resolved = true;
+        req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
+      }
+    }
+    await flush();
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "replayToken must survive a cancelled probe");
+});
+
+test("bilinear filterUpgrade interrupted by probe does not strand planned.bilinear or nearest sampling", async t => {
+  const h = await setup(t, { autoAll: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif" }] },
+    { inputs: [{ url: "https://t/b.tif" }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  let s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, false);
+  assert.equal(s.filter, "nearestPending");
+
+  // Pause the upgrade run's poll so it stays in-flight when probe() interrupts it.
+  let holdUpgrade = true;
+  const origPoll = Abi.prototype.poll;
+  t.mock.method(Abi.prototype, "poll", function (...args) {
+    if (holdUpgrade) return { code: 0 };
+    return origPoll.apply(this, args);
+  });
+
+  await h.send({ type: "nativeStyle", seq: 501, style: { resample: 1 } });
+  await new Promise(r => setTimeout(r, 10));
+
+  s = await h.rendererState();
+  assert.equal(s.filter, "upgrading");
+  assert.equal(s.bilinear, false, "upgrade samples nearest while in-flight");
+  assert.equal(s.planned?.bilinear, false, "planned.bilinear must not be stamped true before upgrade finishes");
+
+  // Interrupt the in-flight upgrade with a probe().
+  holdUpgrade = false;
+  await h.probe(502);
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "probed" && e.seq === 502); i++) await flush();
+
+  s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, false, "interrupted upgrade must leave planned.bilinear false");
+  assert.equal(s.bilinear, true, "interrupted upgrade by probe must restore desired bilinear style");
+
+  // Subsequent nativeStyle with bilinear still desired must replan and complete the upgrade.
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.send({ type: "nativeStyle", seq: 503, style: { vmin: 5, vmax: 200 } });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
+    await new Promise(r => setTimeout(r, 2));
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "needsReplan must re-trigger bilinear upgrade");
+  s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, true);
+  assert.equal(s.bilinear, true);
+  assert.equal(s.filter, "exact");
+});
+
+test("RGB mosaic bilinear filterUpgrade interrupted by probe does not prematurely claim completion", async t => {
+  const h = await setup(t, { autoAll: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif" }] },
+    { inputs: [{ url: "https://t/b.tif" }] },
+  ];
+  const ch = compileFormula("b0", { b0: 0 });
+  await h.view({
+    type: "nativeMosaic3857",
+    scenes,
+    irBytes: null,
+    rgbIrBytes: [ch, ch, ch],
+    gamma: 1.0,
+    resample: 0,
+  });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  let s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, false);
+  assert.equal(s.filter, "nearestPending");
+
+  let holdUpgrade = true;
+  const origPoll = Abi.prototype.poll;
+  t.mock.method(Abi.prototype, "poll", function (...args) {
+    if (holdUpgrade) return { code: 0 };
+    return origPoll.apply(this, args);
+  });
+
+  await h.send({ type: "nativeStyle", seq: 601, style: { resample: 1 } });
+  await new Promise(r => setTimeout(r, 10));
+
+  s = await h.rendererState();
+  assert.equal(s.filter, "upgrading", "RGB mosaic upgrade must track upgrading state");
+  assert.equal(s.bilinear, false, "RGB mosaic upgrade must sample nearest while in-flight");
+  assert.equal(s.planned?.bilinear, false, "RGB mosaic planned.bilinear must stay false until done");
+
+  holdUpgrade = false;
+  await h.probe(602);
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "probed" && e.seq === 602); i++) await flush();
+
+  s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, false, "interrupted RGB mosaic upgrade must keep planned.bilinear false");
+  assert.equal(s.bilinear, true, "interrupted RGB mosaic upgrade by probe must restore desired bilinear style");
+
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.send({ type: "nativeStyle", seq: 603, style: { resample: 1 } });
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
+    await new Promise(r => setTimeout(r, 2));
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "RGB mosaic needsReplan must re-trigger upgrade");
+  s = await h.rendererState();
+  assert.equal(s.planned?.bilinear, true);
+  assert.equal(s.bilinear, true);
+  assert.equal(s.filter, "exact");
+});
+
+test("planner-side localJpeg.decode receives run.abort.signal and aborts on retire without poisoning JpegFallback.failed", async t => {
+  const h = await setup(t, { hold: true });
+  let decodeCalls = 0;
+  let closedCount = 0;
+  let releaseFirst;
+  const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+  const goodFrame = {
+    format: "RGBA",
+    codedWidth: 1,
+    codedHeight: 1,
+    colorSpace: { fullRange: true },
+    async copyTo(dst) { dst.set([10, 20, 30, 255]); },
+    close() {},
+  };
+
+  class MockImageDecoder {
+    constructor() { this.call = ++decodeCalls; this.closed = false; }
+    decode() { return this.call === 1 ? firstPending : Promise.resolve({ image: goodFrame }); }
+    close() { if (!this.closed) { this.closed = true; closedCount++; } }
+  }
+  const origImageDecoder = globalThis.ImageDecoder;
+  globalThis.ImageDecoder = MockImageDecoder;
+  t.after(() => {
+    if (origImageDecoder === undefined) delete globalThis.ImageDecoder;
+    else globalThis.ImageDecoder = origImageDecoder;
+  });
+
+  // Inject one POLL.externalDecode record per run into the planner pump.
+  let injectOnce = false;
+  const origPoll = Abi.prototype.poll;
+  t.mock.method(Abi.prototype, "poll", function (...args) {
+    if (injectOnce) {
+      injectOnce = false;
+      return {
+        code: POLL.externalDecode,
+        key: [42, 0, 0],
+        blob: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+        spec: { width: 1, height: 1, spp: 3, photometric: 6 },
+        epoch: this.x.rg_decode_epoch(this.handle),
+      };
+    }
+    return origPoll.apply(this, args);
+  });
+
+  // Run 1: starts hung ImageDecoder, then cancel() retires the run and must abort it cleanly.
+  injectOnce = true;
+  await h.view();
+  await flush();
+  assert.equal(decodeCalls, 1);
+
+  await h.send({ type: "cancel" });
+  await flush();
+  assert.equal(closedCount, 1, "retire() must abort localJpeg.decode via run.abort.signal and close ImageDecoder");
+  releaseFirst({ image: goodFrame });
+  await flush();
+
+  // Run 2: same IFD key [42, 0, 0] must still invoke ImageDecoder (JpegFallback.failed was NOT poisoned).
+  injectOnce = true;
+  await h.view();
+  await flush();
+  assert.equal(decodeCalls, 2, "aborted localJpeg.decode must not poison JpegFallback.failed for the same IFD");
+});
+
+test("retire() draining a multi-turn manifest install schedules a draw frame and emits nativeView", async t => {
+  const origManifestSteps = NativeRenderer.prototype.manifestSteps;
+  t.mock.method(NativeRenderer.prototype, "manifestSteps", function* (bytes) {
+    // Yield once and ensure measurable elapsed time so slice.exhausted triggers after step 1.
+    const start = performance.now();
+    while (performance.now() - start < 0.05) {}
+    yield;
+    yield* origManifestSteps.call(this, bytes);
+  });
+
+  const h = await setup(t, { autoAll: true });
+  await h.view({ sliceMs: 0.01 });
+  for (let i = 0; i < 200; i++) {
+    const cur = (await h.log()).current;
+    if (cur.state === "installing") break;
+    await flush();
+  }
+  assert.equal((await h.log()).current.state, "installing", "run must be mid-install before retire");
+
+  // Fire any rAF scheduled before install began: drawFrame() bails while native.installing is true,
+  // leaving no rAF pending unless retire() schedules one when draining run.job.
+  while (h.frames.length) h.frames.shift()(performance.now());
+  const viewsBefore = h.events.filter(e => e.type === "nativeView").length;
+
+  await h.send({ type: "cancel" });
+
+  assert.ok(h.frames.length > 0, "retire() draining run.job must schedule a draw frame");
+  assert.ok(h.events.filter(e => e.type === "nativeView").length > viewsBefore, "retire() draining run.job must emit nativeView");
+
+  // Running the scheduled animation frame must present the drained manifest.
+  h.frames.shift()(performance.now());
+  const s = await h.rendererState();
+  assert.equal(s.presentedRevision, s.installedRevision, "scheduled draw frame must present the installed manifest");
+  // Let any queued slice turn settle before test teardown deletes globalThis.self.
+  await new Promise(r => setTimeout(r, 10));
+});

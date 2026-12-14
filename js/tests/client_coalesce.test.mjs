@@ -421,4 +421,163 @@ describe("scheduleRender coalescing", () => {
       globalThis.cancelAnimationFrame = saved.caf;
     }
   });
+
+  test("mutating caller paletteBytes after render() or setStyle() does not corrupt dedup keys", async () => {
+    const { client, worker } = await readyClient();
+    const lut = new Uint8Array(1024).fill(10);
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut, discrete: true }).status, "submitted");
+    assert.equal(worker.renders(), 1);
+
+    // Mutate caller's paletteBytes in place: next requestRender must NOT falsely dedupe.
+    lut[0] = 200;
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut, discrete: true }).status, "submitted");
+    assert.equal(worker.renders(), 2);
+
+    // Now test setStyle() with mutable paletteBytes (in-flight before styled ack, and after ack).
+    const lut2 = new Uint8Array(1024).fill(50);
+    client.setStyle({ paletteBytes: lut2, discrete: true });
+    const styleSeq = worker.last("nativeStyle").seq;
+    // Mutate lut2 before the worker acknowledges the restyle.
+    lut2[0] = 250;
+    assert.equal(
+      client.requestRender({ ...BASE, paletteBytes: lut2, discrete: true }).status,
+      "submitted",
+      "mutating paletteBytes while nativeStyle is in-flight must not falsely dedupe via _expectedKey()"
+    );
+    assert.equal(worker.renders(), 3);
+
+    // Also verify after styled ack on the latest render.
+    const lut3 = new Uint8Array(1024).fill(77);
+    client.setStyle({ paletteBytes: lut3, discrete: true });
+    const styleSeq2 = worker.last("nativeStyle").seq;
+    lut3[0] = 99;
+    worker.emit({ type: "styled", seq: styleSeq, applied: true }); // stale seq ignored
+    worker.emit({ type: "styled", seq: styleSeq2, applied: true }); // commits snapshot of 77, not mutated 99
+    assert.equal(
+      client.requestRender({ ...BASE, paletteBytes: lut3, discrete: true }).status,
+      "submitted",
+      "mutating paletteBytes before styled ack must not corrupt _restyleKey()"
+    );
+    assert.equal(worker.renders(), 4);
+
+    // Mutating caller's paletteBytes after render() must not corrupt lastStyle / lastRenderOpts
+    // when a subsequent setStyle({ vmax }) re-posts the merged style.
+    const lut4 = new Uint8Array(1024).fill(33);
+    assert.equal(client.requestRender({ ...BASE, paletteBytes: lut4, discrete: true }).status, "submitted");
+    lut4[0] = 244;
+    client.setStyle({ vmax: 9 });
+    assert.equal(worker.last("nativeStyle").style.paletteBytes[0], 33, "lastStyle must retain original palette snapshot");
+    assert.equal(client.lastRenderOpts.paletteBytes[0], 33, "lastRenderOpts must retain original palette snapshot");
+  });
+
+  test("setStyle() flushes pending scheduleRender() in patches, RGB restretch, and queued not-ready modes", async () => {
+    const noStyleBase = { sources: BASE.sources, formula: BASE.formula, env: BASE.env, width: BASE.width, height: BASE.height };
+    // 1. Patches mode: setStyle() runs the pending factory with the updated style instead of dropping it.
+    {
+      const { client, worker } = await readyClient({ mode: "patches" });
+      client.render({ ...BASE, mode: "patches", bounds: [0, 0, 100, 100] });
+      let factoryCalls = 0;
+      const pending = client.scheduleRender(() => {
+        factoryCalls++;
+        return { ...noStyleBase, mode: "patches", bounds: [10, 10, 110, 110] };
+      }, 100);
+      client.setStyle({ vmin: 25, vmax: 75 });
+      const res = await pending;
+      assert.equal(factoryCalls, 1, "pending factory must run instead of being dropped");
+      assert.equal(res.status, "submitted");
+      assert.equal(client.renderPending, false);
+      const last = worker.last("viewport3857");
+      assert.deepEqual(last.bounds, [10, 10, 110, 110]);
+      assert.equal(last.vmin, 25);
+      assert.equal(last.vmax, 75);
+    }
+
+    // 2. RGB restretch: setStyle({ vmin, vmax }) flushes the pending factory with the new stretch.
+    {
+      const { client, worker } = await readyClient();
+      const rgbBase = { sources: BASE.sources, rgb: "b0, b0, b0", env: { b0: 0 }, width: 64, height: 64 };
+      client.render({ ...rgbBase, bounds: [0, 0, 100, 100] });
+      let factoryCalls = 0;
+      const pending = client.scheduleRender(() => {
+        factoryCalls++;
+        return { ...rgbBase, bounds: [20, 20, 120, 120] };
+      }, 100);
+      client.setStyle({ vmin: 5, vmax: 200 });
+      const res = await pending;
+      assert.equal(factoryCalls, 1);
+      assert.equal(res.status, "submitted");
+      const last = worker.last("nativeTiles3857");
+      assert.deepEqual(last.bounds, [20, 20, 120, 120]);
+      assert.equal(last.vmin, 5);
+      assert.equal(last.vmax, 200);
+    }
+
+    // 3. Queued not-ready mode: setStyle() flushes the pending factory into the queued render.
+    {
+      const { client, worker } = makeClient();
+      const readyP = client.init({});
+      client.render({ ...BASE, bounds: [0, 0, 100, 100] });
+      let factoryCalls = 0;
+      const pending = client.scheduleRender(() => {
+        factoryCalls++;
+        return { ...noStyleBase, bounds: [30, 30, 130, 130] };
+      }, 100);
+      client.setStyle({ vmin: 10, vmax: 90 });
+      const res = await pending;
+      assert.equal(factoryCalls, 1);
+      assert.equal(res.status, "queued");
+      worker.emit({ type: "ready", renderer: "webgl2" });
+      await readyP;
+      const last = worker.last("nativeTiles3857");
+      assert.deepEqual(last.bounds, [30, 30, 130, 130]);
+      assert.equal(last.vmin, 10);
+      assert.equal(last.vmax, 90);
+    }
+
+    // 4. Skipped factory fallback: if the pending factory returns null, lastRenderOpts still re-renders with the new style.
+    {
+      const { client, worker } = await readyClient({ mode: "patches" });
+      client.render({ ...BASE, mode: "patches", bounds: [0, 0, 100, 100] });
+      const pending = client.scheduleRender(() => null, 100);
+      client.setStyle({ vmin: 42, vmax: 84 });
+      const res = await pending;
+      assert.equal(res.status, "skipped");
+      const last = worker.last("viewport3857");
+      assert.deepEqual(last.bounds, [0, 0, 100, 100]);
+      assert.equal(last.vmin, 42);
+      assert.equal(last.vmax, 84);
+    }
+
+    // 5. Pending factory carrying stale explicit vmin/vmax must NOT overwrite a newer setStyle() edit.
+    {
+      const { client, worker } = await readyClient({ mode: "patches" });
+      client.render({ ...BASE, mode: "patches", bounds: [0, 0, 100, 100], vmin: 0, vmax: 1 });
+      const pending = client.scheduleRender(
+        () => ({ ...BASE, mode: "patches", bounds: [15, 15, 115, 115], vmin: 0, vmax: 1 }),
+        100
+      );
+      client.setStyle({ vmin: 25, vmax: 75 });
+      const res = await pending;
+      assert.equal(res.status, "submitted");
+      const last = worker.last("viewport3857");
+      assert.deepEqual(last.bounds, [15, 15, 115, 115]);
+      assert.equal(last.vmin, 25, "newer setStyle vmin must override stale pending factory vmin");
+      assert.equal(last.vmax, 75, "newer setStyle vmax must override stale pending factory vmax");
+    }
+
+    // 6. Throwing pending factory resolves with error AND falls back to re-rendering lastRenderOpts with the new style.
+    {
+      const { client, worker } = await readyClient({ mode: "patches" });
+      client.render({ ...BASE, mode: "patches", bounds: [0, 0, 100, 100], vmin: 0, vmax: 1 });
+      const pending = client.scheduleRender(() => { throw new Error("factory boom"); }, 100);
+      client.setStyle({ vmin: 33, vmax: 66 });
+      const res = await pending;
+      assert.equal(res.status, "error");
+      assert.match(res.error?.message ?? "", /factory boom/);
+      const last = worker.last("viewport3857");
+      assert.deepEqual(last.bounds, [0, 0, 100, 100]);
+      assert.equal(last.vmin, 33, "throwing pending factory must not swallow style rerender");
+      assert.equal(last.vmax, 66);
+    }
+  });
 });

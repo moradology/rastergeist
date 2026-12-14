@@ -156,10 +156,14 @@ function buildDom() {
 // ---------------------------------------------------------------------------------------------
 
 class FakeWorker {
-  constructor() { this.posted = []; this.onmessage = null; this.onerror = null; }
+  constructor(initError = null) { this.initError = initError; this.posted = []; this.onmessage = null; this.onerror = null; }
   postMessage(msg) {
     this.posted.push(msg);
-    if (msg.type === "init") queueMicrotask(() => this.emit({ type: "ready", renderer: "webgl2" }));
+    if (msg.type === "init") {
+      queueMicrotask(() => this.emit(this.initError
+        ? { type: "error", message: this.initError }
+        : { type: "ready", renderer: "webgl2" }));
+    }
   }
   terminate() { this.terminated = true; }
   emit(data) { this.onmessage?.({ data }); }
@@ -175,7 +179,10 @@ function item(id, bbox, cloud) {
     properties: { datetime: "2026-08-01T18:50:00Z", "eo:cloud_cover": cloud, "grid:code": `MGRS-${id}`, "proj:epsg": 32610 },
     assets: {
       red: { href: `https://e.test/${id}/B04.tif`, type, "raster:bands": band },
+      green: { href: `https://e.test/${id}/B03.tif`, type, "raster:bands": band },
+      blue: { href: `https://e.test/${id}/B02.tif`, type, "raster:bands": band },
       nir: { href: `https://e.test/${id}/B08.tif`, type, "raster:bands": band },
+      visual: { href: `https://e.test/${id}/TCI.tif`, type },
     },
   };
 }
@@ -201,7 +208,7 @@ let saved = null;
 let page = null;
 
 /** Boot the real page script against fresh fakes. */
-async function mount(search = "") {
+async function mount(search = "", { initError = null } = {}) {
   saved = Object.fromEntries(GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const dom = buildDom();
   const frames = [];
@@ -226,7 +233,7 @@ async function mount(search = "") {
     requestAnimationFrame: (cb) => frames.push(cb),
     cancelAnimationFrame: (id) => { frames[id - 1] = null; },
     fetch: net.fetchImpl,
-    __rgGlue: { createWorker: () => { const w = new FakeWorker(); workers.push(w); return w; }, client: null },
+    __rgGlue: { createWorker: () => { const w = new FakeWorker(initError); workers.push(w); return w; }, client: null },
   });
   await import(glueModuleUrl());
   await flush();
@@ -310,7 +317,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     const stats = { httpBlockFetches: 7, bytesBlocks: 4096, blocksFetched: 9, unitsEmitted: 3 };
     p.worker.emit({ type: "done", viewportId: p.client.renderId - 1, stats, firstEmitMs: 1, elapsedMs: 2 });
     assert.match(p.status(), /^Streaming/, "a superseded viewport's done is ignored");
-    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 12, elapsedMs: 80 });
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 5, firstPaintMs: 12, elapsedMs: 80 });
     assert.equal(p.status(), "Done — 4.0 KiB (7 GETs / 9 blks)");
     assert.equal(p.$("mTime").textContent, "12 / 80 ms");
   });
@@ -967,5 +974,246 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(titles.some((t) => t.startsWith("2026-07-01T18:50:00Z")));
     assert.ok(titles.some((t) => t.startsWith("2026-07-15T18:50:00Z")));
     assert.ok(!titles.some((t) => t.includes("2026-08-10")), "rejected scene date must not leak into tooltips");
+  });
+
+  test("switching Band Mode to visual streams 3-band RGB from cached items with zero new STAC requests", async () => {
+    const p = await boot();
+    assert.equal(p.net.calls.length, 1);
+    assert.equal(p.$("maxScenes").value, "auto", "Auto · fill viewport stays default");
+
+    p.$("renderMode").value = "visual";
+    p.$("renderMode").dispatch("change");
+    p.frame();
+    await flush();
+
+    assert.equal(p.net.calls.length, 1, "switching to visual reuses cached STAC items");
+    assert.equal(p.$("ramp").disabled, true);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    assert.equal(p.$("vmin").value, "0");
+    assert.equal(p.$("vmax").value, "255");
+
+    const rgbRender = p.worker.renders().at(-1);
+    assert.equal(rgbRender.rgbIrBytes?.length, 3, "compiled 3-channel RGB IR");
+    assert.equal(rgbRender.irBytes, null);
+    assert.equal(rgbRender.vmin, 0);
+    assert.equal(rgbRender.vmax, 255);
+    assert.equal(rgbRender.gamma, 1);
+    assert.deepEqual(rgbRender.scenes[0].inputs, [
+      { url: "https://e.test/T20/TCI.tif", band: 0 },
+      { url: "https://e.test/T20/TCI.tif", band: 1 },
+      { url: "https://e.test/T20/TCI.tif", band: 2 },
+    ]);
+
+    // rgb(...) wrapper syntax compiles identically and deduplicates.
+    p.$("exprInput").value = "rgb(r, g, b)";
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    assert.equal(p.worker.renders().length, 2, "rgb(r, g, b) matches r, g, b");
+
+    // Switching back to NDVI restores scalar mode and ramp controls.
+    p.$("renderMode").value = "ndvi";
+    p.$("renderMode").dispatch("change");
+    p.frame();
+    await flush();
+    assert.equal(p.$("ramp").disabled, false);
+    const ndviRender = p.worker.renders().at(-1);
+    assert.ok(ndviRender.irBytes instanceof Uint8Array);
+    assert.equal(ndviRender.rgbIrBytes, undefined);
+  });
+
+  test("RGB stretch edit updates acceptedMosaic.renderId so click-to-inspect keeps working", async () => {
+    const p = await boot();
+    p.$("renderMode").value = "visual";
+    p.$("renderMode").dispatch("change");
+    p.frame();
+    await flush();
+    const beforeId = p.client.renderId;
+    const rendersBefore = p.worker.renders().length;
+
+    // Invalid stretch posts nothing.
+    p.set("vmax", "");
+    assert.equal(p.worker.renders().length, rendersBefore);
+
+    // Valid RGB restretch with an unfinished expression in #exprInput restretches the accepted
+    // expression (without submitting the unsubmitted text) and keeps renderId in lockstep.
+    p.$("exprInput").value = "r, g, ";
+    p.set("vmax", 200);
+    assert.equal(p.worker.renders().length, rendersBefore + 1);
+    assert.equal(p.worker.renders().at(-1).vmax, 200);
+    assert.equal(p.client.renderId, beforeId + 1);
+    assert.equal(p.$("alert").hidden, true, "unfinished exprInput text was not submitted by RGB restretch");
+
+    // Clicking the map must still inspect the RGB pixel instead of silently returning.
+    const wrap = p.$("mapWrap");
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    wrap.dispatch("pointerup", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    await flush();
+    const req = p.worker.of("inspect").at(-1);
+    assert.ok(req, "RGB inspect posted after vmin/vmax edit");
+    p.worker.emit({
+      type: "inspected",
+      seq: req.seq,
+      gpu: { valid: true, rgb: [120, 140, 160], rgba: [120, 140, 160, 255], scene: 1 },
+    });
+    await flush();
+    assert.match(p.$("seriesSummary").textContent, /R 120 · G 140 · B 160/);
+
+    // RGB stretch while a local filter rebuild is pending coalesces with it instead of dropping it.
+    p.$("exprInput").value = "r, g, b";
+    const rendersBeforeCoalesce = p.worker.renders().length;
+    p.set("maxCloud", 10); // schedules localPending rebuild (only T5 matches cloud <= 10)
+    p.set("vmax", 180);    // must coalesce with pending rebuild, not cancel it
+    assert.equal(p.worker.renders().length, rendersBeforeCoalesce, "coalesced into pending frame");
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, rendersBeforeCoalesce + 1);
+    assert.equal(p.worker.renders().at(-1).vmax, 180);
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T5"], "pending cloud filter survived RGB restretch");
+  });
+
+  test("mode switch invalidates in-flight NDVI series and inspects using the rendered mode until replacement submits", async () => {
+    const p = await boot();
+    const wrap = p.$("mapWrap");
+
+    // Start an in-flight NDVI pixel series.
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    wrap.dispatch("pointerup", { pointerId: 1, button: 0, clientX: 512, clientY: 384 });
+    await flush();
+    const staleSeriesReq = p.worker.of("inspectSeries").at(-1);
+    assert.ok(staleSeriesReq, "NDVI inspectSeries started");
+
+    // Switch dropdown to True Color (visual), but do NOT run p.frame() yet.
+    p.$("renderMode").value = "visual";
+    p.$("renderMode").dispatch("change");
+    assert.match(p.$("seriesSummary").textContent, /inspect its RGB values/);
+
+    // Late NDVI series response from before the mode switch must be ignored (seriesGeneration bumped).
+    p.worker.emit({
+      type: "inspectedSeries",
+      seq: staleSeriesReq.seq,
+      result: { samples: [{ scene: 0, valid: true, value: 0.42 }], httpGets: 1, bytesFetched: 128, ms: 5 },
+    });
+    await flush();
+    assert.equal(p.$("seriesPlot").style.display, "none", "stale NDVI series must not pop back up");
+    assert.match(p.$("seriesSummary").textContent, /inspect its RGB values/);
+
+    // A done/sketch event for the still-rendered NDVI frame displays NDVI stats,
+    // but keeps Auto-stretch disabled so it cannot overwrite the incoming RGB preset vmin/vmax.
+    p.worker.emit({
+      type: "done",
+      viewportId: p.client.renderId,
+      stats: { httpBlockFetches: 1, bytesBlocks: 1024, blocksFetched: 1, unitsEmitted: 1 },
+      firstEmitMs: 5,
+      elapsedMs: 10,
+      sketch: { valid: 100, invalid: 5, min: -0.1, p2: 0.0, p50: 0.3, p98: 0.7, max: 0.8, bins: [] },
+    });
+    assert.match(p.$("statsLine").textContent, /100 valid/);
+    assert.equal(p.$("autoStretchBtn").disabled, true, "late scalar sketch must not re-enable auto-stretch for RGB mode");
+
+    // Clicking the map before the visual render posts must inspect the rendered mode (NDVI), not RGB.
+    const seriesCountBefore = p.worker.of("inspectSeries").length;
+    const rgbInspectCountBefore = p.worker.of("inspect").length;
+    wrap.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 512, clientY: 384 });
+    wrap.dispatch("pointerup", { pointerId: 2, button: 0, clientX: 512, clientY: 384 });
+    await flush();
+    assert.equal(p.worker.of("inspectSeries").length, seriesCountBefore + 1, "inspects rendered scalar mode");
+    assert.equal(p.worker.of("inspect").length, rgbInspectCountBefore, "does not call RGB inspect on scalar render");
+
+    // Once the frame runs and visual submits, statsLine reflects True color.
+    p.frame();
+    await flush();
+    assert.equal(p.$("statsLine").textContent, "True color · RGBA8 (γ 1)");
+  });
+
+  test("STAC discovery error does not commit sticky pins and keeps canvas and stack consistent", async () => {
+    const p = await mount();
+    // Initial Tahoe search fails with 0 cached scenes: shows retry prompt without posting a render.
+    p.net.calls[0].fail(new Error("HTTP 503"));
+    await flush();
+    assert.equal(p.$("alert").hidden, false);
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/);
+    assert.match(p.$("sceneList").innerHTML, /No cached scenes for this viewport — press Query STAC to retry/);
+
+    // Retry Tahoe and include a partial Alps scene (A20) in the response so Alps has a cached
+    // preview (footprintCoverage < 1) that was never committed into the controller's sticky stack.
+    const ALPS_WEST = [4.5, 45.0, 6.15, 47.4];
+    p.$("queryBtn").dispatch("click");
+    p.net.calls[1].respond([item("T20", TAHOE_BOX, 20), item("A20", ALPS_WEST, 20)]);
+    await flush();
+    assert.equal(p.$("alert").hidden, true, "successful STAC search clears stac alert");
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T20"]);
+
+    // Jump to uncovered Alps: A20 renders as a provisional preview, then the Alps STAC search fails.
+    p.set("jumpPreset", "alps", "change");
+    await flush();
+    assert.equal(p.net.calls.length, 3, "uncovered partial Alps viewport starts a STAC search");
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["A20"], "cached Alps scene previewed");
+    const rendersBeforeFail = p.worker.renders().length;
+    p.net.calls[2].fail(new Error("HTTP 502"));
+    await flush();
+    assert.equal(p.worker.renders().length, rendersBeforeFail, "already-previewed cached mosaic deduplicates on error");
+    assert.equal(p.$("sceneList").classList.contains("stale"), false, "scene list unmarked after error");
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 502/);
+
+    // Retry Alps and succeed with a cleaner full-coverage scene (A3): because the failed search
+    // used preview() instead of build(), A20 was NOT pinned and A3 ranks cleanly on top.
+    p.$("queryBtn").dispatch("click");
+    p.net.calls[3].respond([item("A20", ALPS_WEST, 20), item("A3", ALPS_BOX, 3)]);
+    await flush();
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["A20", "A3"]);
+    assert.equal(p.$("stackStatus").textContent, "Ranked");
+    assert.equal(p.$("rerankBtn").disabled, true, "A20 was not pinned by the failed search");
+  });
+
+  test("per-kind alerts respect priority, restore lower alerts, and clear formula error on deduped revert", async () => {
+    const p = await boot();
+
+    // 1. STAC error followed by formula error: formula wins; reverting formula (deduped) restores STAC alert.
+    p.$("queryBtn").dispatch("click");
+    p.net.calls.at(-1).fail(new Error("HTTP 503"));
+    await flush();
+    assert.equal(p.$("alert").hidden, false);
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/);
+
+    const goodExpr = p.$("exprInput").value;
+    p.$("exprInput").value = "bad_band + 1";
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    assert.match(p.$("alert").textContent, /Formula error:/, "formula alert takes priority over stac");
+
+    // Revert to the last good expression -> deduped render clears formula alert and restores stac alert.
+    p.$("exprInput").value = goodExpr;
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    assert.equal(p.$("alert").hidden, false);
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/, "clearing formula restores underlying stac alert");
+    assert.doesNotMatch(p.status(), /Formula error/, "status no longer shows cleared formula error");
+
+    // 2. Terminal context-loss alert cannot be clobbered by STAC errors or cleared by STAC recovery.
+    p.worker.emit({ type: "context", state: "failed", reason: "GPU reset" });
+    assert.match(p.$("alert").textContent, /WebGL context could not be restored: GPU reset/);
+
+    p.$("queryBtn").dispatch("click");
+    p.net.calls.at(-1).fail(new Error("HTTP 504"));
+    await flush();
+    assert.match(p.$("alert").textContent, /WebGL context could not be restored/, "stac error cannot clobber context alert");
+
+    p.$("queryBtn").dispatch("click");
+    p.net.calls.at(-1).respond(TAHOE_ITEMS);
+    await flush();
+    assert.match(p.$("alert").textContent, /WebGL context could not be restored/, "clearing stac keeps context alert visible");
+  });
+
+  test("client init failure is not mislabelled as a Formula error on subsequent renders", async () => {
+    const p = await mount("", { initError: "WebGL2 unavailable" });
+    assert.equal(p.client.failed, true);
+    assert.equal(p.$("alert").hidden, false);
+    assert.match(p.$("alert").textContent, /Initialization failed: WebGL2 unavailable/);
+    assert.equal(p.status(), "Renderer unavailable.");
+
+    // STAC discovery resolves and attempts to submit a mosaic against the failed client:
+    // must NOT overwrite the init alert or status with "Formula error".
+    p.net.calls[0].respond(TAHOE_ITEMS);
+    await flush();
+    assert.match(p.$("alert").textContent, /Initialization failed: WebGL2 unavailable/);
+    assert.doesNotMatch(p.$("alert").textContent, /Formula error/);
+    assert.equal(p.status(), "Renderer unavailable.");
   });
 });
