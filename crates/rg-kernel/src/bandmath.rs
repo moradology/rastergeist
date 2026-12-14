@@ -5,6 +5,13 @@
 //! pruning. This module exposes `rastermath`'s zero-dependency text expression compiler,
 //! `<= 2 ULP` WASM SIMD128 transcendentals (`sin`, `cos`, `pow`, `exp`, `ln`, `log10`, `atan2`,
 //! etc.), `compile_named` / `eval_plane_from` band ergonomics, and `Program::nan_strict()`.
+//!
+//! # Division semantics note
+//!
+//! `rastermath`'s tile VM ([`Program`] / [`PointwiseProgram`]) maps near-zero denominators
+//! (`|denom| < 1e-12`, `DIV_EPSILON`) to `NaN` (nodata), whereas `rg-kernel`'s `Frame` VM
+//! rejects only exact zero (`denom == 0.0`). Callers needing exact-zero IEEE division should
+//! keep using `rg-expr` / `Frame` or [`NumexprProgram`].
 
 pub use rastermath::{
     Arithmetic, Backend, Band, CompileError, CompileErrorKind, CompileOptions, EvalError,
