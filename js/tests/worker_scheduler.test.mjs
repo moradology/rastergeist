@@ -565,7 +565,10 @@ test("cold desktop mosaic offloads decode across 2 workers with identical HTTP r
           });
         },
       });
-      const scenes = Array.from({ length: 64 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+      // Use 8 scenes (below progressive Wave 1 threshold) so both 0-worker and
+      // auto-worker modes plan all scenes together with identical header-slot
+      // contention while still offloading across both decode workers.
+      const scenes = Array.from({ length: 8 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
       await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
       let ports = 0;
       for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) {
