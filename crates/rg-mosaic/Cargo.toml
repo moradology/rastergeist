@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["geoparquet"]
+# Sans-IO STAC-GeoParquet catalog pruning backed by `parqour`.
+geoparquet = ["dep:parqour"]
 # Expose frontier introspection used by downstream tests.
 test-util = []
 
@@ -18,6 +21,7 @@ cogzilla-codec.workspace = true
 pure-proj.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-tiff.workspace = true
+parqour = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
