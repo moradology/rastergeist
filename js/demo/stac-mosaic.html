@@ -1254,13 +1254,25 @@
       showTileSavings(p);
     };
 
+    // TTFP is `firstPaintMs`: the first frame showing this render's rows inside the viewport.
+    // (`firstEmitMs`, the worker's first emit, precedes any draw and may be off-screen rows.)
+    // A warm render can complete before that frame; `firstPaint` then follows `done`.
+    const timing = { id: undefined, paintMs: null, elapsedMs: 0, done: false };
+    const showTiming = (m, done = false) => {
+      if (m.viewportId !== timing.id) Object.assign(timing, { id: m.viewportId, paintMs: null, elapsedMs: 0, done: false });
+      timing.paintMs = m.firstPaintMs ?? timing.paintMs;
+      timing.elapsedMs = m.elapsedMs ?? timing.elapsedMs;
+      timing.done ||= done;
+      const ttfp = timing.paintMs !== null ? timing.paintMs.toFixed(0) : timing.done ? "—" : "…";
+      $("mTime").textContent = `${ttfp} / ${timing.elapsedMs.toFixed(0)} ms`;
+    };
+
     // Progress arrives at up to ~20 Hz; the HUD shows the latest once per frame.
     const progressFrame = createFrameBatcher(() => {
       const m = lastProgress;
       if (!m) return;
       showTiles(m.proof);
-      const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
-      $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
+      showTiming(m);
       $("mGets").textContent = `${m.httpGets} GETs`;
       setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})` +
         (controller.searching ? " · querying STAC for this viewport…" : ""));
@@ -1291,6 +1303,9 @@
       pushCamera();
       void controller.refresh();
     });
+    client.on("firstPaint", (m) => {
+      if (!isStale(m)) showTiming(m);
+    });
     client.on("progress", (m) => {
       if (isStale(m)) return;
       lastProgress = m;
@@ -1304,7 +1319,7 @@
       const s = m.stats;
       const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
       const scenes = (acceptedMosaic?.renderId === client.renderId ? acceptedMosaic.mosaic : currentMosaic)?.scenes.length ?? 0;
-      $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
+      showTiming(m, true);
       $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
       // Warm: decoded from the block cache (units emitted) or every tile already GPU-resident.
       const text = !isWarm

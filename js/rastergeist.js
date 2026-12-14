@@ -273,13 +273,15 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
   quality: "quality",
   context: "context",
   progress: "progress",
+  // The first frame holding the render's pixels inside the camera (worker-drawn renders).
+  firstPaint: "firstPaint",
   done: "done",
   fallback: "fallback",
   error: "error",
@@ -294,7 +296,7 @@ const WORKER_EVENT = {
   statsError: "statsError",
   provisionalStretch: "provisionalStretch",
 };
-const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
+const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
 const DEFAULT_DISK_CACHE_BYTES = 256 * 1024 * 1024;
@@ -602,6 +604,8 @@ export class RastergeistClient {
     this._sketch = null;
     // Render id blanked by `cancel({ clear: true })`: its late analytics are ignored.
     this._clearedId = 0;
+    // Renders up to this id may no longer report a first paint: cancelled, failed or already reported.
+    this._paintClosedId = 0;
     this._requestSeq = 0;
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
@@ -781,6 +785,15 @@ export class RastergeistClient {
     if (RENDER_SCOPED.has(m.type) && m.viewportId !== undefined && m.viewportId !== this._renderSeq) {
       if (m.type === "nativeStyled" && m.seq !== undefined) this._restyles = this._restyles.filter((r) => r.seq !== m.seq);
       return;
+    }
+    // One first paint per render, and none once it was cancelled or failed: a `firstPaint` the
+    // worker posted before it saw the cancel must not follow the host's own `cancel()`.
+    if (m.type === "firstPaint") {
+      const id = m.viewportId ?? this._renderSeq;
+      if (id <= this._paintClosedId) return;
+      this._paintClosedId = id;
+    } else if (m.type === "error" && m.viewportId !== undefined) {
+      this._paintClosedId = Math.max(this._paintClosedId, m.viewportId);
     }
     if (m.type === "pixelsUnavailable") {
       this._pixelWaiters.shift()?.reject(new Error(m.reason));
@@ -1340,6 +1353,7 @@ export class RastergeistClient {
     this._queued = null;
     this._lastKey = null;
     this._restyles = [];
+    this._paintClosedId = this._renderSeq;
     const clear = Boolean(opts?.clear);
     if (clear) {
       this._sketch = null;

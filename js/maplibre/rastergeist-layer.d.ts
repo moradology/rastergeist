@@ -250,6 +250,14 @@ export interface RastergeistTelemetry {
   uploadBudget: UploadBudget;
   lastUploadMs: number;
   lastDrawMs: number;
+  /**
+   * Milliseconds from posting the latest plan to the first frame that drew pixels its own query
+   * uploaded (strip rows or a composite patch) inside the view frustum. Null until then, and for
+   * a plan that failed first. Unlike the worker's `firstEmitMs`, it follows the upload and the
+   * draw and ignores off-screen rows; rows uploaded while the camera looked away count on the
+   * frame that shows them.
+   */
+  firstPaintMs: number | null;
   gpuBytes: number;
   gpuBudgetBytes: number | null;
   frames: number;
@@ -321,6 +329,8 @@ export interface RastergeistLayerEvents {
   view: ViewMessage;
   /** Streaming progress of the query in flight (throttled by the worker). */
   progress: ProgressMessage;
+  /** The latest plan's first visible pixels were drawn (`RastergeistTelemetry.firstPaintMs`). */
+  firstPaint: { type: "firstPaint"; viewportId: number; firstPaintMs: number };
   /** The query completed; carries the viewport sketch used by `range: "auto"`. */
   done: DoneMessage;
   /** A style change was applied by the worker (re-binned histogram, zero GETs). */

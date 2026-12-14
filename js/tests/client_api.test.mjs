@@ -281,6 +281,41 @@ describe("RastergeistClient lifecycle", () => {
     }
   });
 
+  test("firstPaint is delivered once per render and never after cancel() or the render's error", async () => {
+    const { client, worker } = await readyClient();
+    const paints = [];
+    client.on("firstPaint", (m) => paints.push(m.viewportId));
+    client.on("error", () => {});
+    client.render(BASE);
+    const first = client.renderId;
+    // A render that completes before its frame: `firstPaint` follows `done`.
+    worker.emit({ type: "done", viewportId: first, stats: {}, firstEmitMs: 1, firstPaintMs: null, elapsedMs: 2 });
+    worker.emit({ type: "firstPaint", viewportId: first, firstPaintMs: 3, firstEmitMs: 1 });
+    worker.emit({ type: "firstPaint", viewportId: first, firstPaintMs: 9, firstEmitMs: 1 });
+    assert.deepEqual(paints, [first], "once");
+    // The worker painted before it saw the cancel: the host already cancelled.
+    client.render({ ...BASE, forceReplay: true });
+    const second = client.renderId;
+    client.cancel();
+    worker.emit({ type: "firstPaint", viewportId: second, firstPaintMs: 3, firstEmitMs: 1 });
+    worker.emit({ type: "cancelled", cleared: false });
+    worker.emit({ type: "firstPaint", viewportId: second, firstPaintMs: 4, firstEmitMs: 1 });
+    assert.deepEqual(paints, [first]);
+    // A failed render.
+    client.render({ ...BASE, forceReplay: true });
+    const third = client.renderId;
+    worker.emit({ type: "error", viewportId: third, message: "engine failed" });
+    worker.emit({ type: "firstPaint", viewportId: third, firstPaintMs: 3, firstEmitMs: 1 });
+    // A superseded render.
+    client.render({ ...BASE, forceReplay: true });
+    client.render({ ...BASE, forceReplay: true });
+    worker.emit({ type: "firstPaint", viewportId: client.renderId - 1, firstPaintMs: 3, firstEmitMs: 1 });
+    assert.deepEqual(paints, [first]);
+    // The next render reports normally.
+    worker.emit({ type: "firstPaint", viewportId: client.renderId, firstPaintMs: 3, firstEmitMs: 1 });
+    assert.deepEqual(paints, [first, client.renderId]);
+  });
+
   test("cancel({ clear: true }) asks the worker to blank the frame and labels", async () => {
     const { client, worker } = await readyClient();
     const labels = [], cancelled = [];

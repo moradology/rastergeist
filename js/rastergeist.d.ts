@@ -553,7 +553,10 @@ export interface ProgressMessage {
   type: "progress";
   /** The render (`RenderResult.renderId`) this progress belongs to. */
   viewportId?: number;
+  /** Worker-side first emit: precedes any draw and may be rows outside the viewport. */
   firstEmitMs: number | null;
+  /** See `FirstPaintMessage.firstPaintMs`; null until that frame (always null when relayed). */
+  firstPaintMs?: number | null;
   elapsedMs: number;
   arenaPeak: number;
   fragsEmitted: number;
@@ -602,6 +605,23 @@ export interface ViewportSketch {
   /** 64 counts re-binned over the current `[vmin, vmax]` stretch. */
   bins: number[];
 }
+/**
+ * Sent at most once per worker-drawn render, possibly after its `done`; never for a render that
+ * was cancelled, superseded or failed before that frame.
+ */
+export interface FirstPaintMessage {
+  type: "firstPaint";
+  viewportId?: number;
+  /**
+   * Milliseconds from the render's start to the first presented frame that holds its pixels
+   * inside the viewport: a native strip whose rows meet the camera, or a composite or screen
+   * patch that overlaps it. Pixels uploaded while the camera looked elsewhere count on the frame
+   * that shows them.
+   */
+  firstPaintMs: number;
+  firstEmitMs: number | null;
+  [key: string]: unknown;
+}
 export interface DoneMessage {
   type: "done";
   /** `RastergeistClient.renderId` of the render this completes. */
@@ -611,7 +631,13 @@ export interface DoneMessage {
   /** 64 CSS colours sampled from the active ramp, one per sketch bin. */
   rampColors?: string[];
   stats: RunStats;
+  /** Worker-side first emit: precedes any draw and may be rows outside the viewport. */
   firstEmitMs: number | null;
+  /**
+   * See `FirstPaintMessage.firstPaintMs`. Null when the render completed before that frame
+   * (`firstPaint` follows), when no newly uploaded row was visible, or when relayed.
+   */
+  firstPaintMs?: number | null;
   elapsedMs: number;
   httpGets: number;
   /** Distinct source URLs this render issued GETs for. */
@@ -688,6 +714,7 @@ export interface RastergeistEventMap {
   quality: [{ type: "quality"; maxTaps: number; effectiveDpr: number; dprScale: number; frameMs: number; gpuBudgetBytes: number }];
   context: [{ type: "context"; state: "lost" | "restoring" | "active" | "failed"; generation: number; reason?: string }];
   progress: [ProgressMessage];
+  firstPaint: [FirstPaintMessage];
   done: [DoneMessage];
   /** The client's `mode` is already `"patches"` when this fires. */
   fallback: [FallbackMessage];

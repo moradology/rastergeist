@@ -307,3 +307,150 @@ test("a worker that opts out renders screen patches without allocating a page po
   assert.equal(h.g.calls.texStorage3D ?? 0, 0, "no array texture was ever created");
   assert.equal(h.g.segments, 0);
 });
+
+// Issue #60: `firstEmitMs` is the engine's first emit, which precedes any draw and may be rows the
+// camera does not show. `firstPaintMs` is the first presented frame holding visible rows.
+test("firstPaintMs waits for the frame that shows the first visible rows; firstEmitMs stays the worker's first emit",
+  { skip }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t, { pagedNative: { pageSize: 16 } });
+    h.g.uploadCost = 2; // every strip upload spends the paced frame budget: one strip per frame
+    const paced = { slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 };
+    const run = async (edits) => {
+      const from = h.events.length;
+      const done = await h.render(query(compileFormula, { ...paced, ...edits }));
+      h.frame(); // the settled frame: a first paint that follows `done` has arrived by now
+      const events = h.events.slice(from).filter((e) => e.viewportId === edits.viewportId);
+      return { done, events, paints: events.filter((e) => e.type === "firstPaint"),
+        progress: events.filter((e) => e.type === "progress") };
+    };
+
+    // The camera shows the raster's bottom 8 rows; every tile streams from its top row.
+    const low = await run({ bounds: [1000, 1936, 1064, 1944], width: 192, height: 24, viewportId: 1 });
+    t.diagnostic(`bottom rows: firstEmit ${low.done.firstEmitMs} ms, firstPaint ${low.paints[0]?.firstPaintMs} ms, done ${low.done.elapsedMs} ms`);
+    assert.equal(low.paints.length, 1, "one firstPaint per render");
+    const [paint] = low.paints;
+    assert.equal(paint.firstEmitMs, low.done.firstEmitMs);
+    const hidden = low.progress.filter((e) => e.firstEmitMs !== null && e.firstPaintMs === null);
+    assert.ok(hidden.length >= 2, `strips above the viewport were emitted, uploaded and drawn first (${hidden.length})`);
+    assert.ok(paint.firstPaintMs >= paint.firstEmitMs + 2 * 16,
+      `whole frames of off-screen rows precede the first paint: ${paint.firstEmitMs} -> ${paint.firstPaintMs}`);
+    assert.ok(paint.firstPaintMs <= low.done.elapsedMs + 16);
+    assert.ok(low.done.firstPaintMs === null || low.done.firstPaintMs === paint.firstPaintMs);
+
+    // The whole raster in view: the first uploaded strip is visible, so its frame is the paint.
+    const full = await run({ viewportId: 2 });
+    assert.equal(full.paints.length, 1);
+    assert.ok(full.paints[0].firstPaintMs - full.paints[0].firstEmitMs <= 16 + 2,
+      `the frame after the first emit: ${full.paints[0].firstEmitMs} -> ${full.paints[0].firstPaintMs}`);
+    assert.ok(full.progress.filter((e) => e.firstEmitMs !== null && e.firstPaintMs === null).length <= 1);
+
+    // A warm view uploads nothing: nothing new was painted, and nothing claims a first paint.
+    const warm = await run({ viewportId: 3, coldReload: false, slowMo: "paced" });
+    assert.deepEqual([warm.done.fragsEmitted, warm.done.firstEmitMs, warm.done.firstPaintMs, warm.paints.length], [0, null, null, 0]);
+  });
+
+// Run a paced render (one strip per frame) up to its first uploaded strip, presenting no frame.
+async function firstUpload(h, q) {
+  await h.send(q);
+  const uploaded = () => h.events.some((e) => e.type === "progress" && e.viewportId === q.viewportId && e.firstEmitMs !== null);
+  for (let i = 0; i < 500 && !uploaded(); i++) await flush();
+  assert.ok(uploaded(), "the first strip was uploaded");
+  assert.deepEqual(h.errors(), []);
+}
+const paintsOf = (h, viewportId) => h.events.filter((e) => e.type === "firstPaint" && e.viewportId === viewportId);
+
+test("a cancelled or superseded render never reports a first paint; one that completes before its frame still does",
+  { skip }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t, { pagedNative: { pageSize: 16 } });
+    h.g.uploadCost = 2;
+    const paced = { slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 };
+
+    // Cancelled between its first upload and the frame that would have shown it.
+    await firstUpload(h, query(compileFormula, { ...paced, viewportId: 1 }));
+    await h.send({ type: "cancel" });
+    for (let i = 0; i < 5; i++) { await flush(); h.frame(); }
+    assert.equal(h.count("cancelled"), 1);
+    assert.deepEqual(paintsOf(h, 1), [], "nothing follows `cancelled`");
+
+    // Superseded between its first upload and its frame: only the replacement paints.
+    await firstUpload(h, query(compileFormula, { ...paced, viewportId: 2 }));
+    await h.render(query(compileFormula, { ...paced, viewportId: 3 }));
+    h.frame();
+    assert.deepEqual(paintsOf(h, 2), []);
+    assert.equal(paintsOf(h, 3).length, 1);
+
+    // Cancelled with a cleared display.
+    await firstUpload(h, query(compileFormula, { ...paced, viewportId: 4 }));
+    await h.send({ type: "cancel", clear: true });
+    for (let i = 0; i < 5; i++) { await flush(); h.frame(); }
+    assert.deepEqual(paintsOf(h, 4), [], "a cleared display paints nothing of the cancelled run");
+
+    // Unpaced, the whole render completes in the turn of its first upload: `done` carries no
+    // first paint yet and the frame that follows reports it.
+    h.g.uploadCost = 0;
+    const q = query(compileFormula, { coldReload: true, viewportId: 5 });
+    await h.send(q);
+    for (let i = 0; i < 500 && !h.events.some((e) => e.type === "done" && e.viewportId === 5); i++) await flush();
+    const done = h.events.find((e) => e.type === "done" && e.viewportId === 5);
+    assert.ok(done, "completed without a frame");
+    assert.deepEqual([done.firstPaintMs, paintsOf(h, 5).length], [null, 0]);
+    h.frame();
+    assert.equal(paintsOf(h, 5).length, 1, "the post-done frame is the first paint");
+    h.frame();
+    assert.equal(paintsOf(h, 5).length, 1, "reported once");
+    // Cancelling a completed render that never painted closes it too.
+    await h.send(query(compileFormula, { coldReload: true, viewportId: 6 }));
+    for (let i = 0; i < 500 && !h.events.some((e) => e.type === "done" && e.viewportId === 6); i++) await flush();
+    await h.send({ type: "cancel" });
+    for (let i = 0; i < 3; i++) { await flush(); h.frame(); }
+    assert.deepEqual(paintsOf(h, 6), []);
+  });
+
+test("rows uploaded while the camera looked away count when it returns, without a new query", { skip }, async (t) => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t, { pagedNative: { pageSize: 16 } });
+  h.g.uploadCost = 2;
+  const q = query(compileFormula, { slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000, viewportId: 1 });
+  await firstUpload(h, q);
+  // The camera leaves before the frame that would have shown the first strip, and stays away
+  // while every other strip is uploaded and drawn.
+  await h.send({ type: "camera", bounds: [5000, 1936, 5064, 2000] });
+  await h.until(() => h.count("done") > 0);
+  for (let i = 0; i < 3; i++) h.frame();
+  const done = h.events.find((e) => e.type === "done");
+  assert.ok(done.fragsEmitted > 2);
+  assert.deepEqual([done.firstPaintMs, paintsOf(h, 1).length], [null, 0], "frames that show none of its rows are not its paint");
+  // Back over the raster: no strip is uploaded again, the retained coverage decides.
+  const uploads = (await h.counters()).strips;
+  await h.send({ type: "camera", bounds: q.bounds });
+  h.frame();
+  assert.equal(paintsOf(h, 1).length, 1, "the first frame back shows its rows");
+  assert.equal((await h.counters()).strips, uploads, "nothing was re-uploaded");
+  assert.equal(h.count("done"), 1, "and no new query ran");
+});
+
+test("a screen patch counts as painted only where the camera shows it", { skip }, async (t) => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t, { pagedNative: false });
+  const q = query(compileFormula, { coldReload: true, viewportId: 1 });
+  // The camera is elsewhere from before the first fragment until after completion.
+  await h.send(q);
+  await h.send({ type: "camera", bounds: [5000, 1936, 5064, 2000] });
+  await h.until(() => h.count("done") > 0);
+  h.frame();
+  assert.ok(h.events.some((e) => e.type === "mode" && e.mode === "patches"));
+  const done = h.events.find((e) => e.type === "done");
+  assert.ok(done.fragsEmitted > 0);
+  assert.deepEqual([done.firstPaintMs, paintsOf(h, 1).length], [null, 0], "patches presented off-camera are not a paint");
+  await h.send({ type: "camera", bounds: q.bounds });
+  h.frame();
+  assert.equal(paintsOf(h, 1).length, 1);
+
+  // In view from the start: the first presented patch is the paint.
+  const seen = await h.render(query(compileFormula, { coldReload: true, viewportId: 2 }));
+  h.frame();
+  assert.equal(paintsOf(h, 2).length, 1);
+  assert.ok(paintsOf(h, 2)[0].firstPaintMs <= seen.elapsedMs + 16);
+});

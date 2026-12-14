@@ -18,6 +18,7 @@ import {
   CAP, WORLD, GLStateGuard, SharedTileRenderer, TEXTURE_UNITS, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, frameGuardScope, fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
 } from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
+import { mercator3857ToLonLat } from "../geo/mercator.js";
 import {
   FakeMap, FakeWorker, MockWebGL2, clipToScreen, dirtyMapLibreState, drawnCopies, encodeR32ui, maplibreMatrix,
   mercX, mercY, relayMirror, stripDesc,
@@ -2478,6 +2479,147 @@ describe("7. Paged native (Manifest v4)", () => {
     assert.deepEqual(h.gl.live(h.firstId), {});
   });
 
+  test("firstPaintMs waits for a frame that draws the plan's rows inside the frustum (#60)", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    const paints = [];
+    h.layer.on("firstPaint", (m) => paints.push(m));
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan();
+    const viewportId = h.worker.last("nativeTiles3857").viewportId;
+    h.worker.emit({ type: "nativeView", qid: 1, viewportId, rowStreaming: true, proof: {} });
+    // The raster's top 16 rows lie above the viewport; row 16 is its first visible row.
+    const res = resAt(VIEW.zoom), half = h.gl.drawingBufferHeight / 2;
+    const f = pagedFixture(h, { origin: [h.cx - 32 * res, h.cy + (half + 16) * res] });
+    h.mirror.layer("src", "b0", false);
+    h.mirror.style(0, 6000, true, LUT, false);
+    h.mirror.manifest(f.manifest());
+    const frame = (...strips) => {
+      for (const strip of strips) h.mirror.upload(...strip);
+      h.mirror.flush(h.worker);
+      drain(h);
+      return h.layer.getTelemetry();
+    };
+    // Rows 0..15 of both top tiles are uploaded and a frame is drawn: nothing visible yet.
+    let tel = frame(f.strip(0, 0, 0, 0, 16), f.strip(0, 1, 0, 0, 16));
+    assert.deepEqual([tel.strips, tel.drawCalls, tel.firstPaintMs, paints.length], [2, 1, null, 0]);
+    // A strip of another query (a superseded plan's stragglers) is not this plan's paint.
+    const stale = f.strip(0, 0, 0, 16, 4);
+    stale[0][0] = 7;
+    tel = frame(stale);
+    assert.deepEqual([tel.strips, tel.firstPaintMs, paints.length], [3, null, 0]);
+    // Its first visible rows, then the frame that draws them.
+    tel = frame(f.strip(0, 1, 0, 16, 4));
+    assert.ok(tel.firstPaintMs >= 0, `first paint ${tel.firstPaintMs}`);
+    assert.deepEqual(paints, [{ type: "firstPaint", viewportId, firstPaintMs: tel.firstPaintMs }]);
+    // Reported once per plan: later strips and the plan's completion leave it alone.
+    const first = tel.firstPaintMs;
+    frame(f.strip(1, 0, 0));
+    h.worker.emit({ type: "done", viewportId, stats: {}, firstEmitMs: 1, elapsedMs: 2, stripBytes: 1 });
+    assert.deepEqual([h.layer.getTelemetry().firstPaintMs, paints.length], [first, 1]);
+    // The next plan starts over.
+    h.layer._plan(true);
+    assert.equal(h.layer.getTelemetry().firstPaintMs, null);
+  });
+
+  // A plan with its NativeView seen, and a 64 x 64 raster whose top 16 rows lie above the viewport.
+  function paintPlan(t) {
+    const h = setup(t, { layer: { pagedNative: true, uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    const paints = [];
+    h.layer.on("firstPaint", (m) => paints.push(m));
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan();
+    const viewportId = h.worker.last("nativeTiles3857").viewportId;
+    h.worker.emit({ type: "nativeView", qid: 1, viewportId, rowStreaming: true, proof: {} });
+    const res = resAt(VIEW.zoom), half = h.gl.drawingBufferHeight / 2;
+    const f = pagedFixture(h, { origin: [h.cx - 32 * res, h.cy + (half + 16) * res] });
+    h.mirror.layer("src", "b0", false);
+    h.mirror.style(0, 6000, true, LUT, false);
+    h.mirror.manifest(f.manifest());
+    // The same camera moved `px` screen pixels north.
+    const north = (px) => {
+      const [lng, lat] = mercator3857ToLonLat(h.cx, h.cy + px * res);
+      return maplibreMatrix({ ...VIEW, lng, lat, width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight }).matrix;
+    };
+    const frame = (matrix, ...strips) => {
+      for (const strip of strips) h.mirror.upload(...strip);
+      h.mirror.flush(h.worker);
+      drain(h, matrix);
+      return h.layer.getTelemetry();
+    };
+    return { ...h, paints, viewportId, f, res, north, frame };
+  }
+
+  test("rows uploaded while the camera did not show them count on the frame that does, without a new plan (#60)", (t) => {
+    const h = paintPlan(t);
+    // Rows 0..15 arrive and frames draw the raster's visible (still empty) rows: not a paint.
+    let tel = h.frame(h.cam.matrix, h.f.strip(0, 0, 0, 0, 16));
+    h.layer.render(h.gl, h.cam.matrix);
+    tel = h.layer.getTelemetry();
+    assert.ok(h.layer._stats.draws > 0, "the scene itself is drawn");
+    assert.deepEqual([tel.strips, tel.firstPaintMs, h.paints.length], [1, null, 0]);
+    // The camera pans north over those rows. No strip is uploaded and no plan is posted.
+    const posted = h.worker.posted.length;
+    tel = h.frame(h.north(24));
+    assert.ok(tel.firstPaintMs >= 0, `the retained rows were drawn: ${tel.firstPaintMs}`);
+    assert.deepEqual([tel.strips, h.paints.length], [1, 1]);
+    assert.ok(h.worker.posted.slice(posted).every((m) => m.type !== "nativeTiles3857"), "no new plan");
+    assert.equal(h.layer._paint.strips.size, 0, "the coverage is released once the paint is recorded");
+  });
+
+  test("a failed plan reports no first paint, and a resubmitted query starts its coverage over (#60)", (t) => {
+    const h = paintPlan(t);
+    h.frame(h.cam.matrix, h.f.strip(0, 0, 0, 0, 16));
+    assert.equal(h.layer._paint.strips.size, 1);
+    // The same plan resubmitted under another query (a resync): the old query's rows are gone.
+    h.worker.emit({ type: "nativeView", qid: 2, viewportId: h.viewportId, rowStreaming: true, proof: {} });
+    assert.equal(h.layer._paint.strips.size, 0);
+    h.frame(h.cam.matrix, h.f.strip(0, 0, 0, 16, 4)); // a straggler of query 1, visible rows
+    assert.deepEqual([h.layer._paint.strips.size, h.layer.getTelemetry().firstPaintMs, h.paints.length], [0, null, 0]);
+
+    // A plan that fails before any frame shows its uploaded rows.
+    const g = paintPlan(t);
+    g.frame(g.cam.matrix, g.f.strip(0, 0, 0, 0, 16));
+    assert.equal(g.layer._paint.strips.size, 1);
+    g.layer.on("error", () => {});
+    g.worker.emit({ type: "error", viewportId: g.viewportId, message: "engine failed" });
+    const tel = g.frame(g.north(24));
+    assert.ok(g.layer._stats.draws > 0);
+    assert.deepEqual([tel.firstPaintMs, g.paints.length, g.layer._paint.strips.size], [null, 0, 0]);
+  });
+
+  test("a composite patch is a first paint only for the plan that emitted it and where the frustum shows it (#60)", (t) => {
+    const h = setup(t, { layer: { uploadBudget: { bytes: Infinity, ms: Infinity } } });
+    const paints = [];
+    h.layer.on("firstPaint", (m) => paints.push(m));
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const viewportId = h.worker.last("nativeTiles3857").viewportId;
+    const { epoch } = h.init;
+    h.worker.emit({ type: "nativeView", qid: 5, viewportId, rowStreaming: false, proof: {} });
+    // A 64 x 64 composite reaching two viewports from the camera on every side.
+    const res = resAt(VIEW.zoom), reach = 2 * Math.max(h.gl.drawingBufferWidth, h.gl.drawingBufferHeight) * res;
+    const bounds = [h.cx - reach, h.cy - reach, h.cx + reach, h.cy + reach];
+    const patch = (query, rect) => ({ op: "compositePatch", rect, values: new Uint32Array(rect[2] * rect[3]).fill(encodeR32ui(1)), query });
+    const frame = (...ops) => {
+      h.worker.emit({ type: "relay", epoch, ops });
+      drain(h);
+      return h.layer.getTelemetry().firstPaintMs;
+    };
+    assert.equal(frame({ op: "style", min: 0, max: 4000, bilinear: true, lut: LUT, discrete: false },
+      { op: "viewportComposite", bounds, width: 64, height: 64, query: 5 }), null);
+    // A superseded plan's straggling patch, right under the camera: not this plan's paint.
+    assert.equal(frame(patch(4, [30, 30, 4, 4])), null);
+    assert.equal(frame({ op: "compositePatch", rect: [30, 30, 4, 4], values: new Uint32Array(16).fill(encodeR32ui(1)) }), null, "an unowned patch");
+    // This plan's patch in the composite's off-screen corner: drawn, but not inside the frustum.
+    assert.equal(frame(patch(5, [0, 0, 2, 2])), null);
+    assert.equal(h.layer._stats.draws, 1);
+    assert.equal(paints.length, 0);
+    // Its patch under the camera.
+    const ms = frame(patch(5, [31, 31, 2, 2]));
+    assert.ok(ms >= 0, `first paint ${ms}`);
+    assert.deepEqual(paints, [{ type: "firstPaint", viewportId, firstPaintMs: ms }]);
+  });
+
   test("a POOL-bearing manifest gets a frame's upload budget to itself", (t) => {
     const h = setup(t, { layer: { pagedNative: true, uploadBudget: { bytes: 4096, ms: 1e9 } } });
     const f = pagedFixture(h);
@@ -2634,11 +2776,11 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
     mirror.style(range[0], range[1], false, lut, discrete);
     return { map, layer, worker, mirror, init };
   }
-  function finish({ map, layer, worker, mirror }) {
+  function finish({ map, layer, worker, mirror }, clear = [0, 0, 1, 1]) {
     mirror.flush(worker);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
-    gl.clearColor(0, 0, 1, 1);
+    gl.clearColor(...clear);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     layer.render(gl, matrix);
     const pixels = new Uint8Array(W * H * 4);
@@ -2651,14 +2793,14 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
       paged: tel.paged, initPaged: tel.paged !== null, error: gl.getError() };
   }
   // The paged layer: `fineRows` rows of the fine level have arrived, over the complete overview.
-  function paged({ opacity, fineRows = 16, hillshade = false, fine = fineValue, lut, range, discrete }) {
+  function paged({ opacity, fineRows = 16, hillshade = false, fine = fineValue, lut, range, discrete, clear }) {
     const s = start({ opacity, hillshade, pagedNative: true, lut, range, discrete });
     const f = new PagedFixture({ levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: fine },
       { ifd: 1, dims: [8, 8], tile: [8, 8], value: rootValue }], pageLog2: 3, atlasLog2: 1, origin: [-T / 2, T / 2], res: texel });
     s.mirror.manifest(f.manifest());
     s.mirror.upload(...f.strip(1, 0, 0));
     if (fineRows) s.mirror.upload(...f.strip(0, 0, 0, 0, fineRows));
-    return { ...finish(s), fixture: f };
+    return { ...finish(s, clear), fixture: f };
   }
   // Every pixel against 0.5 F + 0.5 B, F being what the paged fragment must resolve.
   function compare(shot, opacity, fineRows) {
@@ -2686,6 +2828,11 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
     leaks: half.leaks + full.leaks + partial.leaks + rootOnly.leaks, checks: half.checks + partial.checks,
     initPaged: half.initPaged, divergences: half.paged.divergences + partial.paged.divergences,
     error: half.error || full.error || partial.error || rootOnly.error };
+  // The layer's own premultiplied output, over a transparent framebuffer: its alpha is the
+  // opacity wherever anything is drawn (never 0.75), and 0 in an arrived nodata hole.
+  const bare = paged({ opacity: 0.5, fineRows: 12, clear: [0, 0, 0, 0] });
+  out.alpha = { nodata: bare.at(10, 10), fine: bare.at(42, 6), unarrived: bare.at(6, 54), leaks: bare.leaks, error: bare.error,
+    alphas: [...new Set(bare.pixels.filter((_, i) => i % 4 === 3))].sort((a, b) => a - b) };
   // Elevation rises east and north. Cardinal lights expose either Horn component
   // being clamped (or dropped) independently at a horizontal or vertical seam.
   const slope = { fine: (x, y) => ((x+.5) - .75*(y+.5)) * texel, lut: flat, range: [-1000, 1000] };
@@ -2768,6 +2915,13 @@ test("SwiftShader #60 oracle: a paged layer at opacity 0.5 is exactly 0.5 F + 0.
     assert.ok(near(o.unarrived, [20, 20, 148, 255]), `an unarrived row is the overview blended once: ${o.unarrived}`);
     assert.ok(near(o.root, [20, 20, 148, 255]));
     // The per-tile path draws the overview and then the fine tile: 0.5 F + 0.25 U + 0.25 B (issue #60).
+    const a = result.alpha;
+    t.diagnostic("paged alpha " + JSON.stringify(a));
+    assert.deepEqual([a.error, a.leaks], [0, 0]);
+    assert.deepEqual(a.nodata, [0, 0, 0, 0], "arrived fine nodata writes nothing: alpha 0");
+    assert.ok(near(a.fine, [100, 100, 100, 128]), `arrived fine texel, premultiplied at alpha 128: ${a.fine}`);
+    assert.ok(near(a.unarrived, [20, 20, 20, 128]), `overview under unarrived rows at alpha 128, not 191: ${a.unarrived}`);
+    assert.ok(a.alphas.every(v => v === 0 || Math.abs(v - 128) <= 1), `every pixel's alpha is 0 or the opacity: ${a.alphas}`);
     const h = result.hillshade;
     assert.equal(h.error, 0);
     assert.equal(h.leaks, 0);
