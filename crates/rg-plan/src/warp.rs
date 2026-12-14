@@ -1,7 +1,6 @@
 use super::*;
-use pure_proj::{DatumBridge, GridFallback, Projection, Warp};
+use pure_proj::Warp;
 use rg_georef::pure_affine;
-use std::sync::Arc;
 
 /// Casting just below an integer can round onto the next texel, even after
 /// subtracting a small window origin. Preserve the owning texel at that tie.
@@ -12,41 +11,6 @@ fn local_coord(value: f64, origin: u32) -> f32 {
         rounded.next_down()
     } else {
         rounded
-    }
-}
-
-/// Structural bitwise equality across all `CrsModel` projections and datum bridges.
-/// Rejects NaN parameters (via `PartialEq`) and distinguishes `-0.0` from `+0.0`
-/// across all fields, including private projection parameters and `#[non_exhaustive]` variants.
-fn bit_identical_crs(a: &CrsModel, b: &CrsModel) -> bool {
-    if a != b {
-        return false;
-    }
-    match (a.datum_bridge(), b.datum_bridge()) {
-        (
-            DatumBridge::Grid {
-                grid: g1,
-                outside: o1,
-            },
-            DatumBridge::Grid {
-                grid: g2,
-                outside: o2,
-            },
-        ) => {
-            if !Arc::ptr_eq(g1, g2) {
-                return false;
-            }
-            let outside_eq = match (o1, o2) {
-                (GridFallback::Fail, GridFallback::Fail)
-                | (GridFallback::Identity, GridFallback::Identity) => true,
-                (GridFallback::Helmert(h1), GridFallback::Helmert(h2)) => {
-                    format!("{h1:?}") == format!("{h2:?}")
-                }
-                _ => false,
-            };
-            outside_eq && format!("{:?}", a.projection()) == format!("{:?}", b.projection())
-        }
-        _ => format!("{a:?}") == format!("{b:?}"),
     }
 }
 
@@ -94,7 +58,7 @@ impl ReprojPlanMeta {
                 (0..i)
                     .find(|&j| {
                         src_grids[i].bit_identical_unprojection(&src_grids[j])
-                            && bit_identical_crs(&src_crs_models[i], &src_crs_models[j])
+                            && src_crs_models[i].bit_eq(&src_crs_models[j])
                     })
                     .unwrap_or(i)
             })
@@ -166,106 +130,24 @@ impl ReprojPlanMeta {
         // preserves exact half-open right/bottom edge ownership.
         let use_warp_formula = !periodic && grid.is_unreduced();
 
-        if use_warp_formula && rect.x0 == 0 {
-            if let Some(warp) = Warp::new(src, &src_affine, &self.dst_crs, &dst_affine) {
-                for j in 0..h {
-                    let _ = warp.row(rect.y0 + j as u32, cols, rows);
-                    let row_off = j * w;
-                    record_row(
-                        cols,
-                        rows,
-                        gw,
-                        gh,
-                        origin,
-                        &mut u[row_off..row_off + w],
-                        &mut v[row_off..row_off + w],
-                        &mut bounds,
-                    );
-                }
-                return (bounds, (w * h) as u64);
+        if use_warp_formula
+            && let Some(warp) = Warp::new(src, &src_affine, &self.dst_crs, &dst_affine)
+        {
+            for j in 0..h {
+                let _ = warp.row_from(rect.y0 as usize + j, rect.x0 as usize, cols, rows);
+                let row_off = j * w;
+                record_row(
+                    cols,
+                    rows,
+                    gw,
+                    gh,
+                    origin,
+                    &mut u[row_off..row_off + w],
+                    &mut v[row_off..row_off + w],
+                    &mut bounds,
+                );
             }
-        }
-
-        if use_warp_formula {
-            if let Some(src_inv) = src_affine.invert() {
-                let same_crs_composed = (self.dst_crs == *src
-                    && !matches!(src.projection(), Projection::RotatedPole(_)))
-                .then(|| {
-                    let (i, o) = (&src_inv, &dst_affine);
-                    pure_proj::Affine2D {
-                        a: i.a * o.a + i.b * o.d,
-                        b: i.a * o.b + i.b * o.e,
-                        c: i.a * o.c + i.b * o.f + i.c,
-                        d: i.d * o.a + i.e * o.d,
-                        e: i.d * o.b + i.e * o.e,
-                        f: i.d * o.c + i.e * o.f + i.f,
-                    }
-                });
-
-                if let Some(m) = same_crs_composed {
-                    for j in 0..h {
-                        let y_c = f64::from(rect.y0 + j as u32) + 0.5;
-                        let (bx, by) = (m.b * y_c + m.c, m.e * y_c + m.f);
-                        for i in 0..w {
-                            let x_c = f64::from(rect.x0 + i as u32) + 0.5;
-                            let (ux, vy) = (m.a * x_c + bx, m.d * x_c + by);
-                            if ux.is_finite() && vy.is_finite() {
-                                cols[i] = ux;
-                                rows[i] = vy;
-                            } else {
-                                cols[i] = f64::NAN;
-                                rows[i] = f64::NAN;
-                            }
-                        }
-                        let row_off = j * w;
-                        record_row(
-                            cols,
-                            rows,
-                            gw,
-                            gh,
-                            origin,
-                            &mut u[row_off..row_off + w],
-                            &mut v[row_off..row_off + w],
-                            &mut bounds,
-                        );
-                    }
-                } else {
-                    let tr = self.dst_crs.transformer_to(src);
-                    let o = &dst_affine;
-                    for j in 0..h {
-                        let y_c = f64::from(rect.y0 + j as u32) + 0.5;
-                        let (bx, by) = (o.b * y_c + o.c, o.e * y_c + o.f);
-                        for i in 0..w {
-                            let x_c = f64::from(rect.x0 + i as u32) + 0.5;
-                            cols[i] = o.a * x_c + bx;
-                            rows[i] = o.d * x_c + by;
-                        }
-                        let _ = tr.points_soa(cols, rows);
-                        for (cx, ry) in cols.iter_mut().zip(rows.iter_mut()) {
-                            let (ux, vy) = src_inv.forward(*cx, *ry);
-                            if ux.is_finite() && vy.is_finite() {
-                                *cx = ux;
-                                *ry = vy;
-                            } else {
-                                *cx = f64::NAN;
-                                *ry = f64::NAN;
-                            }
-                        }
-                        let row_off = j * w;
-                        record_row(
-                            cols,
-                            rows,
-                            gw,
-                            gh,
-                            origin,
-                            &mut u[row_off..row_off + w],
-                            &mut v[row_off..row_off + w],
-                            &mut bounds,
-                        );
-                    }
-                }
-                return (bounds, (w * h) as u64);
-            }
+            return (bounds, (w * h) as u64);
         }
 
         // Canonical path for reduced overviews, periodic CRSs (geographic / Web Mercator),
@@ -310,11 +192,11 @@ impl ReprojPlanMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pure_proj::{Ellipsoid, Projection};
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
-    use pure_proj::Ellipsoid;
 
     #[test]
-    fn bit_identical_crs_distinguishes_signed_zero_and_nan() {
+    fn crs_model_bit_eq_distinguishes_signed_zero_and_nan() {
         let a = CrsModel::new(Projection::TransverseMercator(
             pure_proj::projections::TransverseMercator::new(
                 Ellipsoid::WGS84,
@@ -335,9 +217,9 @@ mod tests {
                 -0.0,
             ),
         ));
-        assert!(bit_identical_crs(&a, &a));
+        assert!(a.bit_eq(&a));
         assert_eq!(a, b);
-        assert!(!bit_identical_crs(&a, &b));
+        assert!(!a.bit_eq(&b));
 
         let c = CrsModel::new(Projection::TransverseMercator(
             pure_proj::projections::TransverseMercator::new(
@@ -349,7 +231,7 @@ mod tests {
                 f64::NAN,
             ),
         ));
-        assert!(!bit_identical_crs(&c, &c));
+        assert!(!c.bit_eq(&c));
 
         let r_pos = CrsModel::new(Projection::RotatedPole(
             pure_proj::projections::RotatedPole::new(0.0, 0.0, 0.0),
@@ -357,8 +239,113 @@ mod tests {
         let r_neg = CrsModel::new(Projection::RotatedPole(
             pure_proj::projections::RotatedPole::new(-0.0, 0.0, 0.0),
         ));
-        assert!(bit_identical_crs(&r_pos, &r_pos));
-        assert!(!bit_identical_crs(&r_pos, &r_neg));
+        assert!(r_pos.bit_eq(&r_pos));
+        assert!(!r_pos.bit_eq(&r_neg));
+    }
+
+    #[test]
+    fn fill_patch_nonzero_x0_matches_warp_row_full_width_slice() {
+        let cases = [
+            (
+                "same_crs_projected",
+                CrsModel::from_epsg(32610).unwrap(),
+                Affine2D::from_gdal([500_000.0, 10.0, 0.0, 4_200_000.0, 0.0, -10.0]),
+                CrsModel::from_epsg(32610).unwrap(),
+                Affine2D::from_gdal([500_005.0, 10.0, 0.0, 4_199_995.0, 0.0, -10.0]),
+            ),
+            (
+                "cross_crs_projected",
+                CrsModel::from_epsg(32610).unwrap(),
+                Affine2D::from_gdal([500_000.0, 10.0, 0.0, 4_200_000.0, 0.0, -10.0]),
+                CrsModel::WEB_MERCATOR,
+                Affine2D::from_gdal([-13_692_000.0, 12.0, 0.0, 4_572_000.0, 0.0, -12.0]),
+            ),
+        ];
+
+        for (name, src_crs, src_affine, dst_crs, dst_affine) in cases {
+            let epsg = src_crs.epsg().unwrap() as u16;
+            let base = IfdMetaBuilder::new(256, 256)
+                .tile_size(256, 256)
+                .pixel_to_crs(src_affine)
+                .build();
+            let cog = CogIndexBuilder::from_ifd(base).epsg(epsg).build();
+            let grid = GeoGrid::new(&cog, 0).unwrap();
+            let meta = ReprojPlanMeta::new(
+                dst_crs.clone(),
+                dst_affine,
+                vec![src_crs.clone()],
+                vec![grid],
+                vec![0],
+            );
+
+            let full_w = 96usize;
+            let h = 6usize;
+            let mut full_u = vec![0.0f32; full_w * h];
+            let mut full_v = vec![0.0f32; full_w * h];
+            meta.fill_patch(
+                0,
+                Rect::new(0, 10, full_w as u32, 10 + h as u32),
+                [0, 0],
+                &mut full_u,
+                &mut full_v,
+            );
+
+            // Also verify direct `Warp::row` vs `Warp::row_from` bit-identity.
+            let warp = Warp::new(
+                &src_crs,
+                &pure_affine(src_affine),
+                &dst_crs,
+                &pure_affine(dst_affine),
+            )
+            .expect("valid warp");
+            let mut raw_full_cols = vec![0.0f64; full_w];
+            let mut raw_full_rows = vec![0.0f64; full_w];
+            let _ = warp.row(10, &mut raw_full_cols, &mut raw_full_rows);
+
+            for (x0, pw) in [(17u32, 29u32), (37, 41), (64, 32)] {
+                let mut sub_u = vec![0.0f32; (pw as usize) * h];
+                let mut sub_v = vec![0.0f32; (pw as usize) * h];
+                meta.fill_patch(
+                    0,
+                    Rect::new(x0, 10, x0 + pw, 10 + h as u32),
+                    [0, 0],
+                    &mut sub_u,
+                    &mut sub_v,
+                );
+                for j in 0..h {
+                    for i in 0..pw as usize {
+                        let fk = j * full_w + x0 as usize + i;
+                        let pk = j * pw as usize + i;
+                        assert_eq!(
+                            sub_u[pk].to_bits(),
+                            full_u[fk].to_bits(),
+                            "{name}: u mismatch at x0={x0}, ({i}, {j})"
+                        );
+                        assert_eq!(
+                            sub_v[pk].to_bits(),
+                            full_v[fk].to_bits(),
+                            "{name}: v mismatch at x0={x0}, ({i}, {j})"
+                        );
+                    }
+                }
+
+                let mut raw_sub_cols = vec![0.0f64; pw as usize];
+                let mut raw_sub_rows = vec![0.0f64; pw as usize];
+                let _ = warp.row_from(10, x0 as usize, &mut raw_sub_cols, &mut raw_sub_rows);
+                for i in 0..pw as usize {
+                    assert_eq!(
+                        raw_sub_cols[i].to_bits(),
+                        raw_full_cols[x0 as usize + i].to_bits(),
+                        "{name}: Warp::row_from col mismatch at x0={x0}, i={i}"
+                    );
+                    assert_eq!(
+                        raw_sub_rows[i].to_bits(),
+                        raw_full_rows[x0 as usize + i].to_bits(),
+                        "{name}: Warp::row_from row mismatch at x0={x0}, i={i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

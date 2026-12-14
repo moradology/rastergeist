@@ -164,14 +164,13 @@ dependencies = [
 
 [[package]]
 name = "deltiff"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "468b48e178f1b3a2cc7e91191c34a7a4e54c61a3d1fa4d647ae583d17047be15"
+version = "0.2.0"
+source = "git+https://github.com/moradology/deltiff?rev=d74f5d9#d74f5d923ddb56b3a3defaa0cd86c8876c2a1b90"
 
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+https://github.com/moradology/exactcover?rev=b47cdf7#b47cdf775d3f1a88854bde1e016923599d9ce425"
+source = "git+https://github.com/moradology/exactcover?rev=0b01f99#0b01f99ce511c9352c00b9d69329a5a832a505d3"
 dependencies = [
  "isoline",
  "pure-proj",
@@ -330,7 +329,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -340,7 +339,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-core"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
 dependencies = [
  "libm",
 ]
@@ -348,7 +347,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
 dependencies = [
  "libm",
  "pure-proj-core",

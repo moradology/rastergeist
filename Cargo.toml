@@ -49,9 +49,9 @@ rg-wasm = { path = "crates/rg-wasm" }
 cmaps = "0.1"
 cog-header = "0.2"
 cogzilla-raster = "0.15"
-exactcover = { git = "https://github.com/moradology/exactcover", rev = "b47cdf7", default-features = false }
+exactcover = { git = "https://github.com/moradology/exactcover", rev = "0b01f99", default-features = false }
 isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
-pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
+pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "790d7d2" }
 rastermath = { git = "https://github.com/moradology/rastermath", rev = "6937c14" }
 cogzilla-tiff = { version = "0.15", default-features = false }
 cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
@@ -59,7 +59,7 @@ zune-jpeg = "0.4"
 
 # Minimal external deps
 blosc-decode = "0.1"
-deltiff = "0.1"
+deltiff = { git = "https://github.com/moradology/deltiff", rev = "d74f5d9" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 parqour = "0.1"
 thiserror = "2"
@@ -72,9 +72,9 @@ zarr-virtual = "0.1"
 # transitive pure-proj / isoline deps with workspace git revisions.
 [patch.crates-io]
 ruzstd = { path = "vendor/ruzstd" }
-pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
-pure-proj-core = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
-pure-proj-sensor = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
+pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "790d7d2" }
+pure-proj-core = { git = "https://github.com/moradology/pure-proj", rev = "790d7d2" }
+pure-proj-sensor = { git = "https://github.com/moradology/pure-proj", rev = "790d7d2" }
 isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
 
 [profile.release]
