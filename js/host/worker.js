@@ -7,6 +7,7 @@ import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
+import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, rectsMeet } from "./gl/coverage.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
@@ -715,7 +716,10 @@ function drawFrame(epoch, requested) {
     return;
   }
   if (!nativeMode || !native || !curBounds) {
-    if (gl && (patches.front || patches.back)) presentFrame(false);
+    if (gl && (patches.front || patches.back)) {
+      presentFrame(false);
+      current.framePresented?.();
+    }
     return;
   }
   // Mid-install the previous draw list may reference evicted tiles. The
@@ -753,6 +757,7 @@ function drawFrame(epoch, requested) {
     if (frame.kind !== "lost") {
       display.presented({ painted, camera: curBounds });
       if (current.viewed && current.hasSamples) current.paintedData = true;
+      current.framePresented?.();
     }
   } finally {
     if (query) {
@@ -2631,6 +2636,54 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     };
   }
   let firstEmitMs = null;
+  // `firstEmitMs` is the engine's first emit: it precedes any draw and may be rows the camera
+  // does not show (issue #60). `firstPaintMs` is the first presented frame holding this run's
+  // pixels inside the camera. What the run has uploaded is kept (bounded) until that frame or
+  // the run's end, so a camera that looks away before the frame and comes back still counts:
+  // `paintStrips` for native strips, `paintRects` for patches (composite and map screen patches
+  // as EPSG:3857 rectangles, window patches as canvas pixels).
+  let firstPaintMs = null;
+  const paintStrips = new StripCoverage(), paintRects = [];
+  const georeferenced = isMap || Boolean(msg.composite);
+  // Only the current run reports, while it streams or after its `done` (a render that completes
+  // before its frame). A cancelled, retiring, failed or superseded run never does.
+  const paintable = () => run === current && (run.active || run.state === "done");
+  const notePatch = (rect) => {
+    if (firstPaintMs !== null || !paintable()) return;
+    const [x, y, w, h] = rect;
+    keepNewest(paintRects, georeferenced ? gridRect(bounds, width, height, rect) : [x, y, x + w, y + h]);
+  };
+  const paintVisible = () => {
+    const camera = curBounds;
+    if (paintRects.length) {
+      if (!georeferenced) return paintRects.some((rect) => rectsMeet(rect, [0, 0, canvas.width, canvas.height]));
+      if (!camera) return false;
+      // A composite is drawn once, at the world copy nearest the camera; screen patches never wrap.
+      if (msg.composite && !(native?.viewportComposite && !native.stale)) return false;
+      const shift = msg.composite ? drawnCopy(bounds, (camera[0] + camera[2]) / 2) : 0;
+      const view = [camera[0] - shift, camera[1], camera[2] - shift, camera[3]];
+      return paintRects.some((rect) => rectsMeet(rect, view));
+    }
+    if (!paintStrips.size || !camera || !native?.stripVisible) return false;
+    const region = boundsRegion(camera);
+    return paintStrips.some((desc) => native.stripVisible(desc, region));
+  };
+  // Called after every presented frame of this run.
+  run.framePresented = () => {
+    if (firstPaintMs !== null) return;
+    // The frame is on screen now: the probes below are not part of the time it took.
+    const presentedAt = performance.now();
+    if (paintable() && !paintVisible()) return;
+    paintStrips.clear();
+    paintRects.length = 0;
+    if (!paintable()) return;
+    firstPaintMs = presentedAt - t0;
+    self.postMessage({ type: "firstPaint", qid, viewportId: msg.viewportId, firstPaintMs, firstEmitMs });
+  };
+  const present = (backOnly) => {
+    presentFrame(backOnly);
+    if (surface.name === "active") run.framePresented();
+  };
   let totalBytesIn = 0;
   let httpGets = 0;
   let fragsEmitted = 0;
@@ -2655,7 +2708,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     gate.close();
     requestDraw();
   }
-  function finishNativeUpload(queryId) {
+  function finishNativeUpload(desc) {
+    const queryId = desc[0];
+    // The host draws relayed strips: it measures its own first paint.
+    if (firstPaintMs === null && !relay && paintable()) paintStrips.add(desc);
     run.hasSamples = true;
     fragsEmitted++;
     const now = performance.now();
@@ -2668,6 +2724,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         qid: queryId,
         viewportId: msg.viewportId,
         firstEmitMs,
+        firstPaintMs,
         elapsedMs: now - t0,
         bytesIn: totalBytesIn,
         fragsEmitted,
@@ -2690,7 +2747,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     frameUploads++;
     totals.stripUploads++;
     totals.rows += desc[6];
-    finishNativeUpload(desc[0]);
+    finishNativeUpload(desc);
   };
   // Resume pumping on the next macrotask (deduplicated).
   function queuePump() {
@@ -2778,7 +2835,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
-          if (dirty) presentFrame(!isMap);
+          if (dirty) present(!isMap);
           dirty = false;
           queuePump();
         }
@@ -2815,17 +2872,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             // Viewport reductions publish patch rectangles directly. The first patch establishes
             // one derived R32UI texture that will also receive subsequent style changes.
             dropAllTiles("viewport composite");
-            native.beginViewportComposite(bounds,width,height);
+            native.beginViewportComposite(bounds,width,height,rec.query);
             syncFixedGpuBytes();
             run.manifests = false;
             run.to("streaming",{view:rec.query});
             self.postMessage({type:"nativeView",qid:rec.query,viewportId:msg.viewportId,rowStreaming:false,proof:liveCounters()});
           }
           const ptr = abi.fragmentPtr(rec.token);
-          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4));
+          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4),rec.query);
           stripBytes += rec.len;
           fragsEmitted++;
           firstEmitMs ??= performance.now() - t0;
+          // A composite patch is a rectangle of the planned viewport; the host measures relayed ones.
+          if (!relay) notePatch(rec.rect);
           display.touch();
           requestDraw();
         } finally {abi.releaseFrag(rec.token);}
@@ -2839,13 +2898,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         dirty = true;
 
         fragsEmitted++;
+        notePatch(rec.rect);
         const now = performance.now();
         if (firstEmitMs === null) {
           firstEmitMs = now - t0;
         }
         if (now - lastProgressPost > 30) {
           lastProgressPost = now;
-          presentFrame(!isMap);
+          present(!isMap);
           dirty = false;
           self.postMessage({
             proof:liveCounters(),
@@ -2854,6 +2914,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             viewportId: msg.viewportId,
             elapsedMs: now - t0,
             firstEmitMs,
+            firstPaintMs,
             bytesIn: totalBytesIn,
             httpGets,
             fragsEmitted,
@@ -2879,8 +2940,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
       } else if (code === 7 || code === 10) {
         const token = rec.token;
+        let desc;
         try {
-          const desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
+          desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
             rec.rowCount,rec.tileWidth,rec.tileHeight,rec.dtype,rec.poolId];
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = rec.len;
@@ -2918,7 +2980,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         } finally {
           abi.releaseFrag(token);
         }
-        if (finishNativeUpload(rec.query)) break;
+        if (finishNativeUpload(desc)) break;
       } else if (code === 3) {
         // Done is atomic: everything that can fail (a GL allocation in the commit, the sketch
         // read) runs while the run is still live, so a failure ends it Failed through the
@@ -2932,9 +2994,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         else if (isMap && gl && patches.back) {
           // Swap first, then present with the active curBounds so nothing ever snaps back!
           if (!patches.swap()) throw new Error("WebGL2 patch mask clear failed");
-          presentFrame(false);
+          present(false);
         } else {
-          presentFrame(true);
+          present(true);
         }
         const elapsedMs = performance.now() - t0;
         const { histogram } = rec;
@@ -2949,6 +3011,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
+          // Null while the frame showing the first visible rows is still to come (`firstPaint`).
+          firstPaintMs,
           totalBytesIn,
           httpGets,
           fetchedUrls: [...fetchedUrls],
@@ -2961,7 +3025,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // More CPU work (a planning step or decoding) is ready. Keep going
         // while this turn's slice has room; otherwise resume next turn.
         if (!slice.exhausted) continue;
-        if (dirty) presentFrame(!isMap);
+        if (dirty) present(!isMap);
         dirty = false;
         queuePump();
         break;
@@ -2973,7 +3037,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
     }
     if (dirty && run.live) {
-      presentFrame(!isMap);
+      present(!isMap);
     }
   };
 

@@ -59,14 +59,16 @@ export class RelayForwarder {
     this.claimBytes = needsClaim ? this.plannedClaimBytes : 0;
   }
 
-  beginViewportComposite(bounds,width,height) {
+  // `query` is the engine query the composite belongs to: the host credits a patch to the plan
+  // that emitted it, never to the plan that happens to be current when it arrives.
+  beginViewportComposite(bounds,width,height,query) {
     this.viewportBytes = width*height*4;
-    this.sink.op({op:"viewportComposite",bounds,width,height});
+    this.sink.op({op:"viewportComposite",bounds,width,height,query});
   }
 
-  uploadCompositePatch(rect,words) {
+  uploadCompositePatch(rect,words,query) {
     const values = copy(words);
-    this.sink.op({op:"compositePatch",rect,values},[values.buffer],values.byteLength);
+    this.sink.op({op:"compositePatch",rect,values,query},[values.buffer],values.byteLength);
   }
 
   upload(desc, values) {

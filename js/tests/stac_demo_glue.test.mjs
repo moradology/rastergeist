@@ -317,7 +317,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     const stats = { httpBlockFetches: 7, bytesBlocks: 4096, blocksFetched: 9, unitsEmitted: 3 };
     p.worker.emit({ type: "done", viewportId: p.client.renderId - 1, stats, firstEmitMs: 1, elapsedMs: 2 });
     assert.match(p.status(), /^Streaming/, "a superseded viewport's done is ignored");
-    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 12, elapsedMs: 80 });
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 5, firstPaintMs: 12, elapsedMs: 80 });
     assert.equal(p.status(), "Done — 4.0 KiB (7 GETs / 9 blks)");
     assert.equal(p.$("mTime").textContent, "12 / 80 ms");
   });

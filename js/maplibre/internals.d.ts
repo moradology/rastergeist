@@ -54,6 +54,18 @@ export declare function invert4(m: ArrayLike<number>): Float64Array | null;
 export declare function cameraCenter3857(m: ArrayLike<number>): [number, number] | null;
 export declare function relativeMatrix(m: ArrayLike<number>, center: readonly [number, number]): Float64Array;
 export declare function splitDf64(v: number): [number, number];
+/**
+ * Per world copy of a scene at origin (ox, oy): planes [a, b, c], a*x + b*y + c >= 0 inside.
+ * The returned lists are scratch storage, valid until the next call.
+ */
+export type StripRegion = (ox: number, oy: number, left: number, right: number) => number[][][];
+/**
+ * The view frustum (sides, near and far) and Mercator cap of one frame; `u64` is
+ * `relativeMatrix(m, center)`, `copies` the world-copy indices the frame drew. `at(x, y)` is
+ * the plane set of a single origin at world (x, y).
+ */
+export declare function frustumRegion(u64: ArrayLike<number>, center: readonly [number, number], copies: Iterable<number>):
+  StripRegion & { at(x: number, y: number): number[][] };
 export declare function emulateVertexF32(u32: ArrayLike<number>, originHi: readonly number[], originLo: readonly number[],
   offHi: readonly number[], offLo: readonly number[]): [number, number, number, number];
 export declare function visibleBounds3857(m: ArrayLike<number>, width: number, height: number, options?: { maxExtent?: number }):
@@ -79,7 +91,7 @@ export declare class SharedTileRenderer {
   static wireBytes(op: { op: string; [key: string]: unknown }): number;
   /** Upload-budget bytes of an op: its wire bytes plus, for a `POOL`-bearing Manifest v4, the pool it allocates. */
   static cost(op: { op: string; [key: string]: unknown }): number;
-  apply(op: { op: string; [key: string]: unknown }): void;
+  apply(op: { op: string; [key: string]: unknown }): boolean | void;
   dispose(): void;
   readonly gpuBytes: number;
   /** Whether the installed view is a paged one (Manifest v4). */
@@ -88,4 +100,6 @@ export declare class SharedTileRenderer {
   readonly drawsData: boolean;
   /** Upload the page-table rows that changed; returns the bytes sent. */
   flushPages(): number;
+  /** Whether a strip's rows are drawn inside `region` (see `frustumRegion`). */
+  stripVisible(desc: ArrayLike<number>, region: StripRegion): boolean;
 }
