@@ -205,11 +205,14 @@ export class PagedView {
       }
       this.pool = this.pools.get(record?.rawLayer?.bindings[0].poolId ?? layer?.bindings[0].poolId ?? 0) ?? null;
       if (record && !this.pool) throw Error("Manifest v4 names pages before any POOL");
-      this.gpuLayer = layer;
-      if (layer && record) {
+      // The primary layer is the first drawn scene's, the one `paged` and dataPass() use: the
+      // first wire layer can belong to a scene the manifest culled, with another arity.
+      const primary = record?.rawLayer ?? layer;
+      this.gpuLayer = primary;
+      if (primary && record) {
         this.invalidatePan("layer");
         this.enableRaw();
-        this.rawPass.install(layer, plan.scenes.map(s => s.rawLayer).filter(Boolean));
+        this.rawPass.install(primary, plan.scenes.map(s => s.rawLayer).filter(Boolean));
       }
       // GPU composite stacks may reference the same physical group multiple times (different logical indices).
       const keyOf = scene => plan.stack ? `${scene.group}:${scene.index}` : scene.group;
@@ -334,7 +337,9 @@ export class PagedView {
   // Analytics go back through the engine. A stack request returns the scene words in
   // manifest order, which is also the order of Rust's reduction slots.
   readAnalytics([group, ifd, x, y], first, width, rows) {
-    if (this.availability !== RENDERER_STATE.INSTALLED || !this.pool?.geometry) return null;
+    // Analytics words live in the R32UI pool only: a band pool (R16I, R32F ...) or an RGBA8
+    // pool has no integer word to read back.
+    if (this.availability !== RENDERER_STATE.INSTALLED || !this.pool?.wordReadable) return null;
     if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
     const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
     // Each scene reads straight into its slice: no per-scene array, no copy.
@@ -524,7 +529,9 @@ export class PagedView {
       fade = scene.flash ? Math.max(0, 1 - (now - scene.flash.at) / 300) : 0;
       gl.uniform3f(pass.u_strip, scene.flash?.y ?? 0, scene.flash?.end ?? 0, fade);
     } else {
-      if (scene.rawLayer && scene.rawLayer !== this.gpuLayer) active = this.rawPass.pass(scene.rawLayer);
+      // A raw scene draws with the program of its own layer, never the frame's data pass
+      // when that was built for another layer.
+      if (scene.rawLayer && scene.rawLayer !== this.rawPass.layer) active = this.rawPass.pass(scene.rawLayer);
       if (this.passContext.usePass(active)) {
         this.bindPagedPass(active, scene);
       } else {

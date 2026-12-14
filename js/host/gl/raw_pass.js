@@ -195,6 +195,18 @@ export class RawPass {
     return info;
   }
 
+  // Link (or reuse) the Tier-1 program of a layer signature. Every program is stamped with
+  // the binding count its sampler declarations were generated for (`rawArity`).
+  _tier(signature, layer, rgb) {
+    let pass = this.tiers.get(signature);
+    if (!pass) {
+      pass = program(this.gl, this.fragment(false, layer, rgb), this.sources[0]);
+      pass.rawArity = layer.bindings.length;
+      this.tiers.set(signature, pass);
+    }
+    return pass;
+  }
+
   install(layer, layers = null) {
     this.layer = layer;
     this._seenShapes.clear();
@@ -206,17 +218,13 @@ export class RawPass {
     this.shapes = new Set([this.shape]);
     this.offsets = this.ring.update(layer.segments);
     this.boundLayer = layer;
-    if (!this.tiers.has(this.signature)) {
-      this.tiers.set(this.signature, program(this.gl, this.fragment(false, layer, this.rgb), this.sources[0]));
-    }
+    this._tier(this.signature, layer, this.rgb);
     if (layers) {
       for (const sceneLayer of layers) {
         if (!sceneLayer || sceneLayer === layer) continue;
         const info = this._meta(sceneLayer);
         this.shapes.add(info.shape);
-        if (!this.tiers.has(info.signature)) {
-          this.tiers.set(info.signature, program(this.gl, this.fragment(false, sceneLayer, info.rgb), this.sources[0]));
-        }
+        this._tier(info.signature, sceneLayer, info.rgb);
       }
     }
   }
@@ -246,37 +254,43 @@ export class RawPass {
     this._requested.add(shape);
     const first = !this._seenShapes.has(shape);
     this._seenShapes.add(shape);
-    if (!this.tiers.has(signature)) {
-      this.tiers.set(signature, program(this.gl, this.fragment(false, layer, rgb), this.sources[0]));
-    }
+    const tier = this._tier(signature, layer, rgb);
     // A stable draw order larger than the LRU would otherwise evict every
     // specialization before its next poll. Overflow misses can use Tier 1.
     if ((first || this._requested.size > this.cache.limit) && !this.cache.entries.has(shape)) {
-      return this.tiers.get(signature);
+      return tier;
     }
-    return (
-      this.cache.get(shape, this.sources[0], () => this.fragment(true, layer, rgb)) ??
-      this.tiers.get(signature)
-    );
+    const compiled = this.cache.get(shape, this.sources[0], () => this.fragment(true, layer, rgb));
+    if (!compiled) return tier;
+    // A shape embeds its signature, so a specialization has its layer's arity.
+    compiled.rawArity ??= layer.bindings.length;
+    return compiled;
   }
 
   bind(pass, pools, scene, lut) {
     const gl = this.gl,
-      layer = scene.rawLayer;
+      layer = scene.rawLayer,
+      n = layer.bindings.length;
+    // A program declares raw0..raw{arity-1}: a scene of another arity would leave samplers
+    // on unit 0 (two sampler types on one unit) or address uniforms the program lacks.
+    if (pass.rawArity !== n) {
+      throw Error(`Raw pass built for ${pass.rawArity} bindings cannot draw a scene with ${n}`);
+    }
     if (this.boundLayer !== layer) {
       this.offsets = this.ring.update(layer.segments);
       this.boundLayer = layer;
     }
     this.ring.bind(this.binding);
-    if (!pass.rawInitialized) {
+    // Sampler units are program state, set once: `rawUnits` is how many bindings have theirs.
+    if (pass.rawUnits !== n) {
       gl.uniformBlockBinding(pass.p, gl.getUniformBlockIndex(pass.p, "Expression"), this.binding);
-      layer.bindings.forEach((_, i) => {
+      for (let i = 0; i < n; i++) {
         gl.uniform1i(pass["raw" + i], dataUnit(i));
         gl.uniform1i(pass["table" + i], tableUnit(i));
-      });
+      }
       gl.uniform1i(pass.u_lut, rampUnit);
       gl.uniform3fv(pass.u_bg, BG);
-      pass.rawInitialized = true;
+      pass.rawUnits = n;
     }
     gl.activeTexture(gl.TEXTURE0 + rampUnit);
     gl.bindTexture(gl.TEXTURE_2D, lut);

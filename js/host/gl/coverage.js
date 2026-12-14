@@ -160,8 +160,9 @@ export function keepNewest(list, item, limit = 64) {
  * The strips of one query uploaded so far, kept until their first paint is decided: a camera
  * that looks away when they arrive may come back to them without another upload. Rows of one
  * tile merge into runs (strip descriptors with a widened row range), exactly: only touching or
- * overlapping rows merge. At most `limit` runs are kept; past that the oldest tile is forgotten,
- * which can only delay a first paint, never claim one for rows that were not uploaded.
+ * overlapping rows merge. At most `limit` runs are kept; past that the tile least recently
+ * added to is forgotten (never the one being appended to while another remains), which can
+ * only delay a first paint, never claim one for rows that were not uploaded.
  */
 export class StripCoverage {
   constructor(limit = 256) {
@@ -174,7 +175,9 @@ export class StripCoverage {
   add(desc) {
     const key = `${desc[2]}/${desc[3]}/${desc[4]}/${desc[7]}/${desc[10]}`;
     let start = desc[5], end = start + desc[6], runs = this.tiles.get(key);
-    if (!runs) this.tiles.set(key, runs = []);
+    // Map order is recency order: re-insert the tile being appended to as the newest.
+    if (runs) this.tiles.delete(key);
+    this.tiles.set(key, runs ??= []);
     for (let i = runs.length - 1; i >= 0; i--) {
       const run = runs[i];
       if (run[5] > end || run[5] + run[6] < start) continue;
@@ -191,6 +194,7 @@ export class StripCoverage {
     while (this.size > this.limit) {
       const [oldest, dropped] = this.tiles.entries().next().value;
       if (dropped === runs) {
+        // The active tile is the newest key, so it is first only when it is the only one.
         runs.shift();
         this.size--;
       } else {

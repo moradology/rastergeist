@@ -337,8 +337,10 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
     const first = change(h);
     const reason = { upload: "page", drawList: "pages", scenes: "layer", palette: "style", resample: "style", discrete: "style" }[name] ?? name;
     const f = first ?? h.draw(h.at(3, 0));
-    assert.equal(f.kind, "full", name);
-    assert.equal(f.miss, reason, name);
+    // clear() frees the ring and leaves nothing to draw: the next pan allocates no new one.
+    assert.equal(f.kind, name === "clear" ? "direct" : "full", name);
+    assert.equal(f.miss, name === "clear" ? "empty" : reason, name);
+    if (name === "clear") assert.equal(h.r.panCacheBytes, 0, name);
     // The re-anchored ring serves the next pan again.
     if (!["clear", "layer", "scenes", "zoom"].includes(name)) {
       assert.equal(h.draw(h.at(5, 0), name === "meshOverlay").kind, "pan", name);
@@ -1510,4 +1512,68 @@ test("issue #125: fixedGpuBytes excludes evictable panCacheBytes and scene geome
   assert.ok(peakDuringBufferData <= tightCap, `peak ${peakDuringBufferData} exceeded cap ${tightCap}`);
   h.r.dispose();
   assert.equal(h.g.live.size, 0);
+});
+
+// ---- Sweep #5: releasePan resets its whole state with or without a ring ------------------------
+
+const panState = (r) => [r.pan.rearm, r.pan.sampledScene, r.pan.sampledRef, r.pan.sampledWorld, r.pan.windowVersions, r.pan.signature];
+
+test("sweep 5: resize -> clear -> draw allocates no ring for an empty renderer and drops the sampled scene", () => {
+  const h = setup();
+  h.prime();
+  // An upload inside the ring records the scene (and its mesh) the ring sampled.
+  h.r.manifest(updateScene(h.s, [[V4.EVICT, 1], [V4.MAP, 0, 1, 0, 1]]));
+  h.r.upload(...h.s.strips[1]);
+  assert.equal(h.r.pan.sampledScene, h.r.paged);
+  assert.ok(h.r.pan.windowVersions?.length);
+  // A floor frame at a new size frees the ring and re-arms it: no painted frame ran to reserve it.
+  assert.equal(h.r.draw(h.at(3, 0), 32, 48, false, { paint: false }).kind, "floor");
+  assert.equal(h.r.panCacheBytes, 0);
+  assert.deepEqual(panState(h.r), [true, null, null, null, null, null], "re-armed, nothing sampled retained");
+  h.r.clear();
+  assert.deepEqual(panState(h.r), [false, null, null, null, null, null], "clear() disarms a ring that no longer exists");
+  // Static frames and pans of the cleared renderer never allocate a ring.
+  const objects = h.g.live.size, bytes = h.g.bytes;
+  for (const dx of [3, 4, 5, 5]) {
+    const f = h.r.draw(h.at(dx, 0), 32, 48, false);
+    assert.equal(f.kind, "direct");
+    assert.equal(h.r.panCacheBytes, 0);
+  }
+  assert.deepEqual([h.g.live.size, h.g.bytes], [objects, bytes], "no GL object or byte appeared");
+  assert.equal(h.r.pan.tex, null);
+  assert.ok(h.r.panStats.misses.empty >= 1, "a pan of an empty renderer bypasses the ring");
+  h.r.dispose();
+  assert.equal(h.g.live.size, 0);
+});
+
+test("sweep 5: a re-armed ring is still reserved by the next painted frame, and a cold failure does not re-arm", () => {
+  const h = setup();
+  h.prime();
+  assert.equal(h.r.draw(h.at(3, 0), 32, 48, false, { paint: false }).kind, "floor");
+  assert.equal(h.r.pan.rearm, true);
+  // The same camera, painted: not a pan, yet the resized ring comes back on this frame.
+  const f = h.r.draw(h.at(3, 0), 32, 48, false);
+  assert.deepEqual([f.kind, h.r.panCacheBytes, h.r.pan.rearm], ["full", 32 * 48 * 4, false]);
+  assert.equal(h.r.draw(h.at(5, 0), 32, 48, false).kind, "pan");
+  h.r.dispose();
+
+  // commit() into a budget with no room: the failed first allocation leaves the ring disarmed,
+  // so static frames stay idle instead of retrying the allocation every frame.
+  const tight = setup();
+  tight.r.byteCap = tight.r.gpuBytes;
+  tight.r.commit(tight.W, tight.H);
+  assert.deepEqual([tight.r.panCacheBytes, tight.r.pan.rearm], [0, false]);
+  assert.equal(tight.draw(tight.at(0, 0)).miss, "idle");
+  tight.r.dispose();
+
+  // A renderer that never installed a view does not allocate on a pan either.
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...a) => createTexture(gl, ...a), undefined, undefined, { panCache: true });
+  r.layer("src", "b0");
+  r.style(0, 140, true, rampLut(), false);
+  r.draw([0, 0, 10, 10], 64, 48, false);
+  assert.equal(r.draw([1, 0, 11, 10], 64, 48, false).miss, "empty");
+  assert.deepEqual([r.panCacheBytes, r.pan.tex], [0, null]);
+  r.dispose();
+  assert.equal(g.live.size, 0);
 });

@@ -726,6 +726,12 @@ export class PagePool {
     return samples[i] >>> 0;
   }
 
+  /** Whether the pool stores R32UI words, the only format read()/readRect() can read back. */
+  get wordReadable() {
+    const g = this.geometry;
+    return Boolean(g) && !g.rgba && (g.format ?? "R32UI") === "R32UI";
+  }
+
   // How the driver reads the R32UI attachment bound to READ_FRAMEBUFFER. RGBA_INTEGER +
   // UNSIGNED_INT is the one integer read every WebGL2 implementation must accept; many
   // also offer RED_INTEGER + UNSIGNED_INT as the implementation-chosen pair, which moves a
@@ -761,6 +767,9 @@ export class PagePool {
       this.releaseReadScratch();
       return null;
     }
+    // An integer read of a normalized, signed or float attachment is INVALID_OPERATION and
+    // leaves zeros behind: answer null like any other failed readback.
+    if (!this.wordReadable) return null;
     if (out && out.length < offset + width * height) throw RangeError("readRect output is too short");
     const words = out ?? new Uint32Array(width * height);
     if (!width || !height) return words;
@@ -820,7 +829,7 @@ export class PagePool {
   // inspection; the pool keeps no CPU copy), or null when the texel is not resident.
   read(ifd, x, y, group = this.group) {
     const gl = this.gl, at = this.locate(ifd, x, y, group);
-    if (!at || this.geometry.rgba || gl.isContextLost?.()) return null;
+    if (!at || !this.wordReadable || gl.isContextLost?.()) return null;
     this.readFbo ??= gl.createFramebuffer();
     if (!this.readFbo) return null;
     return withReadFbo(gl, this.readFbo, gl.TEXTURE_2D_ARRAY, this.tex, at[2], () => {
