@@ -486,6 +486,7 @@ impl Engine {
                 && matches!(
                     spec.compression,
                     cogzilla_codec::Compression::None
+                        | cogzilla_codec::Compression::Lzw
                         | cogzilla_codec::Compression::Deflate
                         | cogzilla_codec::Compression::Zstd
                 ) {

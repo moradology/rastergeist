@@ -117,7 +117,7 @@ impl BlockDescriptor {
         let scratch = match self.spec.compression {
             Compression::None => 0,
             Compression::Deflate => 48 << 10,
-            Compression::Lzw => 4096 * 8,
+            Compression::Lzw => rg_format::LZW_STREAM_BYTES,
             Compression::Zstd => {
                 rg_format::zstd_scratch_bytes(self.zstd_window(), self.len as usize)?
             }
@@ -167,7 +167,7 @@ impl BlockDescriptor {
         if let SinkMode::Window { rows } = self.sink_mode
             && (rows == 0
                 || rows > u16::MAX.into()
-                || matches!(self.spec.compression, Compression::Jpeg | Compression::Lzw))
+                || matches!(self.spec.compression, Compression::Jpeg))
         {
             return Err(DescError("invalid row window"));
         }

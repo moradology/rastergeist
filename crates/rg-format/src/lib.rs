@@ -41,6 +41,9 @@ pub use cog::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
 };
 
+/// Fixed dictionary and pending phrase storage for incremental TIFF LZW.
+pub const LZW_STREAM_BYTES: usize = size_of::<tifflzw::StreamingDecoder>();
+
 #[derive(Debug, Error)]
 pub enum FormatError {
     #[error("Zarr format error: {0}")]

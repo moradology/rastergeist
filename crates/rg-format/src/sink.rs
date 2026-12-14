@@ -420,14 +420,6 @@ impl RowSink {
         &mut self.buf[pos..end]
     }
 
-    /// Move past `n` bytes written to `spare()` without publishing rows yet.
-    /// For codecs that emit many short runs per push; follow with `commit`.
-    #[inline]
-    pub(crate) fn advance(&mut self, n: usize) {
-        debug_assert!(n <= self.limit - self.written);
-        self.written += n;
-    }
-
     /// Accept `n` bytes written to `spare()`, reverse any rows they complete,
     /// and return the new watermark.
     pub(crate) fn commit(&mut self, n: usize) -> Result<u32, FormatError> {
@@ -473,31 +465,6 @@ impl RowSink {
     pub(crate) fn raw_history(&self) -> Option<&[u8]> {
         (!self.is_window() && matches!(self.predictor, PredictorState::None))
             .then(|| &self.buf[..self.written])
-    }
-
-    /// LZ77-style copy within `raw_history`: repeat its last `len` bytes and
-    /// append `last`, without publishing. Returns `false`, writing nothing, if
-    /// that would overrun the block. Only valid when `raw_history` is `Some`.
-    ///
-    /// Under a short horizon the repeat is cut exactly at the horizon instead.
-    #[inline]
-    pub(crate) fn repeat_tail(&mut self, len: usize, last: u8) -> bool {
-        debug_assert!(self.raw_history().is_some_and(|h| h.len() >= len));
-        let start = self.written;
-        let room = self.limit - start;
-        if len < room {
-            self.buf.copy_within(start - len..start, start);
-            self.buf[start + len] = last;
-            self.written += len + 1;
-            return true;
-        }
-        if !self.is_short() {
-            return false;
-        }
-        // Cut at the horizon: `last`, and any tail of the repeat, are never needed.
-        self.buf.copy_within(start - len..start - len + room, start);
-        self.written += room;
-        true
     }
 
     /// Validate that every row up to the horizon was decoded and hand it over.

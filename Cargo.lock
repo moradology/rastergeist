@@ -97,15 +97,13 @@ dependencies = [
 
 [[package]]
 name = "cmaps"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
+version = "0.1.1"
+source = "git+https://github.com/moradology/cmaps?rev=98d1eba#98d1eba8b3173c5e6df7ac9db8e20616fa6f0a1e"
 
 [[package]]
 name = "cog-header"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7abd125bcfdb62fd8f2a402d2fcecf48e224e3c5ce6f4fb33c1cba70104aa7d"
+version = "0.2.1"
+source = "git+https://github.com/moradology/cog-header?rev=46525f1#46525f18987128d2aa5d483e19c741a032053249"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -396,6 +394,7 @@ dependencies = [
  "rg-format",
  "rg-transport",
  "thiserror",
+ "weezl",
 ]
 
 [[package]]
@@ -684,9 +683,8 @@ dependencies = [
 
 [[package]]
 name = "tifflzw"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dc5fac907117242805cb863718772c04ece72e0533b666b9e6696fc49153120"
+version = "0.1.1"
+source = "git+https://github.com/moradology/tifflzw?rev=0820a42#0820a4267205f1e535600ab8c6336bae0599abc6"
 
 [[package]]
 name = "twox-hash"

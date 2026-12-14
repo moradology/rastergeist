@@ -13,6 +13,7 @@ cogzilla-codec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+weezl = "0.1"
 flate2.workspace = true
 
 [[bench]]

@@ -36,7 +36,7 @@ unsafe impl GlobalAlloc for Meter {
 }
 
 fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_rows: u32) {
-    let sink_mode = if matches!(codec, Compression::Lzw | Compression::Jpeg) {
+    let sink_mode = if matches!(codec, Compression::Jpeg) {
         SinkMode::Full
     } else {
         SinkMode::Window { rows: window_rows }

@@ -94,8 +94,7 @@ impl StreamBlockDecoder {
 
     /// Validate that `spec` and `mode` are supported without allocating decoder buffers.
     pub fn validate_mode(spec: BlockSpec, mode: SinkMode) -> Result<(), FormatError> {
-        if matches!(mode, SinkMode::Window { .. })
-            && matches!(spec.compression, Compression::Lzw | Compression::Jpeg)
+        if matches!(mode, SinkMode::Window { .. }) && matches!(spec.compression, Compression::Jpeg)
         {
             return Err(FormatError::InvalidWindow);
         }
@@ -164,7 +163,7 @@ impl StreamBlockDecoder {
                 Compression::None => Codec::Uncompressed(UncompressedDecoder),
                 Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
                 Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
-                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::new()),
+                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::Idle),
                 Compression::Jpeg => Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables)),
                 _ => unreachable!("validated by validate_mode"),
             }
@@ -291,7 +290,7 @@ impl StreamBlockDecoder {
                 }
                 Codec::Deflate(c) => c.push_partial(input, sink, last),
                 Codec::Zstd(c) => c.push_partial(input, sink),
-                Codec::Lzw(c) => c.push_partial(input, sink, last).map(|()| input.len()),
+                Codec::Lzw(c) => c.push_partial(input, sink, last),
                 Codec::Jpeg(c) => c.push(input, sink).map(|()| input.len()),
             }
         })
