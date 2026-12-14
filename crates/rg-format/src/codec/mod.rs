@@ -92,12 +92,8 @@ impl StreamBlockDecoder {
         Self::with_mode(spec, buf, jpeg_tables, SinkMode::Full)
     }
 
-    pub fn with_mode(
-        spec: BlockSpec,
-        buf: Vec<u8>,
-        jpeg_tables: Option<&[u8]>,
-        mode: SinkMode,
-    ) -> Result<Self, FormatError> {
+    /// Validate that `spec` and `mode` are supported without allocating decoder buffers.
+    pub fn validate_mode(spec: BlockSpec, mode: SinkMode) -> Result<(), FormatError> {
         if matches!(mode, SinkMode::Window { .. })
             && matches!(spec.compression, Compression::Lzw | Compression::Jpeg)
         {
@@ -129,18 +125,16 @@ impl StreamBlockDecoder {
         if !crate::predictor::supports_predictor(spec.predictor, spec.sample_type) {
             return Err(unsupported());
         }
-        let sink = RowSink::new(spec, buf, mode)?;
-        let codec = if let Some(chunk) = spec.zarr_codec {
+        if spec.zarr_codec.is_some() {
             if mode != SinkMode::Full {
                 return Err(FormatError::InvalidWindow);
             }
-            Codec::Zarr(Box::new(zarr::ZarrDecoder::new(chunk)?))
         } else {
             match spec.compression {
-                Compression::None => Codec::Uncompressed(UncompressedDecoder),
-                Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
-                Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
-                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::new()),
+                Compression::None
+                | Compression::Deflate
+                | Compression::Zstd
+                | Compression::Lzw => {}
                 Compression::Jpeg => {
                     if spec.sample_type != SampleType::Uint8
                         || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
@@ -148,9 +142,31 @@ impl StreamBlockDecoder {
                     {
                         return Err(unsupported());
                     }
-                    Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables))
                 }
                 _ => return Err(unsupported()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn with_mode(
+        spec: BlockSpec,
+        buf: Vec<u8>,
+        jpeg_tables: Option<&[u8]>,
+        mode: SinkMode,
+    ) -> Result<Self, FormatError> {
+        Self::validate_mode(spec, mode)?;
+        let sink = RowSink::new(spec, buf, mode)?;
+        let codec = if let Some(chunk) = spec.zarr_codec {
+            Codec::Zarr(Box::new(zarr::ZarrDecoder::new(chunk)?))
+        } else {
+            match spec.compression {
+                Compression::None => Codec::Uncompressed(UncompressedDecoder),
+                Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
+                Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
+                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::new()),
+                Compression::Jpeg => Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables)),
+                _ => unreachable!("validated by validate_mode"),
             }
         };
         Ok(Self {

@@ -25,6 +25,36 @@ pub fn table_overhead(len: usize) -> Option<usize> {
     len.checked_add(1024)
 }
 
+/// Peak simultaneous footprint across overlapping `[offset, offset + len)` byte
+/// intervals. For non-overlapping TIFF tiles this equals `max(footprint)` rather
+/// than `sum(footprint)`.
+pub fn max_overlap_footprint(
+    intervals: impl IntoIterator<Item = (u64, u32, usize)>,
+) -> Option<usize> {
+    let mut events = Vec::new();
+    for (offset, len, footprint) in intervals {
+        let end = offset.checked_add(u64::from(len))?;
+        if end > offset && footprint > 0 {
+            events.push((offset, true, footprint));
+            events.push((end, false, footprint));
+        }
+    }
+    // Half-open intervals `[start, end)`: process end (`false`) before start (`true`)
+    // at identical byte positions so adjacent tiles do not count as overlapping.
+    events.sort_unstable_by_key(|&(pos, is_start, _)| (pos, is_start));
+    let mut cur = 0usize;
+    let mut peak = 0usize;
+    for (_, is_start, weight) in events {
+        if is_start {
+            cur = cur.checked_add(weight)?;
+            peak = peak.max(cur);
+        } else {
+            cur -= weight;
+        }
+    }
+    Some(peak)
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("invalid remote decode descriptor: {0}")]
 pub struct DescError(pub &'static str);
@@ -397,5 +427,12 @@ impl BlockDescriptor {
             0
         };
         self.footprint()?.checked_add(tables)
+    }
+
+    /// Whether two blocks' half-open byte intervals `[offset, offset + len)` overlap.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let a_end = self.offset.saturating_add(u64::from(self.len));
+        let b_end = other.offset.saturating_add(u64::from(other.len));
+        self.offset < b_end && other.offset < a_end
     }
 }

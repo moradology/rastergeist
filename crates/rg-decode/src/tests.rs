@@ -515,11 +515,12 @@ fn external_state(w: &DecodeWorker, b: &BlockDescriptor) -> Option<ExternalState
 
 #[test]
 fn failed_fetch_end_fails_only_receiving_native_tiles() {
-    // Three native tiles share one GET: the first is ready, the second was
-    // already sent to the host, the third is still receiving.
+    // Three overlapping native tiles share one GET so all three are active
+    // simultaneously: the first is ready, the second was sent to the host,
+    // and the third is still receiving.
     let ready = native(0, 0, 8);
-    let sent = native(1, 8, 8);
-    let receiving = native(2, 16, 8);
+    let sent = native(1, 0, 16);
+    let receiving = native(2, 0, 24);
     let d = desc(vec![ready, sent, receiving]);
     let mut w = DecodeWorker::default();
     open(&mut w, &d);
@@ -650,4 +651,172 @@ fn cancelling_an_active_alias_sweep_allows_fresh_delivery_on_id_reuse() {
         }
     }
     assert_eq!(seen, [1, 2]);
+}
+
+#[test]
+fn sixteen_coalesced_deflate_blocks_fit_inside_two_mib_worker_with_bounded_peak() {
+    const N: usize = 16;
+    const W: u32 = 512;
+    const H: u32 = 512;
+    const WINDOW: u32 = 64;
+    let mut blocks = Vec::with_capacity(N);
+    let mut expected = BTreeMap::new();
+    let mut wire = Vec::new();
+    for i in 0..N {
+        let pixels: Vec<u8> = (0..(W * H * 2) as usize)
+            .map(|j| ((j / 64 + i * 13) & 0xff) as u8)
+            .collect();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&pixels).unwrap();
+        let compressed = z.finish().unwrap();
+        let offset = wire.len() as u64;
+        wire.extend_from_slice(&compressed);
+        let mut b = block(i as u32, offset, compressed.len() as u32);
+        b.spec.width = W;
+        b.spec.height = H;
+        b.spec.sample_type = SampleType::Uint16;
+        b.spec.compression = Compression::Deflate;
+        b.spec.byte_order = ByteOrder::Little;
+        b.sink_mode = SinkMode::Window { rows: WINDOW };
+        expected.insert(b.key, pixels);
+        blocks.push(b);
+    }
+    let single_fp = blocks[0].footprint().unwrap();
+    // Sum of all 16 footprints exceeds a 2 MiB worker's usable budget (~1.625 MiB).
+    let usable_2mib = (2 << 20) - (64 << 10) * 6;
+    assert!(single_fp * N > usable_2mib);
+
+    let d = desc(blocks);
+    let mut w = DecodeWorker::with_budget(usable_2mib).with_window_limit(WINDOW as u16);
+    open(&mut w, &d);
+
+    let expected_reserved = fetch_overhead(N).unwrap() + single_fp;
+    assert_eq!(w.reserved(), expected_reserved);
+    let mut peak_used = w.used();
+
+    let mut seen: BTreeMap<BlockKey, Vec<u8>> = BTreeMap::new();
+    let mut settled = 0usize;
+    let drain_events = |w: &mut DecodeWorker,
+                        seen: &mut BTreeMap<BlockKey, Vec<u8>>,
+                        settled: &mut usize,
+                        peak_used: &mut usize| {
+        while let Some(e) = w.next_event(64 << 10) {
+            match e {
+                Event::Strip {
+                    key,
+                    generation,
+                    rows,
+                    bytes,
+                    ..
+                } => {
+                    let out = seen.entry(key).or_default();
+                    assert_eq!(rows.start as usize * (W as usize * 2), out.len());
+                    out.extend_from_slice(bytes);
+                    w.ack_rows(key, generation, rows.end);
+                }
+                Event::Block {
+                    kind: BlockEnd::Settled { rows },
+                    ..
+                } => {
+                    assert_eq!(rows, H);
+                    *settled += 1;
+                }
+                Event::Progress { .. } => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+            *peak_used = (*peak_used).max(w.used());
+        }
+    };
+
+    for chunk in wire.chunks(16 << 10) {
+        loop {
+            match w.ingest(d.fetch, chunk) {
+                Ok(()) => break,
+                Err(DecodeError::WouldOverrun) => {
+                    drain_events(&mut w, &mut seen, &mut settled, &mut peak_used);
+                }
+                Err(e) => panic!("unexpected ingest error: {e:?}"),
+            }
+        }
+        peak_used = peak_used.max(w.used());
+        drain_events(&mut w, &mut seen, &mut settled, &mut peak_used);
+    }
+    w.fetch_end(d.fetch, true).unwrap();
+    drain_events(&mut w, &mut seen, &mut settled, &mut peak_used);
+
+    assert_eq!(settled, N);
+    assert_eq!(seen, expected);
+    assert_eq!(w.reserved(), 0);
+    assert!(!w.has_fetch(d.fetch));
+    assert!(peak_used <= STAGING_BYTES + expected_reserved);
+    assert!(peak_used < usable_2mib);
+}
+
+#[test]
+fn out_of_order_descriptors_do_not_deadlock_on_boundary_crossing_chunks() {
+    // Reversed byte order: [10..20) listed before [0..10).
+    let mut late = block(0, 10, 10);
+    late.spec.width = 5;
+    late.spec.height = 2;
+    late.sink_mode = SinkMode::Full;
+    let mut early = block(1, 0, 10);
+    early.spec.width = 5;
+    early.spec.height = 2;
+    early.sink_mode = SinkMode::Full;
+
+    let d = desc(vec![late, early]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+
+    let wire: Vec<u8> = (0u8..20).collect();
+    let mut seen: BTreeMap<BlockKey, Vec<u8>> = BTreeMap::new();
+    let mut settled = 0usize;
+    let drain_events =
+        |w: &mut DecodeWorker, seen: &mut BTreeMap<BlockKey, Vec<u8>>, settled: &mut usize| {
+            while let Some(e) = w.next_event(64) {
+                match e {
+                    Event::Strip {
+                        key,
+                        generation,
+                        rows,
+                        bytes,
+                        ..
+                    } => {
+                        seen.entry(key).or_default().extend_from_slice(bytes);
+                        w.ack_rows(key, generation, rows.end);
+                    }
+                    Event::Block {
+                        kind: BlockEnd::Settled { rows: 2 },
+                        ..
+                    } => *settled += 1,
+                    Event::Progress { .. } => {}
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
+        };
+
+    // Feed 5, 10 (crosses the 10-byte boundary), and 5 byte chunks.
+    for chunk in [&wire[0..5], &wire[5..15], &wire[15..20]] {
+        let mut retries = 0;
+        loop {
+            match w.ingest(d.fetch, chunk) {
+                Ok(()) => break,
+                Err(DecodeError::WouldOverrun) => {
+                    retries += 1;
+                    assert!(retries <= 4, "deadlocked on reversed descriptor");
+                    drain_events(&mut w, &mut seen, &mut settled);
+                }
+                Err(e) => panic!("unexpected ingest error: {e:?}"),
+            }
+        }
+        drain_events(&mut w, &mut seen, &mut settled);
+    }
+    w.fetch_end(d.fetch, true).unwrap();
+    drain_events(&mut w, &mut seen, &mut settled);
+
+    assert_eq!(settled, 2);
+    assert_eq!(seen[&early.key], wire[0..10]);
+    assert_eq!(seen[&late.key], wire[10..20]);
+    assert_eq!(w.reserved(), 0);
+    assert!(!w.has_fetch(d.fetch));
 }

@@ -125,7 +125,7 @@ impl Engine {
         };
         let mut strip = tile
             .filter(|_| !histogram_only)
-            .map(|_| StripData::new(out_size));
+            .map(|_| self.take_strip_buf(out_size));
         let mut fragment = Vec::new();
         let out = match strip.as_mut() {
             Some(data) => data.bytes_mut(),

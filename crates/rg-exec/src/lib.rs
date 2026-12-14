@@ -479,6 +479,7 @@ pub struct Engine {
     unreleased_frags: BTreeMap<FragToken, usize>,
     block_buf_pool: Vec<Vec<u8>>,
     frag_buf_pool: Vec<Vec<u8>>,
+    strip_buf_pool: Vec<Vec<u32>>,
     pool_bytes: usize,
 
     /// Active fetches & pending actions.
@@ -602,6 +603,7 @@ impl Engine {
             unreleased_frags: BTreeMap::new(),
             block_buf_pool: Vec::new(),
             frag_buf_pool: Vec::new(),
+            strip_buf_pool: Vec::new(),
             pool_bytes: 0,
             fetches: FetchTable::default(),
             planned_ranges: VecDeque::new(),
