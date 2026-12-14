@@ -735,6 +735,33 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(canvas.style.transform, "");
   });
 
+  test("rapid zoomIn click cancels pending 0 ms refresh timer before next rAF", async (t) => {
+    const { p, cameras } = await bootSingle();
+    const timers = fakeTimers(t);
+
+    const before = cameras().length;
+    const rendersBefore = p.worker.renders().length;
+    p.$("zoomIn").dispatch("click");
+    p.frame();
+    assert.deepEqual(timers.delays(), [0], "first click schedules a 0 ms refresh timer");
+
+    // Second click arrives before the 0 ms timer fires: must cancel the stale timer immediately.
+    p.$("zoomIn").dispatch("click");
+    assert.deepEqual(timers.delays(), [], "second click clears pending timer before next rAF");
+    timers.runAll();
+    await flush();
+    assert.equal(cameras().length, before, "cancelled timer must not push a premature camera");
+    assert.equal(p.worker.renders().length, rendersBefore, "cancelled timer must not trigger a premature render");
+
+    // Next rAF pushes the double-zoomed camera (scale 2.56 >= 2) and schedules a fresh 0 ms refresh.
+    p.frame();
+    assert.equal(cameras().length, before + 1);
+    assert.deepEqual(timers.delays(), [0]);
+    timers.runAll();
+    await flush();
+    assert.ok(p.worker.renders().length > rendersBefore, "settled double-zoom renders once");
+  });
+
   test("single viewport transforms on small resize, refills on large resize, and re-anchors on paint", async (t) => {
     const { p, painted, canvas, cameras } = await bootSingle();
     const timers = fakeTimers(t);

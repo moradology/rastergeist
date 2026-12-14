@@ -79,6 +79,11 @@ const archive = values.replay ? await recording(resolve(values.replay), false) :
 function replaceOnce(src, target, replacement, label) {
   const idx = src.indexOf(target);
   assert.ok(idx !== -1, `Instrumentation anchor missing (${label}): ${JSON.stringify(target)}`);
+  assert.equal(
+    src.indexOf(target, idx + 1),
+    -1,
+    `Instrumentation anchor not unique (${label}): ${JSON.stringify(target)}`,
+  );
   return src.slice(0, idx) + replacement + src.slice(idx + target.length);
 }
 
@@ -157,9 +162,31 @@ self.fetch = async (...args) => {
 
   out = replaceOnce(
     out,
-    "if (!installManifest()) {",
-    `const __ti = performance.now(); const __instOk = installManifest(); prof.installMs += performance.now() - __ti; if (!__instOk) {`,
+    "  function installManifest() {",
+    `  function installManifest() {
+    const __ti = performance.now();
+    try { return __installManifestInner(); } finally { prof.installMs += performance.now() - __ti; }
+  }
+  function __installManifestInner() {`,
     "worker.installManifest",
+  );
+
+  out = replaceOnce(
+    out,
+    `      const start = performance.now();
+      const rec = abi.poll(0);
+      const code = rec.code;
+      slice.charge(performance.now() - start);`,
+    `      const start = performance.now();
+      const rec = abi.poll(0);
+      const code = rec.code;
+      const __dp = performance.now() - start;
+      prof.pollCount++;
+      const __e = prof.pollByCode[code] || (prof.pollByCode[code] = { n: 0, ms: 0 });
+      __e.n++; __e.ms += __dp;
+      if (prof.viewMs === null) prof.pollPreViewMs += __dp; else prof.pollStreamMs += __dp;
+      slice.charge(__dp);`,
+    "worker.dispatchOnlyPoll",
   );
 
   out = replaceOnce(
@@ -277,9 +304,26 @@ function observe() {
   const origFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
     const t0 = performance.now() - state.start;
+    const entry = { t0: Math.round(t0), tHeaders: null, t1: null, ms: null };
+    state.stacPages.push(entry);
     const resp = await origFetch(...args);
-    const t1 = performance.now() - state.start;
-    state.stacPages.push({ t0: Math.round(t0), t1: Math.round(t1), ms: Math.round(t1 - t0) });
+    const tHeaders = performance.now() - state.start;
+    entry.tHeaders = Math.round(tHeaders);
+    entry.t1 = Math.round(tHeaders);
+    entry.ms = Math.round(tHeaders - t0);
+    for (const method of ["json", "text", "arrayBuffer", "bytes", "blob"]) {
+      if (typeof resp[method] !== "function") continue;
+      const orig = resp[method].bind(resp);
+      resp[method] = async (...mArgs) => {
+        try {
+          return await orig(...mArgs);
+        } finally {
+          const tEnd = performance.now() - state.start;
+          entry.t1 = Math.round(tEnd);
+          entry.ms = Math.round(tEnd - t0);
+        }
+      };
+    }
     return resp;
   };
   window.Worker = class extends Worker {
@@ -323,6 +367,13 @@ function observe() {
 }
 
 const r1 = (n) => (n == null ? null : Math.round(n * 10) / 10);
+
+function summarizeStacWallMs(stacPages) {
+  if (!stacPages?.length) return 0;
+  const firstStart = Math.min(...stacPages.map((p) => p.t0));
+  const lastEnd = Math.max(...stacPages.map((p) => p.t1 ?? p.tHeaders ?? p.t0));
+  return Math.max(0, Math.round(lastEnd - firstStart));
+}
 
 function summarizeHeaders(prof) {
   const hf = prof?.hdrFetches ?? [];
@@ -396,6 +447,7 @@ function printSummaryTable(records) {
     ["scenario/step", "left", (r) => `${r.scenario}/${r.step}`],
     ["total", "right", (r) => fmtMs(r.totalMs)],
     ["preW", "right", (r) => fmtMs(r.preWorkerMs)],
+    ["stac", "right", (r) => fmtMs(r.stacWallMs)],
     ["work", "right", (r) => fmtMs(r.workerMs)],
     ["view", "right", (r) => fmtMs(r.viewMs)],
     ["emit", "right", (r) => fmtMs(r.firstEmitMs)],
@@ -455,22 +507,17 @@ const server = createServer(async (req, res) => {
       html ? "text/html" : path.endsWith(".wasm") ? "application/wasm" : "text/javascript",
     );
     if (html && url.searchParams.get("scenario") === "tahoe") {
-      return res.end(
-        bytes
-          .toString()
-          .replace('value="auto" selected', 'value="auto"')
-          .replace('value="8">', 'value="8" selected>'),
-      );
+      let out = bytes.toString();
+      out = replaceOnce(out, 'value="auto" selected', 'value="auto"', "html.tahoe.unselectAuto");
+      out = replaceOnce(out, 'value="8">', 'value="8" selected>', "html.tahoe.select8");
+      return res.end(out);
     }
     if (html && url.searchParams.get("scenario") === "wide64") {
-      return res.end(
-        bytes
-          .toString()
-          .replace('value="auto" selected', 'value="auto"')
-          .replace('value="8" selected', 'value="8"')
-          .replace('value="64"', 'value="64" selected')
-          .replace("res: initPreset.res", "res: initPreset.res * 1.6 ** 3"),
-      );
+      let out = bytes.toString();
+      out = replaceOnce(out, 'value="auto" selected', 'value="auto"', "html.wide64.unselectAuto");
+      out = replaceOnce(out, 'value="64"', 'value="64" selected', "html.wide64.select64");
+      out = replaceOnce(out, "res: initPreset.res", "res: initPreset.res * 1.6 ** 3", "html.wide64.res");
+      return res.end(out);
     }
     if (path === "host/worker.js") return res.end(instrumentWorker(bytes.toString()));
     if (path === "host/decode_worker.js") return res.end(instrumentDecodeWorker(bytes.toString()));
@@ -574,13 +621,15 @@ try {
         });
         if (error) throw new Error(`${scenario}/${step}: ${error}`);
 
-        const prof = result.prof ?? {};
+        assert.ok(result.prof && typeof result.prof === "object", `${scenario}/${step}: missing worker profile data`);
+        const prof = result.prof;
         stepRecords.push({
           k: forceK ?? "default",
           scenario,
           step,
           totalMs: result.totalMs,
           preWorkerMs: result.preWorkerMs,
+          stacWallMs: summarizeStacWallMs(result.stacPages),
           stacPages: result.stacPages,
           workerMs: result.workerMs,
           viewMs: r1(prof.viewMs),

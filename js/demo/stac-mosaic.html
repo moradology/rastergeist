@@ -998,6 +998,7 @@
       scheduleRefresh(refreshDelay);
     });
     function onViewChanged(delayMs) {
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
       refreshDelay = delayMs;
       cameraFrame.request();
     }
