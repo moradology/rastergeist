@@ -2901,3 +2901,238 @@ fn remote_gap_requires_a_new_descriptor() {
     assert_eq!(gap.start, original.start + tile);
     assert_eq!(gap.end, original.start + 2 * tile);
 }
+
+#[test]
+fn late_join_unread_gap_cap_rejects_oversized_dead_gaps() {
+    // 16x16 grid of 64x64 uint16 tiles (8 KiB each, 2 MiB total).
+    let files = [single(1024, 64, 11, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let tile = 64 * 64 * 2; // 8 KiB
+    let view = |coords: &[_]| query(&cog, coords, vec![binding(0, 0)], Expr::band(0));
+
+    // Adaptive 200 Mbps / 80 ms S3 link: raw BDP is 2 MiB, half BDP is 1 MiB,
+    // clamped to MAX_LATE_JOIN_GAP_BYTES (256 KiB).
+    let setup_measured = || {
+        let mut engine = register(
+            &files,
+            Config {
+                max_inflight_fetches: 1,
+                coalesce_max_span_bytes: 2 * 1024 * 1024,
+                ..Default::default()
+            },
+        );
+        engine.set_transport(SourceId(0), 0, rg_exec::Transport::Http1 { connections: 6 });
+        // Measure the link at ~200 Mbps / 80 ms RTT via a >=16 KiB warmup fetch.
+        engine.submit_native(view(&[(1, 0), (2, 0), (3, 0)]));
+        let (warm_id, _, wr) = fetch(&mut engine);
+        engine
+            .response_begin(
+                warm_id,
+                &rg_exec::ResponseMeta::partial(
+                    wr.start as u64..wr.end as u64,
+                    files[0].len() as u64,
+                ),
+            )
+            .unwrap();
+        engine.ingest_bytes(warm_id, &files[0][wr]).unwrap();
+        engine.observe_fetch(warm_id, 80, 0, 1);
+        engine.fetch_end(warm_id, Ok(()));
+        SimNet::new(1, 5, 20)
+            .drive(&mut engine, |e, a| {
+                if let Action::NativeStrip { token, .. } = a {
+                    e.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        engine
+    };
+
+    // 1. Small/medium unread gap (192 KiB <= 256 KiB cap, > 64 KiB cold prior) still late-joins cleanly (0 fresh GETs).
+    {
+        let mut engine = setup_measured();
+        // Coalesce (0, 0) and (15, 7) into one ~1 MiB span.
+        engine.set_coalescing(1024 * 1024, 2 * 1024 * 1024, 1, 65536);
+        engine.submit_native(view(&[(0, 0), (15, 7)]));
+        let (id, _, r) = fetch(&mut engine);
+        assert_eq!(r.len(), 128 * tile);
+        // Switch back to adaptive policy (256 KiB late-join cap on 200 Mbps / 80 ms).
+        engine.use_adaptive_coalescing();
+
+        // Tile (8, 1) is tile index 24 -> 192 KiB past cursor (0): within the 256 KiB cap -> late-join!
+        let replacement = view(&[(8, 1)]);
+        let (expected, _) = native_strips(&files, &replacement, 42);
+        engine.submit_native(replacement.clone());
+        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+        engine
+            .ingest_bytes(id, &files[0][r.start..r.start + 25 * tile])
+            .unwrap();
+        let action = engine.poll(WorkBudget::UNLIMITED);
+        assert!(
+            matches!(action, Action::Cancel { id: old } if old == id),
+            "expected Cancel({id:?}), got {action:?}"
+        );
+        let mut pixels = Vec::new();
+        let stats = SimNet::new(1, 5, 20)
+            .drive(&mut engine, |e, a| {
+                let Action::NativeStrip { token, data, .. } = a else {
+                    panic!("{a:?}")
+                };
+                pixels.extend_from_slice(&data);
+                e.release(token);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pixels, expected[&replacement.tiles[0].tile_id]);
+        assert_eq!(stats.http_block_fetches, 0);
+    }
+
+    // 2. Oversized unread gap (264 KiB > 256 KiB cap) cancels the old span and issues a fresh GET.
+    {
+        let mut engine = setup_measured();
+        engine.set_coalescing(1024 * 1024, 2 * 1024 * 1024, 1, 65536);
+        engine.submit_native(view(&[(0, 0), (15, 7)]));
+        let (id, _, r) = fetch(&mut engine);
+        assert_eq!(r.len(), 128 * tile);
+        engine.use_adaptive_coalescing();
+
+        // Tile (1, 2) is tile index 33 -> 264 KiB past cursor (0), exceeding 256 KiB cap.
+        let replacement = view(&[(1, 2)]);
+        let (expected, _) = native_strips(&files, &replacement, 42);
+        engine.submit_native(replacement.clone());
+        let action = engine.poll(WorkBudget::UNLIMITED);
+        assert!(
+            matches!(action, Action::Cancel { id: old } if old == id),
+            "expected Cancel({id:?}), got {action:?}"
+        );
+        let (fresh, _, fresh_range) = fetch(&mut engine);
+        assert_eq!(fresh_range.len(), tile);
+        engine.ingest_bytes(fresh, &files[0][fresh_range]).unwrap();
+        engine.fetch_end(fresh, Ok(()));
+        let mut pixels = Vec::new();
+        let stats = SimNet::new(1, 5, 20)
+            .drive(&mut engine, |e, a| {
+                let Action::NativeStrip { token, data, .. } = a else {
+                    panic!("{a:?}")
+                };
+                pixels.extend_from_slice(&data);
+                e.release(token);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pixels, expected[&replacement.tiles[0].tile_id]);
+        assert_eq!(stats.http_block_fetches, 1);
+    }
+
+    // 3. When the old span is already reclaimed as Foreground through the end (0 extra gap),
+    //    even a far block (640 KiB ahead) still late-joins for free without a second GET.
+    {
+        let mut engine = setup_measured();
+        engine.set_coalescing(1024 * 1024, 2 * 1024 * 1024, 1, 65536);
+        engine.submit_native(view(&[(0, 0), (15, 7)]));
+        let (id, _, r) = fetch(&mut engine);
+        assert_eq!(r.len(), 128 * tile);
+        engine.use_adaptive_coalescing();
+
+        // Replacement needs (15, 7) (already at range.end -> Foreground) AND (0, 5) (640 KiB ahead).
+        engine.submit_native(view(&[(0, 5), (15, 7)]));
+        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+        engine.ingest_bytes(id, &files[0][r]).unwrap();
+        engine.fetch_end(id, Ok(()));
+        let stats = SimNet::new(1, 5, 20)
+            .drive(&mut engine, |e, a| {
+                if let Action::NativeStrip { token, .. } = a {
+                    e.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.http_block_fetches, 0);
+    }
+}
+
+#[test]
+fn late_join_gap_budget_resets_across_clean_completion_on_draining_fetch() {
+    // 16x16 grid of 64x64 uint16 tiles (8 KiB each).
+    let files = [single(1024, 64, 17, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let tile = 64 * 64 * 2; // 8 KiB
+    let view = |coords: &[_]| query(&cog, coords, vec![binding(0, 0)], Expr::band(0));
+
+    let mut engine = register(
+        &files,
+        Config {
+            max_inflight_fetches: 2,
+            retain_warm: true,
+            ..Default::default()
+        },
+    );
+    // Coalesce tile (0, 0) and tile (11, 0) into one 12-tile (96 KiB) span.
+    engine.set_coalescing(11 * tile as u64, 128 * 1024, 2, 65536);
+    engine.submit_native(view(&[(0, 0), (11, 0)]));
+    let (id, _, r) = fetch(&mut engine);
+    assert_eq!(r.len(), 12 * tile);
+
+    // Advance cursor to 7 * tile (56 KiB received, 40 KiB remaining).
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.start + 7 * tile])
+        .unwrap();
+
+    // Tighten fixed max_gap_bytes to exactly 1 tile (8 KiB).
+    engine.set_coalescing(tile as u64, 128 * 1024, 2, 65536);
+
+    // Query 1 supersedes Query 0 and late-joins tile (8, 0), exhausting the 1-tile gap budget.
+    engine.submit_native(view(&[(8, 0)]));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    // Feed through end of tile (8, 0): 9 * tile (72 KiB) received, 3 * tile (24 KiB) remaining.
+    // 72 KiB >= 3 * 24 KiB and 24 KiB <= 64 KiB -> fetch survives clean completion as Draining!
+    engine
+        .ingest_bytes(id, &files[0][r.start + 7 * tile..r.start + 9 * tile])
+        .unwrap();
+    let mut done_q1 = false;
+    loop {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::NativeStrip { token, .. } => engine.release(token),
+            Action::Done { .. } => {
+                done_q1 = true;
+                break;
+            }
+            Action::Idle => break,
+            other => panic!("unexpected action during Q1 completion: {other:?}"),
+        }
+    }
+    assert!(done_q1, "Q1 must complete cleanly");
+    assert!(
+        engine.has_fetch(id),
+        "draining tail must survive Q1 clean completion"
+    );
+
+    // Query 2 starts after clean completion (no active query -> detach_all is not called).
+    // Tile (10, 0) is 1 tile past cursor (9 * tile): must late-join with a fresh gap budget!
+    let q2 = view(&[(10, 0)]);
+    let (expected_q2, _) = native_strips(&files, &q2, 42);
+    engine.submit_native(q2.clone());
+    assert!(
+        matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle),
+        "Q2 should late-join the surviving draining fetch with a fresh gap budget"
+    );
+    engine
+        .ingest_bytes(id, &files[0][r.start + 9 * tile..r.start + 11 * tile])
+        .unwrap();
+    let mut pixels = Vec::new();
+    let stats = SimNet::new(1, 5, 20)
+        .drive(&mut engine, |e, a| {
+            match a {
+                Action::NativeStrip { token, data, .. } => {
+                    pixels.extend_from_slice(&data);
+                    e.release(token);
+                }
+                Action::Cancel { id: old } if old == id => {}
+                other => panic!("unexpected action during Q2: {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pixels, expected_q2[&q2.tiles[0].tile_id]);
+    assert_eq!(stats.http_block_fetches, 0);
+}

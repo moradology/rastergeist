@@ -5,6 +5,14 @@ use std::collections::BTreeMap;
 use crate::{NetworkCost, Transport};
 use rg_core::{FetchId, SourceId};
 
+/// Hard ceiling on dead unread-gap bytes a late-joining query may bridge on an
+/// inherited in-flight Range GET for measured adaptive links (`Schedule::CostBased`).
+/// Even on high-BDP links (e.g. 200 Mbps / 80 ms S3 where BDP = 2 MB), bridging
+/// megabytes of unwanted bytes wastes bandwidth and risks head-of-line stalling
+/// behind an older stream. Manual `Schedule::Fixed` policies and unregistered
+/// origins respect their explicitly configured gap instead.
+pub const MAX_LATE_JOIN_GAP_BYTES: u64 = 256 * 1024;
+
 /// A link parameter: the cold-start prior until a validated transfer measures it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Estimate {
@@ -178,6 +186,24 @@ impl Network {
         })
     }
 
+    /// Maximum extra unread gap bytes a late-joiner may bridge on an inherited
+    /// in-flight GET for `source`. Uses half the measured BDP (so streaming the
+    /// gap stays well below one fresh RTT), capped at [`MAX_LATE_JOIN_GAP_BYTES`],
+    /// and a conservative 64 KiB before the link is measured.
+    pub fn late_join_gap_bytes(&self, source: SourceId) -> Option<u64> {
+        let pool = self.pools.get(&self.origin(source)?)?;
+        Some(if pool.throughput_bps.is_learned() {
+            let half_bdp = u128::from(pool.rtt_us.value())
+                .saturating_mul(u128::from(pool.throughput_bps.value()))
+                / 16_000_000;
+            u64::try_from(half_bdp)
+                .unwrap_or(u64::MAX)
+                .min(MAX_LATE_JOIN_GAP_BYTES)
+        } else {
+            64 * 1024
+        })
+    }
+
     pub fn begin(&mut self, id: FetchId, source: SourceId) {
         if let Some(origin) = self.origin(source) {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.bodies.entry(id) {
@@ -261,5 +287,39 @@ mod tests {
         assert_eq!(net.underlay_tail_bytes(SourceId(1)), Some(64 * 1024));
         net.end(FetchId(1), true);
         assert_ne!(net.underlay_tail_bytes(SourceId(1)), Some(64 * 1024));
+    }
+
+    #[test]
+    fn late_join_gap_bytes_scales_with_half_bdp_and_clamps_to_cap() {
+        let mut net = Network::default();
+        net.configure(SourceId(1), 0, Transport::Http1 { connections: 6 });
+        // Before any measurement, fall back to conservative 64 KiB.
+        assert_eq!(net.late_join_gap_bytes(SourceId(1)), Some(64 * 1024));
+
+        // 200 Mbps / 80 ms S3: raw BDP is 2 MB, half BDP is 1 MB -> clamped to MAX_LATE_JOIN_GAP_BYTES.
+        net.begin(FetchId(1), SourceId(1));
+        net.ingest(FetchId(1), 25_000_000);
+        net.observe(FetchId(1), 80, 0, 1000);
+        net.end(FetchId(1), true);
+        assert_eq!(
+            net.late_join_gap_bytes(SourceId(1)),
+            Some(MAX_LATE_JOIN_GAP_BYTES)
+        );
+
+        // 5 Mbps / 100 ms Cellular: half BDP is 31,250 bytes (well below MAX_LATE_JOIN_GAP_BYTES).
+        net.configure(SourceId(2), 1, Transport::Http1 { connections: 6 });
+        net.begin(FetchId(2), SourceId(2));
+        net.ingest(FetchId(2), 625_000);
+        net.observe(FetchId(2), 100, 0, 1000);
+        net.end(FetchId(2), true);
+        let cellular = net.late_join_gap_bytes(SourceId(2)).unwrap();
+        assert!(
+            cellular < 64 * 1024,
+            "cellular cap {cellular} should stay below 64 KiB"
+        );
+        assert!(
+            cellular >= 20_000,
+            "cellular cap {cellular} should still allow small gaps"
+        );
     }
 }

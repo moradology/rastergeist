@@ -994,6 +994,20 @@ fn descriptor(pb: &rg_plan::PlannedBlock) -> CoalescedBlock {
     }
 }
 
+fn late_join_gap_cap(
+    link: &rg_transport::LinkPolicy,
+    network: &rg_transport::Network,
+    default_gap: u64,
+    source: SourceId,
+) -> u64 {
+    match link.schedule() {
+        rg_transport::Schedule::Fixed { max_gap_bytes } => max_gap_bytes,
+        rg_transport::Schedule::CostBased => {
+            network.late_join_gap_bytes(source).unwrap_or(default_gap)
+        }
+    }
+}
+
 // Source replacement invalidates its fetches and object pins. Within that
 // lifetime, response_begin checks the same validator for every subscriber.
 // Recheck cursor and existence at admission: the GET can finish or be
@@ -1002,15 +1016,23 @@ fn covering_fetch(
     fetches: &FetchTable,
     inherited: &[FetchId],
     pb: &rg_plan::PlannedBlock,
+    max_gap_bytes: u64,
 ) -> Option<FetchId> {
     if pb.storage != rg_plan::BlockStorage::Whole || pb.fill.is_some() {
         return None;
     }
-    inherited.iter().copied().find(|id| {
-        fetches
-            .get(id)
-            .is_some_and(|f| f.can_subscribe(descriptor(pb)))
-    })
+    let block = descriptor(pb);
+    inherited
+        .iter()
+        .copied()
+        .filter_map(|id| {
+            let gap = fetches
+                .get(&id)?
+                .eligible_subscribe_gap(block, max_gap_bytes)?;
+            Some((id, gap))
+        })
+        .min_by_key(|&(id, gap)| (gap, id))
+        .map(|(id, _)| id)
 }
 
 impl Engine {
@@ -1417,6 +1439,9 @@ impl Engine {
         } else {
             QueryPhase::Discovering(target)
         };
+        // Reset per-fetch late-join gap budgets on every new query boundary,
+        // including Draining/Speculative fetches that survived a clean completion.
+        self.fetches.reset_late_join_gaps();
         // Decode workers own their streams and immutable descriptor lists.
         // Progress messages cannot deliver gap bytes to a planner decoder.
         let inherited_spans = self
@@ -1516,7 +1541,18 @@ impl Engine {
             && run.plan.blocks.values().any(|pb| {
                 !self.blocks.contains_key(&pb.key)
                     && !run.units.liveness().cancelled(&pb.key)
-                    && covering_fetch(&self.fetches, &q.inherited_spans, pb).is_some()
+                    && covering_fetch(
+                        &self.fetches,
+                        &q.inherited_spans,
+                        pb,
+                        late_join_gap_cap(
+                            &self.link,
+                            &self.network,
+                            self.cfg.coalesce_max_gap_bytes,
+                            pb.key.source,
+                        ),
+                    )
+                    .is_some()
             })
         {
             self.admit_units()?;
@@ -1670,8 +1706,18 @@ impl Engine {
                                 .get(key)
                                 .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
-                        && covering_fetch(&self.fetches, &q.inherited_spans, &plan.blocks[key])
-                            .is_none()
+                        && covering_fetch(
+                            &self.fetches,
+                            &q.inherited_spans,
+                            &plan.blocks[key],
+                            late_join_gap_cap(
+                                &self.link,
+                                &self.network,
+                                self.cfg.coalesce_max_gap_bytes,
+                                key.source,
+                            ),
+                        )
+                        .is_none()
                     {
                         break 'admit;
                     }
@@ -1757,7 +1803,13 @@ impl Engine {
                 let run = q.phase.run().unwrap();
                 let pb = &run.plan.blocks[&key];
                 let block = descriptor(pb);
-                let covered = covering_fetch(&self.fetches, &q.inherited_spans, pb);
+                let gap_cap = late_join_gap_cap(
+                    &self.link,
+                    &self.network,
+                    self.cfg.coalesce_max_gap_bytes,
+                    key.source,
+                );
+                let covered = covering_fetch(&self.fetches, &q.inherited_spans, pb, gap_cap);
                 let pb_spec = pb.spec;
                 let stop_row =
                     (self.cfg.early_stop && pb_spec.zarr_codec.is_none()).then_some(pb.needed_rows);
@@ -1833,7 +1885,8 @@ impl Engine {
                 );
                 self.arena.charge(alloc_bytes);
                 if self.subscribe_compressed(block, generation)
-                    || covered.is_some_and(|id| self.fetches.subscribe(id, block, generation))
+                    || covered
+                        .is_some_and(|id| self.fetches.subscribe(id, block, generation, gap_cap))
                 {
                     self.query.as_mut().unwrap().warmup = Warmup::Warm;
                     block_count += 1;
@@ -2502,5 +2555,115 @@ mod tests {
             engine.poll(WorkBudget(1)),
             Action::Failed { query, err: ExecError::InvalidInputs } if query == id
         ));
+    }
+
+    #[test]
+    fn covering_fetch_prefers_min_gap_and_breaks_ties_by_lowest_fetch_id() {
+        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
+
+        let src = SourceId(1);
+        let mk_blk = |idx: u32, offset: u64, len: u32| CoalescedBlock {
+            object: rg_core::ObjectId::ROOT,
+            key: BlockKey {
+                source: src,
+                ifd: 0,
+                block_idx: idx,
+            },
+            offset,
+            len,
+        };
+        let mk_fetch = |cursor: u64, owner: FetchOwner| {
+            let mut f = Fetch::blocks(
+                src,
+                0..1000,
+                vec![mk_blk(0, 0, 10), mk_blk(1, 990, 10)],
+                owner,
+                DrainPolicy::default(),
+            )
+            .issued();
+            f.cursor = cursor;
+            f
+        };
+        let target = rg_plan::PlannedBlock {
+            object: rg_core::ObjectId::ROOT,
+            key: BlockKey {
+                source: src,
+                ifd: 0,
+                block_idx: 9,
+            },
+            offset: 500,
+            compressed_len: 50,
+            fill: None,
+            spec: rg_format::BlockSpec {
+                width: 1,
+                height: 1,
+                sample_type: cogzilla_raster::SampleType::Uint8,
+                layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                zarr_codec: None,
+                samples_per_pixel: 1,
+                planar_config: cogzilla_codec::PlanarConfig::Chunky,
+                compression: cogzilla_codec::Compression::None,
+                predictor: cogzilla_codec::Predictor::None,
+                byte_order: rg_core::ByteOrder::Little,
+                photometric: 1,
+                nodata: None,
+            },
+            storage: rg_plan::BlockStorage::Whole,
+            needed_rows: 1,
+            total_uses: 1,
+            zstd_window: None,
+            use_positions: Vec::new(),
+        };
+
+        let mut fetches = FetchTable::default();
+        // Fetch 10: Detached at cursor 300 -> gap = 200.
+        fetches.insert(FetchId(10), mk_fetch(300, FetchOwner::Detached));
+        // Fetch 5: Detached at cursor 400 -> gap = 100.
+        fetches.insert(FetchId(5), mk_fetch(400, FetchOwner::Detached));
+        // Fetch 3: Detached at cursor 400 -> gap = 100 (ties Fetch 5, lower FetchId).
+        fetches.insert(FetchId(3), mk_fetch(400, FetchOwner::Detached));
+        // Fetch 20: Foreground -> gap = 0 (strictly smaller than 100).
+        fetches.insert(FetchId(20), mk_fetch(100, FetchOwner::Foreground));
+
+        // Prefers minimum gap (Fetch 20 with gap 0 over Fetches 3/5/10).
+        assert_eq!(
+            covering_fetch(
+                &fetches,
+                &[FetchId(10), FetchId(5), FetchId(3), FetchId(20)],
+                &target,
+                250
+            ),
+            Some(FetchId(20))
+        );
+        // Without Fetch 20, breaks gap=100 tie between Fetch 5 and Fetch 3 by lowest FetchId (3),
+        // independent of slice order.
+        assert_eq!(
+            covering_fetch(
+                &fetches,
+                &[FetchId(10), FetchId(5), FetchId(3)],
+                &target,
+                250
+            ),
+            Some(FetchId(3))
+        );
+        // Cap below 100 rejects all detached fetches, while Fetch 20 (gap 0) still qualifies.
+        assert_eq!(
+            covering_fetch(
+                &fetches,
+                &[FetchId(10), FetchId(5), FetchId(3)],
+                &target,
+                50
+            ),
+            None
+        );
+        assert_eq!(
+            covering_fetch(
+                &fetches,
+                &[FetchId(10), FetchId(5), FetchId(3), FetchId(20)],
+                &target,
+                50
+            ),
+            Some(FetchId(20))
+        );
     }
 }

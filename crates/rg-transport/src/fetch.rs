@@ -270,6 +270,9 @@ pub struct BlocksBody {
     checked_generation: Option<u32>,
     owner: FetchOwner,
     policy: DrainPolicy,
+    /// Cumulative extra unread gap bytes bridged by late-joiners during the
+    /// active query's ownership of this fetch.
+    late_join_gap_bytes: u64,
 }
 
 impl BlocksBody {
@@ -401,6 +404,7 @@ impl Fetch {
                     .collect(),
                 owner,
                 policy,
+                late_join_gap_bytes: 0,
             }),
         }
     }
@@ -465,10 +469,23 @@ impl Fetch {
             && b.shares.iter().all(|s| !s.is_pending() || s.sink == ShareSink::Compressed))
     }
 
-    /// Only coalesced requests can have gaps. Single-block requests may
-    /// instead be segments of a split or row-window decoder.
-    pub fn can_subscribe(&self, block: CoalescedBlock) -> bool {
-        self.phase.is_issued()
+    /// Furthest offset already claimed by the active foreground query.
+    fn foreground_claimed_end(&self) -> u64 {
+        match self.owner() {
+            Some(FetchOwner::Foreground) => self.range.end,
+            Some(FetchOwner::SharedUntil(live_end)) => live_end.max(self.cursor),
+            _ => self.cursor,
+        }
+    }
+
+    /// Extra unread gap bytes that subscribing `block` would force the active
+    /// foreground query to stream before `block` begins, or `None` if `block`
+    /// cannot subscribe to this fetch.
+    pub fn subscribe_gap_bytes(&self, block: CoalescedBlock) -> Option<u64> {
+        let FetchBody::Blocks(b) = &self.body else {
+            return None;
+        };
+        let eligible = self.phase.is_issued()
             && self.source == block.key.source
             && self.object == block.object
             && self.cursor <= block.offset
@@ -477,8 +494,31 @@ impl Fetch {
                 .offset
                 .checked_add(u64::from(block.len))
                 .is_some_and(|end| end <= self.range.end)
-            && self.shares().len() > 1
-            && !self.pending_shares().any(|s| s.block.key == block.key)
+            && b.shares.len() > 1
+            && !self.pending_shares().any(|s| s.block.key == block.key);
+        eligible.then(|| block.offset.saturating_sub(self.foreground_claimed_end()))
+    }
+
+    /// Single-pass eligibility check returning the extra unread gap bytes that
+    /// subscribing `block` would add, or `None` if `block` is ineligible or
+    /// would exceed `max_gap_bytes`.
+    ///
+    /// A block that adds zero extra gap bytes (already inside the claimed
+    /// foreground prefix) is always eligible; otherwise the fetch's cumulative
+    /// bridged late-join gap must stay within `max_gap_bytes`.
+    pub fn eligible_subscribe_gap(&self, block: CoalescedBlock, max_gap_bytes: u64) -> Option<u64> {
+        let extra = self.subscribe_gap_bytes(block)?;
+        let FetchBody::Blocks(b) = &self.body else {
+            return None;
+        };
+        (extra == 0 || b.late_join_gap_bytes.saturating_add(extra) <= max_gap_bytes)
+            .then_some(extra)
+    }
+
+    /// Only coalesced requests can have gaps. Single-block requests may
+    /// instead be segments of a split or row-window decoder.
+    pub fn can_subscribe(&self, block: CoalescedBlock, max_gap_bytes: u64) -> bool {
+        self.eligible_subscribe_gap(block, max_gap_bytes).is_some()
     }
 
     /// Shares still owed bytes.
@@ -763,8 +803,19 @@ impl FetchTable {
         }
     }
 
+    /// Reset per-fetch late-join unread-gap accounting at a new query boundary,
+    /// including fetches that survived a clean completion as `Draining` or `Speculative`.
+    pub fn reset_late_join_gaps(&mut self) {
+        for f in self.fetches.values_mut() {
+            if let FetchBody::Blocks(b) = &mut f.body {
+                b.late_join_gap_bytes = 0;
+            }
+        }
+    }
+
     /// Every block fetch becomes a `Detached` tail, a draining one included.
     pub fn detach_all(&mut self) {
+        self.reset_late_join_gaps();
         for f in self.fetches.values_mut() {
             if let FetchBody::Blocks(b) = &mut f.body
                 && b.owner != FetchOwner::Speculative
@@ -813,8 +864,17 @@ impl FetchTable {
     }
 
     /// Attach an admitted local decoder without changing existing share indices.
-    pub fn subscribe(&mut self, id: FetchId, block: CoalescedBlock, generation: u32) -> bool {
-        let Some(f) = self.fetches.get_mut(&id).filter(|f| f.can_subscribe(block)) else {
+    pub fn subscribe(
+        &mut self,
+        id: FetchId,
+        block: CoalescedBlock,
+        generation: u32,
+        max_gap_bytes: u64,
+    ) -> bool {
+        let Some(f) = self.fetches.get_mut(&id) else {
+            return false;
+        };
+        let Some(extra) = f.eligible_subscribe_gap(block, max_gap_bytes) else {
             return false;
         };
         let FetchBody::Blocks(body) = &mut f.body else {
@@ -830,6 +890,7 @@ impl FetchTable {
             sink: ShareSink::Decoder(generation),
         });
         body.checked_generation = None;
+        body.late_join_gap_bytes = body.late_join_gap_bytes.saturating_add(extra);
         body.claim(block.offset + u64::from(block.len), f.cursor, f.range.end);
         true
     }
@@ -1250,24 +1311,24 @@ mod tests {
         let id = FetchId(1);
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         let gap = blk(2, 110, 10);
-        assert!(!t.subscribe(id, gap, 7));
+        assert!(!t.subscribe(id, gap, 7, u64::MAX));
         t.mark_issued(id);
         t.ingest_at_generation(id, &[0; 5], true, 7, |_| None)
             .unwrap();
         t.reassign(id, Some(110));
         for mut bad in [blk(3, 104, 1), blk(3, 129, 2), blk(3, u64::MAX, 1)] {
-            assert!(!t.subscribe(id, bad, 7));
+            assert!(!t.subscribe(id, bad, 7, u64::MAX));
             bad.offset = 110;
             bad.object = rg_core::ObjectId(1);
-            assert!(!t.subscribe(id, bad, 7));
+            assert!(!t.subscribe(id, bad, 7, u64::MAX));
             bad.object = gap.object;
             bad.key.source = SourceId(2);
-            assert!(!t.subscribe(id, bad, 7));
+            assert!(!t.subscribe(id, bad, 7, u64::MAX));
         }
-        assert!(t.subscribe(id, gap, 7));
-        assert!(!t.subscribe(id, gap, 7));
+        assert!(t.subscribe(id, gap, 7, u64::MAX));
+        assert!(!t.subscribe(id, gap, 7, u64::MAX));
         assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(120)));
-        assert!(t.subscribe(id, blk(3, 108, 15), 8));
+        assert!(t.subscribe(id, blk(3, 108, 15), 8, u64::MAX));
         assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(123)));
         assert!(!t[&id].any_pending_until(110, |s| s.block.key == gap.key));
         assert!(t[&id].any_pending_until(111, |s| s.block.key == gap.key));
@@ -1288,7 +1349,7 @@ mod tests {
         t.ingest_at_generation(id, &[0; 10], true, 5, |_| None)
             .unwrap();
         let gap = blk(2, 110, 10);
-        assert!(t.subscribe(id, gap, 4));
+        assert!(t.subscribe(id, gap, 4, u64::MAX));
         let out = t
             .ingest_at_generation(id, &[0; 1], true, 5, |_| Some(5))
             .unwrap();
@@ -1297,11 +1358,59 @@ mod tests {
         t.reassign(id, None);
         assert_eq!(t[&id].owner(), Some(FetchOwner::Speculative));
         let suffix = blk(3, 111, 9);
-        assert!(t.subscribe(id, suffix, 6));
+        assert!(t.subscribe(id, suffix, 6, u64::MAX));
         assert!(t.abandon(suffix.key, 5).is_empty());
         assert_eq!(t.abandon(suffix.key, 6), [id]);
         assert_eq!(t[&id].shares()[3].state, ShareState::Abandoned);
         assert!(!t.promote(id, suffix.key, 7));
+    }
+
+    #[test]
+    fn late_join_gap_cap_bounds_dead_bytes_but_allows_zero_extra_gap() {
+        let id = FetchId(1);
+        let fetch = Fetch::blocks(
+            S,
+            0..2_000_000,
+            vec![blk(0, 0, 1000), blk(1, 1_999_000, 1000)],
+            FetchOwner::Detached,
+            DrainPolicy::default(),
+        )
+        .issued();
+        let mut t = table_with(1, fetch);
+
+        // Oversized unread gap (1 MiB) on a detached fetch is rejected under a 256 KiB cap.
+        let far = blk(2, 1_000_000, 65_536);
+        assert_eq!(t[&id].subscribe_gap_bytes(far), Some(1_000_000));
+        assert!(!t.subscribe(id, far, 1, 256 * 1024));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Detached));
+
+        // Small unread gap (128 KiB) fits the 256 KiB cap and claims through block end.
+        let near = blk(3, 128 * 1024, 32 * 1024);
+        assert_eq!(t[&id].subscribe_gap_bytes(near), Some(128 * 1024));
+        assert!(t.subscribe(id, near, 1, 256 * 1024));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(160 * 1024)));
+
+        // A second gap of 128 KiB brings cumulative bridged gap to 256 KiB (allowed).
+        let mid = blk(4, 288 * 1024, 32 * 1024);
+        assert_eq!(t[&id].subscribe_gap_bytes(mid), Some(128 * 1024));
+        assert!(t.subscribe(id, mid, 1, 256 * 1024));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(320 * 1024)));
+
+        // A third non-zero gap exceeds the cumulative 256 KiB cap and is rejected.
+        let chained = blk(5, 320 * 1024 + 1, 32 * 1024);
+        assert_eq!(t[&id].subscribe_gap_bytes(chained), Some(1));
+        assert!(!t.subscribe(id, chained, 1, 256 * 1024));
+
+        // A block inside the already-claimed prefix adds 0 extra gap bytes and is
+        // still allowed even when the gap budget is exhausted (or cap is 0).
+        let free = blk(6, 200 * 1024, 32 * 1024);
+        assert_eq!(t[&id].subscribe_gap_bytes(free), Some(0));
+        assert!(t.subscribe(id, free, 1, 0));
+
+        // Detaching for a subsequent query resets the cumulative gap budget.
+        t.detach_all();
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Detached));
+        assert!(t.subscribe(id, blk(7, 256 * 1024, 16 * 1024), 2, 256 * 1024));
     }
 
     #[test]
