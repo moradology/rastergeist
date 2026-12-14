@@ -47,6 +47,8 @@ rg-wasm = { path = "crates/rg-wasm" }
 # PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see THIRD_PARTY_NOTICES.md).
 cmaps = "0.1"
 cogzilla-raster = "0.15"
+exactcover = { git = "https://github.com/moradology/exactcover", rev = "b47cdf7", default-features = false }
+isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
 cogzilla-tiff = { version = "0.15", default-features = false }
 cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
@@ -62,9 +64,12 @@ ruzstd = { version = "=0.9.1", path = "vendor/ruzstd", default-features = false,
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 zarr-virtual = "0.1"
 
-# Share the same decoder (including cogzilla-codec's whole-block path).
+# Share the same decoder (including cogzilla-codec's whole-block path) and
+# unify transitive pure-proj / isoline deps with workspace git revisions.
 [patch.crates-io]
 ruzstd = { path = "vendor/ruzstd" }
+pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
+isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
 
 [profile.release]
 opt-level = 3

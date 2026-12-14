@@ -13,8 +13,16 @@ pub mod stretch;
 pub use stretch::{Affine1, mixture_quantile};
 
 pub mod composite;
+#[cfg(feature = "contours")]
+pub mod contour;
+#[cfg(feature = "contours")]
+pub use contour::{GridLayout, ScalarGrid};
 mod histogram;
 pub use histogram::{Histogram, HistogramStrip};
+#[cfg(feature = "zonal-stats")]
+pub mod zonal;
+#[cfg(feature = "zonal-stats")]
+pub use zonal::{StripZonalPort, ZonalSummary};
 
 pub mod load;
 pub use load::{

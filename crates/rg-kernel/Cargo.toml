@@ -5,8 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["zonal-stats", "contours"]
+zonal-stats = ["dep:exactcover"]
+contours = ["dep:isoline"]
+
 [dependencies]
 cmaps.workspace = true
+exactcover = { workspace = true, optional = true }
+isoline = { workspace = true, optional = true }
 rg-core.workspace = true
 rg-expr.workspace = true
 

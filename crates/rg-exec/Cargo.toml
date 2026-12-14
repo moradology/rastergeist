@@ -5,13 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+zonal-stats = ["rg-kernel/zonal-stats"]
+contours = ["rg-kernel/contours"]
+
 [dependencies]
 rg-decode.workspace = true
 rg-core.workspace = true
 rg-format.workspace = true
 rg-georef.workspace = true
 rg-expr.workspace = true
-rg-kernel.workspace = true
+rg-kernel = { workspace = true, default-features = false }
 rg-plan.workspace = true
 rg-mosaic.workspace = true
 rg-transport.workspace = true
