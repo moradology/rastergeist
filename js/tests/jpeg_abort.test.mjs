@@ -118,7 +118,7 @@ test("serveDecoder reset aborts hung epoch-1 JPEG decode, emits no jpegFallback,
 
   const mockExports = {
     memory,
-    rg_abi_version: () => 5,
+    rg_abi_version: () => 6,
     rg_alloc(n) {
       const p = allocPtr;
       allocPtr += (n + 15) & ~15;

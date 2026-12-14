@@ -859,7 +859,7 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
 
   const fakeWasm = {
     memory: mem,
-    rg_abi_version: () => 5,
+    rg_abi_version: () => 6,
     rg_alloc: (n) => { const p = allocPtr; allocPtr = (allocPtr + n + 7) & ~7; return p; },
     rg_free: () => {},
     rg_engine_new: () => 1,

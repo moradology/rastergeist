@@ -942,6 +942,11 @@ export declare class RastergeistClient {
  * `rg_fragment_ptr`/`rg_fragment_len`, `rg_view_ptr`/`rg_view_len`). Source ids and origin ids
  * are assigned by the engine (`ResolveSource` / `ResolveOrigin`); hosts keep no registry.
  *
+ * Decoded strips from decode workers are written in place: `rg_remote_reserve` validates the
+ * strip and returns the address of its destination rows, the host copies the transferred slab
+ * there through a freshly read `memory.buffer`, and `rg_remote_commit` revalidates and publishes
+ * the rows. No other export may be called between the two.
+ *
  * Fragment ownership (`unreleased_frags`): every `emit` / `strip` poll record hands the host
  * one pooled buffer named by its `token`. The bytes stay readable until the host calls
  * `rg_release_frag(token)`, which must happen exactly once per record, including after upload

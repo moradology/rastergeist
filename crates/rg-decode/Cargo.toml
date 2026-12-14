@@ -14,3 +14,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+
+[[bench]]
+name = "ingest"
+harness = false

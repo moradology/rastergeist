@@ -43,7 +43,7 @@ async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = nul
 
   const fakeWasm = {
     memory: mem,
-    rg_abi_version: () => 5,
+    rg_abi_version: () => 6,
     rg_alloc(n) { const p = bump; bump = (bump + n + 15) & ~15; return p; },
     rg_free() {},
     rg_engine_new: () => 1,

@@ -1006,7 +1006,10 @@ function requestDecodePort(url) {
     self.postMessage({type:"requestDecodePort",token,url:String(url)});
   });
 }
-function stageRows(m, bytes) {
+// Decoded strips go straight into their reserved block rows. Only compressed
+// tee bytes still pass through the staging slab.
+function deliverSlab(m, bytes) {
+  if (m.type !== "tee") return abi.ingestRows(m, bytes);
   if (stageCap < bytes.length) {
     const cap = Math.max(128 << 10, bytes.length);
     const ptr = wasm.rg_alloc(cap);
@@ -1015,14 +1018,14 @@ function stageRows(m, bytes) {
     stagePtr = ptr; stageCap = cap;
   }
   new Uint8Array(memory.buffer, stagePtr, bytes.length).set(bytes);
-  return m.type === "tee" ? abi.remoteTee(m, stagePtr, bytes.length) : abi.ingestRows(m, stagePtr, bytes.length);
+  return abi.remoteTee(m, stagePtr, bytes.length);
 }
 
 async function drainStrips(m, bytes, fresh) {
   while (slice.exhausted) await slice.turn();
   if (!fresh()) return false;
   const start = performance.now();
-  const accepted = slice.measure(() => stageRows(m, bytes));
+  const accepted = slice.measure(() => deliverSlab(m, bytes));
   if (m.type === "strip") decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
   return accepted;
 }

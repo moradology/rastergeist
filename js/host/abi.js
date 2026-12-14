@@ -14,7 +14,7 @@
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
 // fragment stays pinned in the engine until the engine is freed.
 
-export const ABI_VERSION = 5;
+export const ABI_VERSION = 6;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
@@ -386,11 +386,23 @@ export class Abi {
     new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
     return this.x.rg_remote_tee(this.handle, worker, epoch, fetchId, this.inPtr, gen, at, ptr, len) === 1;
   }
-  ingestRows({worker, epoch, key, gen, rowStart}, ptr, len) {
+  /**
+   * Write an ordered decoded strip straight into the rows its block reserved.
+   * Returns false for a stale strip, whose slab the caller still owns untouched.
+   */
+  ingestRows({worker, epoch, key, gen, rowStart}, bytes) {
+    const x = this.x, len = bytes.length;
     new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
-    const rc = this.x.rg_ingest_rows(this.handle, worker, epoch, this.inPtr, gen, rowStart, ptr, len);
-    if (rc < 0) throw new AbiError("invalid decoded strip", rc);
-    return rc === 0;
+    const reserved = x.rg_remote_reserve(this.handle, worker, epoch, this.inPtr, gen, rowStart, len, this.outPtr);
+    if (reserved < 0) throw new AbiError("invalid decoded strip", reserved);
+    if (reserved !== 0) return false;
+    // The destination is only stable until the next export: take a fresh
+    // buffer after the reserve and call nothing but the commit after the copy.
+    const buffer = this.memory.buffer;
+    new Uint8Array(buffer, new DataView(buffer).getUint32(this.outPtr, true), len).set(bytes);
+    const committed = x.rg_remote_commit(this.handle, worker, epoch, this.inPtr, gen, rowStart, len);
+    if (committed < 0) throw new AbiError("invalid decoded strip", committed);
+    return committed === 0;
   }
   actionBlob() {
     const len = this.x.rg_action_blob_len(this.handle);
