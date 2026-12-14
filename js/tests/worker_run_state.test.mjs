@@ -119,6 +119,24 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
   return { send, events, view, probe, log, states, requests, frames, rendererState, setFailCommand(fn) { failCommand = fn; } };
 }
 
+// Drain queued rAF callbacks while waiting: under CI CPU contention an upload can exceed the
+// 4ms frame budget and park PaceGate on rAF / its 100ms watchdog, outlasting 500 setImmediate turns.
+async function settle(h, pred, { turns = 500, step } = {}) {
+  const tick = () => {
+    step?.();
+    while (h.frames.length) h.frames.shift()(performance.now());
+  };
+  for (let i = 0; i < turns && !pred(); i++) {
+    tick();
+    await flush();
+  }
+  for (let i = 0; i < 500 && !pred(); i++) {
+    tick();
+    await new Promise(r => setTimeout(r, 2));
+  }
+  return pred();
+}
+
 test("render supersession ends the first run Superseded and the second Done", async t => {
   const h = await setup(t, { hold: true });
   await h.view();
@@ -400,11 +418,8 @@ test("Scalar ramp 4 (NLCD) -> RGB -> Scalar ramp 4 preserves lutAlphaOpaque = fa
   const h = await setup(t, { autoAll: true });
   const ir = compileFormula("b0", { b0: 0 });
   const waitDone = async (after) => {
-    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) await flush();
-    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) {
-      await new Promise(r => setTimeout(r, 2));
-    }
-    assert.ok(h.events.filter(e => e.type === "done").length > after, JSON.stringify(h.events.filter(e => e.type === "error")));
+    assert.ok(await settle(h, () => h.events.filter(e => e.type === "done").length > after),
+      JSON.stringify(h.events.filter(e => e.type === "error")));
   };
   const state = async () => {
     const before = h.events.length;
@@ -438,7 +453,7 @@ test("Scalar ramp 4 (NLCD) -> RGB -> Scalar ramp 4 preserves lutAlphaOpaque = fa
 test("invalid nativeStyle rejects before mutating replayToken", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view({ rampKind: 2, resample: 1 });
-  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  await settle(h, () => h.events.some(e => e.type === "done"));
   const state = async () => {
     const before = h.events.length;
     await h.send({ type: "rendererState" });
@@ -471,7 +486,7 @@ test("coalesced nativeStyle and mesh edits do not drop deferred filterUpgrade re
     { inputs: [{ url: "https://t/b.tif" }] },
   ];
   await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
-  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  await settle(h, () => h.events.some(e => e.type === "done"));
   const state = async () => {
     const before = h.events.length;
     await h.send({ type: "rendererState" });
@@ -490,10 +505,7 @@ test("coalesced nativeStyle and mesh edits do not drop deferred filterUpgrade re
   await h.send({ type: "mesh", enabled: false });
 
   // Wait for the deferred replan to fire and complete.
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
-    await new Promise(r => setTimeout(r, 2));
-  }
-  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "deferred filterUpgrade replan must not be dropped");
+  assert.ok(await settle(h, () => h.events.filter(e => e.type === "done").length > doneBefore), "deferred filterUpgrade replan must not be dropped");
   s = await state();
   assert.equal(s.planned?.bilinear, true);
   assert.equal(s.bilinear, true, "must not be stranded in nearest mode");
@@ -507,7 +519,7 @@ test("calibrated first-valid composite has planned.kind === composite and never 
     { inputs: [{ url: "https://t/b.tif", scale: 3, addOffset: 2 }] },
   ];
   await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
-  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  await settle(h, () => h.events.some(e => e.type === "done"));
   const before = h.events.length;
   await h.send({ type: "rendererState" });
   const s = h.events.slice(before).find(e => e.type === "rendererState");
@@ -864,27 +876,27 @@ for (const [strong, sameOrigin] of [[true, true], [true, false], [false, false]]
 test("one-shot coldReload/forceReplay applies to initial run but is stripped from replayToken", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view();
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 1);
   const warmGets = h.requests.length;
   assert.ok(warmGets > 0);
 
   // Initial clearCache-style submit with coldReload + forceReplay MUST re-fetch.
   await h.view({ coldReload: true, forceReplay: true });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 2);
   const afterColdGets = h.requests.length;
   assert.ok(afterColdGets > warmGets, "initial coldReload submit must re-fetch from network");
 
   // Subsequent tab hide/show replay uses replayToken.msg and must NOT trigger another cold reload.
   await h.send({ type: "visibility", hidden: true });
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 3);
   assert.equal(h.requests.length, afterColdGets, "tab hide/show replay must not re-trigger coldReload");
 });
 
 test("deferred coldReload submitted while hidden executes cold once on show, then stays warm", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view();
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 1);
   const warmGets = h.requests.length;
   assert.ok(warmGets > 0);
 
@@ -895,29 +907,29 @@ test("deferred coldReload submitted while hidden executes cold once on show, the
 
   // Showing the tab must execute the deferred coldReload ONCE (re-fetching from network).
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 2);
   const afterDeferredColdGets = h.requests.length;
   assert.ok(afterDeferredColdGets > warmGets, "deferred coldReload must still execute cold on show");
 
   // A second hide/show must stay warm (one-shot flags consumed when runQuery started).
   await h.send({ type: "visibility", hidden: true });
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 3);
   assert.equal(h.requests.length, afterDeferredColdGets, "second hide/show must stay warm");
 });
 
 test("cancelled probe reports superseded: false, cancelled: true and preserves replayToken", async t => {
   const h = await setup(t, { hold: true });
-  await h.view();
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) {
+  const resolvePending = () => {
     for (const req of h.requests) {
       if (!req.resolved) {
         req.resolved = true;
         req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
       }
     }
-    await flush();
-  }
+  };
+  await h.view();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 1, { step: resolvePending });
   assert.equal(h.events.filter(e => e.type === "done").length, 1);
 
   // Start a probe for a different URL; hold: true keeps its fetch in-flight.
@@ -934,15 +946,7 @@ test("cancelled probe reports superseded: false, cancelled: true and preserves r
   // Showing the tab again must still replay the previously displayed layer (replayToken preserved).
   const doneBefore = h.events.filter(e => e.type === "done").length;
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
-    for (const req of h.requests) {
-      if (!req.resolved) {
-        req.resolved = true;
-        req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
-      }
-    }
-    await flush();
-  }
+  await settle(h, () => h.events.filter(e => e.type === "done").length > doneBefore, { step: resolvePending });
   assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "replayToken must survive a cancelled probe");
 });
 
@@ -953,7 +957,7 @@ test("bilinear filterUpgrade interrupted by probe does not strand planned.biline
     { inputs: [{ url: "https://t/b.tif" }] },
   ];
   await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 1);
   let s = await h.rendererState();
   assert.equal(s.planned?.bilinear, false);
   assert.equal(s.filter, "nearestPending");
@@ -977,7 +981,7 @@ test("bilinear filterUpgrade interrupted by probe does not strand planned.biline
   // Interrupt the in-flight upgrade with a probe().
   holdUpgrade = false;
   await h.probe(502);
-  for (let i = 0; i < 500 && !h.events.some(e => e.type === "probed" && e.seq === 502); i++) await flush();
+  await settle(h, () => h.events.some(e => e.type === "probed" && e.seq === 502));
 
   s = await h.rendererState();
   assert.equal(s.planned?.bilinear, false, "interrupted upgrade must leave planned.bilinear false");
@@ -986,10 +990,7 @@ test("bilinear filterUpgrade interrupted by probe does not strand planned.biline
   // Subsequent nativeStyle with bilinear still desired must replan and complete the upgrade.
   const doneBefore = h.events.filter(e => e.type === "done").length;
   await h.send({ type: "nativeStyle", seq: 503, style: { vmin: 5, vmax: 200 } });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
-    await new Promise(r => setTimeout(r, 2));
-  }
-  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "needsReplan must re-trigger bilinear upgrade");
+  assert.ok(await settle(h, () => h.events.filter(e => e.type === "done").length > doneBefore), "needsReplan must re-trigger bilinear upgrade");
   s = await h.rendererState();
   assert.equal(s.planned?.bilinear, true);
   assert.equal(s.bilinear, true);
@@ -1011,7 +1012,7 @@ test("RGB mosaic bilinear filterUpgrade interrupted by probe does not prematurel
     gamma: 1.0,
     resample: 0,
   });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await settle(h, () => h.events.filter(e => e.type === "done").length >= 1);
   let s = await h.rendererState();
   assert.equal(s.planned?.bilinear, false);
   assert.equal(s.filter, "nearestPending");
@@ -1033,7 +1034,7 @@ test("RGB mosaic bilinear filterUpgrade interrupted by probe does not prematurel
 
   holdUpgrade = false;
   await h.probe(602);
-  for (let i = 0; i < 500 && !h.events.some(e => e.type === "probed" && e.seq === 602); i++) await flush();
+  await settle(h, () => h.events.some(e => e.type === "probed" && e.seq === 602));
 
   s = await h.rendererState();
   assert.equal(s.planned?.bilinear, false, "interrupted RGB mosaic upgrade must keep planned.bilinear false");
@@ -1041,10 +1042,7 @@ test("RGB mosaic bilinear filterUpgrade interrupted by probe does not prematurel
 
   const doneBefore = h.events.filter(e => e.type === "done").length;
   await h.send({ type: "nativeStyle", seq: 603, style: { resample: 1 } });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
-    await new Promise(r => setTimeout(r, 2));
-  }
-  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "RGB mosaic needsReplan must re-trigger upgrade");
+  assert.ok(await settle(h, () => h.events.filter(e => e.type === "done").length > doneBefore), "RGB mosaic needsReplan must re-trigger upgrade");
   s = await h.rendererState();
   assert.equal(s.planned?.bilinear, true);
   assert.equal(s.bilinear, true);
@@ -1154,10 +1152,6 @@ test("retire() draining a multi-turn manifest install schedules a draw frame and
 // ---- Sweep #5: two-phase render submit, lastRender, superseding kind, fallback scope ----
 
 const SUBMIT_OP = 16; // abi.submit
-const settle = async (h, pred, turns = 500) => {
-  for (let i = 0; i < turns && !pred(); i++) await flush();
-  return pred();
-};
 const count = (h, type) => h.events.filter(e => e.type === type).length;
 const failNextSubmit = (h) => {
   let armed = true;
