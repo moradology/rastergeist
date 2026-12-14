@@ -391,10 +391,13 @@ export function serveDecoder(port, env = globalThis) {
   }
   function cancel(id, oldEpoch) {
     requests.get(id)?.ctrl.abort();
-    requests.delete(id);
+    const removed = requests.delete(id);
     credits.wake();
     const freed = x.rg_dec_cancel(dec, id);
     post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.stats() });
+    // Cancellation can retire the last request while its committed span is
+    // awaiting the final drain (or after an earlier request committed).
+    if (removed && !requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});
   }
   async function receive(m) {
     if (m.type === "hello") {
