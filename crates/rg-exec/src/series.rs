@@ -54,10 +54,14 @@ impl SeriesSample {
     }
 }
 
+/// Evaluate one scene at its located pixel. `companions` are the internal-mask and
+/// alpha reads paired with the values (see [`SeriesSlot::companions`]); they gate
+/// validity exactly as the per-scene render does.
 pub(super) fn sample_slot(
     blocks: &impl BlockRows,
     frame: &mut Frame,
     slot: &SeriesSlot,
+    companions: &[rg_plan::PointCompanion],
     scene: SceneIndex,
     program: &QueryProgram,
 ) -> SeriesSample {
@@ -74,17 +78,24 @@ pub(super) fn sample_slot(
         src_y: primary.py,
         ..SeriesSample::empty(scene, SeriesStatus::NotResident)
     };
+    let companion_resident = |c: &rg_plan::PointCompanion| {
+        blocks
+            .retained_rows(&c.read.key)
+            .is_some_and(|rows| rows.contains(&c.read.row))
+    };
     if locations
         .iter()
         .flatten()
         .any(|l| !inspect::resident(blocks, l))
+        || !companions.iter().all(companion_resident)
     {
         return sample;
     }
-    let hit = inspect::evaluate_point(
+    let hit = inspect::evaluate_point_with(
         blocks,
         frame,
         locations,
+        companions,
         primary,
         program,
         usize::from(scene.0),
@@ -174,6 +185,9 @@ impl Engine {
         )
     }
 
+    /// `companions` applies the per-scene render's internal masks and alpha. Composite
+    /// readouts opt out: their accumulators apply masks themselves and ignore alpha.
+    #[allow(clippy::too_many_arguments)]
     fn read_series(
         &mut self,
         groups: &[Vec<InputBinding>],
@@ -182,6 +196,7 @@ impl Engine {
         level: SeriesLevel,
         program: &QueryProgram,
         overrides: &[Program],
+        companions: bool,
     ) -> Vec<SeriesSample> {
         groups
             .iter()
@@ -193,10 +208,15 @@ impl Engine {
                     .map(|p| QueryProgram::Scalar(p.clone()));
                 let program = calibrated.as_ref().unwrap_or(program);
                 let scene = SceneIndex(i as u16);
-                if inputs.len() < program.max_inputs(i) {
+                if inputs.len() < program.max_inputs(i) || inputs.len() > usize::from(u8::MAX) + 1 {
                     return SeriesSample::empty(scene, SeriesStatus::Error);
                 }
                 let mut slot = SeriesSlot::locate(self.sources.indices(), inputs, x, y, level);
+                let companions = if companions {
+                    slot.companions(self.sources.indices(), inputs)
+                } else {
+                    Vec::new()
+                };
                 if let SeriesSlot::Covered(locs) = &mut slot {
                     for (loc, binding) in locs.iter_mut().zip(inputs) {
                         if let Some(index) = self.zarr.ready.get(&binding.source)
@@ -215,7 +235,14 @@ impl Engine {
                         }
                     }
                 }
-                sample_slot(&self.blocks, &mut self.frame, &slot, scene, program)
+                sample_slot(
+                    &self.blocks,
+                    &mut self.frame,
+                    &slot,
+                    &companions,
+                    scene,
+                    program,
+                )
             })
             .collect()
     }
@@ -229,6 +256,18 @@ impl Engine {
         level: SeriesLevel,
         program: &Program,
     ) -> Vec<SeriesSample> {
+        self.inspect_stack_with(scenes, x, y, level, program, true)
+    }
+
+    pub(super) fn inspect_stack_with(
+        &mut self,
+        scenes: &[MosaicScene],
+        x: f64,
+        y: f64,
+        level: SeriesLevel,
+        program: &Program,
+        companions: bool,
+    ) -> Vec<SeriesSample> {
         let groups = self.series_groups(scenes, level);
         self.read_series(
             &groups,
@@ -237,6 +276,7 @@ impl Engine {
             level,
             &QueryProgram::Scalar(program.clone()),
             &[],
+            companions,
         )
     }
 
@@ -248,6 +288,18 @@ impl Engine {
         y: f64,
         level: SeriesLevel,
         programs: &[Program],
+    ) -> Vec<SeriesSample> {
+        self.inspect_stack_programs_with(scenes, x, y, level, programs, true)
+    }
+
+    pub(super) fn inspect_stack_programs_with(
+        &mut self,
+        scenes: &[MosaicScene],
+        x: f64,
+        y: f64,
+        level: SeriesLevel,
+        programs: &[Program],
+        companions: bool,
     ) -> Vec<SeriesSample> {
         let groups = self.series_groups(scenes, level);
         if programs.len() != groups.len() {
@@ -262,11 +314,22 @@ impl Engine {
             level,
             &QueryProgram::Scalar(self.identity_program.clone()),
             programs,
+            companions,
         )
     }
 
     /// One warm record per canonical scene, including uncovered and nonresident pixels.
     pub fn inspect_series_3857(&mut self, x: f64, y: f64, level: SeriesLevel) -> Vec<SeriesSample> {
+        self.inspect_series_with(x, y, level, true)
+    }
+
+    pub(super) fn inspect_series_with(
+        &mut self,
+        x: f64,
+        y: f64,
+        level: SeriesLevel,
+        companions: bool,
+    ) -> Vec<SeriesSample> {
         let Some((groups, program)) = self.last_rendered_layers.as_ref() else {
             let Some(id) = self.sources.first_ready() else {
                 return Vec::new();
@@ -278,6 +341,7 @@ impl Engine {
                 level,
                 &QueryProgram::Scalar(self.identity_program.clone()),
                 &[],
+                companions,
             );
         };
         let groups =
@@ -293,6 +357,7 @@ impl Engine {
             level,
             &program.clone(),
             &self.scene_programs.clone(),
+            companions,
         )
     }
 }

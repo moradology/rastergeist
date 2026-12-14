@@ -1147,6 +1147,9 @@ mod inspect_tests;
 mod series_tests;
 
 #[cfg(test)]
+mod series_mask_tests;
+
+#[cfg(test)]
 mod session_tests;
 
 #[cfg(test)]
