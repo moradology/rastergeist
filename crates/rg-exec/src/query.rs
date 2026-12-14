@@ -2443,7 +2443,12 @@ impl Engine {
         let Some(q) = self.query.as_ref() else {
             return;
         };
-        if q.progressive.is_some() {
+        if q.progressive.is_some()
+            || (q.retrying_pack
+                && q.inputs
+                    .iter()
+                    .any(|input| self.sources.needs_identity(input.source)))
+        {
             return;
         }
         let QueryPhase::Discovering(Target::Mosaic {

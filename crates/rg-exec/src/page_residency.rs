@@ -1118,10 +1118,10 @@ impl PageState {
         let needs_roots =
             roots > pool.slots() as usize && ideal.is_some_and(|i| i.slots() as usize >= roots);
         // A full second wave must never lose coverage to hysteresis when a
-        // fresh allocation can map the entire viewport.
+        // fresh allocation can map more of the viewport than the Wave 1 pool.
         let fits_view = limits.deferred_scenes == Some(0)
             && wanted > pool.slots() as usize
-            && ideal.is_some_and(|i| i.slots() as usize >= wanted);
+            && ideal.is_some_and(|i| i.slots() > pool.slots());
         let regrow = needs_roots
             || fits_view
             || (wanted > pool.slots() as usize
