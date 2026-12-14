@@ -165,7 +165,7 @@ impl Engine {
             if self
                 .prefetch
                 .store
-                .entries
+                .entries()
                 .get(key)
                 .is_some_and(|e| e.bytes.len() == len as usize)
             {

@@ -1604,7 +1604,7 @@ impl Engine {
                             && self
                                 .prefetch
                                 .store
-                                .entries
+                                .entries()
                                 .get(key)
                                 .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole

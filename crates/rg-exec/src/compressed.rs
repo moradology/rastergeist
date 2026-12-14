@@ -3,6 +3,7 @@
 //! In-flight and replaying entries are pinned, including their unwritten suffix.
 use super::*;
 use rg_plan::predict::CameraForecast;
+use std::sync::Arc;
 
 pub const MAX_PENDING: u64 = 4 << 20;
 const SPEC_TTL_MS: f64 = 30_000.0;
@@ -66,19 +67,33 @@ pub enum CompressedOrigin {
 }
 
 pub(super) struct Entry {
-    pub bytes: Vec<u8>,
+    /// Shared so a replay can feed a slab to the decoder without copying it.
+    /// Only this entry appends, so `Arc::make_mut` never clones in practice.
+    pub bytes: Arc<Vec<u8>>,
     pub block: CoalescedBlock,
     pub validator_epoch: u64,
     pub origin: CompressedOrigin,
     pub p_use: f64,
     pub resolved: bool,
     pub producer: Option<FetchId>,
-    pub replay: Option<(u32, usize)>,
+    /// Decoder generation and next byte of an active replay. Private so that
+    /// [`CompressedStore::set_replay`] keeps the replay index exact.
+    replay: Option<(u32, usize)>,
     pub touched: u64,
     pub issued_ms: f64,
 }
 
 impl Entry {
+    pub fn replay(&self) -> Option<(u32, usize)> {
+        self.replay
+    }
+
+    /// The buffer for appending. A replay's slab is released before any later
+    /// append, so this does not copy.
+    pub fn bytes_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.bytes)
+    }
+
     pub fn charge(&self) -> u64 {
         if self.origin == CompressedOrigin::Probe {
             self.bytes.len() as u64
@@ -102,12 +117,83 @@ impl Entry {
 
 #[derive(Default)]
 pub(super) struct CompressedStore {
-    pub entries: BTreeMap<BlockKey, Entry>,
+    entries: BTreeMap<BlockKey, Entry>,
+    /// Exactly the keys whose entry has a replay cursor, ascending: iterating
+    /// it visits the replaying entries in the same order as a scan of
+    /// `entries`. Only the blocks of the active view replay, so it stays small.
+    replaying: BTreeSet<BlockKey>,
     pub reserved: u64,
     pub epochs: BTreeMap<SourceId, u64>,
 }
 
 impl CompressedStore {
+    pub fn entries(&self) -> &BTreeMap<BlockKey, Entry> {
+        &self.entries
+    }
+
+    pub fn entry_mut(&mut self, key: &BlockKey) -> Option<&mut Entry> {
+        self.entries.get_mut(key)
+    }
+
+    /// Entries with a replay cursor, in key order.
+    pub fn replaying(&self) -> impl Iterator<Item = (BlockKey, &Entry)> {
+        self.replaying
+            .iter()
+            .filter_map(|k| Some((*k, self.entries.get(k)?)))
+    }
+
+    pub fn set_replay(&mut self, key: &BlockKey, replay: Option<(u32, usize)>) {
+        let Some(e) = self.entries.get_mut(key) else {
+            return;
+        };
+        let was_replaying = e.replay.is_some();
+        e.replay = replay;
+        match (was_replaying, replay.is_some()) {
+            (false, true) => {
+                self.replaying.insert(*key);
+            }
+            (true, false) => {
+                self.replaying.remove(key);
+            }
+            _ => {}
+        }
+    }
+
+    /// End every replay, returning each one's key, generation and producer.
+    pub fn take_replays(&mut self) -> Vec<(BlockKey, u32, Option<FetchId>)> {
+        let entries = &mut self.entries;
+        std::mem::take(&mut self.replaying)
+            .into_iter()
+            .filter_map(|k| {
+                let e = entries.get_mut(&k)?;
+                let (generation, _) = e.replay.take()?;
+                Some((k, generation, e.producer))
+            })
+            .collect()
+    }
+
+    /// Remove an entry and release its charge.
+    pub fn remove(&mut self, key: &BlockKey) -> Option<Entry> {
+        let e = self.entries.remove(key)?;
+        self.reserved -= e.charge();
+        if e.replay.is_some() {
+            self.replaying.remove(key);
+        }
+        Some(e)
+    }
+
+    /// The replay index must mirror the entries' replay cursors.
+    #[cfg(test)]
+    pub fn assert_replay_index(&self) {
+        let scanned: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.replay.is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(self.replaying, scanned);
+    }
+
     pub fn epoch(&self, source: SourceId) -> u64 {
         self.epochs.get(&source).copied().unwrap_or(0)
     }
@@ -134,7 +220,7 @@ impl CompressedStore {
         let previous = self.entries.insert(
             block.key,
             Entry {
-                bytes: Vec::with_capacity(block.len as usize),
+                bytes: Arc::new(Vec::with_capacity(block.len as usize)),
                 block,
                 validator_epoch: epoch,
                 origin,
@@ -219,7 +305,7 @@ impl Engine {
                     else {
                         return;
                     };
-                    store.reserved -= store.entries.remove(&old).unwrap().charge();
+                    store.remove(&old);
                 }
                 self.tick += 1;
                 store.entries.insert(
@@ -231,7 +317,7 @@ impl Engine {
                             len,
                             object: rg_core::ObjectId::ROOT,
                         },
-                        bytes: bytes.to_vec(),
+                        bytes: Arc::new(bytes.to_vec()),
                         validator_epoch,
                         origin: CompressedOrigin::Probe,
                         p_use: 0.,

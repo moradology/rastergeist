@@ -307,7 +307,7 @@ impl Engine {
         }
         let store = &mut self.prefetch.store;
         let revision = store.epoch(key.source);
-        let Some(e) = store.entries.get_mut(&key) else {
+        let Some(e) = store.entry_mut(&key) else {
             return false;
         };
         if e.origin != CompressedOrigin::Tee
@@ -318,7 +318,7 @@ impl Engine {
         {
             return false;
         }
-        e.bytes.extend_from_slice(bytes);
+        e.bytes_mut().extend_from_slice(bytes);
         true
     }
 
