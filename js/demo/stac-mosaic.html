@@ -998,6 +998,7 @@
       scheduleRefresh(refreshDelay);
     });
     function onViewChanged(delayMs) {
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
       refreshDelay = delayMs;
       cameraFrame.request();
     }
@@ -1144,8 +1145,8 @@
       onViewChanged(140);
     }, { passive: false });
 
-    $("zoomIn").onclick = () => { cam.res = Math.max(5.0, cam.res / 1.6); onViewChanged(80); };
-    $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); onViewChanged(80); };
+    $("zoomIn").onclick = () => { cam.res = Math.max(5.0, cam.res / 1.6); onViewChanged(0); };
+    $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); onViewChanged(0); };
 
     $("jumpPreset").onchange = (e) => jumpToPreset(e.target.value);
     $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value);
