@@ -458,19 +458,23 @@ impl Engine {
         }
     }
 
-    pub(super) fn reconcile_ranges(&mut self) {
+    pub(super) fn reclaim_ranges(&mut self) {
         if self.query.as_ref().and_then(|q| q.phase.run()).is_some() {
             // Background tails a block of this plan still needs are reclaimed.
             let claims: Vec<_> = self
                 .fetches
                 .iter()
-                .filter(|(_, f)| f.is_background() && f.owner() != Some(FetchOwner::Speculative))
+                .filter(|(_, f)| f.is_background() && !f.compressed_only())
                 .map(|(&id, _)| id)
                 .collect();
             for id in claims {
                 self.reassign_fetch(id);
             }
         }
+    }
+
+    pub(super) fn reconcile_ranges(&mut self) {
+        self.reclaim_ranges();
         self.limit_detached();
     }
 

@@ -269,7 +269,8 @@ export function serveDecoder(port, env = globalThis) {
       started = performance.now();
       const request = headers => env.fetch(href, {
         headers,
-        cache: m.noStore ? "no-store" : "default",
+        // Avoid Chromium HTTP cache locking across same-URL ranges.
+        cache: "no-store",
         signal: ctrl.signal,
       });
       const pending = request(rangeHeaders(start, end - 1n, m.validator, href.origin === env.location?.origin));
@@ -361,7 +362,7 @@ export function serveDecoder(port, env = globalThis) {
             started,
             headersAt,
             performance.now(),
-            m.noStore
+            true // Range requests always bypass the HTTP cache.
           );
         if (sample) {
           sample.start = Math.round(sample.start + performance.timeOrigin - plannerOrigin);

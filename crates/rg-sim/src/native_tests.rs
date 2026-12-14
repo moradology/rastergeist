@@ -2807,3 +2807,97 @@ fn mosaic_scene_slots_may_alias_one_physical_binding() {
     .unwrap();
     assert!(strips > 0);
 }
+
+#[test]
+fn late_join_unread_gap_saves_one_get() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let tile = 64 * 64 * 2;
+    let view = |coords: &[_]| query(&cog, coords, vec![binding(0, 0)], Expr::band(0));
+    let replacement = view(&[(1, 0)]);
+    let (expected, _) = native_strips(&files, &replacement, 42);
+    for consumed in [0, tile, tile + 1] {
+        let mut engine = register(
+            &files,
+            Config {
+                max_inflight_fetches: 1,
+                ..Default::default()
+            },
+        );
+        engine.set_coalescing(tile as u64, 65536, 1, 65536);
+        engine.submit_native(view(&[(0, 0), (0, 1)]));
+        let (id, _, r) = fetch(&mut engine);
+        assert_eq!(r.len(), 3 * tile);
+        let cursor = r.start + consumed;
+        if consumed > 0 {
+            engine.ingest_bytes(id, &files[0][r.start..cursor]).unwrap();
+        }
+        engine.submit_native(replacement.clone());
+        let action = engine.poll(WorkBudget::UNLIMITED);
+        if consumed > tile {
+            assert!(matches!(action, Action::Cancel { id: old } if old == id));
+            let (fresh, _, range) = fetch(&mut engine);
+            assert_eq!(range, r.start + tile..r.start + 2 * tile);
+            engine.ingest_bytes(fresh, &files[0][range]).unwrap();
+            engine.fetch_end(fresh, Ok(()));
+        } else {
+            assert!(matches!(action, Action::Idle), "{action:?}");
+            engine
+                .ingest_bytes(id, &files[0][cursor..r.start + 2 * tile])
+                .unwrap();
+            assert!(
+                matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id: old } if old == id)
+            );
+        }
+        let mut pixels = Vec::new();
+        let stats = SimNet::new(1, 5, 20)
+            .drive(&mut engine, |engine, a| {
+                let Action::NativeStrip { token, data, .. } = a else {
+                    panic!("{a:?}")
+                };
+                pixels.extend_from_slice(&data);
+                engine.release(token);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.native.rows, 64);
+        assert_eq!(pixels, expected[&replacement.tiles[0].tile_id]);
+        assert_eq!(stats.http_block_fetches, u32::from(consumed > tile));
+    }
+}
+
+#[test]
+fn remote_gap_requires_a_new_descriptor() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let view = |coords: &[_]| query(&cog, coords, vec![binding(0, 0)], Expr::band(0));
+    let mut engine = register(&files, Config::default());
+    assert!(engine.activate_decoder(0, 2 << 20, 4096, 2, 16));
+    let tile = 64 * 64 * 2;
+    engine.set_coalescing(tile, 65536, 1, 65536);
+    engine.submit_native(view(&[(0, 0), (0, 1)]));
+    let Action::DecodeFetch {
+        id,
+        worker,
+        epoch,
+        desc,
+        ..
+    } = engine.poll(WorkBudget::UNLIMITED)
+    else {
+        panic!("expected a remote range")
+    };
+    let original = rg_decode::FetchDescriptor::decode(&desc).unwrap();
+    assert_eq!(original.blocks.len(), 2);
+    assert_eq!(original.end - original.start, 3 * tile);
+
+    engine.submit_native(view(&[(1, 0)]));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id: old } if old == id));
+    engine.remote_cancelled(worker, epoch, id, 0);
+    let Action::DecodeFetch { desc, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("the planner cannot demux bytes owned by a worker")
+    };
+    let gap = rg_decode::FetchDescriptor::decode(&desc).unwrap();
+    assert_eq!(gap.blocks.len(), 1);
+    assert_eq!(gap.start, original.start + tile);
+    assert_eq!(gap.end, original.start + 2 * tile);
+}

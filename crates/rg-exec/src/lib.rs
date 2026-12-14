@@ -1525,6 +1525,9 @@ impl Engine {
         }
         if self.query.as_ref().is_some_and(|q| q.pending_publish) {
             self.commit_planned();
+            if let Err(err) = self.reconcile_planned_ranges() {
+                return self.fail_query(err);
+            }
         }
         if let Some(action) = self
             .query
@@ -1561,7 +1564,6 @@ impl Engine {
                         .expect("an active query reports its failure");
                 }
                 StepOutcome::Planned { manifest } => {
-                    self.reconcile_ranges();
                     let q = self.query.as_mut().unwrap();
                     let run = q.phase.run_mut().expect("installed plan");
                     let mut unconfirmed: BTreeSet<_> = q
@@ -1595,6 +1597,9 @@ impl Engine {
                         return Action::Yield;
                     }
                     self.commit_planned();
+                    if let Err(err) = self.reconcile_planned_ranges() {
+                        return self.fail_query(err);
+                    }
                     published = self
                         .query
                         .as_mut()

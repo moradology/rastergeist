@@ -61,6 +61,8 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     };
     return { module: res.module, instance: { exports: wrapped } };
   });
+  // Each imported worker normally owns a separate Performance instance.
+  t.mock.method(performance, "addEventListener", () => {});
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
     if (url instanceof URL && url.pathname.endsWith(".wasm")) {
@@ -916,6 +918,7 @@ test("cancelled probe reports superseded: false, cancelled: true and preserves r
         req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
       }
     }
+    for (const frame of h.frames.splice(0)) frame(performance.now());
     await flush();
   }
   assert.equal(h.events.filter(e => e.type === "done").length, 1);
@@ -941,6 +944,7 @@ test("cancelled probe reports superseded: false, cancelled: true and preserves r
         req.headers.resolve(probeResponse(req, tiff.subarray(req.start, req.end)));
       }
     }
+    for (const frame of h.frames.splice(0)) frame(performance.now());
     await flush();
   }
   assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "replayToken must survive a cancelled probe");
