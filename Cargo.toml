@@ -42,15 +42,17 @@ rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
 
 # Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT),
-# moradology/pure-proj (MIT), and moradology/cmaps (MIT code; default `catalog`
-# feature embeds third-party colormap data under BSD-3-Clause, Apache-2.0,
-# PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see THIRD_PARTY_NOTICES.md).
+# moradology/pure-proj (MIT), moradology/rastermath (MIT), and moradology/cmaps
+# (MIT code; default `catalog` feature embeds third-party colormap data under
+# BSD-3-Clause, Apache-2.0, PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see
+# THIRD_PARTY_NOTICES.md).
 cmaps = "0.1"
 cog-header = "0.2"
 cogzilla-raster = "0.15"
 exactcover = { git = "https://github.com/moradology/exactcover", rev = "b47cdf7", default-features = false }
 isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
+rastermath = { git = "https://github.com/moradology/rastermath", rev = "6937c14" }
 cogzilla-tiff = { version = "0.15", default-features = false }
 cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
 zune-jpeg = "0.4"
@@ -94,6 +96,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.rg-expr]
+opt-level = 3
+
+[profile.wasm-release.package.rastermath]
 opt-level = 3
 
 [profile.wasm-release.package.rg-decode]

@@ -376,6 +376,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rastermath"
+version = "0.1.0"
+source = "git+https://github.com/moradology/rastermath?rev=6937c14#6937c14a27671e522a659d928a985cdd1b5e7789"
+
+[[package]]
 name = "rg-core"
 version = "0.1.0"
 dependencies = [
@@ -477,6 +482,7 @@ dependencies = [
  "cmaps",
  "exactcover",
  "isoline",
+ "rastermath",
  "rg-core",
  "rg-expr",
 ]

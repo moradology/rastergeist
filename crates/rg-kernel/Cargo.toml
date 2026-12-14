@@ -14,9 +14,14 @@ contours = ["dep:isoline"]
 cmaps.workspace = true
 exactcover = { workspace = true, optional = true }
 isoline = { workspace = true, optional = true }
+rastermath.workspace = true
 rg-core.workspace = true
 rg-expr.workspace = true
 
 [[bench]]
 name = "cold"
+harness = false
+
+[[bench]]
+name = "rastermath_compare"
 harness = false
