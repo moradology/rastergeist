@@ -716,3 +716,407 @@ fn warm_reuse_commits_completed_pages_and_retires_old_failure_ids() {
         t.host.check(&t.l);
     }
 }
+
+#[test]
+fn planning_overflow_keeps_a_delivered_manifests_rollback_snapshot() {
+    for bands in [false, true] {
+        let mut t = Model::new();
+        t.install(bands);
+        t.l.invalidate(SOURCE);
+        let before = t.fingerprint();
+        let m = t.plan(bands, CAMERA).unwrap();
+        let old = t.host.clone();
+        t.deliver(&m);
+        // A re-plan that overflows (or bails) emits nothing and must not
+        // retire the delivered manifest's snapshot.
+        t.l.set_cap(1);
+        for next in [false, true] {
+            assert!(t.plan(next, CAMERA).is_err());
+        }
+        t.l.set_cap(CAP);
+        assert!(
+            t.l.failed(m.seq),
+            "delivered snapshot survived the overflow"
+        );
+        t.host = old;
+        assert_eq!(before, t.fingerprint());
+        t.host.check(&t.l);
+        // A successful plan does replace it.
+        let m = t.plan(bands, CAMERA).unwrap();
+        t.deliver(&m);
+        let next = t.plan(!bands, CAMERA).unwrap();
+        assert!(!t.l.failed(m.seq));
+        t.l.rollback();
+        assert!(!t.l.failed(next.seq));
+    }
+}
+
+#[test]
+fn commit_retires_a_delivered_commit_only_view() {
+    for bands in [false, true] {
+        let mut t = Model::new();
+        t.install(bands);
+        let m = t.plan(bands, CAMERA).unwrap();
+        assert_eq!(m.commands.len(), 1);
+        assert_eq!(m.commands[0][0] & 255, OP_COMMIT);
+        t.deliver(&m);
+        // The warm view's query completes without a single strip.
+        t.l.commit();
+        let generation = t.l.generation();
+        assert!(
+            !t.l.failed(m.seq),
+            "a late failure for a finished view must not undo the ledger"
+        );
+        assert_eq!(generation, t.l.generation());
+    }
+}
+
+/// A paged-ledger engine with one registered 256² source and a delivered
+/// single view of it.
+fn composite_engine(arena_bytes: usize) -> (crate::Engine, Vec<InputBinding>, Program) {
+    let mut e = crate::Engine::new(crate::Config {
+        arena_bytes,
+        ..crate::Config::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_paged_native(true, 256);
+    let source = SourceId(1);
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+        .tile_size(256, 256)
+        .bbox([0., 0., 256., 256.])
+        .offsets_and_counts(vec![4096], vec![256 * 256])
+        .build();
+    e.register_source_index(
+        source,
+        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(3857)
+            .build(),
+    );
+    let program = Program::compile(&rg_expr::Expr::band(0)).unwrap();
+    let inputs = vec![InputBinding::fixed(source, 0, 0)];
+    (e, inputs, program)
+}
+
+fn submit_max(e: &mut crate::Engine, inputs: &[InputBinding], program: &Program) -> QueryId {
+    e.submit_composite(
+        vec![crate::MosaicScene {
+            inputs: inputs.to_vec(),
+            bounds: None,
+        }],
+        CAMERA,
+        program.clone(),
+        crate::CompositeOp::Max,
+        false,
+        false,
+        None,
+    )
+}
+
+#[test]
+fn failed_composite_plan_leaves_published_view_and_composite_state_untouched() {
+    let (mut e, inputs, program) = composite_engine(16);
+    // The displayed view: an earlier composite over another source.
+    let shown = vec![vec![InputBinding::fixed(SourceId(9), 0, 0)]];
+    e.last_rendered = Some(crate::Rendered {
+        groups: shown.clone(),
+        program: QueryProgram::Scalar(program.clone()),
+        levels: shown.clone(),
+        scene_programs: Vec::new(),
+        scene_keys: Vec::new(),
+    });
+    e.composite_viewport = Some(CAMERA);
+    e.composite_mask_only = true;
+    e.composite_key_first = true;
+    let q = submit_max(&mut e, &inputs, &program);
+    // Until the new view publishes, readouts still see the displayed one.
+    assert_eq!(e.last_rendered.as_ref().unwrap().groups, shown);
+    // The combined grid is planned, then `simulate_min` fails on the 16-byte arena.
+    assert!(matches!(
+        e.poll(rg_core::WorkBudget::UNLIMITED),
+        crate::Action::Failed {
+            query,
+            err: crate::ExecError::Plan(rg_plan::PlanError::BudgetInfeasible { .. }),
+        } if query == q
+    ));
+    let rendered = e.last_rendered.as_ref().unwrap();
+    assert_eq!((&rendered.groups, &rendered.levels), (&shown, &shown));
+    assert!(
+        e.composite_viewport
+            .is_some_and(|c| c.bounds == CAMERA.bounds)
+    );
+    assert!(e.composite_mask_only && e.composite_key_first);
+    assert!(!e.prefetch.combined_grid && !e.prefetch.native);
+}
+
+#[test]
+fn successful_composite_plan_publishes_layers_levels_and_state_together() {
+    let (mut e, inputs, program) = composite_engine(crate::Config::default().arena_bytes);
+    e.composite_viewport = Some(CAMERA);
+    e.composite_mask_only = true;
+    let q = submit_max(&mut e, &inputs, &program);
+    assert!(e.last_rendered.is_none(), "nothing published at submit");
+    for _ in 0..8 {
+        e.poll(rg_core::WorkBudget::UNLIMITED);
+        if e.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
+            break;
+        }
+    }
+    assert_eq!(e.active_query_id(), Some(q));
+    let rendered = e.last_rendered.as_ref().expect("published with the plan");
+    assert_eq!(rendered.groups, vec![inputs.clone()]);
+    assert_eq!(rendered.levels, vec![inputs.clone()]);
+    assert!(matches!(rendered.program, QueryProgram::Composite { .. }));
+    // Native combined grid: no viewport warp, Max is not mask-only.
+    assert!(e.composite_viewport.is_none());
+    assert!(!e.composite_mask_only);
+    assert!(e.prefetch.combined_grid && e.prefetch.native);
+
+    // A replaced source empties the scene that referenced it, in place.
+    e.invalidate_source_state(inputs[0].source);
+    let rendered = e.last_rendered.as_ref().unwrap();
+    assert_eq!(
+        (&rendered.groups, &rendered.levels),
+        (&vec![vec![]], &vec![vec![]])
+    );
+    assert!(e.inspect_point_3857(128., 128.).is_none());
+}
+
+#[test]
+fn source_invalidation_empties_only_the_groups_that_reference_it() {
+    let (mut e, _, program) = composite_engine(crate::Config::default().arena_bytes);
+    let group = |s| vec![InputBinding::fixed(SourceId(s), 0, 0)];
+    e.last_rendered = Some(crate::Rendered {
+        groups: vec![group(1), group(2), group(3)],
+        program: QueryProgram::Scalar(program),
+        levels: vec![group(1), group(2), group(3)],
+        scene_programs: Vec::new(),
+        scene_keys: Vec::new(),
+    });
+    e.invalidate_source_state(SourceId(2));
+    let rendered = e.last_rendered.as_ref().unwrap();
+    // Scene indices stay aligned: only scene 1 is emptied.
+    assert_eq!(rendered.groups, vec![group(1), vec![], group(3)]);
+    assert_eq!(rendered.levels, vec![group(1), vec![], group(3)]);
+}
+
+#[test]
+fn failed_calibrated_replacement_preserves_displayed_inspect_readout_and_cache() {
+    // Enough arena to hold the resident block + readout cache.
+    let (mut e, inputs, base) = composite_engine(256 * 256 + 1024);
+    let key = rg_core::BlockKey {
+        source: SourceId(1),
+        ifd: 0,
+        block_idx: 0,
+    };
+    let spec = rg_format::BlockSpec {
+        width: 256,
+        height: 256,
+        sample_type: cogzilla_raster::SampleType::Uint8,
+        layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+        zarr_codec: None,
+        samples_per_pixel: 1,
+        planar_config: cogzilla_codec::PlanarConfig::Chunky,
+        compression: cogzilla_codec::Compression::None,
+        predictor: cogzilla_codec::Predictor::None,
+        byte_order: rg_core::ByteOrder::Little,
+        photometric: 1,
+        nodata: None,
+    };
+    let block = rg_format::DecodedBlock {
+        spec,
+        buf: vec![10u8; 256 * 256],
+        stride: 256,
+        height: 256,
+        rows: 256,
+    };
+    let allocated_bytes = block.buf.len();
+    let state = crate::BlockState::Settled {
+        block,
+        extent: crate::BlockExtent::Full,
+        allocated_bytes,
+    };
+    e.arena.charge(allocated_bytes);
+    e.blocks.insert(
+        key,
+        crate::CachedBlock {
+            bytes_seen: allocated_bytes as u64,
+            last_ingest: 0,
+            state,
+            generation: 0,
+            last_touch: 0,
+        },
+    );
+    let old_val = Program::compile(&rg_expr::Expr::add(
+        rg_expr::Expr::band(0),
+        rg_expr::Expr::constant(100.),
+    ))
+    .unwrap();
+    let old_key = Program::compile(&rg_expr::Expr::constant(1.)).unwrap();
+    e.last_rendered = Some(crate::Rendered {
+        groups: vec![inputs.clone()],
+        program: QueryProgram::Composite {
+            value: base.clone(),
+            op: crate::CompositeOp::BestByKey {
+                key_expr: base.clone(),
+                maximize: true,
+            },
+        },
+        levels: vec![inputs.clone()],
+        scene_programs: vec![old_val],
+        scene_keys: vec![old_key],
+    });
+    e.readout_cache.enabled = true;
+    e.readout_cache.seed_pixel(&mut e.arena);
+    assert_eq!(e.readout_cache.bytes, 6);
+    assert_eq!(e.inspect_point_3857(128., 128.).unwrap().value, 110.);
+
+    // Submit a replacement composite with different scene_programs / scene_keys
+    // that will fail planning (`BudgetInfeasible` because the arena is tiny).
+    let new_val = Program::compile(&rg_expr::Expr::add(
+        rg_expr::Expr::band(0),
+        rg_expr::Expr::constant(999.),
+    ))
+    .unwrap();
+    let new_key = Program::compile(&rg_expr::Expr::constant(500.)).unwrap();
+    let bad_inputs = vec![InputBinding::fixed(SourceId(1), 0, 99)];
+    let q = e.submit_composite_calibrated(
+        vec![crate::MosaicScene {
+            inputs: bad_inputs,
+            bounds: None,
+        }],
+        CAMERA,
+        base.clone(),
+        crate::CompositeOp::BestByKey {
+            key_expr: base,
+            maximize: true,
+        },
+        false,
+        false,
+        None,
+        vec![new_val],
+        vec![new_key],
+    );
+    // While pending, inspect readout and readout_cache still reflect the displayed view.
+    assert_eq!(e.inspect_point_3857(128., 128.).unwrap().value, 110.);
+    assert_eq!(e.readout_cache.bytes, 6);
+    assert!(e.readout_cache.enabled);
+
+    // Planning fails because band 99 does not exist on the 1-band source.
+    assert!(matches!(
+        e.poll(rg_core::WorkBudget::UNLIMITED),
+        crate::Action::Failed { query, .. } if query == q
+    ));
+    // After failure, displayed view's calibration and readout cache remain untouched.
+    assert_eq!(e.inspect_point_3857(128., 128.).unwrap().value, 110.);
+    assert_eq!(e.readout_cache.bytes, 6);
+    assert!(e.readout_cache.enabled);
+}
+
+#[test]
+fn packed_source_withheld_manifest_defers_rendered_publish_until_verified() {
+    const TIFF: &[u8] = include_bytes!("../../../../js/demo/fixtures/seam_3857.tif");
+    const ETAG: &str = "\"pack-v1\"";
+
+    let setup = || {
+        let mut e = crate::Engine::new(crate::Config::default());
+        e.set_ledger_residency(true);
+        e.set_paged_native(true, 256);
+        let packed = SourceId(7);
+        assert_eq!(
+            e.install_pack_snapshot(
+                packed,
+                [(0, TIFF.to_vec())],
+                Some(ETAG.into()),
+                TIFF.len() as u64,
+                crate::IndexOrigin::Pack { pack_rev: [1; 16] },
+                None,
+                crate::PackTrust::Verified,
+            ),
+            crate::InstallStatus::Installed
+        );
+        let program = Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let shown = vec![vec![InputBinding::fixed(SourceId(99), 0, 0)]];
+        e.last_rendered = Some(crate::Rendered {
+            groups: shown.clone(),
+            program: QueryProgram::Scalar(program.clone()),
+            levels: shown.clone(),
+            scene_programs: Vec::new(),
+            scene_keys: Vec::new(),
+        });
+        e.composite_mask_only = true;
+        // Camera completely outside `seam_3857.tif` so `run.plan.blocks` is empty
+        // and the packed source must be verified via an identity fetch before
+        // releasing the manifest.
+        let offscreen = Camera3857 {
+            bounds: [-9_000_000., -9_000_000., -8_999_000., -8_999_000.],
+            width: 256,
+            height: 256,
+        };
+        let q = e.submit_native_camera(
+            vec![InputBinding::auto(packed, 0)],
+            offscreen,
+            program,
+            Vec::new(),
+        );
+        // Poll until the identity verification fetch is issued.
+        let (fetch_id, fetch_len) = loop {
+            match e.poll(rg_core::WorkBudget::UNLIMITED) {
+                crate::Action::Yield => continue,
+                crate::Action::Fetch {
+                    id, source, len, ..
+                } if source == packed => break (id, len),
+                other => panic!("expected identity fetch before manifest, got {other:?}"),
+            }
+        };
+        (e, q, packed, shown, fetch_id, fetch_len)
+    };
+
+    // Case 1: While verification is pending, and if verification fails, displayed view is untouched.
+    let (mut e, q, _, shown, fetch_id, _) = setup();
+    assert_eq!(e.last_rendered.as_ref().unwrap().groups, shown);
+    assert!(e.composite_mask_only);
+    e.fetch_end(fetch_id, Err("network error".into()));
+    assert!(matches!(
+        e.poll(rg_core::WorkBudget::UNLIMITED),
+        crate::Action::Failed { query, .. } if query == q
+    ));
+    assert_eq!(e.last_rendered.as_ref().unwrap().groups, shown);
+    assert!(e.composite_mask_only);
+
+    // Case 2: Once verification passes, the withheld manifest releases and `last_rendered` updates.
+    let (mut e, q, packed, shown, fetch_id, fetch_len) = setup();
+    assert_eq!(e.last_rendered.as_ref().unwrap().groups, shown);
+    let len = fetch_len.min(TIFF.len() as u64);
+    e.response_begin(
+        fetch_id,
+        &crate::ResponseMeta {
+            status: 206,
+            content_range_start: Some(0),
+            content_range_end_inclusive: Some(len - 1),
+            content_length: Some(len),
+            complete_length: Some(TIFF.len() as u64),
+            validator: Some(ETAG.into()),
+        },
+    )
+    .unwrap();
+    e.ingest_bytes(fetch_id, &TIFF[..len as usize]).unwrap();
+    e.fetch_end(fetch_id, Ok(()));
+    let mut saw_manifest = false;
+    for _ in 0..8 {
+        match e.poll(rg_core::WorkBudget::UNLIMITED) {
+            crate::Action::NativeView(_) | crate::Action::GpuLayer(_) => {
+                saw_manifest = true;
+                break;
+            }
+            crate::Action::Yield => {}
+            other => panic!("unexpected action after verification: {other:?}"),
+        }
+    }
+    assert!(saw_manifest, "withheld manifest should release once verified");
+    assert_eq!(e.active_query_id(), Some(q));
+    assert_eq!(
+        e.last_rendered.as_ref().unwrap().groups,
+        vec![vec![InputBinding::auto(packed, 0)]]
+    );
+    assert!(!e.composite_mask_only);
+}

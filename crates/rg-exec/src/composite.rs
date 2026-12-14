@@ -643,6 +643,9 @@ impl Engine {
         let PlanKind::Composite { warps, .. } = &run.plan.kind else {
             unreachable!()
         };
+        let (scene_programs, scene_keys) = q.rendered.as_ref().map_or((&[][..], &[][..]), |r| {
+            (r.scene_programs.as_slice(), r.scene_keys.as_slice())
+        });
         let (_, acc) = q.accumulators.active.as_mut()?;
         let mut fold = |scene: SceneIndex, read, key_only, deps: &[rg_plan::BlockDep]| {
             contribute(
@@ -655,10 +658,10 @@ impl Engine {
                 deps,
                 read,
                 key_only,
-                self.scene_programs
+                scene_programs
                     .get(usize::from(scene.0))
                     .unwrap_or(value),
-                self.scene_keys.get(usize::from(scene.0)).or(op.key()),
+                scene_keys.get(usize::from(scene.0)).or(op.key()),
                 op,
                 acc,
             )
@@ -924,7 +927,7 @@ impl Engine {
     /// A proof for the local block can replace reading that scene's value. The
     /// winner still needs its raw sample to produce the inspection record.
     fn inspect_key_first(&mut self, x: f64, y: f64, op: CompositeOp) -> Option<PointInspection> {
-        let (_, value) = self.last_rendered_layers.as_ref()?;
+        let value = &self.last_rendered.as_ref()?.program;
         let key = op.key()?;
         let uses_key = |slot: usize| {
             key.insns().iter().any(|i| {
@@ -937,7 +940,7 @@ impl Engine {
         let mut ranking = Reduction::new(op.kind(), 1)?;
         let mut covering = None;
         let mut contributors = 0;
-        for (t, inputs) in self.last_rendered_levels.iter().enumerate() {
+        for (t, inputs) in levels_of(&self.last_rendered).iter().enumerate() {
             let mut locs = match rg_plan::SeriesSlot::locate(
                 self.sources.indices(),
                 inputs,
@@ -971,7 +974,13 @@ impl Engine {
                     *loc = None;
                 }
             }
-            let key_program = QueryProgram::Scalar(self.scene_keys.get(t).unwrap_or(key).clone());
+            let key_program = QueryProgram::Scalar(
+                self.last_rendered
+                    .as_ref()
+                    .and_then(|r| r.scene_keys.get(t))
+                    .unwrap_or(key)
+                    .clone(),
+            );
             let sample = inspect::evaluate_point(
                 &self.blocks,
                 &mut self.frame,
@@ -987,7 +996,11 @@ impl Engine {
             // also address warm samples beyond that view. Confirm those at
             // their actual block and fall back to their pixels when necessary.
             {
-                let program = self.scene_programs.get(t).unwrap_or(value.scalar()?);
+                let program = self
+                    .last_rendered
+                    .as_ref()
+                    .and_then(|r| r.scene_programs.get(t))
+                    .unwrap_or(value.scalar()?);
                 let stats = crate::block_stats::StatsInputs {
                     sources: &self.sources,
                     external_jpeg: self.external_jpeg,
@@ -1033,7 +1046,7 @@ impl Engine {
             ranking.fold(0, SceneIndex(t as u16), 0., sample.value as f32);
         }
         if let Some(scene) = ranking.winner(0) {
-            let inputs = &self.last_rendered_levels[usize::from(scene.0)];
+            let inputs = &levels_of(&self.last_rendered)[usize::from(scene.0)];
             let rg_plan::SeriesSlot::Covered(mut locs) = rg_plan::SeriesSlot::locate(
                 self.sources.indices(),
                 inputs,
@@ -1054,8 +1067,9 @@ impl Engine {
                 return None;
             }
             let calibrated = self
-                .scene_programs
-                .get(usize::from(scene.0))
+                .last_rendered
+                .as_ref()
+                .and_then(|r| r.scene_programs.get(usize::from(scene.0)))
                 .map(|p| QueryProgram::Scalar(p.clone()));
             let mut hit = inspect::evaluate_point(
                 &self.blocks,
@@ -1119,7 +1133,7 @@ impl Engine {
             return self.inspect_key_first(x, y, op);
         }
         if self.readout_cache.bytes != 0 {
-            for inputs in &self.last_rendered_levels {
+            for inputs in levels_of(&self.last_rendered) {
                 let rg_plan::SeriesSlot::Covered(locs) = rg_plan::SeriesSlot::locate(
                     self.sources.indices(),
                     inputs,
@@ -1154,7 +1168,7 @@ impl Engine {
         }
         let mut values = self.inspect_series_with(x, y, SeriesLevel::Render, false);
         if self.composite_mask_only {
-            for (s, inputs) in values.iter_mut().zip(&self.last_rendered_levels) {
+            for (s, inputs) in values.iter_mut().zip(levels_of(&self.last_rendered)) {
                 let mut slot = rg_plan::SeriesSlot::locate(
                     self.sources.indices(),
                     inputs,
@@ -1191,10 +1205,15 @@ impl Engine {
                     );
                 }
             }
-        } else if let Some((_, ref base_program)) = self.last_rendered_layers {
+        } else if let Some(Rendered {
+            program: ref base_program,
+            scene_programs: ref rendered_programs,
+            ..
+        }) = self.last_rendered
+        {
             for (t, (s, inputs)) in values
                 .iter_mut()
-                .zip(&self.last_rendered_levels)
+                .zip(levels_of(&self.last_rendered))
                 .enumerate()
             {
                 if !has_internal_mask(&self.sources, inputs) {
@@ -1211,8 +1230,7 @@ impl Engine {
                     if !apply_internal_masks(&self.sources, &self.blocks, locs) {
                         return None;
                     }
-                    let calibrated = self
-                        .scene_programs
+                    let calibrated = rendered_programs
                         .get(t)
                         .map(|p| QueryProgram::Scalar(p.clone()));
                     *s = series::sample_slot(
@@ -1227,8 +1245,7 @@ impl Engine {
             }
         }
         let mut keys = if let Some(program) = op.key() {
-            let scenes: Vec<_> = self
-                .last_rendered_levels
+            let scenes: Vec<_> = levels_of(&self.last_rendered)
                 .iter()
                 .cloned()
                 .map(|inputs| MosaicScene {
@@ -1236,7 +1253,12 @@ impl Engine {
                     bounds: None,
                 })
                 .collect();
-            if self.scene_keys.is_empty() {
+            let scene_keys = self
+                .last_rendered
+                .as_ref()
+                .map(|r| r.scene_keys.clone())
+                .unwrap_or_default();
+            if scene_keys.is_empty() {
                 self.inspect_stack_with(&scenes, x, y, SeriesLevel::Render, program, false)
             } else {
                 self.inspect_stack_programs_with(
@@ -1244,7 +1266,7 @@ impl Engine {
                     x,
                     y,
                     SeriesLevel::Render,
-                    &self.scene_keys.clone(),
+                    &scene_keys,
                     false,
                 )
             }
@@ -1254,7 +1276,7 @@ impl Engine {
         if let Some(base_key) = op.key() {
             for (t, (k, inputs)) in keys
                 .iter_mut()
-                .zip(&self.last_rendered_levels)
+                .zip(levels_of(&self.last_rendered))
                 .enumerate()
             {
                 if !has_internal_mask(&self.sources, inputs) {
@@ -1271,8 +1293,13 @@ impl Engine {
                     if !apply_internal_masks(&self.sources, &self.blocks, locs) {
                         return None;
                     }
-                    let key_prog =
-                        QueryProgram::Scalar(self.scene_keys.get(t).unwrap_or(base_key).clone());
+                    let key_prog = QueryProgram::Scalar(
+                        self.last_rendered
+                            .as_ref()
+                            .and_then(|r| r.scene_keys.get(t))
+                            .unwrap_or(base_key)
+                            .clone(),
+                    );
                     *k = series::sample_slot(
                         &self.blocks,
                         &mut self.frame,

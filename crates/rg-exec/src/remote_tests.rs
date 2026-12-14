@@ -982,3 +982,42 @@ fn mosaic_credit_exhaustion_falls_back_to_local_fetch_without_stalling() {
         "second scene should fall back to local fetch instead of stalling on WaitForCredit"
     );
 }
+
+#[test]
+fn downloaded_native_jpeg_awaiting_host_survives_supersede_but_not_cancel() {
+    let bytes = gray_jpeg();
+    let downloaded = |e: &mut Engine| {
+        e.set_external_jpeg(true);
+        let Action::Fetch { id, .. } = next(e) else {
+            panic!("expected planner GET")
+        };
+        e.response_begin(id, &meta(0, bytes.len() as u64)).unwrap();
+        e.ingest_bytes(id, &bytes).unwrap();
+        e.fetch_end(id, Ok(()));
+        let Action::ExternalDecode {
+            key, generation, ..
+        } = next(e)
+        else {
+            panic!("expected external JPEG")
+        };
+        (key, generation)
+    };
+    let mut e = setup(Compression::Jpeg, 8, &[bytes.len() as u32], 0);
+    let (key, generation) = downloaded(&mut e);
+    assert_eq!(e.residency(&key), Some(Residency::AwaitingHost));
+    // A pan supersedes the query: the tile has no fetch feeding it, but it is
+    // complete and only waits on the host decoder.
+    e.supersede_active();
+    assert_eq!(e.residency(&key), Some(Residency::AwaitingHost));
+    assert!(e.external_pending(key, generation, e.epoch));
+    e.external_failed(key, generation).unwrap();
+    assert!(matches!(e.blocks[&key].state, BlockState::Settled { .. }));
+    e.assert_arena_accounting();
+
+    // A hard cancel bumps the epoch, so the host result can never land.
+    let mut e = setup(Compression::Jpeg, 8, &[bytes.len() as u32], 0);
+    let (key, _) = downloaded(&mut e);
+    e.cancel_active();
+    assert!(!e.blocks.contains_key(&key));
+    e.assert_arena_accounting();
+}

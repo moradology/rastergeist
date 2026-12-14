@@ -194,7 +194,67 @@ impl Engine {
     /// One planning step worth up to `budget` work units. Reports the units
     /// spent (native pixels touched), so a poll budget bounds staged planning
     /// the way it bounds decoding.
+    /// One planning step (see [`Self::plan_step`]). Publishing the query's
+    /// [`Rendered`] and any staged [`CompositeInstall`] is deferred to the
+    /// caller so manifests withheld for packed-source identity verification
+    /// never mutate displayed state before verification passes.
     pub(crate) fn prepare_plan(&mut self, budget: u64) -> StepOutcome {
+        self.plan_step(budget)
+    }
+
+    /// Commit a completed plan's staged [`CompositeInstall`] and [`Rendered`]
+    /// view once its manifest is eligible for release (after any packed-source
+    /// identity verification has passed).
+    pub(crate) fn commit_planned(&mut self) {
+        let staged = self.query.as_mut().and_then(|q| {
+            q.pending_publish = false;
+            q.composite_install.take()
+        });
+        if let Some(install) = staged {
+            self.install_composite(install);
+        }
+        self.publish_rendered();
+    }
+
+    /// The active view query published: its layers and levels replace the
+    /// previous view's together. A non-composite view also retires the
+    /// previous composite's readout state; a composite installed its own
+    /// ([`CompositeInstall`]) when its plan succeeded.
+    pub(crate) fn publish_rendered(&mut self) {
+        let Some(rendered) = self.query.as_mut().and_then(|q| {
+            let rendered = q.rendered.clone()?;
+            q.published = true;
+            Some(rendered)
+        }) else {
+            return;
+        };
+        if !matches!(rendered.program, QueryProgram::Composite { .. }) {
+            self.install_composite_state(&CompositeInstall::default());
+        }
+        self.last_rendered = Some(rendered);
+    }
+
+    /// Install a successful composite plan's staged inspect/prefetch state.
+    fn install_composite(&mut self, install: CompositeInstall) {
+        self.install_composite_state(&install);
+        self.prefetch.reset_scene_predictions();
+        self.prefetch.native = install.combined.is_some();
+        self.prefetch.combined_grid = install.combined.is_some();
+        if let Some(combined) = &install.combined {
+            self.prefetch.set_combined_bindings(combined);
+        }
+    }
+
+    fn install_composite_state(&mut self, install: &CompositeInstall) {
+        self.composite_viewport = install.viewport;
+        self.composite_key_first = install.key_first.unwrap_or(false);
+        self.composite_key_first_skipped.clear();
+        self.readout_cache.trim(&mut self.arena, 0);
+        self.readout_cache.enabled = install.readout_cache;
+        self.composite_mask_only = install.mask_only;
+    }
+
+    fn plan_step(&mut self, budget: u64) -> StepOutcome {
         const IDLE: StepOutcome = StepOutcome::Pending {
             cost: 0,
             manifest: None,
@@ -236,6 +296,7 @@ impl Engine {
             || adaptive && matches!(stage.target, Target::Native { .. });
         // Phase one stops after publishing geometry (`Ok(None)`).
         let mut residency_rollback = None;
+        let mut composite_install: Option<CompositeInstall> = None;
         let plan_res: Result<Option<Plan>, PlanError> = match &mut stage.target {
             Target::Mosaic {
                 analytics,
@@ -320,17 +381,19 @@ impl Engine {
                             .or_else(|| planner.layout())
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
-                        self.last_rendered_levels = scenes
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                series::at_render_level(
-                                    self.sources.indices(),
-                                    &s.inputs,
-                                    layout.resolved.get(&i).copied(),
-                                )
-                            })
-                            .collect();
+                        if let Some(rendered) = q.rendered.as_mut() {
+                            rendered.levels = scenes
+                                .iter()
+                                .enumerate()
+                                .map(|(i, s)| {
+                                    series::at_render_level(
+                                        self.sources.indices(),
+                                        &s.inputs,
+                                        layout.resolved.get(&i).copied(),
+                                    )
+                                })
+                                .collect();
+                        }
                         if paged {
                             let cap = self.residency.cap_or(self.native_gpu_bytes);
                             let geometry_confirmed = self.cfg.dynamic_coverage
@@ -963,11 +1026,14 @@ impl Engine {
                                 view.tiles.iter().cloned().map(|m| (0, m)).collect(),
                             )
                         };
-                        self.last_rendered_levels = vec![series::at_render_level(
+                        let levels = vec![series::at_render_level(
                             self.sources.indices(),
                             &q.inputs,
                             Some(view.resolved_ifd),
                         )];
+                        if let Some(rendered) = q.rendered.as_mut() {
+                            rendered.levels = levels;
+                        }
                         manifest = Some((view.resolved_ifd, Some(blob)));
                         if self.ledger_residency {
                             stage.retained_rows = self.residency.resumed().collect();
@@ -1210,12 +1276,13 @@ impl Engine {
                         Err(e) => return Err(e),
                     }
                 };
-                self.prefetch.reset_scene_predictions();
-                self.prefetch.native = native.is_some();
-                self.prefetch.combined_grid = native.is_some();
-                if native.is_some() {
-                    self.prefetch.set_combined_bindings(&combined);
-                }
+                // Everything a successful composite plan publishes is staged
+                // here and installed only after `bind_geometry` and
+                // `simulate_min` succeed (see `CompositeInstall`).
+                let install = composite_install.insert(CompositeInstall {
+                    combined: native.is_some().then(|| combined.clone()),
+                    ..Default::default()
+                });
                 let grid = if let Some((mut view, mesh)) = native {
                     let cog = &sources[&primary.source];
                     self.native_stats.observe_camera_view(&view);
@@ -1235,8 +1302,12 @@ impl Engine {
                         }
                         _ => None,
                     };
+                    let scene_programs = q
+                        .rendered
+                        .as_ref()
+                        .map_or(&[][..], |r| r.scene_programs.as_slice());
                     if stack.len() <= self.stack_limit
-                        && self.scene_programs.is_empty()
+                        && scene_programs.is_empty()
                         && (!*analytics || self.page_readback)
                         && let (Some((opcode, quantile)), Some(scene)) = (display_op, mesh.as_ref())
                     {
@@ -1276,9 +1347,9 @@ impl Engine {
                             }
                             manifest = Some((view.resolved_ifd, Some(Action::NativeView(blob))));
                             q.residency_gen = self.residency.generation();
-                            self.last_rendered_levels = levels;
-                            self.composite_mask_only = false;
-                            self.composite_viewport = None;
+                            if let Some(rendered) = q.rendered.as_mut() {
+                                rendered.levels = levels;
+                            }
                             acceleration = Some((PruneReport::default(), None));
                             return Ok(Some(Plan::empty()));
                         }
@@ -1382,9 +1453,13 @@ impl Engine {
                         resample_halo: 0,
                     })
                 };
+                let (scene_programs, scene_keys) =
+                    q.rendered.as_ref().map_or((&[][..], &[][..]), |r| {
+                        (r.scene_programs.as_slice(), r.scene_keys.as_slice())
+                    });
                 let identity = |p: &Program| matches!(p.insns(),[rg_expr::Insn{op:rg_expr::Op::Band{input_idx:0,scale,add_offset,..},..}] if scale.get()==1. && add_offset.get()==0.);
-                let mask_only = q.program.scalar().is_some_and(identity)
-                    && self.scene_programs.iter().all(identity);
+                let mask_only =
+                    q.program.scalar().is_some_and(identity) && scene_programs.iter().all(identity);
                 if q.codec_headers.needed(sources, &stack, op.kind())
                     && q.codec_headers.prepare(
                         sources,
@@ -1407,7 +1482,7 @@ impl Engine {
                     mask_only,
                     &q.codec_headers.windows,
                 )?;
-                self.composite_viewport = is_viewport.then_some(*camera);
+                install.viewport = is_viewport.then_some(*camera);
                 if self.cfg.key_first
                     && !combined.iter().any(|b| {
                         self.zarr.contains(b.source) || !self.sources.geometry_confirmed(b.source)
@@ -1417,13 +1492,12 @@ impl Engine {
                         op: CompositeOp::BestByKey { key_expr, .. },
                     } = &q.program
                 {
-                    self.composite_key_first_skipped.clear();
-                    self.composite_key_first = plan.enable_key_first_with_stats(
+                    install.key_first = Some(plan.enable_key_first_with_stats(
                         sources,
                         value,
                         key_expr,
-                        &self.scene_programs,
-                        &self.scene_keys,
+                        scene_programs,
+                        scene_keys,
                         &|source, ifd| self.sources.dense_level(source, ifd),
                         Some(&StatsInputs {
                             sources: &self.sources,
@@ -1431,29 +1505,19 @@ impl Engine {
                         }),
                         self.cfg.retain_warm,
                         self.arena.budget().saturating_sub(q.codec_headers.charged),
-                    );
+                    ));
                 }
                 composite::reuse_whole_blocks(
                     &mut plan,
                     &self.blocks,
                     self.arena.budget().saturating_sub(q.codec_headers.charged),
                 );
-                self.readout_cache.enabled = self.cfg.retain_warm
+                install.readout_cache = self.cfg.retain_warm
                     && plan
                         .blocks
                         .values()
                         .any(|b| matches!(b.storage, rg_plan::BlockStorage::RowRing { .. }));
-                self.composite_mask_only = mask_only && op.kind().mask_only();
-                if let PlanKind::Composite { resolved, .. } = &plan.kind {
-                    self.last_rendered_levels = resolved
-                        .iter()
-                        .map(|s| {
-                            s.iter()
-                                .map(|b| InputBinding::fixed(b.source, b.ifd, b.band))
-                                .collect()
-                        })
-                        .collect();
-                }
+                install.mask_only = mask_only && op.kind().mask_only();
                 if *analytics && native_hist.is_none() {
                     let tiles: Vec<_> = plan
                         .accumulators
@@ -1611,15 +1675,32 @@ impl Engine {
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
-        if let PlanKind::Reprojected(meta) = &plan.kind {
-            self.last_rendered_levels = vec![
+        let resolved_levels = match &plan.kind {
+            PlanKind::Reprojected(meta) => Some(vec![
                 q.inputs
                     .iter()
                     .zip(&meta.resolved_ifds)
                     .map(|(b, &ifd)| InputBinding::fixed(b.source, ifd, b.band))
                     .collect(),
-            ];
+            ]),
+            PlanKind::Composite { resolved, .. } => Some(
+                resolved
+                    .iter()
+                    .map(|s| {
+                        s.iter()
+                            .map(|b| InputBinding::fixed(b.source, b.ifd, b.band))
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            PlanKind::Rows | PlanKind::Native => None,
+        };
+        if let (Some(levels), Some(rendered)) = (resolved_levels, q.rendered.as_mut()) {
+            rendered.levels = levels;
         }
+        // The composite plan fully succeeded: its staged state installs when
+        // this step publishes (`prepare_plan`).
+        q.composite_install = composite_install;
         let reprojected_ifd = match &plan.kind {
             PlanKind::Reprojected(meta) => meta.resolved_ifds.first().copied(),
             PlanKind::Composite { resolved, .. } => {

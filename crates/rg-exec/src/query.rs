@@ -186,7 +186,12 @@ pub(crate) enum ReplayCause {
     /// A speculative or tee-replayed source's validator changed on the server.
     SpeculativeValidatorChanged { source: SourceId },
     /// A speculative stream failed to decode or terminated early; retry against fresh bytes.
-    SpeculativeStreamFailed { source: SourceId },
+    /// The server revision is unchanged: only the failed `key` (when known) and
+    /// the cancelled query's in-flight blocks are dropped.
+    SpeculativeStreamFailed {
+        source: SourceId,
+        key: Option<BlockKey>,
+    },
     /// A packed Zarr shard's validator or size disagreed with the server.
     StaleZarrShard { source: SourceId },
 }
@@ -196,20 +201,24 @@ impl ReplayCause {
         match self {
             Self::StalePack { source }
             | Self::SpeculativeValidatorChanged { source }
-            | Self::SpeculativeStreamFailed { source }
+            | Self::SpeculativeStreamFailed { source, .. }
             | Self::StaleZarrShard { source } => source,
         }
     }
 
-    /// True when the source's on-server bytes or metadata may have changed, so
-    /// submit-time residency (`have` / `pixels.opaque`) must be cleared for it.
-    pub(crate) fn invalidates_residency(self) -> bool {
-        matches!(
-            self,
+    /// Revision-changed causes: the source's on-server bytes or metadata may
+    /// differ, so every derived cache (remote JPEG tables, GPU residency pages,
+    /// submit-time `have` / `pixels.opaque`) is invalidated for it.
+    ///
+    /// Same-revision causes (a transient stream failure) keep all of that and
+    /// drop only the failed stream's own state.
+    pub(crate) fn revision_changed(self) -> bool {
+        match self {
             Self::StalePack { .. }
-                | Self::SpeculativeValidatorChanged { .. }
-                | Self::StaleZarrShard { .. }
-        )
+            | Self::SpeculativeValidatorChanged { .. }
+            | Self::StaleZarrShard { .. } => true,
+            Self::SpeculativeStreamFailed { .. } => false,
+        }
     }
 }
 
@@ -479,6 +488,17 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
+    /// The view this query will publish (view queries only). Planning fills in
+    /// its levels; [`Engine::prepare_plan`] swaps it into `last_rendered`.
+    pub(crate) rendered: Option<Rendered>,
+    /// A composite plan that passed `bind_geometry` and `simulate_min`; its
+    /// state installs when the plan publishes.
+    pub(crate) composite_install: Option<CompositeInstall>,
+    /// True after planning finishes when publishing `rendered` and
+    /// `composite_install` is deferred pending packed-source identity checks.
+    pub(crate) pending_publish: bool,
+    /// True once this query has published its `rendered` view to `last_rendered`.
+    pub(crate) published: bool,
     pub(crate) accumulators: composite::AccPool,
     pub(crate) shard_pages: zarr::ShardPages,
     pub(crate) staged_shards: zarr::StagedShards,
@@ -1004,9 +1024,9 @@ impl Engine {
         }
         if is_series {
             q.series_programs = values;
-        } else {
-            self.scene_programs = values;
-            self.scene_keys = keys;
+        } else if let Some(rendered) = q.rendered.as_mut() {
+            rendered.scene_programs = values;
+            rendered.scene_keys = keys;
         }
     }
 
@@ -1024,10 +1044,17 @@ impl Engine {
                     .unwrap_or_default(),
                 Vec::new(),
             ),
-            Target::Composite { .. } => (
-                std::mem::take(&mut self.scene_programs),
-                std::mem::take(&mut self.scene_keys),
-            ),
+            Target::Composite { .. } | Target::Mosaic { .. } => self
+                .query
+                .as_mut()
+                .and_then(|q| q.rendered.as_mut())
+                .map(|r| {
+                    (
+                        std::mem::take(&mut r.scene_programs),
+                        std::mem::take(&mut r.scene_keys),
+                    )
+                })
+                .unwrap_or_default(),
             _ => (Vec::new(), Vec::new()),
         }
     }
@@ -1134,13 +1161,15 @@ impl Engine {
                         self.sources.want_parse(source);
                     }
                 }
-                ReplayCause::SpeculativeStreamFailed { .. } | ReplayCause::StaleZarrShard { .. } => {
+                ReplayCause::SpeculativeStreamFailed { key, .. } => {
+                    self.drop_failed_stream(key);
                 }
+                ReplayCause::StaleZarrShard { .. } => {}
             }
             return Ok(false);
         };
 
-        if cause.invalidates_residency() {
+        if cause.revision_changed() {
             req.invalidate_source(source);
         }
 
@@ -1161,9 +1190,12 @@ impl Engine {
                 self.sources.remove(source);
                 self.invalidate_source_state(source);
             }
-            ReplayCause::SpeculativeStreamFailed { .. } => {
+            ReplayCause::SpeculativeStreamFailed { key, .. } => {
+                // Same revision: remote JPEG tables, GPU residency pages and
+                // settled blocks stay valid. The cancel tears down the query's
+                // fetches and orphaned in-flight blocks.
+                self.drop_failed_stream(key);
                 self.finish_query(QueryExit::Cancelled);
-                self.invalidate_source_state(source);
             }
             ReplayCause::StaleZarrShard { .. } => {
                 self.finish_query(QueryExit::Cancelled);
@@ -1249,6 +1281,7 @@ impl Engine {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
         self.detach_query();
+        self.run_incarnation = self.run_incarnation.wrapping_add(1);
         if self.residency_cancellation == Some(id) {
             self.residency_cancellation = None;
         }
@@ -1281,6 +1314,7 @@ impl Engine {
             }
         }
         let is_view = !matches!(target, Target::Probe | Target::PointSeries { .. });
+        let mut rendered = None;
         if is_view {
             self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
             self.prefetch.previous_view = std::mem::take(&mut self.prefetch.recent);
@@ -1307,16 +1341,16 @@ impl Engine {
                 }
                 _ => vec![inputs.clone()],
             };
-            self.readout_cache.trim(&mut self.arena, 0);
-            self.readout_cache.enabled = false;
-            self.last_rendered_levels = Vec::new();
-            self.scene_programs.clear();
-            self.scene_keys.clear();
-            self.composite_mask_only = false;
-            self.composite_key_first = false;
-            self.composite_key_first_skipped.clear();
-            self.composite_viewport = None;
-            self.last_rendered_layers = Some((groups, program.clone()));
+            // Layers, levels, scene calibration, and composite readout state
+            // of the displayed view stay until this query publishes its own
+            // (see `publish_rendered`).
+            rendered = Some(Rendered {
+                groups,
+                program: program.clone(),
+                levels: Vec::new(),
+                scene_programs: Vec::new(),
+                scene_keys: Vec::new(),
+            });
         }
         let stats = QueryStats::default();
         self.arena.begin_query();
@@ -1353,6 +1387,10 @@ impl Engine {
             QueryPhase::Discovering(target)
         };
         self.query = Some(ActiveQuery {
+            rendered,
+            composite_install: None,
+            pending_publish: false,
+            published: false,
             accumulators: Default::default(),
             shard_pages: BTreeMap::new(),
             staged_shards: BTreeMap::new(),
@@ -1399,11 +1437,16 @@ impl Engine {
                     StepOutcome::Pending {
                         manifest: Some(blob),
                         ..
+                    } => {
+                        self.publish_rendered();
+                        self.pending_actions.push_back(blob);
                     }
-                    | StepOutcome::Planned {
-                        manifest: Some(blob),
-                        ..
-                    } => self.pending_actions.push_back(blob),
+                    StepOutcome::Planned { manifest } => {
+                        self.commit_planned();
+                        if let Some(blob) = manifest {
+                            self.pending_actions.push_back(blob);
+                        }
+                    }
                     StepOutcome::Failed(err) => self.apply_step_failure(err),
                     _ => {}
                 }

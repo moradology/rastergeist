@@ -178,6 +178,29 @@ pub struct BlocksBody {
 }
 
 impl BlocksBody {
+    /// The background owner of a GET no live consumer claims past `cursor`.
+    ///
+    /// The single idle-ownership rule behind [`FetchTable::detach_all`],
+    /// [`FetchTable::reassign`], [`FetchTable::unpromote`] and
+    /// [`FetchTable::release_shared_if_reached`]: a speculative GET stays
+    /// `Speculative` (governed by the prefetch budget) while the compressed
+    /// store is still owed bytes past the cursor; anything else is a
+    /// `Detached` tail that the drain election either finishes or cancels.
+    /// Compressed sinks only exist on speculative GETs, so `from_speculation`
+    /// is implied but checked to keep the rule self-contained.
+    fn idle_owner(&self, cursor: u64) -> FetchOwner {
+        let feeds_store = self.from_speculation
+            && self
+                .shares
+                .iter()
+                .any(|s| s.is_pending() && s.sink == ShareSink::Compressed && s.end() > cursor);
+        if feeds_store {
+            FetchOwner::Speculative
+        } else {
+            FetchOwner::Detached
+        }
+    }
+
     pub fn shares(&self) -> &[BlockShare] {
         &self.shares
     }
@@ -592,15 +615,7 @@ impl FetchTable {
             if let FetchBody::Blocks(b) = &mut f.body
                 && b.owner != FetchOwner::Speculative
             {
-                b.owner = if b.from_speculation
-                    && b.shares
-                        .iter()
-                        .all(|s| !s.is_pending() || s.sink == ShareSink::Compressed)
-                {
-                    FetchOwner::Speculative
-                } else {
-                    FetchOwner::Detached
-                };
+                b.owner = b.idle_owner(f.cursor);
             }
         }
     }
@@ -628,14 +643,7 @@ impl FetchTable {
             (FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative, Some(e)) => {
                 claim(e)
             }
-            (_, None)
-                if b.shares
-                    .iter()
-                    .any(|s| s.is_pending() && s.sink == ShareSink::Compressed) =>
-            {
-                FetchOwner::Speculative
-            }
-            (_, None) => FetchOwner::Detached,
+            (_, None) => b.idle_owner(cursor),
             (FetchOwner::SharedUntil(old), Some(e)) => claim(e.min(old)),
             (FetchOwner::Foreground, Some(e)) => claim(e),
         };
@@ -696,9 +704,10 @@ impl FetchTable {
             .map(BlockShare::end)
             .filter(|&e| e > cursor)
             .max();
-        body.owner = live_end.map_or(FetchOwner::Speculative, |e| {
-            Fetch::normalized(FetchOwner::SharedUntil(e), cursor, end)
-        });
+        body.owner = live_end.map_or_else(
+            || body.idle_owner(cursor),
+            |e| Fetch::normalized(FetchOwner::SharedUntil(e), cursor, end),
+        );
         true
     }
 
@@ -792,15 +801,7 @@ impl FetchTable {
             return false;
         };
         if matches!(b.owner, FetchOwner::SharedUntil(end) if cursor >= end) {
-            b.owner = if b
-                .shares
-                .iter()
-                .any(|s| s.is_pending() && s.sink == ShareSink::Compressed)
-            {
-                FetchOwner::Speculative
-            } else {
-                FetchOwner::Detached
-            };
+            b.owner = b.idle_owner(cursor);
             return true;
         }
         false
@@ -1646,5 +1647,105 @@ mod tests {
         assert_eq!(t[&id].owner(), Some(FetchOwner::Speculative));
         assert_eq!(t[&id].foreground_remaining_bytes(), 0);
         assert_eq!(t[&id].remaining_bytes(), u64::from(suffix));
+    }
+
+    // --- idle ownership ---
+
+    fn spec(range: Range<u64>, blocks: Vec<CoalescedBlock>) -> Fetch {
+        Fetch::blocks(
+            S,
+            range,
+            blocks,
+            FetchOwner::Speculative,
+            DrainPolicy::default(),
+        )
+        .issued()
+    }
+
+    fn body(f: &Fetch) -> &BlocksBody {
+        match &f.body {
+            FetchBody::Blocks(b) => b,
+            FetchBody::Metadata { .. } => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn idle_owner_is_speculative_only_while_the_store_is_owed_bytes() {
+        let f = spec(100..130, vec![blk(0, 100, 10), blk(1, 120, 10)]);
+        assert_eq!(body(&f).idle_owner(100), FetchOwner::Speculative);
+        // The last compressed share ends at 130: owed until the cursor gets there.
+        assert_eq!(body(&f).idle_owner(129), FetchOwner::Speculative);
+        assert_eq!(body(&f).idle_owner(130), FetchOwner::Detached);
+
+        let mut t = table_with(1, f);
+        t.mark_share_delivered(FetchId(1), 0);
+        t.mark_share_delivered(FetchId(1), 1);
+        assert_eq!(body(&t[&FetchId(1)]).idle_owner(100), FetchOwner::Detached);
+
+        // A foreground GET has no compressed sink: its idle tail is always Detached.
+        let fg = two_block_fetch(FetchOwner::Foreground);
+        assert_eq!(body(&fg).idle_owner(100), FetchOwner::Detached);
+    }
+
+    /// A promoted speculative GET with a compressed suffix: `detach_all` used to
+    /// demote it to `Detached` (so `limit_detached` cancelled the prefetched
+    /// suffix) while `reassign(None)` kept it `Speculative`. Both now agree.
+    #[test]
+    fn detach_all_and_reassign_agree_on_a_promoted_speculative_get() {
+        let (b0, b1) = (blk(0, 100, 10), blk(1, 120, 10));
+        let mut a = table_with(1, spec(100..130, vec![b0, b1]));
+        assert!(a.promote(FetchId(1), b0.key, 1));
+        assert_eq!(a[&FetchId(1)].owner(), Some(FetchOwner::SharedUntil(110)));
+        let mut b = table_with(1, a[&FetchId(1)].clone());
+
+        a.detach_all();
+        b.reassign(FetchId(1), None);
+        assert_eq!(a[&FetchId(1)].owner(), Some(FetchOwner::Speculative));
+        assert_eq!(b[&FetchId(1)].owner(), Some(FetchOwner::Speculative));
+    }
+
+    /// A speculative GET whose shares are all delivered only has gap/trailing
+    /// bytes left: `detach_all` used to keep it `Speculative` (vacuously) where
+    /// `release_shared_if_reached` made it `Detached`. Both now detach it.
+    #[test]
+    fn detach_all_and_release_agree_on_a_spent_speculative_get() {
+        let (b0, b1) = (blk(0, 100, 10), blk(1, 120, 10));
+        let mut a = table_with(1, spec(100..130, vec![b0, b1]));
+        assert!(a.promote(FetchId(1), b0.key, 1));
+        a.ingest(FetchId(1), &[0u8; 12], true, |k| {
+            (*k == b0.key).then_some(1)
+        })
+        .unwrap();
+        a.mark_share_delivered(FetchId(1), 0);
+        a.mark_share_delivered(FetchId(1), 1);
+        let mut b = table_with(1, a[&FetchId(1)].clone());
+
+        a.detach_all();
+        assert!(b.release_shared_if_reached(FetchId(1)));
+        assert_eq!(a[&FetchId(1)].owner(), Some(FetchOwner::Detached));
+        assert_eq!(b[&FetchId(1)].owner(), Some(FetchOwner::Detached));
+    }
+
+    /// Unpromoting a share the cursor already passed returns nothing to the
+    /// store; the GET used to stay `Speculative` regardless.
+    #[test]
+    fn unpromote_behind_the_cursor_detaches() {
+        let b0 = blk(0, 100, 10);
+        let mut t = table_with(1, spec(100..130, vec![b0]));
+        assert!(t.promote(FetchId(1), b0.key, 1));
+        t.ingest(FetchId(1), &[0u8; 15], true, |k| {
+            (*k == b0.key).then_some(1)
+        })
+        .unwrap();
+        assert!(t.unpromote(FetchId(1), b0.key, 1));
+        assert_eq!(t[&FetchId(1)].owner(), Some(FetchOwner::Detached));
+
+        // Unpromoted ahead of the cursor, the suffix still feeds the store.
+        let mut t = table_with(1, spec(100..130, vec![b0]));
+        assert!(t.promote(FetchId(1), b0.key, 1));
+        t.ingest(FetchId(1), &[0u8; 4], true, |k| (*k == b0.key).then_some(1))
+            .unwrap();
+        assert!(t.unpromote(FetchId(1), b0.key, 1));
+        assert_eq!(t[&FetchId(1)].owner(), Some(FetchOwner::Speculative));
     }
 }

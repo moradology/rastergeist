@@ -530,3 +530,78 @@ fn rgba_alpha_drill_matches_rendered_transparency_at_every_level() {
         assert!(shown > 10 && hidden > 5, "level {level}: {shown} {hidden}");
     }
 }
+
+/// Cursor hover readout (`inspect_point_3857`) over the rows a render left
+/// resident agrees with the rendered transparency, as the series drill does.
+#[test]
+fn cursor_inspect_matches_rendered_mask_and_alpha() {
+    let band = |s| vec![InputBinding::fixed(SourceId(s), 0, 0)];
+    let mut world = World::new(5, vec![masked_cog((TILE, TILE), None)]);
+    let full = Rect::new(0, 0, SIDE, SIDE);
+    let rendered = world.render_f32(band(0), &Expr::band(0), full);
+    let (mut shown, mut masked) = (0, 0);
+    for (px, py) in lattice(SIDE) {
+        let hit = world
+            .engine
+            .inspect_point_3857(center(px, py, 1).0, center(px, py, 1).1)
+            .expect("data and mask rows are resident after the render");
+        let texel = rendered[(py * SIDE + px) as usize];
+        assert_eq!(
+            hit.valid,
+            !texel.is_nan(),
+            "({px}, {py}) {hit:?} vs render {texel}"
+        );
+        assert_eq!(hit.raw, f64::from(value(px, py)));
+        if hit.valid {
+            assert_eq!(hit.value, f64::from(texel));
+            shown += 1;
+        } else {
+            masked += 1;
+        }
+    }
+    assert!(shown > 50 && masked > 20, "{shown} {masked}");
+
+    let mut world = World::new(23, vec![rgba_cog()]);
+    let rgb: Vec<_> = (0..3)
+        .map(|b| InputBinding::fixed(SourceId(0), 0, b))
+        .collect();
+    let texels = world.render(
+        |e| {
+            let p = |i| Program::compile(&Expr::band(i)).unwrap();
+            e.submit_rgb(
+                rgb,
+                full,
+                None,
+                ResampleMode::Nearest,
+                [p(0), p(1), p(2)],
+                RgbStretch::uniform(0., 255., 1.),
+            )
+        },
+        full,
+    );
+    let (mut shown, mut hidden) = (0, 0);
+    for (px, py) in lattice(SIDE) {
+        let (x, y) = center(px, py, 1);
+        let hit = world
+            .engine
+            .inspect_point_3857(x, y)
+            .expect("color and alpha rows are resident after the render");
+        let texel = texels[(py * SIDE + px) as usize];
+        assert_eq!(
+            hit.valid,
+            texel[3] != 0,
+            "({px}, {py}) {hit:?} vs texel {texel:?}"
+        );
+        assert_eq!(
+            hit.rgba,
+            Some(texel),
+            "({px}, {py}) readout is the rendered texel"
+        );
+        if texel[3] == 0 {
+            hidden += 1;
+        } else {
+            shown += 1;
+        }
+    }
+    assert!(shown > 10 && hidden > 5, "{shown} {hidden}");
+}

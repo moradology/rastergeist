@@ -10,7 +10,8 @@
 //! * **delivered** — returned by `poll()`. The ledger stays committed, and the
 //!   snapshot survives only so that the host can still report the install
 //!   failed ([`Pending::take_failed`]). It is retired as soon as the host
-//!   proves the install (a strip lands) or a newer view replaces it.
+//!   proves the install (a strip lands), a newer manifest is emitted, or the
+//!   view's query leaves the engine. A planning bailout leaves it alone.
 //!
 //! A snapshot includes the page pool, window placements and undelivered commands.
 

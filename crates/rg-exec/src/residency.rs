@@ -368,7 +368,10 @@ impl ResidencyLedger {
         layer: &[LevelGeometry],
         row_streaming: bool,
     ) -> Result<PagedPlan, Overflow> {
-        if let Some(undone) = self.pending.supersede() {
+        // Undo only a *queued* manifest: a planning overflow must not retire a
+        // delivered manifest's rollback snapshot. `pending.queue()` replaces it
+        // once a new manifest is actually emitted.
+        if let Some(undone) = self.pending.take_queued() {
             self.restore_pending(undone.state);
         }
         let limits = self.paged_limits(cap);
@@ -411,7 +414,8 @@ impl ResidencyLedger {
         row_streaming: bool,
         mosaic: bool,
     ) -> Result<PagedPlan, Overflow> {
-        if let Some(undone) = self.pending.supersede() {
+        // As in `plan_paged_view`: a delivered snapshot survives a bailout.
+        if let Some(undone) = self.pending.take_queued() {
             self.restore_pending(undone.state);
         }
         let before = self.take_view();
@@ -515,7 +519,8 @@ impl ResidencyLedger {
         budget: u64,
         row_streaming: bool,
     ) -> Result<crate::band_pool::BandPlan, Overflow> {
-        if let Some(s) = self.pending.supersede() {
+        // As in `plan_paged_view`: a delivered snapshot survives a bailout.
+        if let Some(s) = self.pending.take_queued() {
             self.restore_pending(s.state);
         }
         let before = self.take_view();
@@ -931,8 +936,14 @@ impl ResidencyLedger {
             .collect()
     }
 
+    /// The view's query left the engine: its view is final. A delivered
+    /// manifest's rollback snapshot is retired with it, so a late
+    /// `manifest_failed` (e.g. for a COMMIT-only warm view that completed
+    /// without strips) cannot undo the ledger under, and cancel, an unrelated
+    /// subsequent query.
     pub fn commit(&mut self) {
         self.view_query = None;
+        self.pending.retire_delivered();
     }
 }
 

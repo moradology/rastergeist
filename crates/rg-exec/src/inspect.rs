@@ -147,6 +147,20 @@ fn inspect(
                     .and_then(|(crs, (sx, sy))| point_block(cog, crs, b, idx, *sx, *sy)),
             );
         }
+        // The internal-mask and alpha reads the render pairs with each value,
+        // resolved on the logical block grid as point-series drills do. A
+        // composite's accumulators apply masks themselves and ignore alpha.
+        let (companions, mut locs) = if matches!(program, QueryProgram::Composite { .. }) {
+            (Vec::new(), locs)
+        } else {
+            let mut slot = rg_plan::SeriesSlot::Covered(locs);
+            let companions = slot.companions(sources.indices(), inputs);
+            match slot {
+                rg_plan::SeriesSlot::Covered(locs) => (companions, locs),
+                // An undecodable internal mask: no readout at this point.
+                _ => return None,
+            }
+        };
         for (binding, loc) in inputs.iter().zip(&mut locs) {
             if let Some(index) = zarr.ready.get(&binding.source)
                 && let Some(read) = loc.as_mut().and_then(|l| l.block.as_mut())
@@ -155,12 +169,25 @@ fn inspect(
                 read.band_offset = index.plane_for(read.key.ifd, binding.band)?;
             }
         }
-        if !locs.iter().flatten().all(|l| resident(blocks, l)) {
+        // Companion rows must be resident too, exactly as for a series drill.
+        if !locs.iter().flatten().all(|l| resident(blocks, l))
+            || !companions.iter().all(|c| {
+                blocks
+                    .retained_rows(&c.read.key)
+                    .is_some_and(|rows| rows.contains(&c.read.row))
+            })
+        {
             continue 'level;
         }
 
-        return Some(evaluate_point(
-            blocks, frame, &locs, primary, program, scene,
+        return Some(evaluate_point_with(
+            blocks,
+            frame,
+            &locs,
+            &companions,
+            primary,
+            program,
+            scene,
         ));
     }
     None
@@ -386,27 +413,35 @@ impl Engine {
         if !x.is_finite() || !y.is_finite() || y.abs() >= MERCATOR_CAP {
             return None;
         }
-        if let Some((_, QueryProgram::Composite { op, .. })) = &self.last_rendered_layers {
+        if let Some(crate::Rendered {
+            program: QueryProgram::Composite { op, .. },
+            ..
+        }) = &self.last_rendered
+        {
             return self.inspect_composite(x, y, op.clone());
         }
         let x = wrap_x(x);
         let fallback;
-        let (groups, program) = match &self.last_rendered_layers {
-            Some((groups, program)) => (groups.as_slice(), program),
+        let (groups, program, scene_programs) = match &self.last_rendered {
+            Some(crate::Rendered {
+                groups,
+                program,
+                scene_programs,
+                ..
+            }) => (groups.as_slice(), program, scene_programs.as_slice()),
             None => {
                 fallback = (
                     [vec![InputBinding::auto(self.sources.first_ready()?, 0)]],
                     QueryProgram::Scalar(self.identity_program.clone()),
                 );
-                (fallback.0.as_slice(), &fallback.1)
+                (fallback.0.as_slice(), &fallback.1, &[][..])
             }
         };
         // A mosaic draws the topmost scene with a valid value. Without one,
         // report the topmost scene covering the point (an invalid hit).
         let mut covering = None;
         for (scene, inputs) in groups.iter().enumerate().rev() {
-            let calibrated = self
-                .scene_programs
+            let calibrated = scene_programs
                 .get(scene)
                 .map(|p| QueryProgram::Scalar(p.clone()));
             let Some(mut hit) = inspect(

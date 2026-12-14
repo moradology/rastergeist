@@ -295,6 +295,10 @@ impl BlockState {
 pub(crate) enum Residency {
     /// Still decoding; never droppable.
     Streaming,
+    /// A native-JPEG tile whose compressed bytes all arrived (`External { ready:
+    /// true }`) and that waits only on the host decoder. No fetch feeds it any
+    /// more, but it is not orphaned: a supersede keeps it for the successor.
+    AwaitingHost,
     /// Complete but depended on by an admitted unit.
     Pinned,
     /// Complete and unpinned, with remaining uses in the active plan.
@@ -318,7 +322,9 @@ pub(crate) struct CachedBlock {
 impl CachedBlock {
     /// `remaining_uses` and `pins` come from the active query's [`Liveness`] ledger.
     pub(crate) fn residency(&self, remaining_uses: u32, pins: u32) -> Residency {
-        if !matches!(self.state, BlockState::Settled { .. }) {
+        if matches!(self.state, BlockState::External { ready: true, .. }) {
+            Residency::AwaitingHost
+        } else if !matches!(self.state, BlockState::Settled { .. }) {
             Residency::Streaming
         } else if pins > 0 {
             Residency::Pinned
