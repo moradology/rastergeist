@@ -970,3 +970,55 @@ describe("single-owner rerank", () => {
     assert.deepEqual(draws[1].ids.slice().sort(), ["E", "W"]);
   });
 });
+
+test("fill mode revisits a searched eastern half excluded by band scaling", async () => {
+  const west = [-120.6, 38.7, -120.1, 39.4], east = [-120.1, 38.7, -119.6, 39.4];
+  const odd = makeItem("odd", east);
+  odd.assets.red["raster:bands"][0].scale = 0.05;
+  const requests = [];
+  const catalog = new LazyStacCatalog({
+    limit: 3, maxGapRequests: 1,
+    fetchImpl: async (_, init) => {
+      const req = JSON.parse(init.body);
+      requests.push(req);
+      const features = req.bbox ? [makeItem("W1", west), makeItem("W2", west), odd]
+        : requests.length === 2 ? [] : [makeItem("E", east)];
+      return { ok: true, json: async () => ({ features }) };
+    },
+  });
+  const { controller, state } = harness({ catalog });
+  state.filter.fillViewport = true;
+  await controller.refresh();
+  assert.equal(requests.length, 2);
+  assert.equal(catalog.isCovered(VIEW_A, controller.stacQuery()), false);
+  assert.ok(controller.build().footprintCoverage < 0.6);
+  assert.equal((await controller.refresh()).fetched, true);
+  assert.equal(requests.length, 3);
+  for (const req of requests.slice(1)) assert.ok(req.intersects.coordinates.every(([lon]) => lon > -120.1));
+  assert.equal(controller.build().footprintCoverage, 1);
+  assert.equal((await controller.refresh()).fetched, false);
+  assert.equal(requests.length, 3);
+});
+
+test("fill mode checks a short western page using the active asset band", async () => {
+  const h = harness();
+  h.state.filter.fillViewport = true;
+  h.state.filter.requiredAssets = ["red"];
+  h.controller.getAssets = () => [{ asset: "red", band: 1 }];
+  const west = makeItem("W", [-120.6, 38.7, -120.1, 39.4]);
+  const east = makeItem("E", [-120.1, 38.7, -119.6, 39.4]);
+  for (const item of [west, east]) {
+    delete item.assets.nir;
+    item.assets.red["raster:bands"].push({ scale: 0.01, offset: 0 });
+  }
+  const pending = h.controller.refresh();
+  await flush();
+  h.calls[0].respond([west]);
+  await flush();
+  assert.equal(h.calls.length, 2);
+  assert.ok(h.calls[1].body.intersects.coordinates.every(([lon]) => lon > -120.1));
+  h.calls[1].respond([east]);
+  await pending;
+  assert.equal(h.controller.build().footprintCoverage, 1);
+  assert.equal(h.catalog.isCovered(VIEW_A, h.controller.stacQuery()), true);
+});

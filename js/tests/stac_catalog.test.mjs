@@ -1986,3 +1986,74 @@ describe("single-owner rerank", () => {
     assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "initial");
   });
 });
+
+test("a bounded search resumes eastern holes on revisit without repeating the bbox", async () => {
+  const requests = [];
+  const middle = makeItem("middle", [-120.2, 38.7, -120, 39.4]);
+  const west = makeItem("west", [-120.6, 38.7, -120.2, 39.4]);
+  const east = makeItem("east", [-120, 38.7, -119.6, 39.4]);
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 1,
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      if (body.bbox) return ok([middle]);
+      // A western-first server always spends its one slot in the west if possible.
+      return ok([body.intersects.coordinates.some(([x]) => x < -120.2) ? west : east]);
+    },
+  });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(requests.length, 2);
+  assert.equal(catalog.isCovered(TAHOE), false);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, true);
+  assert.equal(requests.length, 3);
+  assert.ok(requests[2].intersects.coordinates.every(([x]) => x > -120));
+  assert.equal(requests[2].datetime, undefined, "new points must see the original time window");
+  assert.equal(catalog.buildVisibleMosaic(TAHOE, { filter: { fillViewport: true } }).footprintCoverage, 1);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, false);
+});
+
+test("after a duplicate page, a revisit isolates eastern holes from western matches", async () => {
+  const middle = makeItem("middle", [-120.2, 38.7, -120, 39.4]);
+  const requests = [];
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 1,
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      if (body.bbox || requests.length === 2) return ok([middle]);
+      const east = body.intersects.coordinates.every(([x]) => x > -120);
+      return ok([east ? makeItem("east", [-120, 38.7, -119.6, 39.4]) : makeItem("west", [-120.6, 38.7, -120.2, 39.4])]);
+    },
+  });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.isCovered(TAHOE), false);
+  await catalog.ensureCoverage(TAHOE);
+  assert.ok(requests[2].intersects.coordinates.every(([x]) => x > -120));
+  assert.equal(catalog.isCovered(TAHOE), false);
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.isCovered(TAHOE), true);
+  assert.equal(requests.length, 4);
+});
+
+test("a disabled gap budget keeps the truncated page without certifying its holes", async () => {
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 0,
+    fetchImpl: async () => ok([makeItem("W", [-120.6, 38.7, -120.1, 39.4])]),
+  });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.size, 1);
+  assert.equal(catalog.isCovered(TAHOE), false);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, true);
+  assert.equal(catalog.stacQueries, 2);
+});
+
+test("replacing a cached band scale invalidates an otherwise unchanged coverage claim", async () => {
+  const catalog = new LazyStacCatalog({ limit: 1, fetchImpl: async () => ok([makeItem("A")]) });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.isCovered(TAHOE), true);
+  const changed = makeItem("A");
+  changed.assets.red["raster:bands"][0].scale = 0.05;
+  catalog.addItems([changed]);
+  assert.equal(catalog.isCovered(TAHOE), false);
+});

@@ -347,6 +347,8 @@ export interface CoverageQuery {
     maxGapRequests?: number;
     /** Target visible gaps at this cloud threshold instead of the adaptive threshold. */
     gapCloudCover?: number;
+    /** Asset bands used to assess fill-mode holes (default: red and nir). */
+    gapAssets?: readonly MosaicAssetSpec[];
     /** Override per-request feature limit. */
     limit?: number;
 }
@@ -445,9 +447,9 @@ export interface EnsureCoverageResult extends StacCellDelta {
     stacQueries: number;
     cacheHits: number;
     /**
-     * True when a gap-fill follow-up failed or timed out. Earlier successful pages are kept.
-     * The area counts as covered for a short while (calls report `partial` and send nothing),
-     * then is searched again; `force: true` retries at once.
+     * True when bounded gap-fill left holes or a follow-up failed. Successful pages stay
+     * cached. Revisit to resume remaining holes. Failures and capacity limits impose a
+     * short cooldown before retrying (`force: true` bypasses it).
      */
     partial: boolean;
 }
@@ -468,7 +470,7 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   covers a cell only while the matching items returned there remain cached.
- * - Gap-fill discovery: when the first page is truncated and more than 0.2% of the viewport has
+ * - Gap-fill discovery: when the first page is truncated and part of the viewport has
  *   no scene with cloud cover <= `gapCloudCover`, each follow-up search queries a fresh `MultiPoint`
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
  *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
@@ -607,14 +609,14 @@ export declare class LazyStacCatalog {
     private reusedHolds;
     private linkReused;
     private markAssessed;
-    /** Recompute holes after each page. Return true on a partial failure, preserving prior pages. */
+    /** Distinguish a failed request (cooldown) from a spent budget (resume on revisit). */
     private fillGaps;
     /** Gap-fill the holes of `view` beside the cached first page of `region`. */
     private assessRegion;
     /**
      * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
-     * sample of those holes, older than the scenes already returned. Undefined when there are no
-     * holes worth a request or the cache has no room for more. Records in `reused` the cached
+     * sample of those holes. Undefined means covered, null means a capacity limit
+     * prevents further discovery. Records in `reused` the cached
      * scenes it relied on (with their revisions), and in `metas` what it derived from `first`.
      * `cursor` is the oldest timestamp of the first page.
      */

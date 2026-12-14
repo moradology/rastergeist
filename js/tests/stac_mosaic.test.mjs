@@ -1,4 +1,5 @@
 import test from "node:test";
+import { wideFixture } from "./stac_wide_fixture.mjs";
 import assert from "node:assert/strict";
 
 import {
@@ -735,3 +736,31 @@ test("multi-band STAC asset specs bind bands 0..2 of one COG with per-band scali
   assert.throws(() => buildRastergeistMosaic([], { assets: [{ asset: "visual", band: -1 }] }), RangeError);
   assert.throws(() => buildRastergeistMosaic([], { assets: [{ asset: "visual", band: 1.5 }] }), RangeError);
 });
+
+test("fillViewport retains both 2.86 px seam fillers and reports missing strips before they arrive", () => {
+  const bounds = bboxTo3857([0, 0, 1.008, 1]);
+  const catalog = new LazyStacCatalog();
+  const strip = (id, w, e) => swath(id, [w, 0, e, 1], { gridCode: id });
+  const plan = () => catalog.buildVisibleMosaic(bounds, { filter: { fillViewport: true, maxScenes: 5 } });
+  // At 1440 px each 0.002° strip spans 2.857 px. Neither contains a sample center.
+  catalog.addItems([strip("west", 0, 0.419), strip("middle", 0.421, 0.587), strip("east", 0.589, 1.008)]);
+  const partial = plan();
+  catalog.addItems([strip("a", 0.419, 0.421), strip("b", 0.587, 0.589)]);
+  const full = plan();
+  assert.deepEqual(full.scenes.map(s => s.id).sort(), ["a", "b", "east", "middle", "west"]);
+  assert.ok(partial.footprintCoverage < 1);
+  assert.equal(full.footprintCoverage, 1);
+});
+
+for (const count of [170, 256]) {
+  test(`fillViewport covers all four UTM zones with ${count} indispensable scenes`, () => {
+    const { items, bbox, options } = wideFixture(count);
+    const catalog = new LazyStacCatalog();
+    catalog.addItems(items);
+    const built = catalog.buildVisibleMosaic(bboxTo3857(bbox), options);
+    assert.equal(built.scenes.length, count);
+    assert.deepEqual(new Set(built.scenes.map(s => s.id)), new Set(items.map(i => i.id)));
+    assert.deepEqual(new Set(built.scenes.map(s => s.epsg)), new Set([32611, 32612, 32613, 32614]));
+    assert.equal(built.footprintCoverage, 1);
+  });
+}
