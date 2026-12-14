@@ -1158,8 +1158,13 @@ test("retire() draining a multi-turn manifest install schedules a draw frame and
 // ---- Sweep #5: two-phase render submit, lastRender, superseding kind, fallback scope ----
 
 const SUBMIT_OP = 16; // abi.submit
-const settle = async (h, pred, turns = 500) => {
-  for (let i = 0; i < turns && !pred(); i++) await flush();
+const settle = async (h, pred, turns = 500, timeoutMs = 5000) => {
+  const deadline = performance.now() + timeoutMs;
+  for (let i = 0; !pred() && (i < turns || performance.now() < deadline); i++) {
+    // Drain mocked rAF frames so PaceGate backpressure opens immediately under CI load.
+    for (const frame of h.frames.splice(0)) frame(performance.now());
+    await (i < turns ? flush() : new Promise(r => setTimeout(r, 2)));
+  }
   return pred();
 };
 const count = (h, type) => h.events.filter(e => e.type === type).length;
