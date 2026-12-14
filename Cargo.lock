@@ -228,7 +228,6 @@ name = "rg-core"
 version = "0.1.0"
 dependencies = [
  "cogzilla-raster",
- "thiserror",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 //! Exact finite-float reductions. Sentinels lie outside the finite ordered-key range.
+pub use crate::quad::masked::load_masked_row;
 use rg_core::{CompositeKind, F32Reg, Mask, SceneIndex, Summary, r32ui};
 
 #[inline]
