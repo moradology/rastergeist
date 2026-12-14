@@ -2,10 +2,11 @@
 //!
 //! Designed for `rg-exec`'s 16-row strip pipeline where tiles may arrive in
 //! arbitrary network order: [`StripZonalPort`] interval-prunes strips disjoint
-//! from the projected mask's bounding window, evaluates sub-pixel coverage into
-//! a reusable [`CoverageScratch`] via [`ProjectedMask::coverage_into`], and
-//! folds valid/masked cells directly into [`StreamingZonalAcc`] (plus an
-//! optional [`DdSketch`] for bounded-memory quantiles).
+//! from the projected mask's bounding window, evaluates sub-pixel coverage and
+//! exact covered ground areas into a reusable [`CoverageScratch`] via
+//! [`ProjectedMask::coverage_and_area_into`], and folds valid/masked cells
+//! directly into [`StreamingZonalAcc`] (plus an optional [`DdSketch`] for
+//! bounded-memory quantiles).
 
 use crate::DdSketch;
 pub use exactcover::{
@@ -86,11 +87,10 @@ impl ZonalSummary {
 /// # Area weighting & floating-point order
 ///
 /// - On planar grids, [`Weighting::Area`] is exact (`frac * |det(affine)|`).
-/// - On [`GridKind::Geographic`] grids, [`Weighting::Area`] weights each cell
-///   by `frac * cell_area_m2` using WGS84 authalic cell areas (exact for
-///   interior cells and constant-latitude strips; approximate on fractional
-///   high-latitude boundary cells since `exactcover` does not expose a
-///   strip-level clipped geographic area integrator).
+/// - On [`GridKind::Geographic`] grids, [`Weighting::Area`] uses
+///   [`ProjectedMask::coverage_and_area_into`] + [`exactcover::CoverageView::area_at`]
+///   for exact clipped WGS84 authalic ground areas on both interior and
+///   fractional boundary cells, matching whole-raster `zonal_stats_band`.
 /// - Out-of-order strips match the whole-raster reference to full `f64`
 ///   precision (`min`, `max`, `valid_pixels`, and `masked_pixels` are strictly
 ///   order-independent; weighted sums/moments agree within standard `f64`
@@ -121,20 +121,10 @@ impl StripZonalPort {
     pub fn new(mask: ProjectedMask, max_strip_width: usize, max_strip_height: usize) -> Self {
         let mask_window = mask.window();
         let kind = mask.kind().unwrap_or(GeomKind::Polygon);
-        let cell_areas = match (kind, mask_window) {
-            (GeomKind::Polygon, Some(win)) => {
-                if mask.grid().is_geographic() {
-                    Some(CellAreas::geographic(mask.grid(), win))
-                } else {
-                    CellAreas::equal_area(mask.grid(), 1.0).ok()
-                }
-            }
-            _ => None,
-        };
         Self {
             mask,
             mask_window,
-            cell_areas,
+            cell_areas: None,
             weighting: Weighting::Area,
             scratch: CoverageScratch::for_window(max_strip_width, max_strip_height),
             acc: StreamingZonalAcc::new(kind),
@@ -285,7 +275,14 @@ impl StripZonalPort {
             return Ok(false);
         }
 
-        let cov = self.mask.coverage_into(window, &mut self.scratch)?;
+        let use_exact_areas =
+            self.cell_areas.is_none() && self.mask.kind() == Some(GeomKind::Polygon);
+        let cov = if use_exact_areas {
+            self.mask
+                .coverage_and_area_into(window, &mut self.scratch)?
+        } else {
+            self.mask.coverage_into(window, &mut self.scratch)?
+        };
         let cov_slice = cov.as_slice();
         debug_assert_eq!(cov_slice.len(), values.len());
 
@@ -308,8 +305,11 @@ impl StripZonalPort {
                 let v = f64::from(raw);
                 let local_r = idx / width;
                 let local_c = idx - local_r * width;
-                let cell_area = cell_area_at(cell_areas, col0 + local_c, row0 + local_r);
-                let area_m2 = frac * cell_area;
+                let area_m2 = if use_exact_areas {
+                    cov.area_at(local_c, local_r).unwrap_or(0.0)
+                } else {
+                    frac * cell_area_at(cell_areas, col0 + local_c, row0 + local_r)
+                };
                 let stat_weight = match weighting {
                     Weighting::Coverage => frac,
                     Weighting::Area => area_m2,
@@ -811,6 +811,90 @@ mod tests {
             "geographic area mismatch: {} vs {ref_area}",
             summary.area_m2.unwrap()
         );
+    }
+
+    #[test]
+    fn high_latitude_geographic_strips_match_exact_clipped_area() {
+        // High-latitude geographic grid [0..16] lon x [70..86] lat (0.5 deg cells).
+        // Diagonal diamond with fractional boundary cells near the pole where
+        // naive `frac * cell_area` diverges significantly from exact clipped
+        // ellipsoidal integration.
+        let (w, h) = (32usize, 32usize);
+        let grid = Grid::from_bbox(
+            [0.0, 70.0, 16.0, 86.0],
+            w as u32,
+            h as u32,
+            GridKind::Geographic,
+        )
+        .expect("valid high-lat geographic grid");
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [8.0, 71.15],
+            [14.35, 78.0],
+            [8.0, 85.35],
+            [1.65, 78.0],
+            [8.0, 71.15],
+        ]]);
+        let mask = PolygonMask::from_geometry(&poly).unwrap();
+        let band: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let r = i / w;
+                let c = i % w;
+                ((r as f32) * 1.5) + ((c as f32) * 0.25)
+            })
+            .collect();
+
+        let ref_stats = zonal_stats_band(
+            &grid,
+            &mask,
+            &band,
+            &StatsOptions::default().with_weighting(Weighting::Area),
+            None,
+        )
+        .unwrap();
+        let ref_area = match ref_stats.measure {
+            GeomMeasure::Polygon { area_m2 } => area_m2.unwrap(),
+            _ => panic!("expected polygon area"),
+        };
+
+        let projected = mask.project(&grid);
+        let strips = strip_windows(w, h, 8);
+        for (label, order) in [
+            ("in-order", [0, 1, 2, 3]),
+            ("reversed", [3, 2, 1, 0]),
+            ("shuffled", [2, 0, 3, 1]),
+        ] {
+            let mut port = StripZonalPort::new(projected.clone(), w, 8);
+            for &idx in &order {
+                let win = strips[idx];
+                let slice = extract_strip(&band, w, win);
+                port.push_strip(win, &slice, None).unwrap();
+            }
+            let summary = port.finish();
+            let area = summary.area_m2.unwrap();
+            assert!(
+                ((area - ref_area) / ref_area).abs() <= 1e-12,
+                "{label}: high-lat area mismatch: {area} vs {ref_area} (rel err {})",
+                ((area - ref_area) / ref_area).abs()
+            );
+            assert!(
+                (summary.mean.unwrap() - ref_stats.mean.unwrap()).abs() <= 1e-12,
+                "{label}: high-lat mean mismatch: {:?} vs {:?}",
+                summary.mean,
+                ref_stats.mean
+            );
+            assert!(
+                (summary.std.unwrap() - ref_stats.std.unwrap()).abs() <= 1e-12,
+                "{label}: high-lat std mismatch: {:?} vs {:?}",
+                summary.std,
+                ref_stats.std
+            );
+            assert!(
+                (summary.count - ref_stats.count.as_f64()).abs() <= 1e-12,
+                "{label}: high-lat count mismatch: {} vs {}",
+                summary.count,
+                ref_stats.count.as_f64()
+            );
+        }
     }
 
     #[test]
