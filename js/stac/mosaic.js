@@ -1856,7 +1856,7 @@ export class LazyStacCatalog {
                     if (!sameGapView)
                         sharedNonExact.push(search);
                     relied.push(search);
-                    waits.push(this.wait(search, opts.signal));
+                    waits.push(this.wait(search, opts.signal, opts.onPage));
                     missing = rest;
                 }
                 counts.queried += cellCount(missing);
@@ -1875,9 +1875,9 @@ export class LazyStacCatalog {
                 planned.waits.push(this.wait(search, opts.signal));
             }
             for (const { cells, level, view, force } of planned.toStart) {
-                const search = this.startSearch(params, cells, level, view, timeoutMs, force, opts.onPage);
+                const search = this.startSearch(params, cells, level, view, timeoutMs, force);
                 relied.push(search);
-                planned.waits.push(this.wait(search, opts.signal));
+                planned.waits.push(this.wait(search, opts.signal, opts.onPage));
             }
         };
         let planned = plan(Boolean(opts.force));
@@ -2149,7 +2149,7 @@ export class LazyStacCatalog {
             partial,
         };
     }
-    startSearch(params, cells, level, view, timeoutMs, force = false, onPage) {
+    startSearch(params, cells, level, view, timeoutMs, force = false) {
         const bounds = cellBounds(cells, level);
         // Gap-fill covers only the viewport part of this search, never its padding.
         const gapView = [
@@ -2159,7 +2159,7 @@ export class LazyStacCatalog {
             Math.min(bounds[3], view[3]),
         ];
         const req = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
-        return this.launch(params, cells, level, timeoutMs, undefined, (signal) => this.discover(params, cells, level, gapView, req, signal, force, onPage), gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined);
+        return this.launch(params, cells, level, timeoutMs, undefined, (signal, stagePage) => this.discover(params, cells, level, gapView, req, signal, force, stagePage), gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined);
     }
     /**
      * A truncated first page already cached for exactly these cells answers for `task.view` once
@@ -2189,6 +2189,16 @@ export class LazyStacCatalog {
         if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
             timer = setTimeout(() => controller.abort(namedError("TimeoutError", `STAC search timed out after ${timeoutMs} ms`)), timeoutMs);
         }
+        const onPageListeners = new Set();
+        const stagePage = (features, metas) => {
+            if (!onPageListeners.size || !features.length)
+                return 0;
+            const added = this.cacheItems(features, undefined, metas);
+            search.stagedPage = features;
+            for (const cb of [...onPageListeners])
+                cb(features);
+            return added;
+        };
         const search = {
             params,
             cells,
@@ -2199,8 +2209,9 @@ export class LazyStacCatalog {
             settled: false,
             complete: false,
             partial: false,
+            onPageListeners,
             ...(assess ? { assess } : {}),
-            promise: run(controller.signal)
+            promise: run(controller.signal, stagePage)
                 .then((found) => {
                 search.complete = found.complete;
                 search.partial = found.partial;
@@ -2208,6 +2219,7 @@ export class LazyStacCatalog {
             })
                 .finally(() => {
                 search.settled = true;
+                search.onPageListeners.clear();
                 clearTimeout(timer);
                 this.inFlight.delete(search);
             }),
@@ -2241,7 +2253,7 @@ export class LazyStacCatalog {
      * was truncated and holes remain in `view`. Everything is cached at once; an abort caches
      * nothing.
      */
-    async discover(params, cells, level, view, req, signal, force = false, onPage) {
+    async discover(params, cells, level, view, req, signal, force = false, stagePage) {
         const generation = this.catalogGeneration;
         const first = await this.request(req, signal);
         this.assertLive(generation, signal);
@@ -2249,15 +2261,15 @@ export class LazyStacCatalog {
         const cursor = oldestIfDescending(first.features);
         const found = [...first.features];
         let failed = false;
+        let stagedAdded = 0;
         const reused = new Map();
         const metas = new Map();
         const gapEnabled = params.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1];
         if (!complete && gapEnabled) {
             const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
             if (followUp) {
-                if (onPage && first.features.length) {
-                    this.cacheItems(first.features, undefined, metas);
-                    onPage(first.features);
+                if (stagePage && first.features.length) {
+                    stagedAdded = stagePage(first.features, metas);
                 }
                 failed = await this.fillGaps(params, view, found, followUp, reused, metas, signal, generation);
             }
@@ -2281,7 +2293,7 @@ export class LazyStacCatalog {
                 region.retryAt = Date.now() + GAP_RETRY_MS;
             this.linkReused(region, reused);
         }
-        return { added: this.cacheItems(found, region, metas, false, force), complete, partial: failed };
+        return { added: stagedAdded + this.cacheItems(found, region, metas, false, force), complete, partial: failed };
     }
     /** Throws when the catalog was reset since `generation` or `signal` aborted for any reason but its deadline. */
     assertLive(generation, signal) {
@@ -2449,16 +2461,27 @@ export class LazyStacCatalog {
             intersects: { type: "MultiPoint", coordinates },
         };
     }
-    wait(search, signal) {
+    wait(search, signal, onPage) {
         search.waiters++;
+        if (onPage) {
+            if (search.stagedPage)
+                onPage(search.stagedPage);
+            else if (!search.settled)
+                search.onPageListeners.add(onPage);
+        }
+        const unregister = () => {
+            if (onPage)
+                search.onPageListeners.delete(onPage);
+        };
         if (!signal)
-            return search.promise;
+            return search.promise.finally(unregister);
         return new Promise((resolve, reject) => {
             let done = false;
             const onAbort = () => {
                 if (done)
                     return;
                 done = true;
+                unregister();
                 reject(abortReason(signal));
                 this.release(search);
             };
@@ -2467,12 +2490,14 @@ export class LazyStacCatalog {
                 if (done)
                     return;
                 done = true;
+                unregister();
                 signal.removeEventListener("abort", onAbort);
                 resolve(r);
             }, (err) => {
                 if (done)
                     return;
                 done = true;
+                unregister();
                 signal.removeEventListener("abort", onAbort);
                 reject(err);
             });

@@ -22,12 +22,23 @@ function veto(o) {
 
 const DEFAULT_HEADER_FRESH_MS = 24 * 60 * 60 * 1000;
 
-function computeFreshUntil(cacheControl, nowMs, defaultFreshMs) {
+function forbidsUnvalidated(cacheControl) {
   const cc = cacheControl ?? "";
-  if (/\b(no-store|no-cache|must-revalidate)\b/i.test(cc)) return 0;
-  const maxAge = /\bmax-age=(\d+)\b/i.exec(cc);
+  if (/\b(no-store|no-cache|must-revalidate)\b/i.test(cc)) return true;
+  const maxAge = /\bmax-age\s*=\s*"?(\d+)"?/i.exec(cc);
+  return Boolean(maxAge && Number(maxAge[1]) === 0);
+}
+
+function computeFreshUntil(cacheControl, ageHeader, nowMs, defaultFreshMs) {
+  const cc = cacheControl ?? "";
+  if (forbidsUnvalidated(cc)) return 0;
+  const maxAge = /\bmax-age\s*=\s*"?(\d+)"?/i.exec(cc);
   if (maxAge) {
-    const sec = Number(maxAge[1]);
+    let sec = Number(maxAge[1]);
+    if (ageHeader != null) {
+      const ageMatch = /^\s*(\d+)\s*$/.exec(String(ageHeader));
+      if (ageMatch) sec -= Number(ageMatch[1]);
+    }
     return sec > 0 ? nowMs + sec * 1000 : 0;
   }
   if (/\bimmutable\b/i.test(cc)) return nowMs + Math.max(defaultFreshMs, DEFAULT_HEADER_FRESH_MS);
@@ -295,8 +306,16 @@ export function createByteCache(options = {}, env = globalThis) {
     const h = (parsedResponse ? q.responseHeaders : q.headers) ?? {};
     const raw = parsedResponse ? q.headers : q.responseHeaders ?? q.headers;
     const get = name => raw?.get?.(name) ?? raw?.[name] ?? raw?.[name.toLowerCase()];
-    if (/\b(no-store|private)\b/i.test(get("Cache-Control") ?? "") ||
-        (h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
+    const cc = get("Cache-Control") ?? "";
+    if (/\b(no-store|private)\b/i.test(cc)) {
+      // Expire any previously fresh cached header for this URL without opening IDB on a cold/vetoed cache.
+      if (db && !db.closed && !veto(q) && q.bypass !== true) {
+        const key = await objectKey({ url: q.url, revision: q.revision, signal: q.signal });
+        if (key && epoch === localEpoch) await db.expireObject(key);
+      }
+      return null;
+    }
+    if ((h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
         (h.crStart != null && BigInt(h.crStart) !== start) ||
         (h.crEnd != null && BigInt(h.crEnd) !== end - 1n)) return null;
     const v = version(h.validator ?? get("ETag")) ?? version(get("Last-Modified"));
@@ -305,7 +324,11 @@ export function createByteCache(options = {}, env = globalThis) {
     const startHex = hex64(start), endHex = hex64(end);
     const object = await objectKey(q);
     if (!object || epoch !== localEpoch) return null;
-    const freshUntil = computeFreshUntil(get("Cache-Control"), now(), headerFreshMs);
+    // Only header writes (start === 0n) establish or refresh unvalidated freshness;
+    // imagery range writes (start > 0n) only expire freshness if Cache-Control forbids reuse.
+    const freshUntil = start === 0n
+      ? computeFreshUntil(cc, get("Age"), now(), headerFreshMs)
+      : (forbidsUnvalidated(cc) ? 0 : undefined);
     const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil });
     const record = { objectKey: object, versionKey: v.versionKey, generation, epoch: cacheEpoch, completeLength,
       startHex, endHex, length, crc: 0 };

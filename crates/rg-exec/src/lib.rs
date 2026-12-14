@@ -1773,7 +1773,12 @@ impl Engine {
             .iter()
             .enumerate()
             .filter(|(_, s)| budget.foreground_fits(self.network.origin(**s)))
-            .max_by_key(|(pos, s)| (slots.owner(**s), std::cmp::Reverse(*pos)))
+            .max_by_key(|(pos, s)| {
+                let rank = slots
+                    .header_rank(**s)
+                    .map(|(scene, band)| (scene, std::cmp::Reverse(band)));
+                (rank, std::cmp::Reverse(*pos))
+            })
             .map(|(pos, _)| pos)
     }
 
@@ -2278,6 +2283,57 @@ mod header_order_tests {
                 SourceId(11),
             ],
             "top-most scene's bands must all dispatch before lower scenes"
+        );
+    }
+
+    #[test]
+    fn mosaic_header_fetches_rank_shared_sources_by_highest_scene_and_declared_band_order() {
+        let mut cfg = Config::default();
+        cfg.max_inflight_fetches = 16;
+        let mut engine = Engine::new(cfg);
+        let camera = rg_plan::Camera3857 {
+            bounds: [0.0, 0.0, 100.0, 100.0],
+            width: 256,
+            height: 256,
+        };
+        // Non-monotonic SourceIds and a shared source `A` referenced by both bottom and top scenes.
+        let (a, b, c, d) = (SourceId(50), SourceId(10), SourceId(40), SourceId(20));
+        let scenes = vec![
+            // bottom (scene 0): [A, B]
+            rg_mosaic::MosaicScene {
+                inputs: vec![InputBinding::auto(a, 0), InputBinding::auto(b, 0)],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+            // middle (scene 1): [C]
+            rg_mosaic::MosaicScene {
+                inputs: vec![InputBinding::auto(c, 0)],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+            // top (scene 2): [A, D] — A has higher numeric ID than D, but is declared band 0!
+            rg_mosaic::MosaicScene {
+                inputs: vec![InputBinding::auto(a, 0), InputBinding::auto(d, 0)],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+        ];
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        engine.submit_native_mosaic(
+            scenes,
+            camera,
+            program,
+            std::collections::BTreeMap::new(),
+        );
+        let mut dispatched = Vec::new();
+        for _ in 0..16 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch { source, .. } => dispatched.push(source),
+                Action::Idle => break,
+                other => panic!("unexpected action during header discovery: {other:?}"),
+            }
+        }
+        assert_eq!(
+            dispatched,
+            vec![a, d, c, b],
+            "shared source A must rank with top scene (band 0), then D (band 1), then C, then B"
         );
     }
 }

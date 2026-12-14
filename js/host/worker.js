@@ -3368,13 +3368,16 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
     const headers = responseHeaders(resp, fetchId, offset, last);
+    if (!sourceCacheOff && diskCacheOptions.diskCache !== "off" &&
+        (resp.status === 412 || (reqValidator && headers.validator && headers.validator !== reqValidator) ||
+         (noStore && offset === 0n))) {
+      await byteCache.expire?.({ url: href.href, revision });
+      if (stale()) return;
+    }
     try {
       abi.responseHeaders(headers);
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
-      if (resp.status === 412 || /validator changed/i.test(err.message ?? "")) {
-        void byteCache.expire?.({ url: href.href, revision });
-      }
       cause = resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
         : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : err.message || "Range response rejected";
@@ -3419,6 +3422,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       changed: meta => {
         writer?.abort();
         writer = null;
+        void byteCache.expire?.({ url: href.href, revision });
         abi.responseHeaders(meta);
       },
     });

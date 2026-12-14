@@ -649,10 +649,83 @@ test("L2 header persistence respects Cache-Control no-cache/max-age=0 and invali
   await w4.probe(1);
   assert.equal(requests.filter(r => r.start === 0).length, 0, "max-age=3600 header must hit L2 on fresh worker");
 
-  // Rotate ETag on server; coldReload bypasses L2 and updates IDB to v2.
+  // Rotate ETag on server; coldReload bypasses L2 and expires stale v1 in IDB.
   etag = '"svalbard-v2"';
   requests.length = 0;
   await w4.renderAndWait(bounds, { coldReload: true });
   assert.ok(requests.filter(r => r.start === 0).length > 0, "coldReload must re-fetch header over HTTP");
   await w4.shutdown();
+
+  // 3. A subsequent fresh worker w5 after coldReload must NOT reuse stale v1; it must fetch v2!
+  requests.length = 0;
+  const w5 = await spawnFreshWorker(t, "maxage-3", { diskCache: "idb" });
+  await w5.renderAndWait(bounds);
+  assert.ok(requests.filter(r => r.start === 0).length > 0, "fresh worker after coldReload must fetch v2 header over HTTP");
+  await waitFor(() => mem.rows("objects").some(o => o.validator === '"svalbard-v2"'));
+  await w5.shutdown();
+});
+
+test("412 or changed validator on HTTP imagery GET expires cached L2 header so next worker fetches fresh version", async t => {
+  const mem = createMemoryIDB();
+  const prevIDB = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  globalThis.indexedDB = mem.indexedDB;
+  globalThis.IDBKeyRange = mem.IDBKeyRange;
+  t.after(() => {
+    if (prevIDB === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = prevIDB;
+    if (prevRange === undefined) delete globalThis.IDBKeyRange;
+    else globalThis.IDBKeyRange = prevRange;
+    delete globalThis.self;
+    delete globalThis.requestAnimationFrame;
+  });
+
+  let etag = '"rot-v1"';
+  const requests = [];
+  t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "h2" }]);
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (url instanceof URL && url.pathname.endsWith(".wasm")) {
+      return Promise.resolve(new Response(wasmBytes, { headers: { "Content-Type": "application/wasm" } }));
+    }
+    const [, startStr, lastStr] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+    const start = Number(startStr);
+    const end = Math.min(Number(lastStr) + 1, svalbardTiff.length);
+    requests.push({ start, end, ifMatch: options.headers["If-Match"] ?? null });
+    if (options.headers["If-Match"] && options.headers["If-Match"] !== etag) {
+      return Promise.resolve(new Response(null, { status: 412, statusText: "Precondition Failed" }));
+    }
+    return Promise.resolve(new Response(svalbardTiff.subarray(start, end), {
+      status: 206,
+      headers: {
+        "Content-Range": `bytes ${start}-${end - 1}/${svalbardTiff.length}`,
+        "ETag": etag,
+        "Cache-Control": "public, max-age=3600",
+      },
+    }));
+  });
+
+  // 1. Worker 1 probes ONLY (caches header for v1 in L2, no imagery spans cached).
+  const w1 = await spawnFreshWorker(t, "412-w1", { diskCache: "idb" });
+  const probed = await w1.probe(1);
+  const bounds = probed.bounds[0].slice(0, 4);
+  await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
+  await w1.shutdown();
+
+  // 2. Server rotates to v2. Worker 2 serves v1 header from L2, then its imagery GET receives
+  //    v2 (validator changed) or 412, which expires the v1 header in IDB!
+  etag = '"rot-v2"';
+  requests.length = 0;
+  const w2 = await spawnFreshWorker(t, "412-w2", { diskCache: "idb" });
+  await assert.rejects(w2.renderAndWait(bounds), /412|Precondition|validator changed|rejected/i);
+  assert.equal(requests.filter(r => r.start === 0).length, 0, "w2 served v1 header from L2 before hitting validator mismatch");
+  assert.ok(requests.some(r => r.start > 0), "w2 issued HTTP imagery GET");
+  await w2.shutdown();
+
+  // 3. Worker 3 must now fetch the v2 header over HTTP (not loop on stale v1!) and render cleanly.
+  requests.length = 0;
+  const w3 = await spawnFreshWorker(t, "412-w3", { diskCache: "idb" });
+  await w3.renderAndWait(bounds);
+  assert.ok(requests.filter(r => r.start === 0).length > 0, "w3 must re-fetch header over HTTP after validator mismatch expiry");
+  await waitFor(() => mem.rows("objects").some(o => o.validator === '"rot-v2"'));
+  await w3.shutdown();
 });

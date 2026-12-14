@@ -149,7 +149,10 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
         const old = await request(objects.get(objectKey));
         const same = old?.validator === meta.validator && old?.completeLength === meta.completeLength;
         const generation = same ? old.generation : (old?.generation ?? 0) + 1;
-        objects.put({ ...meta, objectKey, generation });
+        const freshUntil = meta.freshUntil !== undefined
+          ? meta.freshUntil
+          : (same ? (old?.freshUntil ?? 0) : 0);
+        objects.put({ ...meta, objectKey, generation, freshUntil });
         return { generation, epoch: b.epoch };
       });
     },
