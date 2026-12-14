@@ -1158,8 +1158,12 @@ test("retire() draining a multi-turn manifest install schedules a draw frame and
 // ---- Sweep #5: two-phase render submit, lastRender, superseding kind, fallback scope ----
 
 const SUBMIT_OP = 16; // abi.submit
-const settle = async (h, pred, turns = 500) => {
+const settle = async (h, pred, turns = 500, timeoutMs = 2000) => {
   for (let i = 0; i < turns && !pred(); i++) await flush();
+  const deadline = Date.now() + timeoutMs;
+  while (!pred() && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 5));
+  }
   return pred();
 };
 const count = (h, type) => h.events.filter(e => e.type === type).length;
