@@ -436,15 +436,25 @@ export function serveDecoder(port, env = globalThis) {
       if (m.epoch < epoch) return;
       for (const id of requests.keys()) cancel(id, epoch);
       epoch = m.epoch;
+      jpeg.clear();
       credits.wake();
       x.rg_dec_reset(dec, epoch);
       if (m.type === "bye") {
-        if (diskCacheMode !== "off") void byteCache.flush().catch(() => {});
+        if (closed) return;
         closed = true;
+        try {
+          if (diskCacheMode !== "off") await byteCache.flush();
+        } catch {
+          // Best-effort L2 flush before shutdown.
+        }
         x.rg_free(hdr, 80);
         x.rg_free(scratch, CHUNK);
         x.rg_dec_free(dec);
-        port.close?.();
+        try {
+          post({ type: "byeAck" });
+        } finally {
+          port.close?.();
+        }
       }
     } else if (m.epoch === epoch) {
       if (m.type === "fetch") await fetchRange(m);

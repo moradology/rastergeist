@@ -42,6 +42,9 @@ export class JpegFallback {
   constructor() {
     this.failed = new Set();
   }
+  clear() {
+    this.failed.clear();
+  }
   async decode(key, bytes, spec, opts) {
     if (opts?.signal?.aborted) throw abortError(opts.signal);
     const id = key[0] + "/" + key[1];

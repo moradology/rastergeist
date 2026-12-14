@@ -291,3 +291,174 @@ test("serveDecoder reset aborts hung epoch-1 JPEG decode, emits no jpegFallback,
 
   send({ type: "bye", epoch: 3 });
 });
+
+test("serveDecoder reset clears JpegFallback.failed and bye posts byeAck before closing", async (t) => {
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  let allocPtr = 4096;
+  const events = [];
+  let fallbackZuneCalls = 0;
+  let externalDoneCalls = 0;
+  let nextEvents = [];
+  let portClosed = false;
+  let closedAtByeAck = null;
+
+  const mockExports = {
+    memory,
+    rg_abi_version: () => 6,
+    rg_alloc(n) {
+      const p = allocPtr;
+      allocPtr += (n + 15) & ~15;
+      return p;
+    },
+    rg_free() {},
+    rg_dec_new: () => 1,
+    rg_dec_free() {},
+    rg_dec_reset() { nextEvents = []; },
+    rg_dec_begin(_dec, ptr) {
+      return new DataView(memory.buffer, ptr, 41).getBigUint64(8, true);
+    },
+    rg_dec_response: () => 0,
+    rg_dec_ingest(_dec, fetchId) {
+      nextEvents.push({
+        kind: 2,
+        fetchId,
+        key: [3, 1, Number(fetchId)],
+        gen: Number(fetchId),
+        width: 1,
+        height: 1,
+        spp: 3,
+        photometric: 6,
+      });
+      return 0;
+    },
+    rg_dec_end: () => 0,
+    rg_dec_cancel() { nextEvents = []; return 0; },
+    rg_dec_used: () => 0,
+    rg_dec_reserved: () => 0,
+    rg_dec_rows_ptr: () => 256,
+    rg_dec_rows_len: () => 4,
+    rg_dec_ack() {},
+    rg_dec_fallback_zune() { fallbackZuneCalls++; },
+    rg_dec_external_done() { externalDoneCalls++; },
+    rg_dec_next(_dec, _slabBytes, hdrPtr) {
+      const ev = nextEvents.shift();
+      if (!ev) return 0;
+      const h = new DataView(memory.buffer, hdrPtr, 64);
+      h.setBigUint64(0, ev.fetchId, true);
+      h.setUint32(8, ev.key[0], true);
+      h.setUint32(12, ev.key[1], true);
+      h.setUint32(16, ev.key[2], true);
+      h.setUint32(20, ev.gen, true);
+      h.setUint32(36, ev.width, true);
+      h.setUint32(40, ev.height, true);
+      h.setUint32(44, ev.spp, true);
+      h.setUint32(48, ev.photometric, true);
+      return ev.kind;
+    },
+  };
+
+  t.mock.method(WebAssembly, "instantiate", async () => ({ exports: mockExports }));
+
+  let shouldFail = true;
+  let decoderCalls = 0;
+  class MockImageDecoder {
+    constructor() { decoderCalls++; }
+    decode() {
+      if (shouldFail) return Promise.reject(new Error("epoch-1 corrupt JPEG"));
+      return Promise.resolve({ image: makeRgbaFrame(1, 1, new Uint8Array([9, 18, 27, 255])) });
+    }
+    close() {}
+  }
+
+  const env = {
+    ImageDecoder: MockImageDecoder,
+    fetch: async () => new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+      status: 206,
+      headers: { "Content-Range": "bytes 0-3/4", "Content-Length": "4" },
+    }),
+  };
+
+  const port = {
+    onmessage: null,
+    postMessage(msg) {
+      if (msg.type === "byeAck") closedAtByeAck = portClosed;
+      events.push(msg);
+    },
+    close() { portClosed = true; },
+  };
+
+  serveDecoder(port, env);
+  const send = (data) => port.onmessage({ data });
+  const makeDesc = (fetchId) => {
+    const buf = new ArrayBuffer(41);
+    const dv = new DataView(buf);
+    dv.setBigUint64(8, fetchId, true);
+    dv.setBigUint64(24, 0n, true);
+    dv.setBigUint64(32, 4n, true);
+    return buf;
+  };
+
+  send({
+    type: "hello",
+    module: {},
+    worker: 0,
+    epoch: 1,
+    timeOrigin: 0,
+    slabBytes: 4096,
+    slabs: [new ArrayBuffer(4096), new ArrayBuffer(4096)],
+    budget: 1 << 20,
+    windowRows: 16,
+    diskCache: "off",
+  });
+  for (let i = 0; i < 50 && !events.some((e) => e.type === "ready"); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  // Epoch 1: genuine codec failure blacklists IFD [3, 1] and falls back to zune.
+  send({
+    type: "fetch",
+    epoch: 1,
+    fetchId: 1n,
+    url: "https://example.test/scene.tif",
+    desc: makeDesc(1n),
+    headerMs: 5000,
+    idleMs: 5000,
+  });
+  for (let i = 0; i < 50 && !events.some((e) => e.type === "jpegFallback"); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(fallbackZuneCalls, 1);
+  assert.equal(decoderCalls, 1);
+
+  // Reset to epoch 2 clears JpegFallback.failed so the same IFD [3, 1] can decode natively again.
+  shouldFail = false;
+  send({ type: "reset", epoch: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+
+  send({
+    type: "fetch",
+    epoch: 2,
+    fetchId: 2n,
+    url: "https://example.test/scene.tif",
+    desc: makeDesc(2n),
+    headerMs: 5000,
+    idleMs: 5000,
+  });
+  for (let i = 0; i < 50 && !events.some((e) => e.type === "strip" && e.epoch === 2); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const strip = events.find((e) => e.type === "strip" && e.epoch === 2);
+  assert.ok(strip, "reset must clear JpegFallback.failed so epoch 2 decodes natively");
+  assert.deepEqual([...new Uint8Array(strip.slab, 0, strip.byteLen)], [9, 18, 27]);
+  assert.equal(decoderCalls, 2);
+  assert.equal(externalDoneCalls, 1);
+
+  // Bye posts byeAck before closing the port.
+  send({ type: "bye", epoch: 3 });
+  for (let i = 0; i < 50 && !events.some((e) => e.type === "byeAck"); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(events.some((e) => e.type === "byeAck"), true, "bye must post byeAck");
+  assert.equal(closedAtByeAck, false, "byeAck must be posted before port.close()");
+  assert.equal(portClosed, true, "port must be closed after byeAck");
+});
