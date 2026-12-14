@@ -187,6 +187,19 @@ impl GeoGrid {
         x.max(y)
     }
 
+    /// Every input to `unproject_in_crs` matches bit for bit, so both grids map any
+    /// CRS point to the same pixel coordinates. Unlike `same_pixel_edge_grid` there
+    /// is no tolerance: a one-ULP difference in any term keeps the grids distinct.
+    pub fn bit_identical_unprojection(&self, other: &Self) -> bool {
+        let bits = |a: &Affine2D| [a.a, a.b, a.c, a.d, a.e, a.f].map(f64::to_bits);
+        (self.width, self.height, self.base_size) == (other.width, other.height, other.base_size)
+            && bits(&self.pixel_to_crs) == bits(&other.pixel_to_crs)
+            && bits(&self.crs_to_pixel) == bits(&other.crs_to_pixel)
+            && bits(&self.base_affine) == bits(&other.base_affine)
+            && self.base_det.to_bits() == other.base_det.to_bits()
+            && self.center_x.to_bits() == other.center_x.to_bits()
+    }
+
     pub fn same_pixel_edge_grid(&self, other: &Self) -> bool {
         if (
             self.width,

@@ -122,6 +122,11 @@ pub struct ReprojPlanMeta {
     pub src_crs_models: Vec<CrsModel>,
     src_grids: Vec<GeoGrid>,
     pub resolved_ifds: Vec<u16>,
+    /// The first slot whose reprojection coordinates are bit-identical to this slot's.
+    uv_class: Vec<usize>,
+    /// Coordinate grids and exact projections evaluated while discovering source bounds.
+    pub planning_warp_calls: u64,
+    pub planning_proj_points: u64,
 }
 
 /// Whether a native tile strip is emitted or only counted.
@@ -1146,17 +1151,17 @@ impl Plan {
         let composite = composite_rows.is_some();
         let patch_height = composite_rows.unwrap_or(patch).min(patch).max(1);
         let halo = target.resample_halo;
-        let meta = ReprojPlanMeta {
-            dst_crs: target.dst_crs.clone(),
-            dst_pixel_to_crs: target.dst_pixel_to_crs,
-            src_crs_models: src_crs_models.to_vec(),
-            src_grids: inputs
+        let mut meta = ReprojPlanMeta::new(
+            target.dst_crs.clone(),
+            target.dst_pixel_to_crs,
+            src_crs_models.to_vec(),
+            inputs
                 .iter()
                 .zip(resolved_ifds)
                 .map(|(inp, &idx)| grids[&inp.source].require(inp.source, idx).cloned())
                 .collect::<Result<_, _>>()?,
-            resolved_ifds: resolved_ifds.to_vec(),
-        };
+            resolved_ifds.to_vec(),
+        );
         let mut plan = PlanBuilder {
             composite,
             ..Default::default()
@@ -1180,6 +1185,7 @@ impl Plan {
         let mut u_scratch = vec![f32::NAN; max_px];
         let mut v_scratch = vec![f32::NAN; max_px];
 
+        let (mut warp_calls, mut proj_points) = (0, 0);
         let py_count = target.height.div_ceil(patch_height);
         let px_count = target.width.div_ceil(patch);
 
@@ -1194,22 +1200,29 @@ impl Plan {
                 let uh = out_rect.height() as usize;
 
                 let mut warps: Vec<UnitInputWarp> = Vec::with_capacity(inputs.len());
+                // Owning-texel bounds per bit-identical coordinate class (origin is always 0).
+                let mut class_bounds: Vec<Option<Rect>> = vec![None; inputs.len()];
 
                 for (inp_idx, binding) in inputs.iter().enumerate() {
                     let ifd_idx = resolved_ifds[inp_idx];
                     let cog = &sources[&binding.source];
                     let ifd = &cog.ifds[ifd_idx as usize];
-                    let bounds = if composite {
+                    let class = meta.uv_class(inp_idx);
+                    let bounds = if let Some(bounds) = class_bounds[class] {
+                        bounds
+                    } else if composite {
                         let mut bounds = Rect::new(ifd.width, ifd.height, 0, 0);
                         for cell in composite_cells(out_rect) {
                             let len = cell.area() as usize;
-                            let (b, _) = meta.fill_patch(
+                            let (b, points) = meta.fill_patch(
                                 inp_idx,
                                 cell,
                                 [0, 0],
                                 &mut u_scratch[..len],
                                 &mut v_scratch[..len],
                             );
+                            warp_calls += 1;
+                            proj_points += points;
                             bounds.x0 = bounds.x0.min(b.x0);
                             bounds.y0 = bounds.y0.min(b.y0);
                             bounds.x1 = bounds.x1.max(b.x1);
@@ -1217,15 +1230,18 @@ impl Plan {
                         }
                         bounds
                     } else {
-                        meta.fill_patch(
+                        let (bounds, points) = meta.fill_patch(
                             inp_idx,
                             out_rect,
                             [0, 0],
                             &mut u_scratch[..uw * uh],
                             &mut v_scratch[..uw * uh],
-                        )
-                        .0
+                        );
+                        warp_calls += 1;
+                        proj_points += points;
+                        bounds
                     };
+                    class_bounds[class] = Some(bounds);
                     let band_offset = match ifd.planar_config {
                         PlanarConfig::Chunky => binding.band,
                         PlanarConfig::Planar => 0,
@@ -1306,6 +1322,8 @@ impl Plan {
             }
         }
 
+        meta.planning_warp_calls = warp_calls;
+        meta.planning_proj_points = proj_points;
         Ok(plan.finish(
             Rect::new(0, 0, target.width, target.height),
             PlanKind::Reprojected(meta),

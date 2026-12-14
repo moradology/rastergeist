@@ -1041,6 +1041,12 @@ impl Engine {
         &self.native_stats
     }
 
+    /// Bytes allocated for the reusable per-patch (u, v) reprojection scratch. Inputs
+    /// with bit-identical grids and window origins share one coordinate grid.
+    pub fn warp_scratch_bytes(&self) -> usize {
+        (self.warp_u_scratch.capacity() + self.warp_v_scratch.capacity()) * size_of::<f32>()
+    }
+
     /// The current source pin for this GET, scoped to the engine's source lifetime.
     pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
         let f = self.fetches.get(&id)?;
