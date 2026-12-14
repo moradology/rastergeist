@@ -308,9 +308,13 @@ export class PanCache {
     const pan = this.pan, gl = this.gl;
     if (!pan) return;
     this.invalidatePan(reason);
-    if (!pan.tex && !pan.fbo) return;
-    pan.reason = reason;
+    // Ring bookkeeping resets whether or not a ring exists: only a resize re-arms, and
+    // nothing sampled for the old ring (a scene mesh, its bounds, window revisions) outlives it.
     pan.rearm = reason === "resize";
+    pan.sampledScene = pan.sampledRef = pan.sampledWorld = null;
+    pan.windowVersions = pan.signature = null;
+    pan.reason = reason;
+    if (!pan.tex && !pan.fbo) return;
     if (pan.stencil) gl.deleteRenderbuffer(pan.stencil);
     pan.stencil = null;
     if (pan.fbo) gl.deleteFramebuffer(pan.fbo);
@@ -338,12 +342,15 @@ export class PanCache {
 
   // Allocate the ring at the drawable size. Returns null when it is ready, else the
   // reason this frame bypasses it. The ring never displaces tiles: it is allocated
-  // only into budget the resident tiles leave free.
+  // only into budget the resident tiles leave free, and only for a renderer with data.
   ensurePan(width, height, target) {
     const pan = this.pan, gl = this.gl;
     const claims = !!(this.pagedView && this.mosaicClaims);
     if (pan.tex && pan.w === width && pan.h === height && !!pan.stencil === claims) return null;
-    this.releasePan("resize");
+    // Only a ring that exists is replaced: a first allocation that fails must not re-arm.
+    if (pan.tex || pan.fbo) this.releasePan("resize");
+    // A renderer with nothing to draw (never installed, cleared, stale layer) gets no new ring.
+    if (!this.drawsData) return "empty";
     const bytes = width * height * (claims ? 8 : 4);
     if (!(width > 0 && height > 0) || Math.max(width, height) > (this.capabilities?.maxTextureSize ?? Infinity)) {
       return "size";

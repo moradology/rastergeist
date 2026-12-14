@@ -126,6 +126,31 @@ test("uploaded strips are retained per tile as exact merged row runs, bounded", 
   assert.equal(seen(boundsRegion([0, -640, 640, -320])), true);
 });
 
+test("StripCoverage at its 256-run cap: appending to the oldest tile keeps it and evicts the next oldest", () => {
+  const strip = (tx, start, count) => [9, 0, 0, tx, 0, start, count, 64, 64, 3, 0];
+  const rows = (c, tx) => { const out = []; c.some(d => { if (d[3] === tx) out.push([d[5], d[6]]); return false; }); return out; };
+  const c = new StripCoverage();
+  for (let tx = 0; tx < 256; tx++) c.add(strip(tx, 0, 4));
+  assert.equal(c.size, 256);
+  // Rows that do not touch the first run: the oldest tile grows to two runs, one over the cap.
+  c.add(strip(0, 32, 4));
+  assert.equal(c.size, 256);
+  assert.deepEqual(rows(c, 0), [[0, 4], [32, 4]], "the tile being appended to keeps every run");
+  assert.deepEqual(rows(c, 1), [], "the oldest other tile is the one forgotten");
+  for (let tx = 2; tx < 256; tx++) assert.deepEqual(rows(c, tx), [[0, 4]], "tile " + tx);
+  // Appending refreshes recency even when the rows merge and nothing overflows.
+  c.add(strip(2, 4, 4));
+  assert.deepEqual([c.size, rows(c, 2)], [256, [[0, 8]]]);
+  c.add(strip(300, 0, 4));
+  assert.deepEqual([c.size, rows(c, 2), rows(c, 3), rows(c, 300)], [256, [[0, 8]], [], [[0, 4]]]);
+  // A growing active tile evicts other tiles one by one, never its own rows, until it is alone.
+  const two = new StripCoverage(3);
+  two.add(strip(0, 0, 2));
+  two.add(strip(1, 0, 2));
+  for (const start of [10, 20, 30]) two.add(strip(0, start, 2));
+  assert.deepEqual([two.size, rows(two, 1), rows(two, 0)], [3, [], [[10, 2], [20, 2], [30, 2]]]);
+});
+
 test("patch rectangles map to the grid's world rectangle and are tested against the view, not credited outright", () => {
   // A 100 x 50 px composite over [1000, 2000] x [500, 1000] m: 10 m pixels, row 0 at the top.
   const bounds = [1000, 500, 2000, 1000];

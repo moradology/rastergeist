@@ -41,7 +41,7 @@ async function retire(db, segment) {
   db.segments.put({ ...segment, state: "retiring", expiresAt: 0 });
 }
 
-export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
+export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onClose = null) {
   const open = env.indexedDB.open("rastergeist-byte-cache", 1);
   open.onupgradeneeded = () => {
     const db = open.result;
@@ -76,7 +76,16 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
       if (!(openTimeoutMs > 0)) done(reject, new Error("IndexedDB open blocked"));
     };
   });
-  db.onversionchange = () => db.close?.();
+  let closed = false;
+  const markClosed = () => {
+    if (closed) return;
+    closed = true;
+    onClose?.();
+  };
+  db.onversionchange = () => {
+    try { db.close?.(); } finally { markClosed(); }
+  };
+  db.onclose = markClosed;
   const range = env.IDBKeyRange ?? globalThis.IDBKeyRange;
   const uuid = () => (env.crypto ?? globalThis.crypto).randomUUID();
 
@@ -100,7 +109,8 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
   const write = work => run(stores, "readwrite", work);
 
   return {
-    close: () => db.close?.(),
+    get closed() { return closed; },
+    close: () => { try { db.close?.(); } finally { markClosed(); } },
     getBudget: () => run(["meta"], "readonly", db => budget(db.meta)),
     readBlob: id => run(["blobs"], "readonly", db => request(db.blobs.get(id))),
     recordObjectVersion(objectKey, meta) {
@@ -202,14 +212,23 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500) {
         if (r?.segmentId === segmentId && r.position === position) spans.delete(key);
       });
     },
+    // Retire a reservation this caller still owns and report what the segment was observed as:
+    //   "cancelled"  reserved under `token`, now retiring (its bytes left the budget)
+    //   "retiring"   already retired by a sweep or a clear; its file awaits removal
+    //   "missing"    no such segment: nothing refers to its file
+    //   "published"  the publish committed: spans refer to its file, which must stay
+    //   "reserved"   reserved under another token: not this caller's to touch
     cancelReservation(id, token) {
       return write(async db => {
         const s = await request(db.segments.get(id));
-        if (s?.state !== "reserved" || s.token !== token) return;
+        if (!s) return "missing";
+        if (s.state !== "reserved") return s.state;
+        if (s.token !== token) return "reserved";
         const b = await budget(db.meta);
         b.reservedBytes -= s.bytes;
         db.meta.put(b);
         await retire(db, s);
+        return "cancelled";
       });
     },
     sweepExpiredReservations(now = Date.now()) {

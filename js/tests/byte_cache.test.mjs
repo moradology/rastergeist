@@ -1230,3 +1230,294 @@ test("stalled reserveSegment in seal() times out and frees tail for subsequent f
   await c.flush();
   await hit(c, 8, 12, "exact");
 });
+
+// ---- Sweep #5: explicit init FSM and publish/cancel OPFS safety ---------------------------------
+
+async function initSettled(cache) {
+  for (let i = 0; i < 500 && cache.initState().state === "opening"; i++) await new Promise(r => setTimeout(r, 1));
+  return cache.initState();
+}
+
+test("init FSM: an open timeout fails with bounded backoff, is not retried early, and recovers", async () => {
+  const env = environment();
+  const realOpen = env.indexedDB.open.bind(env.indexedDB);
+  let opens = 0, stall = true;
+  // A cold profile: the open request never answers within the timeout.
+  env.indexedDB.open = (...args) => { opens++; return stall ? {} : realOpen(...args); };
+  let clock = 1000;
+  const c = createByteCache({ opTimeoutMs: 20, initRetryMs: 100, initRetryMaxMs: 250, now: () => clock }, env);
+  assert.deepEqual(c.initState(), { state: "uninit", failures: 0, retryAt: 0 });
+
+  // Concurrent callers share one open attempt.
+  const pending = Promise.all([c.lookup(range(0, 4)), c.begin(input(0, 4))]);
+  assert.equal(c.initState().state, "opening");
+  assert.deepEqual(await pending, [null, null]);
+  assert.deepEqual(await initSettled(c), { state: "failed", failures: 1, retryAt: 1100 });
+  assert.equal(opens, 1);
+  assert.equal(c.stats().backend, "off");
+
+  // Inside the backoff window nothing reopens, however often the cache is asked.
+  clock = 1099;
+  for (let i = 0; i < 3; i++) assert.equal(await c.lookup(range(0, 4)), null);
+  assert.equal(opens, 1);
+
+  // Each further failure doubles the delay up to initRetryMaxMs.
+  for (const [at, failures, retryAt] of [[1100, 2, 1300], [1300, 3, 1550], [1550, 4, 1800]]) {
+    clock = at;
+    assert.equal(await c.lookup(range(0, 4)), null);
+    assert.deepEqual(await initSettled(c), { state: "failed", failures, retryAt });
+  }
+  assert.equal(opens, 4);
+
+  // The profile warms up: no attempt before retryAt, then one open reaches Ready for good.
+  stall = false;
+  clock = 1799;
+  assert.equal(await c.begin(input(0, 4)), null);
+  assert.equal(opens, 4);
+  clock = 1800;
+  await put(c, 0, 4);
+  await c.flush();
+  assert.deepEqual(c.initState(), { state: "ready", failures: 0, retryAt: 0 });
+  assert.equal(opens, 5);
+  assert.equal(c.stats().backend, "opfs");
+  await hit(c, 0, 4, "exact");
+  assert.equal(opens, 5, "Ready is not reopened");
+});
+
+test("init FSM: a stalled startup sweep fails the open, closes its connection and the retry succeeds", async () => {
+  const env = environment();
+  await openByteCacheDB(env); // create the schema before stalling its transactions
+  const req = env.indexedDB.open("rastergeist-byte-cache", 1);
+  await new Promise(r => { req.onsuccess = r; });
+  const dbInst = req.result;
+  const origTx = dbInst.transaction.bind(dbInst);
+  let stall = true, closed = 0;
+  dbInst.close = () => { closed++; };
+  dbInst.transaction = (...args) => stall
+    ? { abort() {}, objectStore: () => ({ get: () => ({}), getAll: () => ({}), put: () => ({}), index: () => ({ getAll: () => ({}) }) }) }
+    : origTx(...args);
+  let clock = 0;
+  const c = createByteCache({ opTimeoutMs: 20, initRetryMs: 50, now: () => clock }, env);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  assert.equal((await initSettled(c)).state, "failed");
+  assert.equal(closed, 1, "the failed attempt's connection is closed");
+  stall = false;
+  clock = 50;
+  await put(c, 0, 4);
+  await c.flush();
+  assert.equal(c.initState().state, "ready");
+  await hit(c, 0, 4, "exact");
+});
+
+test("cancelReservation reports the observed segment state", async () => {
+  const env = environment(), db = await openByteCacheDB(env);
+  assert.equal(await db.cancelReservation("nope", "t"), "missing");
+  const a = await db.reserveSegment("a", 4, 1000, 100);
+  assert.equal(await db.cancelReservation("a", "wrong"), "reserved");
+  assert.equal((await db.getBudget()).reservedBytes, 4, "a foreign token cancels nothing");
+  assert.equal(await db.cancelReservation("a", a.token), "cancelled");
+  assert.equal((await db.getBudget()).reservedBytes, 0);
+  assert.equal(await db.cancelReservation("a", a.token), "retiring");
+  await db.finishRemoval("a");
+  assert.equal(await db.cancelReservation("a", a.token), "missing");
+  const b = await db.reserveSegment("b", 4, 1000, 100);
+  assert.equal(await db.publishSegment("b", b.token, [], "opfs"), true);
+  assert.equal(await db.cancelReservation("b", b.token), "published");
+  const budget = await db.getBudget();
+  assert.deepEqual([budget.committedBytes, budget.reservedBytes], [4, 0], "a published segment keeps its bytes");
+  assert.equal(env.rows("segments")[0].state, "published");
+});
+
+const segmentsRemoved = env => env.removed.filter(id => !id.startsWith("probe-"));
+
+// Delay the commit notification of the chosen all-store write transactions (1-based, counted
+// from now) past opTimeoutMs: the data commits, the caller's promise times out first.
+async function delayWrites(env, which, ms) {
+  const req = env.indexedDB.open("rastergeist-byte-cache", 1);
+  await new Promise(r => { req.onsuccess = r; });
+  const dbInst = req.result, origTx = dbInst.transaction.bind(dbInst);
+  let writes = 0;
+  const late = [];
+  dbInst.transaction = (names, ...rest) => {
+    const tx = origTx(names, ...rest);
+    if (names.length === 5 && which.includes(++writes)) {
+      let complete;
+      Object.defineProperty(tx, "oncomplete", {
+        set(fn) { complete = fn; },
+        get: () => () => late.push(new Promise(r => setTimeout(() => { complete?.(); r(); }, ms))),
+      });
+    }
+    return tx;
+  };
+  return { settle: () => Promise.all(late), restore() { dbInst.transaction = origTx; } };
+}
+
+for (const backend of ["opfs", "idb"]) {
+  test(`publish timeout after the IDB commit keeps the published ${backend} segment and its file`, async () => {
+    const env = environment(), c = createByteCache({ opTimeoutMs: 25, mode: backend === "idb" ? "idb" : "auto" }, env);
+    await put(c, 0, 4);
+    // Write 1 reserves, write 2 publishes (commits, reported late), write 3 cancels.
+    const delayed = await delayWrites(env, [2], 80);
+    await c.flush();
+    const [segment] = env.rows("segments");
+    assert.equal(segment.state, "published");
+    assert.deepEqual(segmentsRemoved(env), [], "no file is deleted underneath a published segment");
+    if (backend === "opfs") assert.ok(env.files.has(segment.segmentId));
+    else assert.equal(env.rows("blobs").length, 1);
+    assert.equal(env.rows("spans").length, 1);
+    assert.equal(c.stats().l2WriteDrops, 0, "the write landed: it is not a drop");
+    assert.equal(c.stats().l2SegmentsRemoved, 0);
+    const meta = env.rows("meta")[0];
+    assert.deepEqual([meta.committedBytes, meta.reservedBytes], [4, 0]);
+    await delayed.settle();
+    delayed.restore();
+    assert.equal((await hit(c, 0, 4, "exact")).backend, backend);
+    assert.equal(c.stats().l2Corruptions, 0);
+  });
+}
+
+test("publish and cancel both timing out leaves the OPFS file alone (unknown outcome)", async () => {
+  const env = environment(), c = createByteCache({ opTimeoutMs: 25 }, env);
+  await put(c, 0, 4);
+  const delayed = await delayWrites(env, [2, 3], 80);
+  await c.flush();
+  assert.deepEqual(segmentsRemoved(env), []);
+  assert.equal(env.files.size, 1);
+  assert.equal(c.stats().l2WriteDrops, 1, "an unconfirmed write is reported as dropped");
+  await delayed.settle();
+  delayed.restore();
+  await hit(c, 0, 4, "exact");
+});
+
+test("a publish the IDB refused still cancels the reservation and deletes its OPFS file", async () => {
+  const env = environment(), c = createByteCache({}, env), db = await openByteCacheDB(env);
+  await put(c, 0, 4);
+  // Refuse the publish only: the reservation passes, then the object's version moves on.
+  const original = env.navigator.storage.getDirectory;
+  let bumped = false;
+  env.navigator.storage.getDirectory = async () => {
+    const root = await original();
+    return { async getDirectoryHandle(name, options) {
+      const dir = await root.getDirectoryHandle(name, options);
+      return { ...dir, async getFileHandle(id, opts) {
+        if (opts?.create && !id.startsWith("probe-") && !bumped) {
+          bumped = true;
+          const [{ objectKey }] = env.rows("objects");
+          await db.recordObjectVersion(objectKey, { validator: '"moved"', strong: true, versionKey: 'etag:"moved"', completeLength: 1000n, freshUntil: 0 });
+        }
+        return dir.getFileHandle(id, opts);
+      } };
+    } };
+  };
+  const writer = createByteCache({}, env);
+  await put(writer, 4, 8);
+  await writer.flush();
+  assert.equal(bumped, true);
+  assert.equal(writer.stats().l2WriteDrops, 1);
+  assert.equal(env.files.size, 0, "the cancelled reservation's file is removed");
+  assert.equal(segmentsRemoved(env).length, 1);
+  assert.deepEqual(env.rows("segments"), []);
+  assert.equal(env.rows("meta")[0].reservedBytes, 0);
+});
+
+test("timed-out OPFS write removes its file once the delayed write finishes instead of orphaning it", async () => {
+  const env = environment();
+  const original = env.navigator.storage.getDirectory;
+  let releaseWrite, writeStarted;
+  const startedP = new Promise(r => { writeStarted = r; });
+  env.navigator.storage.getDirectory = async () => {
+    const root = await original();
+    return {
+      async getDirectoryHandle(name, options) {
+        const dir = await root.getDirectoryHandle(name, options);
+        return {
+          ...dir,
+          async getFileHandle(id, opts) {
+            if (opts?.create && !id.startsWith("probe-")) {
+              writeStarted(id);
+              await new Promise(r => { releaseWrite = r; });
+            }
+            return dir.getFileHandle(id, opts);
+          },
+        };
+      },
+    };
+  };
+  const c = createByteCache({ opTimeoutMs: 25 }, env);
+  await put(c, 0, 4);
+  await c.flush();
+  const segId = await startedP;
+  assert.equal(c.stats().l2WriteDrops, 1);
+  assert.equal(env.files.size, 0, "delayed write has not created the file yet");
+  assert.equal(env.rows("meta")[0].reservedBytes, 0, "reservation was cancelled");
+
+  // Now let the delayed OPFS write finish creating the file: it must be deleted immediately.
+  releaseWrite();
+  for (let i = 0; i < 100 && (env.files.has(segId) || env.rows("segments").length > 0); i++) {
+    await new Promise(r => setTimeout(r, 5));
+  }
+  assert.equal(env.files.has(segId), false, "delayed write must not leave an orphaned OPFS file");
+  assert.equal(env.files.size, 0);
+  assert.deepEqual(env.rows("segments"), []);
+  assert.ok(segmentsRemoved(env).includes(segId));
+});
+
+test("init FSM: onversionchange and onclose reset ready -> uninit and reopen cleanly on next access", async () => {
+  const env = environment();
+  const origOpen = env.indexedDB.open.bind(env.indexedDB);
+  const conns = [];
+  env.indexedDB.open = (...args) => {
+    const inner = origOpen(...args);
+    const req = {};
+    inner.onupgradeneeded = () => {
+      req.result = inner.result;
+      req.onupgradeneeded?.();
+    };
+    inner.onsuccess = () => {
+      const base = inner.result;
+      let closed = false;
+      const conn = {
+        onversionchange: null,
+        onclose: null,
+        close() { closed = true; },
+        transaction(...txArgs) {
+          if (closed) throw new DOMException("connection closing", "InvalidStateError");
+          return base.transaction(...txArgs);
+        },
+        get closed() { return closed; },
+      };
+      conns.push(conn);
+      req.result = conn;
+      req.onsuccess?.();
+    };
+    inner.onerror = () => { req.error = inner.error; req.onerror?.(); };
+    return req;
+  };
+
+  const c = createByteCache({}, env);
+  await put(c, 0, 4);
+  await c.flush();
+  assert.equal(c.initState().state, "ready");
+  assert.equal(conns.length, 1);
+
+  // 1. onversionchange closes connection #1 and resets init FSM back to uninit.
+  conns[0].onversionchange?.();
+  assert.equal(conns[0].closed, true);
+  assert.deepEqual(c.initState(), { state: "uninit", failures: 0, retryAt: 0 });
+  assert.equal(c.stats().backend, "off");
+
+  // Next access reopens a fresh connection and serves persisted data.
+  await hit(c, 0, 4, "exact");
+  assert.equal(c.initState().state, "ready");
+  assert.equal(conns.length, 2);
+
+  // 2. Unexpected onclose also resets init FSM back to uninit and reopens cleanly.
+  conns[1].close();
+  conns[1].onclose?.();
+  assert.deepEqual(c.initState(), { state: "uninit", failures: 0, retryAt: 0 });
+  await put(c, 4, 8);
+  await c.flush();
+  assert.equal(c.initState().state, "ready");
+  assert.equal(conns.length, 3);
+  await hit(c, 4, 8, "exact");
+});

@@ -62,24 +62,34 @@ async function withTimeout(promise, ms) {
   }
 }
 
+// Lifecycle of the persistent backend. A failed open (a blocked upgrade, a cold profile
+// that misses the open timeout) is retried after a bounded exponential backoff:
+//   uninit -> opening -> ready
+//                     -> failed { retryAt } -> opening -> ...
+export const BYTE_CACHE_INIT = Object.freeze({ UNINIT: "uninit", OPENING: "opening", READY: "ready", FAILED: "failed" });
+
+// Segment states cancelReservation can observe after which no span refers to the file.
+const RETIRED = new Set(["cancelled", "retiring", "missing"]);
+
 // begin and lookup are async. append copies synchronously, await commit for
 // backpressure and flush at idle to publish a partially filled segment.
 export function createByteCache(options = {}, env = globalThis) {
   const { mode = "auto", maxBytes = 256 << 20, maxSpanBytes = 2 << 20,
     maxSegmentBytes = 4 << 20, maxSegmentRecords = 256, writerMode = "async",
-    opTimeoutMs = 500 } = options;
+    opTimeoutMs = 500, initRetryMs = 1000, initRetryMaxMs = 30000, now = Date.now } = options;
   const segmentCap = Math.min(maxSegmentBytes, maxBytes);
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
   const keys = new Map();
-  let db, files, ready, epoch = 0;
+  let db, files, epoch = 0;
+  let init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
   let pending = [], size = 0, tail = Promise.resolve();
   const crypto = env.crypto ?? globalThis.crypto;
 
-  async function remove(ids, targetDb = db) {
+  async function remove(ids, targetDb = db, opfs = files) {
     for (const id of ids) {
       try {
-        if (files) await files.remove(id);
+        if (opfs) await opfs.remove(id);
         else if (env.navigator?.storage?.getDirectory) {
           const root = await env.navigator.storage.getDirectory();
           try {
@@ -87,24 +97,78 @@ export function createByteCache(options = {}, env = globalThis) {
             await dir.removeEntry(id);
           } catch (e) { if (e.name !== "NotFoundError") throw e; }
         }
-        await targetDb.finishRemoval(id);
+        await targetDb?.finishRemoval(id);
         counters.l2SegmentsRemoved++;
       } catch {} // Retry retiring entries on the next sweep.
     }
   }
 
-  async function init() {
+  async function open() {
+    let opened, closedDuringOpen = false;
+    const onClose = () => {
+      closedDuringOpen = true;
+      if (db !== opened) return;
+      db = null;
+      files = null;
+      counters.backend = "off";
+      if (init.state === BYTE_CACHE_INIT.READY) {
+        init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
+      }
+    };
+    opened = await openByteCacheDB(env, opTimeoutMs, onClose);
+    let opfs, expired;
     try {
-      db = await openByteCacheDB(env, opTimeoutMs);
       if (mode !== "idb") {
         try {
-          files = await withTimeout(openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()), opTimeoutMs);
+          opfs = await withTimeout(openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()), opTimeoutMs);
         } catch {}
       }
-      await withTimeout(remove(await db.sweepExpiredReservations()), opTimeoutMs).catch(() => {});
-      counters.backend = files ? "opfs" : "idb";
+      expired = await withTimeout(opened.sweepExpiredReservations(), opTimeoutMs);
+    } catch (error) {
+      // A failed attempt leaves no handle behind: the retry opens its own.
+      try { opened.close?.(); } catch {}
+      throw error;
+    }
+    if (closedDuringOpen || opened.closed) {
+      try { opened.close?.(); } catch {}
+      throw new Error("byte cache database closed during open");
+    }
+    db = opened;
+    files = opfs;
+    counters.backend = files ? "opfs" : "idb";
+    await withTimeout(remove(expired), opTimeoutMs).catch(() => {});
+    if (closedDuringOpen || opened.closed) {
+      db = null;
+      files = null;
+      counters.backend = "off";
+      throw new Error("byte cache database closed during open");
+    }
+  }
+
+  // Whether the backend is usable. Concurrent callers share one open; a failure answers
+  // false until `retryAt`, then the next caller opens again.
+  function ready() {
+    const { UNINIT, OPENING, READY, FAILED } = BYTE_CACHE_INIT;
+    if (init.state === READY) {
+      if (db && !db.closed) return true;
+      db = null;
+      files = null;
+      counters.backend = "off";
+      init = { state: UNINIT, failures: 0, retryAt: 0, opening: null };
+    }
+    if (init.state === OPENING) return init.opening;
+    if (init.state === FAILED && now() < init.retryAt) return false;
+    const failures = init.failures;
+    const opening = open().then(() => {
+      init = { state: READY, failures: 0, retryAt: 0, opening: null };
       return true;
-    } catch { return false; }
+    }, () => {
+      const delay = Math.min(initRetryMaxMs, initRetryMs * 2 ** Math.min(failures, 30));
+      init = { state: FAILED, failures: failures + 1, retryAt: now() + delay, opening: null };
+      return false;
+    });
+    init = { state: OPENING, failures, retryAt: 0, opening };
+    return opening;
   }
 
   async function objectKey(q) {
@@ -114,7 +178,7 @@ export function createByteCache(options = {}, env = globalThis) {
     if (!/^https?:$/.test(url.protocol) || url.username || url.password || requesterPays(url) ||
         [...url.searchParams.keys()].some(name => sensitive.test(name))) return null;
     url.hash = "";
-    if (!await (ready ??= init())) return null;
+    if (!await ready()) return null;
     const key = JSON.stringify([url.href, q.revision ?? null]);
     if (!keys.has(key)) {
       if (keys.size >= 1024) keys.delete(keys.keys().next().value);
@@ -140,16 +204,20 @@ export function createByteCache(options = {}, env = globalThis) {
     const batch = pending, bytes = size;
     pending = [];
     size = 0;
-    let id, reservation;
+    let id, reservation, writeP, writeSettled = false;
+    let targetDb, opfs;
     try {
+      if ((!db || db.closed) && !await ready()) throw new Error("cache not ready");
+      targetDb = db;
+      opfs = files;
       id = crypto.randomUUID();
       const records = batch.map(({ record }) => record);
       reservation = await withTimeout(
-        db.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records),
+        targetDb.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records),
         opTimeoutMs
       );
       if (!reservation) throw new Error("cache full");
-      await withTimeout(remove(reservation.retired), opTimeoutMs);
+      await withTimeout(remove(reservation.retired, targetDb, opfs), opTimeoutMs);
       const payload = new Uint8Array(bytes);
       let position = 0;
       for (const { record, data } of batch) {
@@ -157,14 +225,33 @@ export function createByteCache(options = {}, env = globalThis) {
         payload.set(data, position);
         position += data.length;
       }
-      if (files) await withTimeout(files.write(id, payload), opTimeoutMs);
-      if (await withTimeout(db.publishSegment(id, reservation.token, records, counters.backend, payload), opTimeoutMs)) return;
+      if (opfs) {
+        writeP = Promise.resolve(opfs.write(id, payload));
+        writeP.then(() => { writeSettled = true; }, () => { writeSettled = true; });
+        await withTimeout(writeP, opTimeoutMs);
+      }
+      if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, counters.backend, payload), opTimeoutMs)) return;
     } catch {}
-    counters.l2WriteDrops += batch.length;
     if (reservation) {
-      try { await withTimeout(db.cancelReservation(id, reservation.token), opTimeoutMs); } catch {}
-      await withTimeout(remove([id]), opTimeoutMs).catch(() => {});
+      // The publish may have timed out here and still committed. The cancel runs after it in
+      // IndexedDB's transaction order and reports what the segment became: its file is deleted
+      // only once the segment is retired. An unknown outcome (the cancel timed out as well)
+      // keeps the file; a reservation left behind expires and is swept with its file.
+      let outcome = null;
+      try { outcome = await withTimeout(targetDb.cancelReservation(id, reservation.token), opTimeoutMs); } catch {}
+      if (outcome === "published") return;
+      if (RETIRED.has(outcome)) {
+        if (writeP && !writeSettled) {
+          // The write timed out while still in flight: remove the file once it finishes
+          // creating it so the delayed write cannot leave an orphan on disk.
+          const cleanup = () => remove([id], targetDb, opfs).catch(() => {});
+          writeP.then(cleanup, cleanup);
+        } else {
+          await withTimeout(remove([id], targetDb, opfs), opTimeoutMs).catch(() => {});
+        }
+      }
     }
+    counters.l2WriteDrops += batch.length;
   }
 
   function enqueue(work, propagate = false) {
@@ -312,6 +399,8 @@ export function createByteCache(options = {}, env = globalThis) {
     },
     flush: () => enqueue(seal),
     stats: () => ({ ...counters }),
+    /** The backend lifecycle state (BYTE_CACHE_INIT) and, when failed, the earliest retry time. */
+    initState: () => ({ state: init.state, failures: init.failures, retryAt: init.retryAt }),
     clear() {
       epoch++;
       const run = enqueue(async () => {
