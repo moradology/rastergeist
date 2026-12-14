@@ -1,14 +1,16 @@
 //! A Zarr checksum authenticates either the outer compressed representation
-//! (`[bytes, zstd/gzip, crc32c]`) or the inner uncompressed representation
-//! (`[bytes, crc32c, zstd/gzip]`). Keep the decoded destination private until EOF.
+//! (`[bytes, zstd/gzip/blosc, crc32c]`) or the inner uncompressed representation
+//! (`[bytes, crc32c, zstd/gzip/blosc]`). Keep the decoded destination private until EOF.
+use std::ops::Range;
+
 use super::{BlockCodec, UncompressedDecoder, ZstdDecoder};
 use crate::{
     FormatError,
     sink::RowSink,
     wire::{crc32c, crc32c_extend},
-    zarr::{ChunkCodec, Crc32c},
+    zarr::{ChunkCodec, ChunkCompression, Crc32c},
 };
-use cogzilla_codec::Compression;
+use blosc_decode::{Encoding, Header, Scratch};
 use flate2::{Decompress, FlushDecompress, Status};
 
 pub(super) struct ZarrDecoder {
@@ -22,6 +24,261 @@ enum Inner {
     Raw,
     Zstd(ZstdDecoder),
     Gzip { stream: Decompress, done: bool },
+    Blosc(Box<BloscStreamDecoder>),
+}
+
+enum BloscPhase {
+    Header,
+    Empty {
+        header: Header,
+    },
+    Stored {
+        header: Header,
+    },
+    Table {
+        header: Header,
+    },
+    Blocks {
+        header: Header,
+        ranges: Vec<Range<usize>>,
+        min_remaining_start: Vec<usize>,
+        next_block: usize,
+        scratch: Scratch,
+    },
+}
+
+struct BloscStreamDecoder {
+    phase: BloscPhase,
+    buf: Vec<u8>,
+    stream_pos: usize,
+    total_in: usize,
+    working_limit: Option<u64>,
+}
+
+impl BloscStreamDecoder {
+    fn new() -> Self {
+        Self {
+            phase: BloscPhase::Header,
+            buf: Vec::new(),
+            stream_pos: 0,
+            total_in: 0,
+            working_limit: None,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
+        self.total_in = self
+            .total_in
+            .checked_add(bytes.len())
+            .ok_or(FormatError::BlockTooLarge)?;
+
+        if matches!(self.phase, BloscPhase::Header) {
+            let need = Header::LEN - self.buf.len();
+            let take = bytes.len().min(need);
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buf.len() < Header::LEN {
+                return Ok(());
+            }
+            let header = Header::parse(&self.buf)?;
+            if header.nbytes() != sink.capacity() {
+                return Err(FormatError::Zarr("blosc decoded size mismatch"));
+            }
+            if self.total_in > header.cbytes() {
+                return Err(FormatError::Zarr("trailing blosc bytes"));
+            }
+            if let Some(limit) = self.working_limit {
+                let meta_bytes = match header.encoding() {
+                    Encoding::Compressed { .. } => header
+                        .nblocks()
+                        .saturating_mul(4 + size_of::<Range<usize>>() + size_of::<usize>()),
+                    Encoding::Empty | Encoding::Stored => 0,
+                };
+                let working = header
+                    .max_block_len()
+                    .saturating_add(header.block_working_bytes_estimate())
+                    .saturating_add(meta_bytes) as u64;
+                if working > limit {
+                    return Err(FormatError::BloscWorkingBudget {
+                        requested: working,
+                        max: limit,
+                    });
+                }
+            }
+            self.buf.clear();
+            self.stream_pos = Header::LEN;
+            self.phase = match header.encoding() {
+                Encoding::Empty => BloscPhase::Empty { header },
+                Encoding::Stored => BloscPhase::Stored { header },
+                Encoding::Compressed { .. } => BloscPhase::Table { header },
+            };
+        }
+
+        if let BloscPhase::Table { header } = self.phase {
+            if self.total_in > header.cbytes() {
+                return Err(FormatError::Zarr("trailing blosc bytes"));
+            }
+            let table_range = header
+                .block_table_range()
+                .ok_or(FormatError::Zarr("missing blosc block table"))?;
+            let need = table_range.len() - self.buf.len();
+            let take = bytes.len().min(need);
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buf.len() < table_range.len() {
+                return Ok(());
+            }
+            let mut ranges = vec![0..0; header.nblocks()];
+            header.block_compressed_ranges_into(&self.buf, &mut ranges)?;
+            if let Some(limit) = self.working_limit {
+                let is_monotone = ranges.windows(2).all(|w| w[0].start <= w[1].start);
+                if !is_monotone {
+                    return Err(FormatError::BloscWorkingBudget {
+                        requested: header.cbytes() as u64,
+                        max: limit,
+                    });
+                }
+                let meta_bytes = header
+                    .nblocks()
+                    .saturating_mul(4 + size_of::<Range<usize>>() + size_of::<usize>());
+                let max_comp_block = ranges.iter().map(|r| r.len()).max().unwrap_or(0);
+                let peak = header
+                    .max_block_len()
+                    .saturating_add(header.block_working_bytes_estimate())
+                    .saturating_add(meta_bytes)
+                    .saturating_add(max_comp_block) as u64;
+                if peak > limit {
+                    return Err(FormatError::BloscWorkingBudget {
+                        requested: peak,
+                        max: limit,
+                    });
+                }
+            }
+            let mut min_remaining_start = vec![header.cbytes(); ranges.len()];
+            let mut cur_min = header.cbytes();
+            for (dst, r) in min_remaining_start
+                .iter_mut()
+                .rev()
+                .zip(ranges.iter().rev())
+            {
+                cur_min = cur_min.min(r.start);
+                *dst = cur_min;
+            }
+            self.buf.clear();
+            self.stream_pos = table_range.end;
+            self.phase = BloscPhase::Blocks {
+                header,
+                ranges,
+                min_remaining_start,
+                next_block: 0,
+                scratch: Scratch::new(),
+            };
+        }
+
+        match &mut self.phase {
+            BloscPhase::Header | BloscPhase::Table { .. } => Ok(()),
+            BloscPhase::Empty { header } => {
+                if !bytes.is_empty() || self.total_in > header.cbytes() {
+                    return Err(FormatError::Zarr("trailing blosc bytes"));
+                }
+                Ok(())
+            }
+            BloscPhase::Stored { header } => {
+                if self.total_in > header.cbytes() || bytes.len() > sink.horizon_room() {
+                    return Err(FormatError::Zarr("trailing blosc bytes"));
+                }
+                if !bytes.is_empty() {
+                    UncompressedDecoder.push(bytes, sink)?;
+                    self.stream_pos += bytes.len();
+                }
+                Ok(())
+            }
+            BloscPhase::Blocks {
+                header,
+                ranges,
+                min_remaining_start,
+                next_block,
+                scratch,
+            } => {
+                if self.total_in > header.cbytes() {
+                    return Err(FormatError::Zarr("trailing blosc bytes"));
+                }
+                loop {
+                    while *next_block < ranges.len() {
+                        let r = &ranges[*next_block];
+                        let avail_end = self.stream_pos + self.buf.len();
+                        if avail_end < r.end {
+                            break;
+                        }
+                        let rel_start = r
+                            .start
+                            .checked_sub(self.stream_pos)
+                            .ok_or(FormatError::Zarr("invalid blosc block offset"))?;
+                        let rel_end = r.end - self.stream_pos;
+                        let (decoded, _consumed) = header.decode_block_slice_into(
+                            *next_block,
+                            &self.buf[rel_start..rel_end],
+                            sink.spare(),
+                            scratch,
+                        )?;
+                        sink.commit(decoded)?;
+                        *next_block += 1;
+                    }
+                    let keep_from = if *next_block < min_remaining_start.len() {
+                        min_remaining_start[*next_block]
+                    } else {
+                        header.cbytes()
+                    };
+                    let drop_bytes = keep_from.saturating_sub(self.stream_pos).min(self.buf.len());
+                    if drop_bytes > 0 {
+                        self.buf.drain(..drop_bytes);
+                        self.stream_pos += drop_bytes;
+                    }
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    if *next_block >= ranges.len() {
+                        self.stream_pos += bytes.len();
+                        break;
+                    }
+                    let avail_end = self.stream_pos + self.buf.len();
+                    let need = ranges[*next_block].end.saturating_sub(avail_end);
+                    let take = bytes.len().min(need.max(1));
+                    self.buf.extend_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self, sink: &mut RowSink) -> Result<(), FormatError> {
+        match &self.phase {
+            BloscPhase::Header | BloscPhase::Table { .. } => {
+                Err(FormatError::Zarr("incomplete blosc stream"))
+            }
+            BloscPhase::Empty { header } | BloscPhase::Stored { header } => {
+                if self.total_in != header.cbytes() || sink.written() != sink.capacity() {
+                    return Err(FormatError::Zarr("incomplete blosc stream"));
+                }
+                Ok(())
+            }
+            BloscPhase::Blocks {
+                header,
+                ranges,
+                next_block,
+                ..
+            } => {
+                if self.total_in != header.cbytes()
+                    || *next_block != ranges.len()
+                    || sink.written() != sink.capacity()
+                {
+                    return Err(FormatError::Zarr("incomplete blosc stream"));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Inner {
@@ -56,19 +313,20 @@ impl Inner {
                 }
                 Ok(())
             }
+            Self::Blosc(codec) => codec.push(bytes, sink),
         }
     }
 }
 impl ZarrDecoder {
     pub(super) fn new(codec: ChunkCodec) -> Result<Self, FormatError> {
         let inner = match codec.compression {
-            Compression::None => Inner::Raw,
-            Compression::Zstd => Inner::Zstd(ZstdDecoder::new()),
-            Compression::Deflate => Inner::Gzip {
+            ChunkCompression::None => Inner::Raw,
+            ChunkCompression::Zstd => Inner::Zstd(ZstdDecoder::new()),
+            ChunkCompression::Gzip => Inner::Gzip {
                 stream: Decompress::new_gzip(15),
                 done: false,
             },
-            _ => return Err(FormatError::Zarr("unsupported chunk codec")),
+            ChunkCompression::Blosc => Inner::Blosc(Box::new(BloscStreamDecoder::new())),
         };
         Ok(Self {
             codec: inner,
@@ -82,6 +340,12 @@ impl ZarrDecoder {
     pub(super) fn set_zstd_window_limit(&mut self, bytes: u64) {
         if let Inner::Zstd(codec) = &mut self.codec {
             codec.window_limit = bytes;
+        }
+    }
+
+    pub(super) fn set_blosc_working_limit(&mut self, bytes: u64) {
+        if let Inner::Blosc(codec) = &mut self.codec {
+            codec.working_limit = Some(bytes);
         }
     }
 
@@ -122,6 +386,7 @@ impl ZarrDecoder {
             Inner::Gzip { done: false, .. } => {
                 return Err(FormatError::Zarr("incomplete gzip stream"));
             }
+            Inner::Blosc(codec) => codec.finish(sink)?,
             _ => {}
         }
         if self.inner_crc {

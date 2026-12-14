@@ -250,3 +250,343 @@ fn zarr_zstd_enforces_forwarded_window_limit() {
     allowed.push_bytes(&payload).unwrap();
     assert_eq!(allowed.finish().unwrap().buf.len(), 4096);
 }
+
+// --- Blosc 1.x container builders for streaming tests ---
+
+fn forward_shuffle(src: &[u8], typesize: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let nelem = src.len() / typesize;
+    for i in 0..nelem {
+        for b in 0..typesize {
+            dst[b * nelem + i] = src[i * typesize + b];
+        }
+    }
+    let rem_start = nelem * typesize;
+    dst[rem_start..].copy_from_slice(&src[rem_start..]);
+    dst
+}
+
+fn forward_bitshuffle(src: &[u8], typesize: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let nbits = typesize * 8;
+    let total_elems = src.len() / typesize;
+    let groups = total_elems / 8;
+    let bytes_per_bit = groups;
+    for g in 0..groups {
+        for bit in 0..nbits {
+            let byte_in_elem = bit / 8;
+            let bit_in_byte = bit % 8;
+            let mut packed = 0u8;
+            for e in 0..8 {
+                let elem_idx = g * 8 + e;
+                let b = src[elem_idx * typesize + byte_in_elem];
+                packed |= ((b >> bit_in_byte) & 1) << e;
+            }
+            dst[bit * bytes_per_bit + g] = packed;
+        }
+    }
+    let rem_start = groups * 8 * typesize;
+    dst[rem_start..].copy_from_slice(&src[rem_start..]);
+    dst
+}
+
+fn encode_blosclz_literals(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in src.chunks(32) {
+        out.push((chunk.len() - 1) as u8);
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+fn encode_lz4_literals(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if src.len() < 15 {
+        out.push((src.len() as u8) << 4);
+    } else {
+        out.push(0xF0);
+        let mut rem = src.len() - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    out.extend_from_slice(src);
+    out
+}
+
+fn build_blosc_chunk(
+    raw: &[u8],
+    typesize: u8,
+    blocksize: usize,
+    comp_code: u8,
+    filter_flag: u8,
+    reverse_block_order: bool,
+) -> Vec<u8> {
+    let nbytes = raw.len();
+    let nblocks = nbytes.div_ceil(blocksize);
+    // Use non-split (0x10) so each block is a single compressed stream.
+    let flags = (comp_code << 5) | 0x10 | filter_flag;
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
+    for block in raw.chunks(blocksize) {
+        let filtered = if filter_flag == 0x01 && typesize > 1 {
+            forward_shuffle(block, usize::from(typesize))
+        } else if filter_flag == 0x04 {
+            forward_bitshuffle(block, usize::from(typesize))
+        } else {
+            block.to_vec()
+        };
+        let compressed = match comp_code {
+            0 => encode_blosclz_literals(&filtered),
+            1 => encode_lz4_literals(&filtered),
+            3 => {
+                let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+                enc.write_all(&filtered).unwrap();
+                enc.finish().unwrap()
+            }
+            4 => zstd::bulk::compress(&filtered, 1).unwrap(),
+            _ => unreachable!(),
+        };
+        let mut b = Vec::with_capacity(4 + compressed.len());
+        // If compressed is not smaller than uncompressed, store raw (csize == block.len()).
+        if compressed.len() < filtered.len() {
+            b.extend_from_slice(&(compressed.len() as i32).to_le_bytes());
+            b.extend_from_slice(&compressed);
+        } else {
+            b.extend_from_slice(&(filtered.len() as i32).to_le_bytes());
+            b.extend_from_slice(&filtered);
+        }
+        blocks.push(b);
+    }
+    let table_end = 16 + 4 * nblocks;
+    let mut offsets = vec![0i32; nblocks];
+    let mut payload = Vec::new();
+    let order: Vec<usize> = if reverse_block_order {
+        (0..nblocks).rev().collect()
+    } else {
+        (0..nblocks).collect()
+    };
+    for j in order {
+        offsets[j] = (table_end + payload.len()) as i32;
+        payload.extend_from_slice(&blocks[j]);
+    }
+    let cbytes = (table_end + payload.len()) as u32;
+    let mut out = Vec::with_capacity(cbytes as usize);
+    out.extend_from_slice(&[2, 1, flags, typesize]);
+    out.extend_from_slice(&(nbytes as u32).to_le_bytes());
+    out.extend_from_slice(&(blocksize as u32).to_le_bytes());
+    out.extend_from_slice(&cbytes.to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&payload);
+    out
+}
+
+#[test]
+fn zarr_v3_and_v2_blosc_codecs_stream_blocks_with_monotone_watermarks() {
+    // 16x16 uint16 = 512 bytes (32 bytes/row), split into 4 Blosc blocks of 128 bytes (4 rows each).
+    let data: Vec<u8> = (0u16..256)
+        .map(|i| i.wrapping_mul(37).wrapping_add(5))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let v3_doc = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [16, 16],
+        "dimension_names": ["y", "x"],
+        "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+        "chunk_key_encoding": {"name": "default"},
+        "fill_value": 0,
+        "codecs": [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "blosc", "configuration": {"cname": "zstd", "clevel": 1, "shuffle": "shuffle", "typesize": 2}}
+        ]
+    });
+    let v3_spec = parse(&v3_doc).block_spec(0, 0, None).unwrap();
+    assert_eq!(
+        v3_spec.zarr_codec.unwrap().compression,
+        ChunkCompression::Blosc
+    );
+
+    let v2_doc = json!({
+        "zarr_format": 2,
+        "shape": [16, 16],
+        "chunks": [16, 16],
+        "dtype": "<u2",
+        "order": "C",
+        "filters": null,
+        "compressor": {"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1},
+        "fill_value": 0
+    });
+    let v2_spec = parse(&v2_doc).block_spec(0, 0, None).unwrap();
+    assert_eq!(
+        v2_spec.zarr_codec.unwrap().compression,
+        ChunkCompression::Blosc
+    );
+
+    // Exercise blosclz (0), lz4 (1), zlib (3), zstd (4) x none (0), shuffle (1), bitshuffle (4)
+    for comp in [0u8, 1, 3, 4] {
+        for filter in [0x00u8, 0x01, 0x04] {
+            for &reverse in &[false, true] {
+                let chunk = build_blosc_chunk(&data, 2, 128, comp, filter, reverse);
+                for &spec in &[v3_spec, v2_spec] {
+                    let mut dec = StreamBlockDecoder::new(spec).unwrap();
+                    let mut prev_wm = 0u32;
+                    let mut saw_partial_progress = false;
+                    for piece in chunk.chunks(11) {
+                        let wm = dec.push_bytes(piece).unwrap();
+                        assert!(wm >= prev_wm, "watermark must be monotone");
+                        if wm > 0 && wm < 16 {
+                            saw_partial_progress = true;
+                        }
+                        prev_wm = wm;
+                    }
+                    if !reverse {
+                        assert!(
+                            saw_partial_progress,
+                            "ordered multi-block Blosc (comp={comp}, filter={filter}) should advance rows before EOF"
+                        );
+                    }
+                    let decoded = dec.finish().unwrap();
+                    assert_eq!(decoded.buf, data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zarr_blosc_crc32c_outer_and_inner_and_corruption_rejection() {
+    let data: Vec<u8> = (0u16..64).flat_map(u16::to_le_bytes).collect();
+
+    // Outer CRC32C: [bytes, blosc, crc32c]
+    let outer_doc = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "dimension_names": ["y", "x"],
+        "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+        "chunk_key_encoding": {"name": "default"},
+        "fill_value": 0,
+        "codecs": [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "blosc"},
+            {"name": "crc32c"}
+        ]
+    });
+    let outer_spec = parse(&outer_doc).block_spec(0, 0, None).unwrap();
+    let mut outer_payload = build_blosc_chunk(&data, 2, 64, 3, 0x01, false);
+    outer_payload.extend_from_slice(&crc32c(&outer_payload).to_le_bytes());
+
+    let mut dec = StreamBlockDecoder::new(outer_spec).unwrap();
+    for piece in outer_payload.chunks(5) {
+        assert_eq!(dec.push_bytes(piece).unwrap(), 0);
+    }
+    assert_eq!(dec.finish().unwrap().buf, data);
+
+    // Corrupt CRC32C trailer must fail and never publish rows
+    let mut bad_crc = outer_payload.clone();
+    *bad_crc.last_mut().unwrap() ^= 0x80;
+    let mut dec = StreamBlockDecoder::new(outer_spec).unwrap();
+    dec.push_bytes(&bad_crc).unwrap();
+    assert!(dec.finish_in_place().is_err());
+    assert_eq!(dec.watermark(), 0);
+
+    // Inner CRC32C: [bytes, crc32c, blosc]
+    let inner_doc = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "dimension_names": ["y", "x"],
+        "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+        "chunk_key_encoding": {"name": "default"},
+        "fill_value": 0,
+        "codecs": [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "crc32c"},
+            {"name": "blosc"}
+        ]
+    });
+    let inner_spec = parse(&inner_doc).block_spec(0, 0, None).unwrap();
+    let mut with_inner_crc = data.clone();
+    with_inner_crc.extend_from_slice(&crc32c(&data).to_le_bytes());
+    let inner_payload = build_blosc_chunk(&with_inner_crc, 1, 66, 4, 0x00, false);
+
+    let mut dec = StreamBlockDecoder::new(inner_spec).unwrap();
+    for piece in inner_payload.chunks(7) {
+        assert_eq!(dec.push_bytes(piece).unwrap(), 0);
+    }
+    assert_eq!(dec.finish().unwrap().buf, data);
+
+    // Truncated Blosc stream rejected
+    let plain_doc = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "dimension_names": ["y", "x"],
+        "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+        "chunk_key_encoding": {"name": "default"},
+        "fill_value": 0,
+        "codecs": [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "blosc"}
+        ]
+    });
+    let plain_spec = parse(&plain_doc).block_spec(0, 0, None).unwrap();
+    let valid = build_blosc_chunk(&data, 2, 64, 4, 0x01, false);
+    let mut trunc = StreamBlockDecoder::new(plain_spec).unwrap();
+    trunc.push_bytes(&valid[..valid.len() - 1]).unwrap();
+    assert!(trunc.finish().is_err());
+
+    // Trailing bytes rejected
+    let mut trailing = valid.clone();
+    trailing.push(0xFF);
+    let mut dec = StreamBlockDecoder::new(plain_spec).unwrap();
+    assert!(dec.push_bytes(&trailing).is_err());
+
+    // Working-memory budget enforcement -> BloscWorkingBudget (maps to NeedsLocal in rg-decode)
+    let mut limited = StreamBlockDecoder::new(plain_spec).unwrap();
+    limited.set_blosc_working_limit(16);
+    let err = limited.push_bytes(&valid).unwrap_err();
+    assert!(err.exceeded_blosc_budget().is_some());
+
+    let mut allowed = StreamBlockDecoder::new(plain_spec).unwrap();
+    allowed.set_blosc_working_limit(1 << 20);
+    allowed.push_bytes(&valid).unwrap();
+    assert_eq!(allowed.finish().unwrap().buf, data);
+
+    // Non-monotone (reversed) block offsets are rejected under a working limit,
+    // while accepted when unbounded.
+    let reversed = build_blosc_chunk(&data, 2, 64, 4, 0x01, true);
+    let mut budgeted_rev = StreamBlockDecoder::new(plain_spec).unwrap();
+    budgeted_rev.set_blosc_working_limit(1 << 20);
+    let rev_err = budgeted_rev.push_bytes(&reversed).unwrap_err();
+    assert!(rev_err.exceeded_blosc_budget().is_some());
+
+    let mut unbounded_rev = StreamBlockDecoder::new(plain_spec).unwrap();
+    unbounded_rev.push_bytes(&reversed).unwrap();
+    assert_eq!(unbounded_rev.finish().unwrap().buf, data);
+
+    // Malformed Zarr v2 filters (non-array) and dimension_separator (non-string) are rejected.
+    let mut bad_filters = json!({
+        "zarr_format": 2,
+        "shape": [8, 8],
+        "chunks": [8, 8],
+        "dtype": "|u1",
+        "order": "C",
+        "filters": "invalid",
+        "compressor": null,
+        "fill_value": 0
+    });
+    assert!(ZarrIndex::parse(bad_filters.to_string().as_bytes()).is_err());
+    bad_filters["filters"] = Value::Null;
+    bad_filters["dimension_separator"] = json!(123);
+    assert!(ZarrIndex::parse(bad_filters.to_string().as_bytes()).is_err());
+}

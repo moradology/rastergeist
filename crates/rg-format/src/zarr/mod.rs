@@ -1,6 +1,6 @@
-//! Zarr v3 regular chunk grids and indexed shards.
+//! Zarr v2/v3 regular chunk grids, indexed shards, and virtual Zarr stores.
 pub mod codec;
-pub use codec::{ChunkCodec, Crc32c};
+pub use codec::{ChunkCodec, ChunkCompression, Crc32c};
 #[cfg(feature = "zarr")]
 mod json;
 #[cfg(feature = "zarr")]
@@ -9,5 +9,9 @@ pub mod meta;
 pub use meta::ZarrIndex;
 #[cfg(feature = "zarr")]
 pub mod shard;
+#[cfg(feature = "zarr")]
+pub mod virtual_store;
+#[cfg(feature = "zarr")]
+pub use virtual_store::{VirtualArrayLayout, VirtualChunkRef};
 #[cfg(all(test, feature = "zarr"))]
 mod tests;

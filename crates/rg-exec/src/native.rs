@@ -872,7 +872,7 @@ mod tests {
         let mut cache = HistogramCache::default();
         let program = Program::compile(&Expr::band(0)).unwrap();
         let bins = Some((-4., 4., 8));
-        let run = |cache: &mut HistogramCache, row, hit| {
+        let run = |cache: &mut HistogramCache, row, hit: bool| {
             let mut rows = rg_plan::ClipRowsBuilder::new(2);
             for y in 0..2 {
                 if row == y {
