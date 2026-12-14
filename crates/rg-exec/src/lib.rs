@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rg_format::{CogIndex, SparseParseResult};
 use pure_proj::CrsModel;
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, TileCoord, UnitId,
     WorkBudget,
 };
 use rg_expr::{Expr, Program};
+use rg_format::{CogIndex, SparseParseResult};
 use rg_format::{DecodedBlock, FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
@@ -32,6 +32,8 @@ mod evict_score;
 mod prefetch;
 #[cfg(test)]
 mod prefetch_tests;
+#[cfg(test)]
+mod progressive_tests;
 #[cfg(test)]
 mod scan_bench_tests;
 #[cfg(test)]
@@ -1332,8 +1334,35 @@ impl Engine {
             if let Some(act) = self.pending_actions.pop_front() {
                 return act;
             }
+            if self.query.as_ref().is_some_and(|q| q.progressive.is_some())
+                && let Some(act) = self.dispatch_next_header()
+            {
+                return act;
+            }
         }
         Action::Yield
+    }
+
+    fn dispatch_next_header(&mut self) -> Option<Action> {
+        let queued = self.sources.queued_sources();
+        if queued.is_empty() {
+            return None;
+        }
+        let idx = self.header_position(&queued)?;
+        let (source, offset, len) = self.sources.take_queued(idx)?;
+        self.preempt_background_for(source);
+        let id = self.alloc_fetch_id();
+        self.fetches
+            .insert(id, Fetch::metadata(source, offset..offset + len));
+        self.pending_actions.push_back(Action::Fetch {
+            class: crate::FetchClass::Foreground,
+            object: rg_core::ObjectId::ROOT,
+            id,
+            source,
+            offset,
+            len,
+        });
+        self.pending_actions.pop_front()
     }
 
     /// Advance the sans-IO state machine by up to `budget` deterministic work units.
@@ -1506,32 +1535,25 @@ impl Engine {
             }
         }
 
-        let queued = self.sources.queued_sources();
-        if !queued.is_empty() {
-            if let Some(idx) = self.header_position(&queued) {
-                let (source, offset, len) = self.sources.take_queued(idx).unwrap();
-                self.preempt_background_for(source);
-                let id = self.alloc_fetch_id();
-                self.fetches
-                    .insert(id, Fetch::metadata(source, offset..offset + len));
-                self.pending_actions.push_back(Action::Fetch {
-                    class: crate::FetchClass::Foreground,
-                    object: rg_core::ObjectId::ROOT,
-                    id,
-                    source,
-                    offset,
-                    len,
-                });
-                return self.pending_actions.pop_front().unwrap();
-            }
-            return Action::Idle;
+        if !waiting_for_zarr {
+            self.maybe_start_progressive_wave1();
         }
+        let in_wave1 = self.query.as_ref().is_some_and(|q| q.progressive.is_some());
 
-        if waiting_for_zarr || self.fetches.values().any(Fetch::is_metadata) {
-            if let Some(action) = self.poll_zarr_pages() {
-                return action;
+        if !in_wave1 {
+            if !self.sources.queued_sources().is_empty() {
+                if let Some(action) = self.dispatch_next_header() {
+                    return action;
+                }
+                return Action::Idle;
             }
-            return Action::Idle;
+
+            if waiting_for_zarr || self.fetches.values().any(Fetch::is_metadata) {
+                if let Some(action) = self.poll_zarr_pages() {
+                    return action;
+                }
+                return Action::Idle;
+            }
         }
 
         if let Some(error) = self
@@ -1716,6 +1738,32 @@ impl Engine {
         }
         if budget.0 == 0 {
             return Action::Idle;
+        }
+
+        if in_wave1 {
+            if let Some(action) = self.dispatch_next_header() {
+                return action;
+            }
+            let wave1_done = self
+                .query
+                .as_ref()
+                .and_then(|q| q.phase.run())
+                .is_some_and(RunState::is_done)
+                && !self.decode_pool.outstanding()
+                && self.planned_ranges.is_empty()
+                && self.fetches.values().all(Fetch::is_background)
+                && self
+                    .query
+                    .as_ref()
+                    .is_none_or(|q| !self.residency.queued_view(q.id));
+            let metadata_done = self.sources.queued_sources().is_empty()
+                && !self.sources.any_poll_needed()
+                && !self.fetches.values().any(Fetch::is_metadata);
+            if wave1_done && metadata_done {
+                self.advance_progressive_wave2();
+                return Action::Yield;
+            }
+            return self.dispatch_speculative().unwrap_or(Action::Idle);
         }
 
         // The host reduces its resident texture words in bounded strips once
@@ -2264,12 +2312,7 @@ mod header_order_tests {
             },
         ];
         let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
-        engine.submit_native_mosaic(
-            scenes,
-            camera,
-            program,
-            std::collections::BTreeMap::new(),
-        );
+        engine.submit_native_mosaic(scenes, camera, program, std::collections::BTreeMap::new());
         let mut dispatched = Vec::new();
         for _ in 0..16 {
             match engine.poll(WorkBudget::UNLIMITED) {
@@ -2322,12 +2365,7 @@ mod header_order_tests {
             },
         ];
         let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
-        engine.submit_native_mosaic(
-            scenes,
-            camera,
-            program,
-            std::collections::BTreeMap::new(),
-        );
+        engine.submit_native_mosaic(scenes, camera, program, std::collections::BTreeMap::new());
         let mut dispatched = Vec::new();
         for _ in 0..16 {
             match engine.poll(WorkBudget::UNLIMITED) {

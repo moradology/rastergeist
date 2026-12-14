@@ -1106,6 +1106,7 @@ mod tests {
         let limits = PagedLimits {
             band: true,
             mosaic: false,
+            deferred_scenes: None,
             cap: 1 << 20,
             fixed: 0,
             max_texture: 4096,

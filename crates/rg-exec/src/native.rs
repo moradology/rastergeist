@@ -588,21 +588,37 @@ impl NativeHistogram {
         }
     }
 
-    pub(super) fn finish(self, mut cache: Option<&mut HistogramCache>, merged: &mut TileAnalytics) {
+    pub(super) fn finish(self, cache: Option<&mut HistogramCache>, merged: &mut TileAnalytics) {
+        self.finish_tiles(cache, Some(merged));
+    }
+
+    pub(super) fn cache_tiles(self, cache: &mut HistogramCache) {
+        self.finish_tiles(Some(cache), None);
+    }
+
+    fn finish_tiles(
+        self,
+        mut cache: Option<&mut HistogramCache>,
+        mut merged: Option<&mut TileAnalytics>,
+    ) {
         for ((group, RowMajor(key)), tile) in self.sums {
             let mut tile = tile;
             if !self.stale {
                 debug_assert!(tile.pending.is_empty());
             }
             if let Some(hit) = tile.cached {
-                hit.merge_into(merged);
+                if let Some(dst) = merged.as_deref_mut() {
+                    hit.merge_into(dst);
+                }
                 continue;
             }
             tile.fold_pending();
             let Some(hist) = tile.hist else {
                 continue;
             };
-            merged.merge(&hist);
+            if let Some(dst) = merged.as_deref_mut() {
+                dst.merge(&hist);
+            }
             if !self.stale
                 && let Some(cache) = cache.as_deref_mut()
                 && let Some(&id) = self.layers.get(&group)

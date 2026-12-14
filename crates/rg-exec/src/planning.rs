@@ -87,7 +87,7 @@ fn paged_mosaic(
     scenes: &[MosaicScene],
     camera: rg_plan::PageCamera,
     layout: &rg_mosaic::MosaicLayout,
-    cap: u64,
+    limits: crate::page_residency::PagedLimits,
     skip_hidden: bool,
 ) -> Result<(Vec<u8>, Vec<(usize, bool, NativeTileSpec)>), PlanError> {
     let mut geometries = Vec::new();
@@ -113,7 +113,6 @@ fn paged_mosaic(
         by_group.insert(group, index);
         records.push((index, group, mesh));
     }
-    let limits = ledger.paged_limits(cap);
     let log2 = limits.page_log2(&geometries);
     let side = crate::page_table::PageTableGeometry::for_levels(
         log2,
@@ -305,6 +304,7 @@ impl Engine {
                 have,
                 pixels,
                 projection,
+                admitted_from,
             } => {
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
@@ -329,7 +329,7 @@ impl Engine {
                         Some(StagedView::Mosaic(planner)) => planner,
                         _ if paged => {
                             match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
-                                Ok(planner) => planner,
+                                Ok(planner) => planner.with_min_scene(*admitted_from),
                                 Err(e) => break 'step Err(e),
                             }
                         }
@@ -342,7 +342,7 @@ impl Engine {
                             q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage,
                             rg_core::CompositeKind::FirstValid,
                         ) {
-                            Ok(planner) => planner,
+                            Ok(planner) => planner.with_min_scene(*admitted_from),
                             Err(e) => break 'step Err(e),
                         },
                     };
@@ -400,6 +400,7 @@ impl Engine {
                                 && layout.kind == rg_core::CompositeKind::FirstValid
                                 && scenes
                                     .iter()
+                                    .skip(*admitted_from)
                                     .flat_map(|s| &s.inputs)
                                     .all(|b| self.sources.geometry_confirmed(b.source));
                             // The same shader signature serves the whole instanced scene pass.
@@ -503,6 +504,8 @@ impl Engine {
                                 }
                             }
                             if stage.mosaic_raw_work.is_none() {
+                                let mut limits = self.residency.paged_limits(cap);
+                                limits.deferred_scenes = stage.deferred_scenes;
                                 match paged_mosaic(
                                     &mut self.residency,
                                     planner.meshes(),
@@ -510,7 +513,7 @@ impl Engine {
                                     scenes,
                                     display,
                                     layout,
-                                    cap,
+                                    limits,
                                     self.cfg.dynamic_coverage
                                         && geometry_confirmed
                                         && layout.kind == rg_core::CompositeKind::FirstValid,
@@ -1672,7 +1675,7 @@ impl Engine {
                 })
             })
             .count() as u64;
-        q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
+        q.stats.total_planned_block_bytes += sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
         let resolved_levels = match &plan.kind {
             PlanKind::Reprojected(meta) => Some(vec![

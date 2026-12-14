@@ -245,8 +245,12 @@ pub fn benchmark() {
                 obs.metadata_requests, obs.metadata_bytes, obs.first_tile_ms
             );
         }
-        assert!(live.metadata_requests >= 128);
-        assert!(live.metadata_bytes >= wire as u64 * 10);
+        // With progressive top-first scene admission, Live paints its first tile
+        // as soon as the top-priority suffix's headers arrive instead of waiting
+        // for all 128 headers, while Pack still eliminates all live metadata GETs.
+        assert!(live.metadata_requests > 0);
+        assert!(live.metadata_bytes > 0);
+        assert!(packed.first_tile_ms < live.first_tile_ms);
         assert_eq!((packed.metadata_requests, packed.metadata_bytes), (0, 0));
         assert!((packed.first_data_ms.unwrap() - perfect.first_data_ms.unwrap()).abs() <= rtt);
         assert_eq!(packed.first_tile, perfect.first_tile);

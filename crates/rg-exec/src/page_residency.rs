@@ -141,6 +141,7 @@ pub(crate) struct PagedView<'a> {
 pub(crate) struct PagedLimits {
     pub band: bool,
     pub mosaic: bool,
+    pub deferred_scenes: Option<usize>,
     pub cap: u64,
     pub fixed: u64,
     /// `MAX_TEXTURE_SIZE`.
@@ -225,6 +226,9 @@ impl PagedLimits {
         } else {
             demand
         };
+        // Reserve at least one page plus its two perimeter slots per
+        // deferred scene. Unknown pyramids can still require a larger pool.
+        let demand = demand.saturating_add(3 * self.deferred_scenes.unwrap_or(0) as u64);
         let free = self
             .cap
             .saturating_sub(self.fixed + table.bytes() + if self.band { 0 } else { MESH_RESERVE });
@@ -1111,9 +1115,15 @@ impl PageState {
             return false;
         };
         let fits = limits.fixed + pool.bytes() + table.bytes() + self.mesh_bytes <= limits.cap;
-        let needs_roots = roots > pool.slots() as usize
-            && ideal.is_some_and(|i| i.slots() as usize >= roots);
+        let needs_roots =
+            roots > pool.slots() as usize && ideal.is_some_and(|i| i.slots() as usize >= roots);
+        // A full second wave must never lose coverage to hysteresis when a
+        // fresh allocation can map more of the viewport than the Wave 1 pool.
+        let fits_view = limits.deferred_scenes == Some(0)
+            && wanted > pool.slots() as usize
+            && ideal.is_some_and(|i| i.slots() > pool.slots());
         let regrow = needs_roots
+            || fits_view
             || (wanted > pool.slots() as usize
                 && ideal.is_some_and(|i| u64::from(i.slots()) * 2 >= u64::from(pool.slots()) * 3));
         pool.page_log2 == limits.page_log2(layer)
@@ -1760,6 +1770,7 @@ mod tests {
         PagedLimits {
             band: false,
             mosaic: false,
+            deferred_scenes: None,
             cap,
             fixed: 0,
             max_texture: 4096,
@@ -2160,6 +2171,21 @@ mod tests {
         f.mesh = mesh(&levels);
         assert!(f.view(&wide).is_err());
         assert_eq!(f.state, before);
+    }
+
+    #[test]
+    fn full_second_wave_regrows_even_below_the_usual_threshold() {
+        let levels = vec![level(0, [1024, 512], 128)];
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 128));
+        f.limits.cap = cap_for(24, &f.layer, 128);
+        f.view(&tiles(&levels[0], [0, 0, 6, 4], false, 0)).unwrap();
+        assert_eq!(f.state.pool().unwrap().slots(), 24);
+        f.limits.cap = cap_for(32, &f.layer, 128);
+        f.limits.deferred_scenes = Some(0);
+        let (commands, _) = f.view(&tiles(&levels[0], [0, 0, 8, 4], false, 0)).unwrap();
+        assert!(matches!(commands[0], Pool(..)));
+        assert_eq!(f.state.pool().unwrap().slots(), 32);
+        assert_eq!(f.state.truncated(), 0);
     }
 
     #[test]
