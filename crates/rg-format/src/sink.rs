@@ -1,7 +1,144 @@
-use cogzilla_codec::Predictor;
+use cogzilla_codec::{Compression, Predictor};
+use cogzilla_raster::SampleType;
+use rg_core::ByteOrder;
 
-use crate::predictor::{undo_float_predictor, undo_horizontal_predictor};
 use crate::{BlockSpec, FormatError};
+
+#[inline]
+fn deltiff_byte_order(order: ByteOrder) -> deltiff::ByteOrder {
+    match order {
+        ByteOrder::Little => deltiff::ByteOrder::Little,
+        ByteOrder::Big => deltiff::ByteOrder::Big,
+    }
+}
+
+pub(crate) fn supports_predictor(predictor: Predictor, sample_type: SampleType) -> bool {
+    match predictor {
+        Predictor::None => true,
+        Predictor::HorizontalInt => matches!(
+            sample_type,
+            SampleType::Uint8
+                | SampleType::Int8
+                | SampleType::Uint16
+                | SampleType::Int16
+                | SampleType::Uint32
+                | SampleType::Int32
+                | SampleType::Float32
+        ),
+        Predictor::FloatingPoint => sample_type.bytes_per_sample() >= 2,
+    }
+}
+
+/// Generic Predictor=3 reversal for sample widths not covered by `deltiff::FloatWidth`
+/// (such as 16-byte `CFloat64`).
+fn undo_float_predictor_generic(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    bps: usize,
+    spp: usize,
+    byte_order: ByteOrder,
+) {
+    let scratch = &mut scratch[..row.len()];
+    scratch.copy_from_slice(row);
+    for i in spp..scratch.len() {
+        scratch[i] = scratch[i].wrapping_add(scratch[i - spp]);
+    }
+    let count = row.len() / bps;
+    for (i, sample) in row.chunks_exact_mut(bps).enumerate() {
+        for (b, byte) in sample.iter_mut().enumerate() {
+            let plane = if byte_order == ByteOrder::Little {
+                bps - 1 - b
+            } else {
+                b
+            };
+            *byte = scratch[plane * count + i];
+        }
+    }
+}
+
+/// Reverse TIFF Predictor=3 (floating-point horizontal byte-plane differencing) per row.
+///
+/// # Panics
+/// If `scratch` is shorter than `row`.
+pub fn undo_float_predictor(
+    row: &mut [u8],
+    scratch: &mut [u8],
+    sample_type: SampleType,
+    spp: usize,
+    byte_order: ByteOrder,
+    compression: Compression,
+) -> Result<(), FormatError> {
+    let bps = sample_type.bytes_per_sample();
+    if bps < 2 || row.len() % bps != 0 {
+        return Err(FormatError::UnsupportedCodec {
+            compression,
+            predictor: Predictor::FloatingPoint,
+            sample_type,
+        });
+    }
+    assert!(scratch.len() >= row.len(), "scratch shorter than row");
+    if row.is_empty() || spp == 0 {
+        return Ok(());
+    }
+    if let Some(float_width) = deltiff::FloatWidth::from_bytes(bps) {
+        let samples = row.len() / bps;
+        if samples % spp != 0 {
+            return Err(FormatError::UnsupportedCodec {
+                compression,
+                predictor: Predictor::FloatingPoint,
+                sample_type,
+            });
+        }
+        let layout =
+            deltiff::Layout::row(samples / spp, spp).map_err(|_| FormatError::BlockTooLarge)?;
+        deltiff::predictor3::ChunkyRowCodec::new(
+            layout,
+            float_width,
+            deltiff_byte_order(byte_order),
+        )
+        .decode_row_in_place(row, &mut scratch[..row.len()])
+        .map_err(|_| FormatError::BlockTooLarge)?;
+    } else {
+        undo_float_predictor_generic(row, scratch, bps, spp, byte_order);
+    }
+    Ok(())
+}
+
+/// Reverse TIFF Predictor=2 (horizontal differencing) in-place on a single decoded row.
+pub fn undo_horizontal_predictor(
+    row: &mut [u8],
+    sample_type: SampleType,
+    spp: usize,
+    byte_order: ByteOrder,
+    compression: Compression,
+) -> Result<(), FormatError> {
+    if !supports_predictor(Predictor::HorizontalInt, sample_type) {
+        return Err(FormatError::UnsupportedCodec {
+            compression,
+            predictor: Predictor::HorizontalInt,
+            sample_type,
+        });
+    }
+    let bps = sample_type.bytes_per_sample();
+    let Some(sample_width) = deltiff::SampleWidth::from_bytes(bps) else {
+        return Err(FormatError::UnsupportedCodec {
+            compression,
+            predictor: Predictor::HorizontalInt,
+            sample_type,
+        });
+    };
+    if row.is_empty() || spp == 0 {
+        return Ok(());
+    }
+    let width = (row.len() / bps) / spp;
+    if width > 0 {
+        let layout = deltiff::Layout::row(width, spp).map_err(|_| FormatError::BlockTooLarge)?;
+        deltiff::predictor2::RowCodec::new(layout, sample_width, deltiff_byte_order(byte_order))
+            .decode_row_in_place(row)
+            .map_err(|_| FormatError::BlockTooLarge)?;
+    }
+    Ok(())
+}
 
 /// Storage retained for decoded, predictor-reversed rows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -15,8 +152,16 @@ pub enum SinkMode {
 /// Predictor reversal applied to each row as it completes.
 pub(crate) enum PredictorState {
     None,
-    Horizontal,
-    Float { scratch: Box<[u8]> },
+    Horizontal(deltiff::predictor2::RowCodec),
+    Float {
+        codec: deltiff::predictor3::ChunkyRowCodec,
+        scratch: Box<[u8]>,
+    },
+    /// Generic Predictor=3 fallback for sample widths outside `deltiff::FloatWidth`
+    /// (e.g. 16-byte `CFloat64`).
+    FloatGeneric {
+        scratch: Box<[u8]>,
+    },
 }
 
 /// A completely decoded, predictor-reversed block.
@@ -117,19 +262,60 @@ impl RowSink {
         buf.try_reserve_exact(retained.saturating_sub(buf.len()))
             .map_err(|_| FormatError::BlockTooLarge)?;
         buf.resize(retained, 0);
-        let predictor = match spec.predictor {
-            Predictor::None => PredictorState::None,
-            Predictor::HorizontalInt => PredictorState::Horizontal,
-            Predictor::FloatingPoint => {
-                // An empty block never completes a row, whatever its stride.
-                let len = if total == 0 { 0 } else { stride };
-                let mut scratch = Vec::new();
-                scratch
-                    .try_reserve_exact(len)
-                    .map_err(|_| FormatError::BlockTooLarge)?;
-                scratch.resize(len, 0);
-                PredictorState::Float {
-                    scratch: scratch.into_boxed_slice(),
+        let predictor = if total == 0 {
+            // An empty block never completes a row, whatever its stride.
+            PredictorState::None
+        } else {
+            let spp = spec.samples_per_pixel as usize;
+            let order = deltiff_byte_order(spec.byte_order);
+            match spec.predictor {
+                Predictor::None => PredictorState::None,
+                Predictor::HorizontalInt => {
+                    let width = deltiff::SampleWidth::from_bytes(spec.bytes_per_sample()).ok_or(
+                        FormatError::UnsupportedCodec {
+                            compression: spec.compression,
+                            predictor: spec.predictor,
+                            sample_type: spec.sample_type,
+                        },
+                    )?;
+                    let layout = deltiff::Layout::row(spec.width as usize, spp)
+                        .map_err(|_| FormatError::BlockTooLarge)?;
+                    PredictorState::Horizontal(deltiff::predictor2::RowCodec::new(
+                        layout, width, order,
+                    ))
+                }
+                Predictor::FloatingPoint => {
+                    let bps = spec.bytes_per_sample();
+                    if bps < 2 {
+                        return Err(FormatError::UnsupportedCodec {
+                            compression: spec.compression,
+                            predictor: spec.predictor,
+                            sample_type: spec.sample_type,
+                        });
+                    }
+                    if let Some(width) = deltiff::FloatWidth::from_bytes(bps) {
+                        let layout = deltiff::Layout::row(spec.width as usize, spp)
+                            .map_err(|_| FormatError::BlockTooLarge)?;
+                        let codec = deltiff::predictor3::ChunkyRowCodec::new(layout, width, order);
+                        let mut scratch = Vec::new();
+                        scratch
+                            .try_reserve_exact(codec.scratch_len())
+                            .map_err(|_| FormatError::BlockTooLarge)?;
+                        scratch.resize(codec.scratch_len(), 0);
+                        PredictorState::Float {
+                            codec,
+                            scratch: scratch.into_boxed_slice(),
+                        }
+                    } else {
+                        let mut scratch = Vec::new();
+                        scratch
+                            .try_reserve_exact(stride)
+                            .map_err(|_| FormatError::BlockTooLarge)?;
+                        scratch.resize(stride, 0);
+                        PredictorState::FloatGeneric {
+                            scratch: scratch.into_boxed_slice(),
+                        }
+                    }
                 }
             }
         };
@@ -299,34 +485,33 @@ impl RowSink {
         // Never un-predict rows at or past the horizon.
         let completed = ((self.written / self.stride) as u32).min(self.stop_row);
         if completed > self.watermark {
-            let spec = self.spec;
-            let spp = spec.samples_per_pixel as usize;
             let rows = self.watermark as usize * self.stride..completed as usize * self.stride;
             let rows = self.buf[rows.start - self.base..rows.end - self.base]
                 .chunks_exact_mut(self.stride);
             match &mut self.predictor {
                 PredictorState::None => {}
-                PredictorState::Horizontal => {
+                PredictorState::Horizontal(codec) => {
                     for row in rows {
-                        undo_horizontal_predictor(
-                            row,
-                            spec.sample_type,
-                            spp,
-                            spec.byte_order,
-                            spec.compression,
-                        )?;
+                        debug_assert_eq!(row.len(), codec.row_bytes());
+                        codec
+                            .decode_row_in_place(row)
+                            .map_err(|_| FormatError::BlockTooLarge)?;
                     }
                 }
-                PredictorState::Float { scratch } => {
+                PredictorState::Float { codec, scratch } => {
                     for row in rows {
-                        undo_float_predictor(
-                            row,
-                            scratch,
-                            spec.sample_type,
-                            spp,
-                            spec.byte_order,
-                            spec.compression,
-                        )?;
+                        debug_assert_eq!(row.len(), codec.row_bytes());
+                        codec
+                            .decode_row_in_place(row, scratch)
+                            .map_err(|_| FormatError::BlockTooLarge)?;
+                    }
+                }
+                PredictorState::FloatGeneric { scratch } => {
+                    let bps = self.spec.bytes_per_sample();
+                    let spp = self.spec.samples_per_pixel as usize;
+                    let order = self.spec.byte_order;
+                    for row in rows {
+                        undo_float_predictor_generic(row, scratch, bps, spp, order);
                     }
                 }
             }

@@ -114,6 +114,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deltiff"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "468b48e178f1b3a2cc7e91191c34a7a4e54c61a3d1fa4d647ae583d17047be15"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -282,11 +288,13 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "deltiff",
  "flate2",
  "rg-core",
  "ruzstd",
  "serde_json",
  "thiserror",
+ "tifflzw",
  "twox-hash",
  "weezl",
  "zstd",
@@ -513,6 +521,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "tifflzw"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dc5fac907117242805cb863718772c04ece72e0533b666b9e6696fc49153120"
 
 [[package]]
 name = "twox-hash"

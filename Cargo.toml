@@ -53,8 +53,10 @@ cogzilla-codec = { version = "0.15", default-features = false, features = ["defl
 zune-jpeg = "0.4"
 
 # Minimal external deps
+deltiff = "0.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 thiserror = "2"
+tifflzw = "0.1"
 ruzstd = { version = "=0.9.1", path = "vendor/ruzstd", default-features = false, features = ["std"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
@@ -105,6 +107,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.ruzstd]
+opt-level = 3
+
+[profile.wasm-release.package.deltiff]
 opt-level = 3
 
 # Decode events cross this ABI for every published slab.

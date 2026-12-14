@@ -68,7 +68,21 @@ impl Phrase {
     }
 }
 
+enum LzwState {
+    /// No bytes pushed yet; avoids allocating the 32 KiB streaming table when a
+    /// whole block arrives in one shot (`push_partial(..., last: true)`).
+    Idle,
+    /// Whole-block fast path completed via `tifflzw::LzwDecoder`.
+    Done,
+    /// Incremental streaming decoder for multi-chunk network pushes.
+    Streaming(Box<StreamingLzw>),
+}
+
 pub(super) struct LzwBlockDecoder {
+    state: LzwState,
+}
+
+struct StreamingLzw {
     // Prefix links always point to an older entry. Never reference predictor-reversed pixels.
     table: Box<[Phrase]>,
     next: u16,
@@ -80,8 +94,72 @@ pub(super) struct LzwBlockDecoder {
     ended: bool,
 }
 
+#[inline(never)]
+fn decode_whole_tifflzw(input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
+    let mut decoder = tifflzw::LzwDecoder::new();
+    let is_short = sink.is_short();
+    let dst = sink.spare();
+    let map_err = |err: tifflzw::Error| match err {
+        tifflzw::Error::InvalidStream(msg) => FormatError::Lzw(msg),
+        tifflzw::Error::OutputOverflow { .. } => FormatError::Lzw("phrase exceeds TIFF block size"),
+        tifflzw::Error::MissingEoi => FormatError::Lzw("missing EOI code"),
+        _ => FormatError::Lzw("LZW decode error"),
+    };
+    let written = if is_short {
+        decoder.decode_prefix(input, dst).map_err(map_err)?
+    } else {
+        match decoder.decode_complete(input, dst) {
+            Ok(n) => n,
+            Err(tifflzw::Error::MissingEoi) => {
+                // TIFF readers accept a missing EOI once all expected rows are present;
+                // `decode_complete` already verified there are no invalid codes or
+                // output overflows, so `decode_prefix` yields the exact byte count and
+                // `sink.validate()` will report `TruncatedBlock` if rows are missing.
+                decoder.decode_prefix(input, dst).map_err(map_err)?
+            }
+            Err(err) => return Err(map_err(err)),
+        }
+    };
+    sink.commit(written)?;
+    Ok(())
+}
+
 impl LzwBlockDecoder {
     pub(super) fn new() -> Self {
+        Self {
+            state: LzwState::Idle,
+        }
+    }
+
+    /// Decode a chunk when the caller knows whether it completes the block.
+    /// A single-chunk whole block (`last == true` from `Idle`) takes the
+    /// `tifflzw` fast path; multi-chunk streams use incremental row decoding.
+    pub(super) fn push_partial(
+        &mut self,
+        input: &[u8],
+        sink: &mut RowSink,
+        last: bool,
+    ) -> Result<(), FormatError> {
+        match &mut self.state {
+            LzwState::Done => Ok(()),
+            LzwState::Idle if last => {
+                decode_whole_tifflzw(input, sink)?;
+                self.state = LzwState::Done;
+                Ok(())
+            }
+            LzwState::Idle => {
+                let mut streaming = Box::new(StreamingLzw::new());
+                streaming.push(input, sink)?;
+                self.state = LzwState::Streaming(streaming);
+                Ok(())
+            }
+            LzwState::Streaming(streaming) => streaming.push(input, sink),
+        }
+    }
+}
+
+impl StreamingLzw {
+    fn new() -> Self {
         let mut table = vec![Phrase::default(); TABLE_SIZE].into_boxed_slice();
         for (literal, entry) in table[..256].iter_mut().enumerate() {
             *entry = Phrase(1 << 52 | literal as u64);
@@ -145,7 +223,7 @@ impl LzwBlockDecoder {
     }
 }
 
-impl LzwBlockDecoder {
+impl StreamingLzw {
     /// Write `phrase` at the output cursor, never past the row horizon. Under a short
     /// horizon a crossing phrase is expanded aside and only its prefix is stored. A
     /// whole-block horizon keeps the strict "phrase exceeds TIFF block size" error.
@@ -164,12 +242,6 @@ impl LzwBlockDecoder {
         sink.advance(room);
         Ok(())
     }
-}
-
-impl BlockCodec for LzwBlockDecoder {
-    // Input after EOI is dropped. Without EOI, a data code past a full block is
-    // oversized output and fails.
-    const TRAILING: Trailing = Trailing::Ignore;
 
     fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
         // Stop expanding codes once the horizon's rows are written.
@@ -219,6 +291,16 @@ impl BlockCodec for LzwBlockDecoder {
         // Publish once per push, so a failing push exposes none of its rows.
         sink.commit(0)?;
         Ok(())
+    }
+}
+
+impl BlockCodec for LzwBlockDecoder {
+    // Input after EOI is dropped. Without EOI, a data code past a full block is
+    // oversized output and fails.
+    const TRAILING: Trailing = Trailing::Ignore;
+
+    fn push(&mut self, input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
+        self.push_partial(input, sink, false)
     }
 
     fn finish(&mut self, _sink: &mut RowSink) -> Result<(), FormatError> {

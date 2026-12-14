@@ -122,7 +122,7 @@ impl StreamBlockDecoder {
             predictor: spec.predictor,
             sample_type: spec.sample_type,
         };
-        if !crate::predictor::supports_predictor(spec.predictor, spec.sample_type) {
+        if !crate::sink::supports_predictor(spec.predictor, spec.sample_type) {
             return Err(unsupported());
         }
         if spec.zarr_codec.is_some() {
@@ -291,7 +291,7 @@ impl StreamBlockDecoder {
                 }
                 Codec::Deflate(c) => c.push_partial(input, sink, last),
                 Codec::Zstd(c) => c.push_partial(input, sink),
-                Codec::Lzw(c) => c.push(input, sink).map(|()| input.len()),
+                Codec::Lzw(c) => c.push_partial(input, sink, last).map(|()| input.len()),
                 Codec::Jpeg(c) => c.push(input, sink).map(|()| input.len()),
             }
         })
