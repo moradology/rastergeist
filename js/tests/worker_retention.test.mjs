@@ -95,6 +95,8 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   for (const name of ["upload", "commit", "clear"]) {
     counts[name] = t.mock.method(NativeRenderer.prototype, name).mock;
   }
+  // Each imported worker normally owns a separate Performance instance.
+  t.mock.method(performance, "addEventListener", () => {});
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: protocol }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
     if (url instanceof URL && url.pathname.endsWith(".wasm")) {
@@ -103,6 +105,8 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
     const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
     const end = Math.min(Number(last) + 1, tiff.length);
     const req = new RangeRequest(Number(start), end, options.signal);
+    req.url = String(url);
+    req.cache = options.cache;
     requests.push(req);
     if (auto || start === "0") req.finish();
     return req.headers.promise;
@@ -311,5 +315,66 @@ test("an HTTP/1.1 tail keeps its own budget when the replacement uses HTTP/2", a
   await h.view(right);
   assert.equal(h.done().length, previous + 2);
   assert.equal(h.done().at(-1).httpGets, 0);
+  await h.checkIdle();
+});
+
+async function leftColumnAtGap(h) {
+  // Tiles are row-major A B / C D. The left column spans A through C.
+  await h.view([1004, 1944, 1024, 1992]);
+  const span = h.onlyRequest(first, 3 * tileBytes);
+  span.open();
+  span.push(tileBytes);
+  await flush();
+  return span;
+}
+
+test("the gap tile alone needs no additional GET at its first byte", async t => {
+  const h = await setup(t);
+  const before = h.requests.length;
+  const span = await leftColumnAtGap(h);
+  await h.view(right);
+  assert.deepEqual(h.active(), [span]);
+  span.finish();
+  await h.until(() => h.done().length === 2);
+  assert.equal(h.requests.length - before, 1);
+  assert.equal(h.done().at(-1).httpGets, 0);
+  assert.equal(h.done().at(-1).proof.rows, 32);
+  await h.checkIdle();
+});
+
+test("right column joins the unread gap while another same-URL GET runs", async t => {
+  const h = await setup(t);
+  const before = h.requests.length;
+  const span = await leftColumnAtGap(h);
+  await h.view([1040, 1944, 1056, 1992]);
+  const last = h.onlyRequest(first + 3 * tileBytes, tileBytes);
+  assert.deepEqual(h.active(), [span, last]);
+  assert.equal(span.url, last.url);
+  assert.equal(span.cache, "no-store");
+  assert.equal(last.cache, "no-store");
+  assert.equal(h.requests.length - before, 2);
+  last.finish();
+  await flush();
+  assert.equal(h.done().length, 1, "B is still owed by the original GET");
+  span.finish();
+  await h.until(() => h.done().length === 2);
+  assert.equal(h.done().at(-1).httpGets, 1);
+  assert.equal(h.done().at(-1).proof.rows, 64);
+  await h.checkIdle();
+});
+
+test("a late subscriber keeps the span alive after the original tiles drop", async t => {
+  const h = await setup(t);
+  const before = h.requests.length;
+  const span = await leftColumnAtGap(h);
+  await h.view(all);
+  const last = h.onlyRequest(first + 3 * tileBytes, tileBytes);
+  assert.deepEqual(h.active(), [span, last]);
+  await h.view(right);
+  assert.ok(last.signal.aborted);
+  assert.deepEqual(h.active(), [span]);
+  assert.equal(h.requests.length - before, 2);
+  await h.send({ type: "cancel" });
+  assert.ok(span.signal.aborted);
   await h.checkIdle();
 });

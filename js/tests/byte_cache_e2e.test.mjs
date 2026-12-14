@@ -254,6 +254,7 @@ test("real worker populates IDB L2 cache on first render and serves fresh worker
     if (url instanceof URL && url.pathname.endsWith(".wasm")) {
       return Promise.resolve(new Response(wasmBytes, { headers: { "Content-Type": "application/wasm" } }));
     }
+    assert.equal(options.cache, "no-store");
     const [, startStr, lastStr] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
     const start = Number(startStr);
     const end = Math.min(Number(lastStr) + 1, svalbardTiff.length);
@@ -349,6 +350,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
       IDBKeyRange: mem.IDBKeyRange,
       crypto: globalThis.crypto,
       fetch(href, options) {
+        assert.equal(options.cache, "no-store");
         const [, s, e] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
         const start = Number(s);
         const end = Math.min(Number(e) + 1, svalbardTiff.length);

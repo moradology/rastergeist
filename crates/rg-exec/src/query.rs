@@ -488,6 +488,9 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
+    /// Issued local spans inherited at submission. Keep this plan's own
+    /// admission waves independent of the order their responses arrive in.
+    inherited_spans: Vec<FetchId>,
     /// The view this query will publish (view queries only). Planning fills in
     /// its levels; [`Engine::prepare_plan`] swaps it into `last_rendered`.
     pub(crate) rendered: Option<Rendered>,
@@ -982,6 +985,34 @@ pub(crate) fn deps_ready(
     })
 }
 
+fn descriptor(pb: &rg_plan::PlannedBlock) -> CoalescedBlock {
+    CoalescedBlock {
+        object: pb.object,
+        key: pb.key,
+        offset: pb.offset,
+        len: pb.compressed_len,
+    }
+}
+
+// Source replacement invalidates its fetches and object pins. Within that
+// lifetime, response_begin checks the same validator for every subscriber.
+// Recheck cursor and existence at admission: the GET can finish or be
+// cancelled while the plan is being built.
+fn covering_fetch(
+    fetches: &FetchTable,
+    inherited: &[FetchId],
+    pb: &rg_plan::PlannedBlock,
+) -> Option<FetchId> {
+    if pb.storage != rg_plan::BlockStorage::Whole || pb.fill.is_some() {
+        return None;
+    }
+    inherited.iter().copied().find(|id| {
+        fetches
+            .get(id)
+            .is_some_and(|f| f.can_subscribe(descriptor(pb)))
+    })
+}
+
 impl Engine {
     /// Install per-scene value and key calibrations before the submitted stack begins planning.
     /// Empty vectors retain the shared program. A malformed set fails the pending query.
@@ -1386,7 +1417,18 @@ impl Engine {
         } else {
             QueryPhase::Discovering(target)
         };
+        // Decode workers own their streams and immutable descriptor lists.
+        // Progress messages cannot deliver gap bytes to a planner decoder.
+        let inherited_spans = self
+            .fetches
+            .iter()
+            .filter_map(|(&id, f)| {
+                (f.phase.is_issued() && f.shares().len() > 1 && !self.decode_pool.is_active(id))
+                    .then_some(id)
+            })
+            .collect();
         self.query = Some(ActiveQuery {
+            inherited_spans,
             rendered,
             composite_install: None,
             pending_publish: false,
@@ -1456,11 +1498,31 @@ impl Engine {
             if self.query.as_ref().is_none_or(|q| match &q.phase {
                 QueryPhase::Planning(stage) => stage.staged.is_none(),
                 _ => true,
-            }) {
-                self.reconcile_ranges();
+            }) && let Err(err) = self.reconcile_planned_ranges()
+            {
+                self.query.as_mut().unwrap().fail(err);
             }
         }
         id
+    }
+
+    /// Give an unread gap a chance to acquire a real, arena-charged decoder
+    /// before a replacement discards the last original share's GET.
+    pub(super) fn reconcile_planned_ranges(&mut self) -> Result<(), ExecError> {
+        self.reclaim_ranges();
+        if let Some(q) = self.query.as_ref()
+            && !q.inherited_spans.is_empty()
+            && let Some(run) = q.phase.run()
+            && run.plan.blocks.values().any(|pb| {
+                !self.blocks.contains_key(&pb.key)
+                    && !run.units.liveness().cancelled(&pb.key)
+                    && covering_fetch(&self.fetches, &q.inherited_spans, pb).is_some()
+            })
+        {
+            self.admit_units()?;
+        }
+        self.limit_detached();
+        Ok(())
     }
 
     pub(crate) fn admit_units(&mut self) -> Result<(), ExecError> {
@@ -1608,6 +1670,8 @@ impl Engine {
                                 .get(key)
                                 .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
+                        && covering_fetch(&self.fetches, &q.inherited_spans, &plan.blocks[key])
+                            .is_none()
                     {
                         break 'admit;
                     }
@@ -1689,14 +1753,11 @@ impl Engine {
                 self.trim_pools_for(total_needed);
             }
             for key in missing {
-                let run = self.query.as_ref().unwrap().phase.run().unwrap();
+                let q = self.query.as_ref().unwrap();
+                let run = q.phase.run().unwrap();
                 let pb = &run.plan.blocks[&key];
-                let block = CoalescedBlock {
-                    object: pb.object,
-                    key,
-                    offset: pb.offset,
-                    len: pb.compressed_len,
-                };
+                let block = descriptor(pb);
+                let covered = covering_fetch(&self.fetches, &q.inherited_spans, pb);
                 let pb_spec = pb.spec;
                 let stop_row =
                     (self.cfg.early_stop && pb_spec.zarr_codec.is_none()).then_some(pb.needed_rows);
@@ -1771,7 +1832,10 @@ impl Engine {
                     },
                 );
                 self.arena.charge(alloc_bytes);
-                if self.subscribe_compressed(block, generation) {
+                if self.subscribe_compressed(block, generation)
+                    || covered.is_some_and(|id| self.fetches.subscribe(id, block, generation))
+                {
+                    self.query.as_mut().unwrap().warmup = Warmup::Warm;
                     block_count += 1;
                     continue;
                 }
