@@ -86,6 +86,7 @@ enum ExternalState {
 }
 
 enum Body {
+    Pending,
     Codec(Box<StreamBlockDecoder>),
     // Compressed bytes remain available until native decode succeeds or falls back.
     External { tile: Vec<u8>, state: ExternalState },
@@ -97,7 +98,7 @@ impl Body {
     /// truncated fetch can fail.
     fn receiving(&self) -> bool {
         match self {
-            Body::Codec(_) => true,
+            Body::Pending | Body::Codec(_) => true,
             Body::External { state, .. } => *state == ExternalState::Receiving,
             Body::Pixels(_) => false,
         }
@@ -118,8 +119,8 @@ struct Slot {
 impl Slot {
     fn watermark(&self) -> u32 {
         match &self.body {
+            Body::Pending | Body::External { .. } => 0,
             Body::Codec(codec) => codec.watermark(),
-            Body::External { .. } => 0,
             Body::Pixels(_) => self.desc.spec.height,
         }
     }
@@ -132,6 +133,40 @@ impl Slot {
                 && matches!(&self.body, Body::Codec(codec) if codec.window_full()))
     }
 
+    fn activate(
+        &mut self,
+        tables: &BTreeMap<(SourceId, u16), Box<[u8]>>,
+    ) -> Result<(), FormatError> {
+        debug_assert!(matches!(self.body, Body::Pending));
+        if self.desc.jpeg_path == JpegPath::Native {
+            let mut tile = Vec::new();
+            tile.try_reserve_exact(self.desc.len as usize)
+                .map_err(|_| FormatError::BlockTooLarge)?;
+            self.body = Body::External {
+                tile,
+                state: ExternalState::Receiving,
+            };
+        } else {
+            let tbl = tables
+                .get(&(self.desc.key.source, self.desc.key.ifd))
+                .map(AsRef::as_ref);
+            let mut d = StreamBlockDecoder::with_mode(
+                self.desc.spec,
+                Vec::new(),
+                tbl,
+                self.desc.sink_mode,
+            )?
+            .with_stop_row(self.desc.stop_row);
+            d.bound_jpeg_scratch();
+            d.set_zstd_window_limit(self.desc.zstd_window() as u64);
+            if d.is_stopped() {
+                self.end = Some(BlockEnd::Stopped { rows: 0 });
+            }
+            self.body = Body::Codec(Box::new(d));
+        }
+        Ok(())
+    }
+
     /// Return consumed input and whether this slice is drained. A codec may
     /// still hold regenerated output even after consuming all its input.
     fn push(&mut self, input: &[u8], last: bool) -> Result<(usize, bool), FormatError> {
@@ -139,6 +174,7 @@ impl Slot {
             return Ok((input.len(), true));
         }
         match &mut self.body {
+            Body::Pending => unreachable!("slot activated before push"),
             Body::Codec(codec) => {
                 let n = codec.push_partial_chunk(input, last)?;
                 if codec.is_stopped() {
@@ -170,6 +206,8 @@ impl Slot {
 
 struct Request {
     charge: usize,
+    reserved_overlap: usize,
+    active_charge: usize,
     validator: Option<String>,
     ended: bool,
     progress: Option<u64>,
@@ -181,12 +219,15 @@ struct Staged {
 }
 
 /// Feed queued slices of `input` to their decoders. Returns false when the
-/// front slice is waiting for slab credit, leaving it and its successors queued.
+/// front slice is waiting for slab credit or for a non-overlapping active block
+/// to retire, leaving it and its successors queued.
 fn drain(
     staged: &mut Staged,
     input: &[u8],
     transport: &mut FetchTable,
+    requests: &mut BTreeMap<FetchId, Request>,
     slots: &mut BTreeMap<SlotId, Slot>,
+    tables: &BTreeMap<(SourceId, u16), Box<[u8]>>,
 ) -> bool {
     while let Some(s) = staged.slices.front_mut() {
         let rg_transport::ShareSink::Decoder(generation) =
@@ -194,7 +235,39 @@ fn drain(
         else {
             unreachable!("worker streams have a decoder")
         };
-        if let Some(slot) = slots.get_mut(&(s.key, generation)) {
+        let slot_id = (s.key, generation);
+        if let Some(slot) = slots.get(&slot_id)
+            && slot.end.is_none()
+            && matches!(slot.body, Body::Pending)
+        {
+            let fetch_id = slot.fetch;
+            let footprint = slot.charge;
+            let desc = slot.desc;
+            let req = &requests[&fetch_id];
+            // Only activate alongside blocks whose byte intervals overlap `desc`
+            // (by Helly's theorem on 1D intervals, any clique of active blocks fits
+            // inside `max_overlap_footprint` even as other blocks retire).
+            let can_activate = req
+                .active_charge
+                .checked_add(footprint)
+                .is_some_and(|n| n <= req.reserved_overlap)
+                && (req.active_charge == 0
+                    || slots.values().all(|other| {
+                        other.fetch != fetch_id
+                            || matches!(other.body, Body::Pending)
+                            || other.desc.overlaps(&desc)
+                    }));
+            if !can_activate {
+                return false;
+            }
+            let slot = slots.get_mut(&slot_id).unwrap();
+            if slot.activate(tables).is_err() {
+                slot.end = Some(BlockEnd::Failed);
+            } else {
+                requests.get_mut(&fetch_id).unwrap().active_charge += footprint;
+            }
+        }
+        if let Some(slot) = slots.get_mut(&slot_id) {
             match slot.push(&input[s.range.clone()], s.completes_block) {
                 Ok((_, true)) => {}
                 Ok((n, false)) => {
@@ -338,7 +411,6 @@ impl DecodeWorker {
         }
         let mut slots = BTreeMap::new();
         let mut blocks = Vec::with_capacity(desc.blocks.len());
-        let mut charge = request_charge;
         for b in desc.blocks {
             if matches!(b.sink_mode, rg_format::SinkMode::Window {rows} if rows > self.max_window_rows)
             {
@@ -355,32 +427,17 @@ impl DecodeWorker {
             let bytes = b
                 .footprint_with_tables(tables.map_or(0, <[u8]>::len))
                 .ok_or(DescError("block size overflow"))?;
-            charge = charge
-                .checked_add(bytes)
-                .ok_or(DescError("span size overflow"))?;
-            if charge > available {
-                return Err(DescError("worker block budget"));
-            }
             let mut end = None;
-            let body = if b.jpeg_path == JpegPath::Native {
-                let mut tile = Vec::new();
-                tile.try_reserve_exact(b.len as usize)
-                    .map_err(|_| DescError("JPEG tile allocation"))?;
-                Body::External {
-                    tile,
-                    state: ExternalState::Receiving,
-                }
-            } else {
-                let mut d = StreamBlockDecoder::with_mode(b.spec, Vec::new(), tables, b.sink_mode)
-                    .map_err(|_| DescError("unsupported block decoder"))?
-                    .with_stop_row(b.stop_row);
-                d.bound_jpeg_scratch();
-                d.set_zstd_window_limit(b.zstd_window() as u64);
-                if d.is_stopped() {
+            if b.jpeg_path != JpegPath::Native {
+                StreamBlockDecoder::validate_mode(b.spec, b.sink_mode)
+                    .map_err(|_| DescError("unsupported block decoder"))?;
+                if !b.spec.packed_mask()
+                    && b.spec.compression != cogzilla_codec::Compression::Jpeg
+                    && b.stop_row == Some(0)
+                {
                     end = Some(BlockEnd::Stopped { rows: 0 });
                 }
-                Body::Codec(Box::new(d))
-            };
+            }
             blocks.push(CoalescedBlock {
                 object: rg_core::ObjectId::ROOT,
                 key: b.key,
@@ -392,7 +449,7 @@ impl DecodeWorker {
                 Slot {
                     fetch: desc.fetch,
                     desc: b,
-                    body,
+                    body: Body::Pending,
                     exported: 0,
                     stride: b.spec.row_stride_bytes().expect("validated stride"),
                     end,
@@ -400,11 +457,24 @@ impl DecodeWorker {
                 },
             );
         }
+        let reserved_overlap = max_overlap_footprint(
+            slots
+                .values()
+                .map(|s| (s.desc.offset, s.desc.len, s.charge)),
+        )
+        .ok_or(DescError("span size overflow"))?;
+        let charge = request_charge
+            .checked_add(reserved_overlap)
+            .ok_or(DescError("span size overflow"))?;
+        if charge > available {
+            return Err(DescError("worker block budget"));
+        }
         if self.staging.capacity() == 0 {
             self.staging
                 .try_reserve_exact(STAGING_BYTES)
                 .map_err(|_| DescError("input staging allocation"))?;
         }
+        blocks.sort_by_key(|b| (b.offset, b.len));
         let fetch = Fetch::blocks(
             desc.source,
             desc.start..desc.end,
@@ -420,6 +490,8 @@ impl DecodeWorker {
             desc.fetch,
             Request {
                 charge: request_charge,
+                reserved_overlap,
+                active_charge: 0,
                 validator: desc.validator,
                 ended: false,
                 progress: None,
@@ -491,7 +563,14 @@ impl DecodeWorker {
             fetch: id,
             slices: slices.into(),
         };
-        if !drain(&mut staged, chunk, &mut self.transport, &mut self.slots) {
+        if !drain(
+            &mut staged,
+            chunk,
+            &mut self.transport,
+            &mut self.requests,
+            &mut self.slots,
+            &self.tables,
+        ) {
             // Aliased blocks may share bytes, so the retained suffix starts at
             // the earliest byte any waiting slice still needs.
             let base = staged
@@ -513,10 +592,40 @@ impl DecodeWorker {
 
     fn pump(&mut self) {
         if let Some(staged) = self.staged.as_mut()
-            && drain(staged, &self.staging, &mut self.transport, &mut self.slots)
+            && drain(
+                staged,
+                &self.staging,
+                &mut self.transport,
+                &mut self.requests,
+                &mut self.slots,
+                &self.tables,
+            )
         {
             self.staged = None;
         }
+    }
+
+    fn retire_slot(&mut self, fetch: FetchId, removed: Slot) {
+        let was_active = !matches!(removed.body, Body::Pending);
+        let removed_charge = removed.charge;
+        drop(removed);
+        let Some(req) = self.requests.get_mut(&fetch) else {
+            return;
+        };
+        if was_active {
+            req.active_charge -= removed_charge;
+        }
+        let new_overlap = max_overlap_footprint(
+            self.slots
+                .values()
+                .filter(|s| s.fetch == fetch)
+                .map(|s| (s.desc.offset, s.desc.len, s.charge)),
+        )
+        .expect("validated overlap");
+        debug_assert!(req.active_charge <= new_overlap);
+        let freed = req.reserved_overlap - new_overlap;
+        req.reserved_overlap = new_overlap;
+        self.reserved -= freed;
     }
 
     pub fn ack_rows(&mut self, key: BlockKey, generation: u32, upto: u32) {
@@ -534,6 +643,27 @@ impl DecodeWorker {
             return false;
         };
         match &mut s.body {
+            Body::Pending => {
+                if s.desc.jpeg_path == JpegPath::Native
+                    || s.desc.spec.packed_mask()
+                    || s.desc.spec.compression == cogzilla_codec::Compression::Jpeg
+                {
+                    return true;
+                }
+                let wanted = stop.map_or(s.desc.spec.height, |r| r.min(s.desc.spec.height));
+                let cur = s
+                    .desc
+                    .stop_row
+                    .map_or(s.desc.spec.height, |r| r.min(s.desc.spec.height));
+                if wanted <= cur {
+                    return true;
+                }
+                if s.end.is_some() {
+                    return false;
+                }
+                s.desc.stop_row = Some(wanted);
+                true
+            }
             Body::Codec(d) => d.extend_stop_row(stop),
             _ => true,
         }
@@ -612,19 +742,12 @@ impl DecodeWorker {
         if self.staged.as_ref().is_some_and(|s| s.fetch == id) {
             self.staged = None;
         }
-        let mut freed = 0;
-        self.slots.retain(|_, s| {
-            if s.fetch == id {
-                freed += s.charge;
-                false
-            } else {
-                true
-            }
-        });
+        self.slots.retain(|_, s| s.fetch != id);
         self.transport.remove(&id);
-        if let Some(r) = self.requests.remove(&id) {
-            freed += r.charge;
-        }
+        let freed = self
+            .requests
+            .remove(&id)
+            .map_or(0, |r| r.charge + r.reserved_overlap);
         self.release_empty_maps();
         self.reserved -= freed;
         freed
@@ -659,7 +782,8 @@ impl DecodeWorker {
             && let Some(kind) = s.end
         {
             let s = self.slots.remove(&id).unwrap();
-            self.reserved -= s.charge;
+            self.retire_slot(fetch, s);
+            self.pump();
             self.reap(fetch);
             return Some(Event::Block {
                 fetch,
@@ -679,8 +803,10 @@ impl DecodeWorker {
                     (1, 0 | 1) | (3, 2 | 6)
                 )
             {
+                drop(spliced);
                 let s = self.slots.remove(&id).unwrap();
-                self.reserved -= s.charge;
+                self.retire_slot(fetch, s);
+                self.pump();
                 self.reap(fetch);
                 return Some(Event::Block {
                     fetch,
@@ -709,7 +835,7 @@ impl DecodeWorker {
         let bytes = match &s.body {
             Body::Codec(d) => d.rows_bytes(rows.clone()),
             Body::Pixels(v) => &v[rows.start as usize * stride..rows.end as usize * stride],
-            Body::External { .. } => unreachable!(),
+            Body::Pending | Body::External { .. } => unreachable!(),
         };
         Some(Event::Strip {
             fetch,

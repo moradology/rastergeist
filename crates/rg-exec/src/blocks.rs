@@ -763,6 +763,38 @@ impl Engine {
         }
     }
 
+    pub(crate) fn take_strip_buf_from(
+        pool: &mut Vec<Vec<u32>>,
+        pool_bytes: &mut usize,
+        arena: &mut Arena,
+        byte_len: usize,
+    ) -> StripData {
+        let words = byte_len.div_ceil(4);
+        if let Some(pos) = pool.iter().position(|b| b.len() == words) {
+            let mut buf = pool.swap_remove(pos);
+            let cap = buf.capacity() * size_of::<u32>();
+            *pool_bytes = pool_bytes.saturating_sub(cap);
+            arena.release(cap);
+            if !byte_len.is_multiple_of(4)
+                && let Some(last) = buf.last_mut()
+            {
+                *last = 0;
+            }
+            StripData::from_words(buf, byte_len)
+        } else {
+            StripData::new(byte_len)
+        }
+    }
+
+    pub(crate) fn take_strip_buf(&mut self, byte_len: usize) -> StripData {
+        Self::take_strip_buf_from(
+            &mut self.strip_buf_pool,
+            &mut self.pool_bytes,
+            &mut self.arena,
+            byte_len,
+        )
+    }
+
     pub(crate) fn trim_pools_for(&mut self, needed: usize) {
         while self.arena.used() > self.arena.budget().saturating_sub(needed)
             || needed > self.arena.budget()
@@ -773,6 +805,10 @@ impl Engine {
                 self.arena.release(cap);
             } else if let Some(buf) = self.frag_buf_pool.pop() {
                 let cap = buf.capacity();
+                self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+                self.arena.release(cap);
+            } else if let Some(buf) = self.strip_buf_pool.pop() {
+                let cap = buf.capacity() * size_of::<u32>();
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
                 self.arena.release(cap);
             } else {
@@ -1004,6 +1040,10 @@ impl Engine {
                 let cap = buf.capacity();
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
                 self.arena.release(cap);
+            } else if let Some(buf) = self.strip_buf_pool.pop() {
+                let cap = buf.capacity() * size_of::<u32>();
+                self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+                self.arena.release(cap);
             } else {
                 break;
             }
@@ -1113,5 +1153,63 @@ impl Engine {
             self.arena.charge(cap);
             self.frag_buf_pool.push(buf);
         }
+    }
+
+    /// Release an emitted native strip AND recycle its aligned `Vec<u32>` into the strip pool.
+    pub fn release_with_strip(&mut self, token: FragToken, data: StripData) {
+        self.release(token);
+        let words = data.into_words();
+        let cap = words.capacity() * size_of::<u32>();
+        if cap > 0 && self.strip_buf_pool.len() < 8 && cap <= self.arena.free() {
+            self.pool_bytes += cap;
+            self.arena.charge(cap);
+            self.strip_buf_pool.push(words);
+        }
+    }
+}
+
+#[cfg(test)]
+mod strip_pool_tests {
+    use super::*;
+
+    #[test]
+    fn strip_buf_pool_reuses_buffers_and_trims_under_arena_pressure() {
+        let mut engine = Engine::new(Config {
+            arena_bytes: 16 * 1024,
+            ..Default::default()
+        });
+        let strip_bytes = 4096;
+        let mut first = engine.take_strip_buf(strip_bytes);
+        let ptr = first.as_ptr();
+        first.bytes_mut().fill(0xAB);
+
+        let tok1 = FragToken(1);
+        engine.unreleased_frags.insert(tok1, strip_bytes);
+        engine.arena.charge(strip_bytes);
+        engine.release_with_strip(tok1, first);
+        assert_eq!(engine.strip_buf_pool.len(), 1);
+        assert_eq!(engine.pool_bytes, strip_bytes);
+        assert_eq!(engine.arena.used(), strip_bytes);
+
+        // Reuse returns the exact same backing allocation and clears tail padding
+        // when byte_len is not a multiple of 4.
+        let reused = engine.take_strip_buf(strip_bytes - 1);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused.len(), strip_bytes - 1);
+        assert_eq!(engine.pool_bytes, 0);
+        assert_eq!(engine.arena.used(), 0);
+
+        // Re-pool and verify arena pressure trims the strip pool cleanly.
+        let tok2 = FragToken(2);
+        engine.unreleased_frags.insert(tok2, strip_bytes);
+        engine.arena.charge(strip_bytes);
+        engine.release_with_strip(tok2, reused);
+        assert_eq!(engine.strip_buf_pool.len(), 1);
+        assert_eq!(engine.arena.used(), strip_bytes);
+
+        engine.trim_pools_for(engine.arena.budget());
+        assert!(engine.strip_buf_pool.is_empty());
+        assert_eq!(engine.pool_bytes, 0);
+        assert_eq!(engine.arena.used(), 0);
     }
 }

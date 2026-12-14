@@ -150,6 +150,10 @@ impl Engine {
                 let cap = buf.capacity();
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
                 self.arena.release(cap);
+            } else if let Some(buf) = self.strip_buf_pool.pop() {
+                let cap = buf.capacity() * size_of::<u32>();
+                self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+                self.arena.release(cap);
             } else {
                 break;
             }

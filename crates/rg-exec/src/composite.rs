@@ -745,7 +745,12 @@ impl Engine {
             let tile = spec.tile;
             self.arena.charge(out_size);
             let mut data = if tile.is_some() {
-                DerivedOutput::Native(StripData::new(out_size))
+                DerivedOutput::Native(Self::take_strip_buf_from(
+                    &mut self.strip_buf_pool,
+                    &mut self.pool_bytes,
+                    &mut self.arena,
+                    out_size,
+                ))
             } else {
                 DerivedOutput::Viewport(vec![0; out_size])
             };

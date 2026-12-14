@@ -162,4 +162,134 @@ fn block_reservations_cover_live_heap_with_ingest_and_control_state() {
         256,
         0,
     );
+    measure_boundary_handoff();
+}
+
+/// A boundary-crossing chunk settles block 0 while staging block 1. Retiring
+/// block 0 in `next_event()` must drop block 0's decoder BEFORE `pump()`
+/// activates block 1, keeping peak live heap within a single block's reservation.
+fn measure_boundary_handoff() {
+    let w = 256u32;
+    let h = 256u32;
+    let pixels: Vec<u8> = (0..(w * h) as usize).map(|i| (i % 251) as u8).collect();
+    let mut enc = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+    enc.write_all(&pixels).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    let mut wire = Vec::with_capacity(compressed.len() * 2);
+    wire.extend_from_slice(&compressed);
+    wire.extend_from_slice(&compressed);
+
+    let make = |idx: u32, offset: u64| BlockDescriptor {
+        key: BlockKey {
+            source: SourceId(0),
+            ifd: 0,
+            block_idx: idx,
+        },
+        generation: 0,
+        offset,
+        len: compressed.len() as u32,
+        stop_row: None,
+        spec: BlockSpec {
+            width: w,
+            height: h,
+            sample_type: SampleType::Uint8,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Deflate,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            nodata: None,
+        },
+        sink_mode: SinkMode::Full,
+        tee: false,
+        jpeg_path: JpegPath::Zune,
+    };
+    let b0 = make(0, 0);
+    let b1 = make(1, compressed.len() as u64);
+    let d = FetchDescriptor {
+        epoch: 0,
+        fetch: FetchId(2),
+        source: SourceId(0),
+        start: 0,
+        end: wire.len() as u64,
+        validator: None,
+        blocks: vec![b0, b1],
+    };
+    let blob = d.encode().unwrap();
+    // Budget covers only ONE full block (max_overlap), NOT two simultaneous decoders.
+    let budget = STAGING_BYTES + rg_decode::fetch_overhead(2).unwrap() + b0.footprint().unwrap();
+    let mut actor = DecodeWorker::with_budget(budget);
+    let response = ResponseMeta {
+        status: 206,
+        content_range_start: Some(0),
+        content_range_end_inclusive: Some(d.end - 1),
+        content_length: Some(d.end),
+        complete_length: Some(d.end),
+        validator: None,
+    };
+    let baseline = LIVE.load(Relaxed);
+    PEAK.store(baseline, Relaxed);
+    actor.begin_fetch(&blob).unwrap();
+    actor.response_begin(d.fetch, &response).unwrap();
+    let mut settled = 0usize;
+    for chunk in wire.chunks(32 * 1024) {
+        loop {
+            match actor.ingest(d.fetch, chunk) {
+                Ok(()) => break,
+                Err(rg_decode::DecodeError::WouldOverrun) => {
+                    while let Some(e) = actor.next_event(64 * 1024) {
+                        match e {
+                            Event::Strip {
+                                key,
+                                generation,
+                                rows,
+                                ..
+                            } => actor.ack_rows(key, generation, rows.end),
+                            Event::Block {
+                                kind: BlockEnd::Settled { rows },
+                                ..
+                            } => {
+                                assert_eq!(rows, h);
+                                settled += 1;
+                            }
+                            Event::Progress { .. } => {}
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        while let Some(e) = actor.next_event(64 * 1024) {
+            match e {
+                Event::Strip {
+                    key,
+                    generation,
+                    rows,
+                    ..
+                } => actor.ack_rows(key, generation, rows.end),
+                Event::Block {
+                    kind: BlockEnd::Settled { rows },
+                    ..
+                } => {
+                    assert_eq!(rows, h);
+                    settled += 1;
+                }
+                Event::Progress { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    actor.fetch_end(d.fetch, true).unwrap();
+    assert_eq!(settled, 2);
+    assert!(!actor.has_fetch(d.fetch));
+    let peak = PEAK.load(Relaxed) - baseline;
+    assert!(
+        peak <= budget,
+        "boundary handoff allocated {peak} B with a {budget} B single-block reservation"
+    );
 }

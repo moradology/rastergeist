@@ -41,9 +41,10 @@ enum TableRevision {
 struct Lease {
     worker: u8,
     epoch: u32,
-    blocks: BTreeMap<(BlockKey, u32), (usize, u64)>,
+    blocks: BTreeMap<(BlockKey, u32), (u64, u32, usize, u64)>,
     cancelling: bool,
     overhead: usize,
+    reserved_overlap: usize,
 }
 
 #[derive(Default)]
@@ -115,7 +116,6 @@ impl DecodePool {
     ) -> Option<Assignment> {
         let mut blocks = BTreeMap::new();
         let overhead = rg_decode::fetch_overhead(desc.blocks.len())?;
-        let mut bytes = overhead;
         let mut cost = 0u64;
         for b in &desc.blocks {
             let charge = b.footprint_with_tables(
@@ -129,10 +129,15 @@ impl DecodePool {
                 _ => 3,
             };
             let work = (b.spec.total_decoded_bytes().ok()? as u64).checked_mul(weight)?;
-            bytes = bytes.checked_add(charge)?;
             cost = cost.checked_add(work)?;
-            blocks.insert((b.key, b.generation), (charge, work));
+            blocks.insert((b.key, b.generation), (b.offset, b.len, charge, work));
         }
+        let reserved_overlap = rg_decode::max_overlap_footprint(
+            blocks
+                .values()
+                .map(|&(offset, len, charge, _)| (offset, len, charge)),
+        )?;
+        let bytes = overhead.checked_add(reserved_overlap)?;
         // A temporarily full lane waits for an ACK. A span which cannot
         // fit even an idle lane must use the planner's local codec.
         let candidates = self.workers.iter().enumerate().filter_map(|(i, w)| {
@@ -188,6 +193,7 @@ impl DecodePool {
                 blocks,
                 cancelling: false,
                 overhead,
+                reserved_overlap,
             },
         );
         Some(Ok((worker, install)))
@@ -223,10 +229,18 @@ impl DecodePool {
     pub(super) fn release_block(&mut self, id: FetchId, key: BlockKey, generation: u32) {
         if let Some(l) = self.leases.get_mut(&id)
             && !l.cancelling
-            && let Some((bytes, cost)) = l.blocks.remove(&(key, generation))
+            && let Some((_, _, _, cost)) = l.blocks.remove(&(key, generation))
         {
+            let new_overlap = rg_decode::max_overlap_footprint(
+                l.blocks
+                    .values()
+                    .map(|&(offset, len, charge, _)| (offset, len, charge)),
+            )
+            .expect("validated overlap");
+            let freed = l.reserved_overlap - new_overlap;
+            l.reserved_overlap = new_overlap;
             let w = &mut self.workers[l.worker as usize];
-            w.reserved -= bytes;
+            w.reserved -= freed;
             w.load -= cost;
         }
     }
@@ -248,9 +262,8 @@ impl DecodePool {
     pub(super) fn finish(&mut self, id: FetchId) {
         if let Some(l) = self.leases.remove(&id) {
             let w = &mut self.workers[l.worker as usize];
-            w.reserved -= l.overhead;
-            for (_, (bytes, cost)) in l.blocks {
-                w.reserved -= bytes;
+            w.reserved -= l.overhead + l.reserved_overlap;
+            for (_, (_, _, _, cost)) in l.blocks {
                 w.load -= cost;
             }
         }
@@ -760,5 +773,88 @@ mod tests {
             base + rg_decode::table_overhead(3).unwrap()
         );
         assert!(p.assign(&d, &tables).is_none());
+    }
+
+    #[test]
+    fn coalesced_non_overlapping_span_reserves_max_overlap_not_sum() {
+        const N: usize = 16;
+        let source = SourceId(1);
+        let spec = BlockSpec {
+            width: 512,
+            height: 512,
+            sample_type: SampleType::Uint16,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Deflate,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            nodata: None,
+        };
+        let blocks: Vec<_> = (0..N)
+            .map(|i| BlockDescriptor {
+                key: BlockKey {
+                    source,
+                    ifd: 0,
+                    block_idx: i as u32,
+                },
+                generation: 1,
+                offset: (i as u64) * 10_000,
+                len: 10_000,
+                stop_row: None,
+                spec,
+                sink_mode: SinkMode::Window { rows: 64 },
+                tee: false,
+                jpeg_path: JpegPath::Zune,
+            })
+            .collect();
+        let single_fp = blocks[0].footprint().unwrap();
+        let d = FetchDescriptor {
+            epoch: 1,
+            fetch: FetchId(1),
+            source,
+            start: 0,
+            end: (N as u64) * 10_000,
+            validator: None,
+            blocks,
+        };
+        // 2 MiB worker with 6 x 64 KiB slabs (~1.56 MiB usable). Sum of 16
+        // footprints exceeds usable budget, but max-overlap fits easily.
+        let mut pool = DecodePool::new(1, 2 << 20, 64 << 10, 6, 64).unwrap();
+        let usable = pool.workers()[0].budget() - pool.workers()[0].used();
+        assert!(single_fp * N > usable);
+
+        let tables = BTreeMap::new();
+        let (worker, _) = pool.assign(&d, &tables).unwrap().ok().unwrap();
+        assert_eq!(worker, 0);
+        let overhead = rg_decode::fetch_overhead(N).unwrap();
+        assert_eq!(pool.workers()[0].reserved(), overhead + single_fp);
+
+        // Releasing blocks keeps reservation at single_fp until the last block retires.
+        for b in &d.blocks[..N - 1] {
+            pool.release_block(d.fetch, b.key, b.generation);
+            assert_eq!(pool.workers()[0].reserved(), overhead + single_fp);
+        }
+        pool.release_block(d.fetch, d.blocks[N - 1].key, d.blocks[N - 1].generation);
+        assert_eq!(pool.workers()[0].reserved(), overhead);
+        pool.finish(d.fetch);
+        assert_eq!(pool.workers()[0].reserved(), 0);
+    }
+
+    #[test]
+    fn max_overlap_footprint_distinguishes_adjacent_and_overlapping_intervals() {
+        assert_eq!(rg_decode::max_overlap_footprint([]), Some(0));
+        // Adjacent half-open intervals [0, 10) and [10, 20) do not overlap.
+        assert_eq!(
+            rg_decode::max_overlap_footprint([(0, 10, 100), (10, 10, 80)]),
+            Some(100)
+        );
+        // Overlapping intervals [0, 12) and [10, 20) sum to 180.
+        assert_eq!(
+            rg_decode::max_overlap_footprint([(0, 12, 100), (10, 10, 80), (20, 10, 150)]),
+            Some(180)
+        );
     }
 }

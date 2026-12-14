@@ -680,7 +680,8 @@ impl Session {
     pub fn release_frag(&mut self, token: FragToken) {
         match self.frags.remove(&token.0) {
             Some(Frag::Pixels(buf)) => self.engine.release_with_buf(token, buf),
-            Some(Frag::Strip(_)) | None => self.engine.release(token),
+            Some(Frag::Strip(strip)) => self.engine.release_with_strip(token, strip),
+            None => self.engine.release(token),
         }
     }
 

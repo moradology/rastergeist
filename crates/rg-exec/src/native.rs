@@ -84,11 +84,20 @@ pub struct NativeStats {
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
 #[derive(Debug)]
-pub struct StripData(Box<[u32]>, usize);
+pub struct StripData(Vec<u32>, usize);
 
 impl StripData {
     pub(crate) fn new(byte_len: usize) -> Self {
-        Self(vec![0; byte_len.div_ceil(4)].into_boxed_slice(), byte_len)
+        Self(vec![0; byte_len.div_ceil(4)], byte_len)
+    }
+
+    pub(crate) fn from_words(words: Vec<u32>, byte_len: usize) -> Self {
+        debug_assert!(words.len() >= byte_len.div_ceil(4));
+        Self(words, byte_len)
+    }
+
+    pub(crate) fn into_words(self) -> Vec<u32> {
+        self.0
     }
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
