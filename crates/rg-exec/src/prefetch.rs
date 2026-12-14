@@ -9,6 +9,19 @@ use rg_plan::predict::{
 const INGEST_SLAB_BYTES: usize = 65536;
 const SPAN_CAP: u64 = 256 << 10;
 
+/// Why a compressed entry leaves the store, and so how its prediction resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemovalCause {
+    /// Displaced before use by budget pressure: an unresolved prediction is a miss.
+    Evicted,
+    /// Outlived its speculative TTL unused: an unresolved prediction is a miss.
+    Expired,
+    /// Torn down by a cancellation (governor disable, `CancelAll`, source
+    /// invalidation, producer ended early, failed stream). The prediction was
+    /// never tested: its pending bytes are refunded without a hit or a miss.
+    Cancelled,
+}
+
 #[derive(Default)]
 pub(super) struct Prefetch {
     pub store: CompressedStore,
@@ -29,7 +42,7 @@ pub(super) struct Prefetch {
     // Exponentially weighted distribution of foreground wave sizes on this pool.
     waves: BTreeMap<u32, BTreeMap<usize, f64>>,
     mean_len: BTreeMap<u32, f64>,
-    ranges: VecDeque<CoalescedRange>,
+    pub(super) ranges: VecDeque<CoalescedRange>,
     cursor: PredictionCursor,
     native_grids: BTreeMap<usize, NativePredictionGrid>,
     combined_bindings: Vec<InputBinding>,
@@ -198,7 +211,14 @@ impl Engine {
         let Some(forecast) = self.prefetch.forecast else {
             return;
         };
-        let Some((groups, _)) = self.last_rendered_layers.as_ref() else {
+        // Forecast over the view being planned (it is what the camera moves
+        // over), falling back to the last published one.
+        let Some(Rendered { groups, .. }) = self
+            .query
+            .as_ref()
+            .and_then(|q| q.rendered.as_ref())
+            .or(self.last_rendered.as_ref())
+        else {
             return;
         };
         let groups = if self.prefetch.combined_grid {
@@ -468,10 +488,11 @@ impl Engine {
                 && self.prefetch_allowed(r.source)
                 && budget.speculative_fits(o, reserve)
         })?;
-        let span = self.prefetch.ranges.remove(index)?;
+        let span = &self.prefetch.ranges[index];
         let needed: u64 = span.blocks.iter().map(|b| u64::from(b.len)).sum();
-        if needed > self.prefetch.governor.allowance()
-            || needed > self.cfg.compressed_bytes as u64
+        // A span that can never fit, or whose blocks are already cached or in
+        // flight, is dropped without touching the cache.
+        if needed > self.cfg.compressed_bytes as u64
             || span.blocks.iter().any(|b| {
                 self.blocks.contains_key(&b.key)
                     || self.prefetch.store.entries.contains_key(&b.key)
@@ -481,15 +502,27 @@ impl Engine {
                         .any(|f| f.shares().iter().any(|s| s.block.key == b.key))
             })
         {
+            self.prefetch.ranges.remove(index);
             return None;
         }
-        while self.prefetch.store.reserved + needed > self.cfg.compressed_bytes as u64 {
-            let k = self
-                .prefetch
-                .store
-                .eviction_candidate(|k, e| self.score_bucket(k, e.block.len as usize, false))?;
-            self.remove_compressed(k);
+        // Preflight: pick the eviction victims and check the evictable charge and
+        // the post-eviction allowance before evicting anything or dropping the
+        // span. A span that does not fit yet stays queued.
+        let victims = self.speculative_victims(needed)?;
+        let refund: u64 = victims
+            .iter()
+            .filter_map(|k| self.prefetch.store.entries.get(k))
+            .filter(|e| !e.resolved && e.origin == CompressedOrigin::Speculative)
+            .map(|e| u64::from(e.block.len))
+            .sum();
+        if needed > self.prefetch.governor.allowance_after_refund(refund) {
+            return None;
         }
+        let span = self.prefetch.ranges.remove(index)?;
+        for k in victims {
+            self.remove_compressed(k, RemovalCause::Evicted);
+        }
+        // Scoring the evicted predictions can still disable the governor.
         if needed > self.prefetch.governor.allowance() {
             return None;
         }
@@ -571,7 +604,7 @@ impl Engine {
                     .min_by_key(|(key, e)| (e.touched, **key))
                     .map(|(&k, _)| k);
                 let Some(key) = oldest else { break };
-                self.remove_compressed(key);
+                self.remove_compressed(key, RemovalCause::Evicted);
             }
             if self.prefetch.store.reserved <= budget - len {
                 self.tick += 1;
@@ -585,6 +618,29 @@ impl Engine {
                 );
             }
         }
+    }
+
+    /// Entries to evict, in eviction order, so `needed` more bytes fit the
+    /// compressed budget; `None` when the evictable charge is insufficient.
+    fn speculative_victims(&self, needed: u64) -> Option<Vec<BlockKey>> {
+        let budget = self.cfg.compressed_bytes as u64;
+        let mut excess = (self.prefetch.store.reserved + needed).saturating_sub(budget);
+        if excess == 0 {
+            return Some(Vec::new());
+        }
+        let mut victims = Vec::new();
+        let order = self
+            .prefetch
+            .store
+            .eviction_order(|k, e| self.score_bucket(k, e.block.len as usize, false));
+        for (key, charge) in order {
+            victims.push(key);
+            excess = excess.saturating_sub(charge);
+            if excess == 0 {
+                return Some(victims);
+            }
+        }
+        None
     }
 
     fn resolve_compressed(&mut self, key: BlockKey, hit: bool) {
@@ -603,8 +659,23 @@ impl Engine {
         }
     }
 
-    pub(super) fn remove_compressed(&mut self, key: BlockKey) {
-        self.resolve_compressed(key, false);
+    /// Retire an unresolved prediction without scoring it: the prediction was
+    /// cancelled, not proven wrong.
+    fn refund_compressed(&mut self, key: BlockKey) {
+        if let Some(e) = self.prefetch.store.entries.get_mut(&key)
+            && !e.resolved
+            && e.origin == CompressedOrigin::Speculative
+        {
+            e.resolved = true;
+            self.prefetch.governor.refund(u64::from(e.block.len));
+        }
+    }
+
+    pub(super) fn remove_compressed(&mut self, key: BlockKey, cause: RemovalCause) {
+        match cause {
+            RemovalCause::Evicted | RemovalCause::Expired => self.resolve_compressed(key, false),
+            RemovalCause::Cancelled => self.refund_compressed(key),
+        }
         if let Some(e) = self.prefetch.store.entries.remove(&key) {
             self.prefetch.store.reserved -= e.charge();
         }
@@ -614,14 +685,21 @@ impl Engine {
         if !self.prefetch.next_expiry.is_some_and(|t| now >= t) {
             return;
         }
-        for k in self.prefetch.store.expired(now) {
+        let expired = self.prefetch.store.expired(now);
+        // Resolve every expired entry as a miss BEFORE cancelling any shared
+        // speculative producer so incomplete siblings sharing a GET are all
+        // scored as expired misses rather than refunded as cancelled.
+        for &k in &expired {
+            self.resolve_compressed(k, false);
+        }
+        for k in expired {
             let producer = self.prefetch.store.entries.get(&k).and_then(|e| e.producer);
             if let Some(id) = producer {
                 if self.fetch_is_speculative(id) {
                     self.discard_fetch(id, true);
                 }
             } else {
-                self.remove_compressed(k);
+                self.remove_compressed(k, RemovalCause::Expired);
             }
         }
         self.prefetch.next_expiry = self
@@ -661,10 +739,11 @@ impl Engine {
                 .map(|(&k, _)| k)
                 .collect();
             for key in stale {
-                self.remove_compressed(key);
+                self.remove_compressed(key, RemovalCause::Cancelled);
             }
             // Also retire unresolved prediction accounting on entries whose
             // producer was promoted to foreground, without disturbing the fetch.
+            // Cancelled predictions are refunded, never scored as misses.
             let unresolved: Vec<_> = self
                 .prefetch
                 .store
@@ -674,7 +753,7 @@ impl Engine {
                 .map(|(&k, _)| k)
                 .collect();
             for key in unresolved {
-                self.resolve_compressed(key, false);
+                self.refund_compressed(key);
             }
         }
     }
@@ -766,7 +845,7 @@ impl Engine {
                 if e.bytes.len() != e.block.len as usize
                     || e.origin == CompressedOrigin::Tee && !accepted_eof
                 {
-                    self.remove_compressed(k);
+                    self.remove_compressed(k, RemovalCause::Cancelled);
                 }
             }
         }
@@ -820,8 +899,13 @@ impl Engine {
                     // Reset all derived rows before a foreground refetch. The original
                     // query id and output contract survive the bad cached stream.
                     let probe = self.prefetch.store.entries[&key].origin == CompressedOrigin::Probe;
-                    self.remove_compressed(key);
-                    if !probe && self.restart_after_speculation(key.source, false) {
+                    self.remove_compressed(key, RemovalCause::Cancelled);
+                    if !probe
+                        && self.restart_after_speculation(ReplayCause::SpeculativeStreamFailed {
+                            source: key.source,
+                            key: Some(key),
+                        })
+                    {
                         return Ok(true);
                     }
                     return Err(err.into());
@@ -843,13 +927,28 @@ impl Engine {
 
     /// Re-run a foreground request against fresh bytes under its original id.
     /// A validator change additionally invalidates metadata and both cache tiers.
-    pub(super) fn restart_after_speculation(&mut self, source: SourceId, changed: bool) -> bool {
-        let cause = if changed {
-            ReplayCause::SpeculativeValidatorChanged { source }
-        } else {
-            ReplayCause::SpeculativeStreamFailed { source }
-        };
+    pub(super) fn restart_after_speculation(&mut self, cause: ReplayCause) -> bool {
+        debug_assert!(matches!(
+            cause,
+            ReplayCause::SpeculativeValidatorChanged { .. }
+                | ReplayCause::SpeculativeStreamFailed { .. }
+        ));
         self.replay_active_query(cause).unwrap_or(false)
+    }
+
+    /// Same-revision cleanup for a failed speculative stream: drop the failed
+    /// key's compressed entry and its partially decoded block. Settled blocks,
+    /// remote JPEG tables and GPU residency for the source stay valid.
+    pub(super) fn drop_failed_stream(&mut self, key: Option<BlockKey>) {
+        let Some(key) = key else {
+            return;
+        };
+        if self.prefetch.store.entries.contains_key(&key) {
+            self.remove_compressed(key, RemovalCause::Cancelled);
+        }
+        if self.residency(&key) == Some(Residency::Streaming) {
+            self.forget_block(key);
+        }
     }
 
     /// Drop foreground copies on a validator mismatch. If the active query
@@ -878,7 +977,7 @@ impl Engine {
             .copied()
             .collect();
         for k in keys {
-            self.remove_compressed(k);
+            self.remove_compressed(k, RemovalCause::Cancelled);
         }
         *self.prefetch.store.epochs.entry(source).or_default() += 1;
         self.prefetch.native_grids.clear();

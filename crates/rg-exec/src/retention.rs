@@ -44,6 +44,10 @@ pub(crate) struct ExitPlan {
     pub(crate) clear_head_start: bool,
     /// Drop `Streaming` blocks (and split tails) with no live fetch.
     pub(crate) sweep_orphans: bool,
+    /// Also drop `AwaitingHost` native-JPEG tiles. A supersede or completion
+    /// keeps them (same epoch, the host result still lands); a hard cancel or
+    /// failure tears them down with everything else.
+    pub(crate) drop_awaiting_host: bool,
     /// Re-elect or cancel detached tails now. A superseding query reconciles
     /// them against its own plan instead.
     pub(crate) reconcile_drain: bool,
@@ -59,6 +63,7 @@ impl QueryExit {
                 clear_head_start: true,
                 sweep_orphans: true,
                 reconcile_drain: false,
+                drop_awaiting_host: false,
             },
             Self::Cancelled | Self::Failed => ExitPlan {
                 fetches: FetchFate::CancelAll,
@@ -67,6 +72,7 @@ impl QueryExit {
                 clear_head_start: false,
                 sweep_orphans: true,
                 reconcile_drain: false,
+                drop_awaiting_host: true,
             },
             Self::Completed => ExitPlan {
                 fetches: FetchFate::Keep,
@@ -75,6 +81,7 @@ impl QueryExit {
                 clear_head_start: false,
                 sweep_orphans: true,
                 reconcile_drain: true,
+                drop_awaiting_host: false,
             },
         }
     }
@@ -116,7 +123,10 @@ impl Engine {
         } else {
             QueryExit::Superseded
         };
-        self.finish_query(reason);
+        // A failed query still owes the host its terminal `Failed` action.
+        if let Some(failed) = self.finish_query(reason) {
+            self.pending_actions.push_back(failed);
+        }
     }
 
     /// Fail the active query with `err` and report it.
@@ -152,6 +162,7 @@ impl Engine {
             return None;
         };
         if exit != QueryExit::Completed
+            && q.published
             && matches!(q.program, crate::QueryProgram::Composite { .. })
         {
             self.readout_cache.trim(&mut self.arena, 0);
@@ -294,7 +305,7 @@ impl Engine {
             }
         }
         if plan.sweep_orphans {
-            self.sweep_orphaned_streams();
+            self.sweep_orphaned_streams(plan.drop_awaiting_host);
         }
         if plan.reconcile_drain {
             self.limit_detached();
@@ -305,7 +316,9 @@ impl Engine {
     /// Drop every `Streaming` block (including a `Feed::Split` tail) that no
     /// remaining fetch will ever feed: admission and decode errors can precede
     /// creation of a transport request, and a planned range never issued.
-    fn sweep_orphaned_streams(&mut self) {
+    /// `AwaitingHost` tiles are fed by the host decoder, not a fetch, so they
+    /// are only dropped when `drop_awaiting_host` says the exit tears them down.
+    fn sweep_orphaned_streams(&mut self, drop_awaiting_host: bool) {
         let fed: BTreeSet<BlockKey> = self
             .fetches
             .values()
@@ -317,7 +330,9 @@ impl Engine {
             .collect();
         for key in self.blocks.keys().copied().collect::<Vec<_>>() {
             if !fed.contains(&key) {
-                self.drop_if(&key, |r| r == Residency::Streaming);
+                self.drop_if(&key, |r| {
+                    r == Residency::Streaming || drop_awaiting_host && r == Residency::AwaitingHost
+                });
             }
         }
     }
@@ -890,6 +905,28 @@ mod tests {
                 err: ExecError::SourceReplaced(s),
             } if *query == q && *s == source
         )));
+    }
+
+    #[test]
+    fn superseding_a_failed_query_still_reports_its_failure() {
+        for supersede in [
+            Engine::supersede_active as fn(&mut Engine),
+            |e: &mut Engine| {
+                e.submit_probe(&[]);
+            },
+        ] {
+            let mut e = Engine::new(Config::default());
+            let q = e.submit_probe(&[]);
+            e.query.as_mut().unwrap().fail(ExecError::InvalidInputs);
+            supersede(&mut e);
+            assert!(e.pending_actions.iter().any(|a| matches!(
+                a,
+                Action::Failed {
+                    query,
+                    err: ExecError::InvalidInputs,
+                } if *query == q
+            )));
+        }
     }
 
     /// What each exit must release or preserve.

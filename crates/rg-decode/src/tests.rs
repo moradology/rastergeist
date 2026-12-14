@@ -497,3 +497,121 @@ fn zstd_window_beyond_worker_credit_requests_local_retry() {
     ));
     assert_eq!(w.reserved(), 0);
 }
+
+fn native(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
+    let mut b = block(idx, offset, len);
+    b.jpeg_path = JpegPath::Native;
+    b.sink_mode = SinkMode::Full;
+    b.spec.compression = Compression::Jpeg;
+    b
+}
+
+fn external_state(w: &DecodeWorker, b: &BlockDescriptor) -> Option<ExternalState> {
+    match &w.slots.get(&(b.key, b.generation))?.body {
+        Body::External { state, .. } => Some(*state),
+        _ => None,
+    }
+}
+
+#[test]
+fn failed_fetch_end_fails_only_receiving_native_tiles() {
+    // Three native tiles share one GET: the first is ready, the second was
+    // already sent to the host, the third is still receiving.
+    let ready = native(0, 0, 8);
+    let sent = native(1, 8, 8);
+    let receiving = native(2, 16, 8);
+    let d = desc(vec![ready, sent, receiving]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    w.ingest(d.fetch, &[1; 20]).unwrap();
+    assert_eq!(external_state(&w, &ready), Some(ExternalState::Ready));
+    assert_eq!(
+        external_state(&w, &receiving),
+        Some(ExternalState::Receiving)
+    );
+    // Stand in for `next_event` handing the second tile to the host decoder.
+    if let Body::External { state, .. } = &mut w.slots.get_mut(&(sent.key, 11)).unwrap().body {
+        *state = ExternalState::Sent;
+    }
+    w.fetch_end(d.fetch, false).unwrap();
+    let end = |w: &DecodeWorker, b: &BlockDescriptor| w.slots[&(b.key, b.generation)].end;
+    assert_eq!(end(&w, &ready), None);
+    assert_eq!(end(&w, &sent), None);
+    assert_eq!(end(&w, &receiving), Some(BlockEnd::Failed));
+    assert_eq!(external_state(&w, &ready), Some(ExternalState::Ready));
+    // The host result still settles the sent tile after the GET died.
+    let bytes = sent.spec.total_decoded_bytes().unwrap();
+    w.complete_external(sent.key, sent.generation, vec![7; bytes])
+        .unwrap();
+    assert_eq!(
+        end(&w, &sent),
+        Some(BlockEnd::Settled {
+            rows: sent.spec.height
+        })
+    );
+    // A truncated (ok) end follows the same rule.
+    let d2 = FetchDescriptor {
+        fetch: FetchId(9007199254740995),
+        ..desc(vec![native(5, 0, 8), native(6, 8, 8)])
+    };
+    open(&mut w, &d2);
+    w.ingest(d2.fetch, &[1; 12]).unwrap();
+    assert!(matches!(
+        w.fetch_end(d2.fetch, true),
+        Err(DecodeError::Range(_))
+    ));
+    assert_eq!(w.slots[&(d2.blocks[0].key, 11)].end, None);
+    assert_eq!(w.slots[&(d2.blocks[1].key, 11)].end, Some(BlockEnd::Failed));
+}
+
+#[test]
+fn failed_fetch_end_retains_complete_staged_codec_slices() {
+    let b = block(0, 0, 32);
+    let d = desc(vec![b]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    let input: Vec<_> = (0..32).collect();
+    // The whole block arrived, but six of its eight rows wait for slab credit.
+    w.ingest(d.fetch, &input).unwrap();
+    assert!(w.staged.as_ref().unwrap().slices[0].completes_block);
+    w.fetch_end(d.fetch, false).unwrap();
+    assert!(w.staged.is_some());
+    let mut seen = BTreeMap::new();
+    let mut settled = None;
+    while let Some(e) = w.next_event(4) {
+        match e {
+            Event::Strip {
+                key,
+                generation,
+                rows,
+                bytes,
+                ..
+            } => {
+                seen.entry(key)
+                    .or_insert_with(Vec::new)
+                    .extend_from_slice(bytes);
+                w.ack_rows(key, generation, rows.end);
+            }
+            Event::Block { kind, .. } => settled = Some(kind),
+            _ => {}
+        }
+    }
+    assert_eq!(seen[&b.key], input);
+    assert_eq!(settled, Some(BlockEnd::Settled { rows: 8 }));
+    assert!(!w.has_fetch(d.fetch));
+    assert_eq!(w.reserved(), 0);
+}
+
+#[test]
+fn failed_fetch_end_drops_incomplete_staged_codec_slices() {
+    let b = block(0, 0, 32);
+    let d = desc(vec![b]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    let input: Vec<_> = (0..32).collect();
+    w.ingest(d.fetch, &input[..24]).unwrap();
+    assert!(!w.staged.as_ref().unwrap().slices[0].completes_block);
+    w.fetch_end(d.fetch, false).unwrap();
+    assert!(w.staged.is_none());
+    assert_eq!(w.slots[&(b.key, 11)].end, Some(BlockEnd::Failed));
+}

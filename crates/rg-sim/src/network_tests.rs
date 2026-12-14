@@ -7,7 +7,7 @@ use rg_plan::InputBinding;
 
 const H1: Transport = Transport::Http1 { connections: 6 };
 fn submit_probe(engine: &mut Engine, source: SourceId) -> FetchId {
-    engine.submit(QuerySpec {
+    let q = engine.submit(QuerySpec {
         inputs: vec![InputBinding::fixed(source, 0, 0)],
         window: Rect::new(0, 0, 1, 1),
         reproj: None,
@@ -19,11 +19,17 @@ fn submit_probe(engine: &mut Engine, source: SourceId) -> FetchId {
             histogram: None,
         },
     });
+    let mut action = engine.poll(WorkBudget::UNLIMITED);
+    // A superseded query whose GET already failed still reports that failure.
+    while let Action::Failed { query, .. } = action {
+        assert_ne!(query, q);
+        action = engine.poll(WorkBudget::UNLIMITED);
+    }
     let Action::Fetch {
         id, offset, len, ..
-    } = engine.poll(WorkBudget::UNLIMITED)
+    } = action
     else {
-        panic!("expected metadata probe")
+        panic!("expected metadata probe, got {action:?}")
     };
     engine
         .response_begin(id, &ResponseMeta::partial(offset..offset + len, 1 << 32))

@@ -74,15 +74,34 @@ pub enum DecodeError {
     Format(#[from] FormatError),
 }
 
+/// Lifecycle of a native-JPEG tile handed to the host decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalState {
+    /// Compressed bytes are still arriving; a failed or truncated body fails it.
+    Receiving,
+    /// Every byte arrived; waiting to be sent to the host. Survives fetch end.
+    Ready,
+    /// The host owns the decode; only its result (or fallback) settles the slot.
+    Sent,
+}
+
 enum Body {
     Codec(Box<StreamBlockDecoder>),
     // Compressed bytes remain available until native decode succeeds or falls back.
-    External {
-        tile: Vec<u8>,
-        ready: bool,
-        sent: bool,
-    },
+    External { tile: Vec<u8>, state: ExternalState },
     Pixels(Vec<u8>),
+}
+
+impl Body {
+    /// Still waiting for bytes from the network: the only state a failed or
+    /// truncated fetch can fail.
+    fn receiving(&self) -> bool {
+        match self {
+            Body::Codec(_) => true,
+            Body::External { state, .. } => *state == ExternalState::Receiving,
+            Body::Pixels(_) => false,
+        }
+    }
 }
 
 type SlotId = (BlockKey, u32);
@@ -137,9 +156,11 @@ impl Slot {
                 }
                 Ok((n, done))
             }
-            Body::External { tile, ready, .. } => {
+            Body::External { tile, state } => {
                 tile.extend_from_slice(input);
-                *ready |= last;
+                if last && *state == ExternalState::Receiving {
+                    *state = ExternalState::Ready;
+                }
                 Ok((input.len(), true))
             }
             Body::Pixels(_) => Ok((input.len(), true)),
@@ -347,8 +368,7 @@ impl DecodeWorker {
                     .map_err(|_| DescError("JPEG tile allocation"))?;
                 Body::External {
                     tile,
-                    ready: false,
-                    sent: false,
+                    state: ExternalState::Receiving,
                 }
             } else {
                 let mut d = StreamBlockDecoder::with_mode(b.spec, Vec::new(), tables, b.sink_mode)
@@ -527,14 +547,30 @@ impl DecodeWorker {
         let f = &self.transport[&id];
         let truncated = f.cursor != f.range.end;
         if !ok || truncated {
-            if self.staged.as_ref().is_some_and(|s| s.fetch == id) {
-                self.staged = None;
+            // Staged slices of blocks whose final byte already arrived are
+            // complete input waiting only for slab credit: keep them.
+            let mut complete = std::collections::BTreeSet::new();
+            if let Some(staged) = self.staged.as_mut().filter(|s| s.fetch == id) {
+                complete.extend(
+                    staged
+                        .slices
+                        .iter()
+                        .filter(|s| s.completes_block)
+                        .map(|s| s.key),
+                );
+                staged.slices.retain(|s| complete.contains(&s.key));
+                if staged.slices.is_empty() {
+                    self.staged = None;
+                }
             }
-            for slot in self
-                .slots
-                .values_mut()
-                .filter(|s| s.fetch == id && s.end.is_none())
-            {
+            // Only slots still receiving bytes fail. A fully received native
+            // JPEG tile (ready or sent to the host) settles through the host.
+            for slot in self.slots.values_mut().filter(|s| {
+                s.fetch == id
+                    && s.end.is_none()
+                    && s.body.receiving()
+                    && !complete.contains(&s.desc.key)
+            }) {
                 slot.end = Some(BlockEnd::Failed);
             }
         }
@@ -608,8 +644,7 @@ impl DecodeWorker {
             let ready = matches!(
                 s.body,
                 Body::External {
-                    ready: true,
-                    sent: false,
+                    state: ExternalState::Ready,
                     ..
                 }
             );
@@ -654,10 +689,10 @@ impl DecodeWorker {
                     kind: BlockEnd::NeedsLocal,
                 });
             }
-            let Body::External { sent, .. } = &mut self.slots.get_mut(&id).unwrap().body else {
+            let Body::External { state, .. } = &mut self.slots.get_mut(&id).unwrap().body else {
                 unreachable!()
             };
-            *sent = true;
+            *state = ExternalState::Sent;
             return Some(Event::External {
                 fetch,
                 key,
@@ -691,7 +726,14 @@ impl DecodeWorker {
             .slots
             .get_mut(&(key, generation))
             .ok_or(DecodeError::Inactive)?;
-        if !matches!(s.body, Body::External { sent: true, .. }) || s.end.is_some() {
+        if !matches!(
+            s.body,
+            Body::External {
+                state: ExternalState::Sent,
+                ..
+            }
+        ) || s.end.is_some()
+        {
             return Err(DecodeError::External);
         }
         s.body = Body::Pixels(Vec::new());
@@ -710,8 +752,13 @@ impl DecodeWorker {
             .slots
             .get_mut(&(key, generation))
             .ok_or(DecodeError::Inactive)?;
-        if !matches!(s.body, Body::External { sent: true, .. })
-            || s.end.is_some()
+        if !matches!(
+            s.body,
+            Body::External {
+                state: ExternalState::Sent,
+                ..
+            }
+        ) || s.end.is_some()
             || pixels.len() != s.desc.spec.total_decoded_bytes()?
         {
             return Err(DecodeError::External);
@@ -729,7 +776,8 @@ impl DecodeWorker {
             .get_mut(&(key, generation))
             .ok_or(DecodeError::Inactive)?;
         let Body::External {
-            tile, sent: true, ..
+            tile,
+            state: ExternalState::Sent,
         } = &s.body
         else {
             return Err(DecodeError::External);

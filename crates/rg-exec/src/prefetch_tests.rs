@@ -178,7 +178,9 @@ fn promotion_replays_prefix_then_releases_compressed_sibling_on_completion() {
     assert!(e.fetches.contains_key(&id));
     e.cancel_active();
     assert!(!e.fetches.contains_key(&id));
-    assert_eq!(e.prefetch_stats().miss_bytes, 16);
+    // A hard cancel never tested the sibling's prediction: refunded, not missed.
+    let stats = e.prefetch_stats();
+    assert_eq!((stats.miss_bytes, stats.pending_bytes), (0, 0));
 }
 
 #[test]
@@ -210,9 +212,11 @@ fn cancelling_a_compressed_sibling_preserves_the_finished_share_awaiting_replay(
         panic!("duplicate GET for a complete share")
     });
     assert_eq!(pixels, vec![78.; 16]);
+    // Disabling prefetch cancels the sibling: its bytes are refunded, not missed.
+    let stats = e.prefetch_stats();
     assert_eq!(
-        (e.prefetch_stats().hit_bytes, e.prefetch_stats().miss_bytes),
-        (16, 16)
+        (stats.hit_bytes, stats.miss_bytes, stats.pending_bytes),
+        (16, 0, 0)
     );
 }
 
@@ -374,7 +378,7 @@ fn idle_forecast_orders_compressed_and_decoded_warm_by_touch_then_key() {
             .store
             .eviction_candidate(|k, b| e.score_bucket(k, b.block.len as usize, false));
         assert_eq!(candidate, Some(wanted));
-        e.remove_compressed(wanted);
+        e.remove_compressed(wanted, prefetch::RemovalCause::Evicted);
         e.trim_pools_for(e.arena.budget());
         let needed = e.arena.free() + 1;
         assert!(e.evict_for(needed, 0, &BTreeSet::new()));
@@ -472,10 +476,13 @@ fn forecast_ticks_bound_source_work_and_supersede_queued_ranges() {
         groups.push(vec![InputBinding::auto(id, 0)]);
     }
     e.prefetch.native = true;
-    e.last_rendered_layers = Some((
-        groups,
-        QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
-    ));
+    e.last_rendered = Some(Rendered {
+        groups: groups,
+        program: QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
+        levels: Vec::new(),
+        scene_programs: Vec::new(),
+        scene_keys: Vec::new(),
+    });
     let mut seen = BTreeSet::new();
     e.set_forecast(Some(moving()));
     for _ in 0..5 {
@@ -512,10 +519,13 @@ fn wide_native_group_finishes_common_grid_before_projecting_its_members() {
         e.register_source_index(id, base.clone());
         bindings.push(InputBinding::auto(id, 0));
     }
-    e.last_rendered_layers = Some((
-        vec![bindings],
-        QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
-    ));
+    e.last_rendered = Some(Rendered {
+        groups: vec![bindings],
+        program: QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
+        levels: Vec::new(),
+        scene_programs: Vec::new(),
+        scene_keys: Vec::new(),
+    });
     e.prefetch.native = true;
     e.set_forecast(Some(moving()));
     e.forecast_tick();
@@ -839,4 +849,208 @@ fn governor_disable_during_promoted_get_clears_pending_bytes() {
     assert_eq!(e.prefetch.governor.stats.pending_bytes, 0);
     // The promoted foreground fetch itself must not be cancelled.
     assert!(e.fetches.get(&id).is_some());
+}
+
+/// A complete compressed entry with no producer: evictable.
+fn cached(e: &mut Engine, b: CoalescedBlock) {
+    let id = issued(e, &[b]);
+    let entry = e.prefetch.store.entries.get_mut(&b.key).unwrap();
+    entry.bytes.resize(b.len as usize, 0);
+    entry.producer = None;
+    e.fetches.remove(&id);
+}
+
+#[test]
+fn removal_cause_scores_evictions_and_expiry_but_refunds_cancellations() {
+    let mut e = engine();
+    index(&mut e, 4, 4, 16, Compression::None);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| block(i, 16));
+    for k in [a, b, c] {
+        cached(&mut e, k);
+    }
+    let _live = issued(&mut e, &[d]);
+    assert_eq!(e.prefetch_stats().pending_bytes, 64);
+    e.remove_compressed(a.key, prefetch::RemovalCause::Evicted);
+    e.remove_compressed(b.key, prefetch::RemovalCause::Expired);
+    let stats = e.prefetch_stats();
+    assert_eq!((stats.miss_bytes, stats.pending_bytes), (32, 32));
+    // Source invalidation and a hard cancel only refund.
+    e.clear_source_prefetch(SOURCE);
+    e.cancel_active();
+    let stats = e.prefetch_stats();
+    assert_eq!((stats.miss_bytes, stats.pending_bytes), (32, 0));
+    assert!(e.prefetch.store.entries.is_empty());
+    assert_eq!(e.prefetch.store.reserved, 0);
+}
+
+#[test]
+fn expiry_with_a_live_producer_still_scores_a_miss() {
+    let mut e = engine();
+    index(&mut e, 4, 1, 16, Compression::None);
+    let b = block(0, 16);
+    let id = issued(&mut e, &[b]);
+    e.prefetch.next_expiry = Some(0.);
+    e.expire_speculative(60_000.);
+    assert!(!e.fetches.contains_key(&id));
+    let stats = e.prefetch_stats();
+    assert_eq!((stats.miss_bytes, stats.pending_bytes), (16, 0));
+}
+
+#[test]
+fn dispatch_speculative_preflights_eviction_before_touching_cache_or_span() {
+    let mut e = engine();
+    e.cfg.compressed_bytes = 32;
+    index(&mut e, 4, 4, 16, Compression::None);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| block(i, 16));
+    // One evictable entry and one still being produced fill the budget.
+    cached(&mut e, c);
+    let producer = issued(&mut e, &[d]);
+    e.set_forecast(Some(moving()));
+    let span = CoalescedRange {
+        object: rg_core::ObjectId::ROOT,
+        source: SOURCE,
+        start: a.offset,
+        end: b.offset + u64::from(b.len),
+        blocks: vec![a, b],
+    };
+    e.prefetch.predicted.insert(a.key, 0.9);
+    e.prefetch.predicted.insert(b.key, 0.9);
+    e.prefetch.ranges.push_back(span);
+    let before = e.prefetch_stats();
+    // 32 bytes are needed but only 16 are evictable: nothing is evicted or
+    // scored, and the span stays queued.
+    assert!(e.dispatch_speculative().is_none());
+    assert!(e.prefetch.store.entries.contains_key(&c.key));
+    assert_eq!(e.prefetch.ranges.len(), 1);
+    let after = e.prefetch_stats();
+    assert_eq!(
+        (after.miss_bytes, after.pending_bytes),
+        (before.miss_bytes, before.pending_bytes)
+    );
+    // Once the producer finishes, both entries are evictable and it dispatches.
+    e.prefetch
+        .store
+        .entries
+        .get_mut(&d.key)
+        .unwrap()
+        .bytes
+        .resize(16, 0);
+    e.prefetch.store.entries.get_mut(&d.key).unwrap().producer = None;
+    e.fetches.remove(&producer);
+    assert!(matches!(
+        e.dispatch_speculative(),
+        Some(Action::Fetch { .. })
+    ));
+    assert!(e.prefetch.ranges.is_empty());
+    assert!(!e.prefetch.store.entries.contains_key(&c.key));
+    assert!(!e.prefetch.store.entries.contains_key(&d.key));
+}
+
+#[test]
+fn same_revision_stream_failure_replays_without_invalidating_the_source() {
+    let mut e = engine();
+    index(&mut e, 4, 3, 16, Compression::None);
+    let [a, b, c] = [0, 1, 2].map(|i| block(i, 16));
+    let serve = |e: &mut Engine, id: FetchId, off: u64, len: u64| {
+        e.response_begin(id, &response(off, len as usize, "v1"))
+            .unwrap();
+        e.ingest_bytes(id, &vec![3; len as usize]).unwrap();
+        e.fetch_end(id, Ok(()));
+    };
+    // Tile `a` is decoded and settled by an earlier view; `c` sits complete
+    // in the compressed store.
+    let first = submit(&mut e, Rect::new(0, 0, 4, 4));
+    assert_eq!(drain(&mut e, first, serve), vec![3.; 16]);
+    assert!(e.blocks.contains_key(&a.key));
+    cached(&mut e, c);
+    // The active view's speculative stream for `b` fails mid-replay.
+    let q = submit(&mut e, Rect::new(4, 0, 8, 4));
+    cached(&mut e, b);
+    let generation = e.blocks.get(&b.key).map(|cb| cb.generation);
+    assert!(
+        e.replay_active_query(ReplayCause::SpeculativeStreamFailed {
+            source: SOURCE,
+            key: Some(b.key),
+        })
+        .unwrap()
+    );
+    assert_eq!(e.query.as_ref().map(|q| q.id), Some(q));
+    // Same revision: settled blocks and unrelated compressed bytes survive;
+    // only the failed key's compressed entry (and its partial block) go.
+    assert!(e.blocks.contains_key(&a.key));
+    assert!(e.prefetch.store.entries.contains_key(&c.key));
+    assert!(!e.prefetch.store.entries.contains_key(&b.key));
+    assert!(generation.is_none() || e.blocks.get(&b.key).map(|cb| cb.generation) != generation);
+    assert_eq!(drain(&mut e, q, serve), vec![3.; 16]);
+
+    // A validator change is revision-changing: everything for the source goes.
+    let q = submit(&mut e, Rect::new(8, 0, 12, 4));
+    assert!(
+        e.replay_active_query(ReplayCause::SpeculativeValidatorChanged { source: SOURCE })
+            .unwrap()
+    );
+    assert!(!e.blocks.contains_key(&a.key));
+    assert!(e.prefetch.store.entries.is_empty());
+    assert_eq!(e.query.as_ref().map(|q| q.id), Some(q));
+}
+
+#[test]
+fn replay_under_the_same_query_id_advances_the_run_incarnation() {
+    let mut e = engine();
+    index(&mut e, 256, 2, 4096, Compression::Deflate);
+    let q = submit(&mut e, Rect::new(0, 0, 512, 256));
+    let before = e.run_incarnation();
+    assert!(
+        e.replay_active_query(ReplayCause::SpeculativeStreamFailed {
+            source: SOURCE,
+            key: None,
+        })
+        .unwrap()
+    );
+    // Same id, new run: drivers holding pre-restart output must be able to tell.
+    assert_eq!(e.active_query_id(), Some(q));
+    assert_ne!(e.run_incarnation(), before);
+}
+
+#[test]
+fn governor_refund_restores_probation_allowance() {
+    use crate::compressed::Governor;
+    let mut g = Governor::default();
+    assert_eq!(g.stats.state, GovernorState::Probation);
+    assert_eq!(g.allowance(), 1 << 20);
+
+    // Issue and cancel the full 1 MiB probation budget: allowance must recover.
+    g.issue(1 << 20, 0.8);
+    assert_eq!(g.allowance(), 0);
+    g.refund(1 << 20);
+    assert_eq!(g.stats.pending_bytes, 0);
+    assert_eq!(g.allowance(), 1 << 20);
+
+    // Partial resolution caps the refund to the remaining probation budget.
+    g.issue(256 << 10, 0.8);
+    g.resolve(256 << 10, 0.8, true, 0., 0.4);
+    assert_eq!(g.stats.state, GovernorState::Probation);
+    g.issue(768 << 10, 0.8);
+    assert_eq!(g.allowance(), 0);
+    g.refund(768 << 10);
+    assert_eq!(g.allowance(), 768 << 10);
+}
+
+#[test]
+fn coalesced_speculative_expiry_scores_all_siblings_as_misses() {
+    let mut e = engine();
+    let a = block(0, 16);
+    let b = block(1, 16);
+    let id = issued(&mut e, &[a, b]);
+    assert!(e.fetches.get(&id).is_some());
+    assert_eq!(e.prefetch.governor.stats.pending_bytes, 32);
+
+    // Both blocks expire simultaneously on the shared speculative GET.
+    e.prefetch.next_expiry = Some(30_000.);
+    e.expire_speculative(30_000.);
+
+    assert_eq!(e.prefetch.governor.stats.miss_bytes, 32);
+    assert_eq!(e.prefetch.governor.stats.pending_bytes, 0);
+    assert!(e.prefetch.store.entries.is_empty());
+    assert!(e.fetches.get(&id).is_none());
 }

@@ -716,18 +716,41 @@ impl Engine {
         self.invalidate_source_state(source);
     }
 
+    /// Drop the published view's groups (and their levels) that reference the
+    /// replaced `source`, so readouts never resolve the old revision's layout.
+    /// Groups are emptied in place: scene indices (per-scene programs,
+    /// composite winners) stay aligned, and an empty group reads as no data
+    /// rather than falling back to another source.
+    fn drop_rendered_groups(&mut self, source: SourceId) {
+        let Some(rendered) = self.last_rendered.as_mut() else {
+            return;
+        };
+        for group in rendered.groups.iter_mut().chain(&mut rendered.levels) {
+            if group.iter().any(|b| b.source == source) {
+                group.clear();
+            }
+        }
+        // A level resolved from a dropped group goes with it, and vice versa.
+        for (group, level) in rendered.groups.iter_mut().zip(&mut rendered.levels) {
+            if group.is_empty() || level.is_empty() {
+                group.clear();
+                level.clear();
+            }
+        }
+    }
+
     pub(super) fn invalidate_source_state(&mut self, source: SourceId) {
         self.clear_source_prefetch(source);
         if self
-            .last_rendered_levels
-            .iter()
-            .flatten()
-            .any(|b| b.source == source)
+            .last_rendered
+            .as_ref()
+            .is_some_and(|r| r.references(source))
         {
             self.readout_cache.trim(&mut self.arena, 0);
             // Readout used the previous revision to prove losing values valid.
             self.composite_key_first = false;
             self.composite_key_first_skipped.clear();
+            self.drop_rendered_groups(source);
         }
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);

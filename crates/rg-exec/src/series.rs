@@ -118,9 +118,9 @@ impl Engine {
     fn series_groups(&self, scenes: &[MosaicScene], level: SeriesLevel) -> Vec<Vec<InputBinding>> {
         let mut resolved = BTreeMap::new();
         if level == SeriesLevel::Render
-            && let Some((groups, _)) = &self.last_rendered_layers
+            && let Some(Rendered { groups, levels, .. }) = &self.last_rendered
         {
-            resolved.extend(groups.iter().zip(&self.last_rendered_levels));
+            resolved.extend(groups.iter().zip(levels));
         }
         scenes
             .iter()
@@ -330,7 +330,14 @@ impl Engine {
         level: SeriesLevel,
         companions: bool,
     ) -> Vec<SeriesSample> {
-        let Some((groups, program)) = self.last_rendered_layers.as_ref() else {
+        let Some(Rendered {
+            groups,
+            program,
+            levels,
+            scene_programs,
+            ..
+        }) = self.last_rendered.as_ref()
+        else {
             let Some(id) = self.sources.first_ready() else {
                 return Vec::new();
             };
@@ -344,19 +351,19 @@ impl Engine {
                 companions,
             );
         };
-        let groups =
-            if level == SeriesLevel::Render && self.last_rendered_levels.len() == groups.len() {
-                self.last_rendered_levels.clone()
-            } else {
-                groups.clone()
-            };
+        let groups = if level == SeriesLevel::Render && levels.len() == groups.len() {
+            levels.clone()
+        } else {
+            groups.clone()
+        };
+        let scene_programs = scene_programs.clone();
         self.read_series(
             &groups,
             x,
             y,
             level,
             &program.clone(),
-            &self.scene_programs.clone(),
+            &scene_programs,
             companions,
         )
     }

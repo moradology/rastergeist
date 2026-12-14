@@ -156,6 +156,9 @@ pub struct Session {
     /// A polled record the host's buffer could not hold yet (see [`Session::peek_len`]); the
     /// next [`Session::poll`] returns it before advancing the engine.
     held: Option<PollRecord>,
+    /// [`Engine::run_incarnation`] when `held` was produced. A replay restarts its run under
+    /// the same `QueryId`, so the id alone cannot tell a held pre-restart strip from a live one.
+    held_incarnation: u64,
     /// Terminal events produced alongside a `Rejected` command, held until the
     /// next accepted command so wire encoding (`Err(msg)`) never drops them.
     pending_terminals: Vec<Terminal>,
@@ -204,6 +207,7 @@ impl Session {
             held_view: None,
             latest: None,
             held: None,
+            held_incarnation: 0,
             pending_terminals: Vec::new(),
             registry: Registry::default(),
         }
@@ -982,6 +986,9 @@ impl Session {
                 let credit = self.engine.read_credit(fetch, limit as usize);
                 if credit == 0 && limit != 0 {
                     self.parked_reads.insert(fetch, limit);
+                } else {
+                    // The host holds this credit now; an older parked request is answered.
+                    self.parked_reads.remove(&fetch);
                 }
                 return vec![Event::Reply(Reply::ReadCredit(credit as u32))];
             }
@@ -991,16 +998,19 @@ impl Session {
             }
             Cmd::CancelActive => {
                 self.engine.cancel_active();
+                self.prune_parked_reads();
                 return self.cancel_run(self.active);
             }
             Cmd::Cancel(query) => {
                 if self.active == Some(query) {
                     self.engine.cancel_active();
+                    self.prune_parked_reads();
                     return self.cancel_run(Some(query));
                 }
             }
             Cmd::SupersedeActive => {
                 self.engine.supersede_active();
+                self.prune_parked_reads();
                 return self
                     .active
                     .and_then(|q| self.finish(q, RunOutcome::Superseded { by: None }))
@@ -1159,6 +1169,7 @@ impl Session {
                 } else {
                     Err("host fetch failed".to_string())
                 };
+                self.parked_reads.remove(&fetch);
                 self.engine.fetch_end(fetch, res);
             }
             Cmd::FetchFail { fetch, reason } => {
@@ -1167,11 +1178,19 @@ impl Session {
                 } else {
                     reason
                 };
+                self.parked_reads.remove(&fetch);
                 self.engine.fetch_end(fetch, Err(reason));
             }
             Cmd::ReleaseFrag(token) => self.release_frag(token),
         }
         Vec::new()
+    }
+
+    /// Drop parked read-credit requests whose fetch the engine no longer tracks (a cancel
+    /// tears its fetches down); otherwise `advance` would grant credit to a dead fetch.
+    fn prune_parked_reads(&mut self) {
+        let engine = &self.engine;
+        self.parked_reads.retain(|&id, _| engine.has_fetch(id));
     }
 
     fn cancel_run(&mut self, query: Option<QueryId>) -> Vec<Event> {
@@ -1261,7 +1280,9 @@ impl Session {
         let Some(r) = &self.held else {
             return;
         };
-        if let Payload::Fetch { id, .. } | Payload::DecodeFetch { id, .. } = r.payload
+        if let Payload::Fetch { id, .. }
+            | Payload::DecodeFetch { id, .. }
+            | Payload::ReadCredit { id, .. } = r.payload
             && !self.engine.has_fetch(FetchId(id))
         {
             self.held = None;
@@ -1269,22 +1290,25 @@ impl Session {
             return;
         }
         let q = QueryId(r.query);
+        let active = self.engine.active_query_id();
+        // The run that produced the record was replaced, possibly by a replay under `q`.
+        let restarted = self.held_incarnation != self.engine.run_incarnation();
         let stale = match r.tag {
             PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
-            PollTag::NativeStrip | PollTag::NativeBandStrip => {
-                self.engine.active_query_id() != Some(q)
-            }
+            PollTag::NativeStrip | PollTag::NativeBandStrip => active != Some(q) || restarted,
+            // A finished or superseded query's pixels still belong to it (the host routes by
+            // id); only a restart under the same id makes them pre-restart garbage.
+            PollTag::Emit => restarted && active == Some(q),
             _ => false,
         };
         if stale {
             self.held_view = None;
             if let Some(PollRecord {
-                payload: Payload::NativeStrip { token, .. },
+                payload: Payload::NativeStrip { token, .. } | Payload::Emit { token, .. },
                 ..
             }) = self.held.take()
             {
-                self.frags.remove(&token);
-                self.engine.release(FragToken(token));
+                self.release_frag(FragToken(token));
             }
         }
     }
@@ -1297,6 +1321,7 @@ impl Session {
         self.discard_stale_held();
         if self.held.is_none() {
             self.held = Some(self.advance(budget));
+            self.held_incarnation = self.engine.run_incarnation();
         }
         self.held.as_ref().map_or(0, |r| r.encode().len())
     }
@@ -1308,6 +1333,7 @@ impl Session {
     /// is dropped here so that no query ever reports two terminals. The drop spends this
     /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
     fn advance(&mut self, budget: WorkBudget) -> PollRecord {
+        self.prune_parked_reads();
         if let Some((id, bytes)) = self.parked_reads.iter().find_map(|(&id, &limit)| {
             let bytes = self.engine.read_credit(id, limit as usize) as u32;
             (bytes != 0).then_some((id, bytes))
@@ -1442,11 +1468,14 @@ impl Session {
                     },
                 }
             }
-            Action::Cancel { id } => PollRecord {
-                tag: PollTag::CancelFetch,
-                query: self.query_hint(),
-                payload: Payload::CancelFetch { id: id.0 },
-            },
+            Action::Cancel { id } => {
+                self.parked_reads.remove(&id);
+                PollRecord {
+                    tag: PollTag::CancelFetch,
+                    query: self.query_hint(),
+                    payload: Payload::CancelFetch { id: id.0 },
+                }
+            }
             Action::PlannedGeometry(_) => unreachable!("sessions enable the GPU residency ledger"),
             Action::NativeBandStrip {
                 query,
@@ -1856,5 +1885,213 @@ fn summarize(s: &QueryStats) -> DoneSummary {
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod held_run_tests {
+    //! Held-record run incarnation and parked read-credit lifetime. These reach into the
+    //! session's private hold/park state, so they live beside it.
+    use super::*;
+
+    /// A running probe whose first record is a metadata GET for an unregistered source.
+    fn probing() -> (Session, QueryId, FetchId) {
+        let mut s = Session::new(SessionConfig::default());
+        let q = s
+            .command(Cmd::Submit(Submit::Probe { sources: vec![3] }))
+            .iter()
+            .find_map(|e| match e {
+                Event::Submitted { query, .. } => Some(*query),
+                _ => None,
+            })
+            .expect("probe submitted");
+        let id = (0..16)
+            .find_map(|_| match s.poll(WorkBudget::UNLIMITED).payload {
+                Payload::Fetch { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("metadata request");
+        assert_eq!(s.engine.active_query_id(), Some(q));
+        (s, q, FetchId(id))
+    }
+
+    fn strip(q: QueryId, token: u64) -> PollRecord {
+        PollRecord {
+            tag: PollTag::NativeStrip,
+            query: q.0,
+            payload: Payload::NativeStrip {
+                group: 0,
+                tile_id: 1,
+                ifd: 0,
+                tx: 0,
+                ty: 0,
+                row_start: 0,
+                row_count: 1,
+                tile_w: 1,
+                tile_h: 1,
+                format: 0,
+                token,
+                len: 0,
+            },
+        }
+    }
+
+    fn emit(q: QueryId, token: u64) -> PollRecord {
+        PollRecord {
+            tag: PollTag::Emit,
+            query: q.0,
+            payload: Payload::Emit {
+                rect: [0, 0, 1, 1],
+                format: 0,
+                token,
+                len: 0,
+            },
+        }
+    }
+
+    /// Hold `record` as if `peek_len` had produced it `runs_ago` engine runs earlier.
+    fn hold(s: &mut Session, record: PollRecord, token: u64, runs_ago: u64) {
+        s.frags.insert(token, Frag::Pixels(Vec::new()));
+        s.held = Some(record);
+        s.held_incarnation = s.engine.run_incarnation().wrapping_sub(runs_ago);
+    }
+
+    #[test]
+    fn replay_under_the_same_query_id_discards_held_pre_restart_strips() {
+        for (make, tag) in [
+            (
+                strip as fn(QueryId, u64) -> PollRecord,
+                PollTag::NativeStrip,
+            ),
+            (emit, PollTag::Emit),
+        ] {
+            // Same run: the held record is delivered intact.
+            let (mut s, q, _) = probing();
+            hold(&mut s, make(q, 41), 41, 0);
+            assert_eq!(s.poll(WorkBudget(0)).tag, tag);
+
+            // The engine restarted `q` (same id) after the record was produced: the
+            // pre-restart record and its fragment are dropped instead of delivered.
+            let (mut s, q, _) = probing();
+            hold(&mut s, make(q, 42), 42, 1);
+            assert_eq!(s.peek_len(WorkBudget(0)), s.peek_len(WorkBudget(0)));
+            assert!(!s.frags.contains_key(&42));
+            assert_ne!(s.poll(WorkBudget(0)).tag, tag);
+        }
+    }
+
+    #[test]
+    fn a_new_query_keeps_a_held_emit_of_its_predecessor() {
+        // Pixels of a different (superseded) query still belong to it: only a restart
+        // under the same id invalidates them.
+        let (mut s, q, _) = probing();
+        hold(&mut s, emit(QueryId(q.0 + 1000), 7), 7, 1);
+        assert_eq!(s.poll(WorkBudget(0)).tag, PollTag::Emit);
+        assert!(s.frags.contains_key(&7));
+    }
+
+    #[test]
+    fn engine_run_incarnation_advances_on_every_start() {
+        let (mut s, _, _) = probing();
+        let before = s.engine.run_incarnation();
+        s.command(Cmd::Submit(Submit::Probe { sources: vec![4] }));
+        assert_ne!(s.engine.run_incarnation(), before);
+    }
+
+    #[test]
+    fn nonzero_read_credit_reply_clears_a_parked_read() {
+        let (mut s, _, fetch) = probing();
+        s.parked_reads.insert(fetch, 64);
+        assert_eq!(
+            s.command(Cmd::ReadCredit { fetch, limit: 64 }),
+            [Event::Reply(Reply::ReadCredit(64))]
+        );
+        assert!(s.parked_reads.is_empty());
+    }
+
+    #[test]
+    fn fetch_end_and_fetch_fail_clear_parked_reads() {
+        for fail in [false, true] {
+            let (mut s, _, fetch) = probing();
+            s.parked_reads.insert(fetch, 64);
+            if fail {
+                s.command(Cmd::FetchFail {
+                    fetch,
+                    reason: String::new(),
+                });
+            } else {
+                s.command(Cmd::FetchEnd { fetch, ok: false });
+            }
+            assert!(s.parked_reads.is_empty());
+            // No credit is ever granted to the ended fetch.
+            for _ in 0..8 {
+                assert_ne!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::ReadCredit);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_clears_parked_reads_of_torn_down_fetches() {
+        for cmd in [0, 1, 2] {
+            let (mut s, q, fetch) = probing();
+            let dead = FetchId(u64::MAX);
+            assert!(!s.engine.has_fetch(dead));
+            s.parked_reads.insert(fetch, 64);
+            s.parked_reads.insert(dead, 64);
+            s.command(match cmd {
+                0 => Cmd::Cancel(q),
+                1 => Cmd::CancelActive,
+                _ => Cmd::SupersedeActive,
+            });
+            assert!(!s.parked_reads.contains_key(&dead));
+            assert!(s.parked_reads.keys().all(|&id| s.engine.has_fetch(id)));
+            for _ in 0..8 {
+                let r = s.poll(WorkBudget::UNLIMITED);
+                assert!(
+                    !matches!(r.payload, Payload::ReadCredit { id, .. } if id == dead.0),
+                    "credit granted to a cancelled fetch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dead_fetch_in_parked_reads_or_held_credit_never_emits_read_credit() {
+        // 1) A dead/implicitly-discarded fetch sitting in `parked_reads` is pruned
+        //    on advance and never receives `PollTag::ReadCredit`.
+        let (mut s, _, live) = probing();
+        let dead = FetchId(u64::MAX - 1);
+        assert!(!s.engine.has_fetch(dead));
+        s.parked_reads.insert(dead, 64);
+        for _ in 0..4 {
+            let r = s.poll(WorkBudget::UNLIMITED);
+            assert!(
+                !matches!(r.payload, Payload::ReadCredit { id, .. } if id == dead.0),
+                "dead fetch must not receive ReadCredit"
+            );
+        }
+        assert!(!s.parked_reads.contains_key(&dead));
+
+        // 2) A held `Payload::ReadCredit` whose fetch dies before `poll` consumes it
+        //    is discarded as stale instead of being delivered.
+        s.held = Some(PollRecord {
+            tag: PollTag::ReadCredit,
+            query: 0,
+            payload: Payload::ReadCredit {
+                id: live.0,
+                bytes: 64,
+            },
+        });
+        s.command(Cmd::FetchFail {
+            fetch: live,
+            reason: "gone".into(),
+        });
+        assert!(!s.engine.has_fetch(live));
+        let r = s.poll(WorkBudget::UNLIMITED);
+        assert_ne!(
+            r.tag,
+            PollTag::ReadCredit,
+            "held ReadCredit for dead fetch must be discarded"
+        );
     }
 }

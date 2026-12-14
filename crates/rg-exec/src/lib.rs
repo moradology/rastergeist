@@ -448,6 +448,9 @@ pub struct Engine {
     link: LinkPolicy,
     native_gpu_bytes: u64,
     next_query_id: u32,
+    /// Bumped on every query (re)start, including a replay that reuses its `QueryId`, so
+    /// drivers can tell a restarted run's output from its predecessor's.
+    run_incarnation: u64,
     next_fetch_id: u64,
     next_frag_token: u64,
     tick: u64,
@@ -497,20 +500,64 @@ pub struct Engine {
     warp_u_scratch: Vec<f32>,
     warp_v_scratch: Vec<f32>,
 
-    /// The last rendered layer stack: painter-ordered binding groups (one for a
-    /// single layer, bottom to top) plus the program, from the last non-probe
-    /// submission. Kept after completion so `inspect_point_3857` can read back
-    /// the rendered texel from resident blocks.
+    /// Composite readout state of the published view, installed by
+    /// [`CompositeInstall`] only once a composite plan fully succeeded.
     composite_viewport: Option<Camera3857>,
     composite_mask_only: bool,
     composite_key_first: bool,
     composite_key_first_skipped: BTreeSet<BlockKey>,
     readout_cache: composite::ReadoutCache,
-    scene_programs: Vec<Program>,
-    scene_keys: Vec<Program>,
-    last_rendered_levels: Vec<Vec<InputBinding>>,
-    last_rendered_layers: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
+    /// The last *published* view (see [`Rendered`]). Kept after completion so
+    /// `inspect_point_3857` can read back the rendered texel from resident blocks.
+    last_rendered: Option<Rendered>,
     identity_program: Program,
+}
+
+/// The layer stack a published view draws: painter-ordered binding groups (one
+/// for a single layer, bottom to top), the program, and the levels planning
+/// resolved for each group. A view query builds it as it plans; the engine
+/// swaps it in whole when the plan (or its geometry) is published, so readouts
+/// never pair one view's layers with another's levels.
+#[derive(Clone)]
+pub(crate) struct Rendered {
+    pub(crate) groups: Vec<Vec<InputBinding>>,
+    pub(crate) program: QueryProgram,
+    /// Resolved per-group bindings; empty until planning resolves them.
+    pub(crate) levels: Vec<Vec<InputBinding>>,
+    /// Per-scene value calibration programs for this view.
+    pub(crate) scene_programs: Vec<Program>,
+    /// Per-scene key calibration programs for `BestByKey` composites.
+    pub(crate) scene_keys: Vec<Program>,
+}
+
+/// Resolved levels of the published view (empty before any view published).
+/// A free function so callers borrow only the `last_rendered` field.
+pub(crate) fn levels_of(rendered: &Option<Rendered>) -> &[Vec<InputBinding>] {
+    rendered.as_ref().map_or(&[], |r| r.levels.as_slice())
+}
+
+impl Rendered {
+    pub(crate) fn references(&self, source: SourceId) -> bool {
+        self.groups
+            .iter()
+            .chain(&self.levels)
+            .flatten()
+            .any(|b| b.source == source)
+    }
+}
+
+/// Composite inspect/prefetch state staged during composite planning and
+/// installed only after `bind_geometry()` and `simulate_min()` succeeded, so a
+/// failed composite plan leaves the published state untouched.
+#[derive(Default)]
+pub(crate) struct CompositeInstall {
+    pub(crate) viewport: Option<Camera3857>,
+    /// `Some(enabled)` when key-first planning ran (clears the skipped set).
+    pub(crate) key_first: Option<bool>,
+    pub(crate) readout_cache: bool,
+    pub(crate) mask_only: bool,
+    /// Combined-grid prefetch bindings, `None` for a viewport warp.
+    pub(crate) combined: Option<Vec<InputBinding>>,
 }
 
 impl Engine {
@@ -531,6 +578,7 @@ impl Engine {
             link: LinkPolicy::Adaptive,
             native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
             next_query_id: 1,
+            run_incarnation: 0,
             next_fetch_id: 1,
             next_frag_token: 1,
             tick: 0,
@@ -568,10 +616,7 @@ impl Engine {
             composite_key_first: false,
             composite_key_first_skipped: BTreeSet::new(),
             readout_cache: Default::default(),
-            scene_keys: Vec::new(),
-            scene_programs: Vec::new(),
-            last_rendered_levels: Vec::new(),
-            last_rendered_layers: None,
+            last_rendered: None,
             identity_program: Program::compile(&Expr::band(0)).expect("b0 compiles"),
         }
     }
@@ -966,6 +1011,12 @@ impl Engine {
         self.query.as_ref().map(|q| q.id)
     }
 
+    /// Incarnation of the active run: changes whenever a query starts or restarts, even
+    /// when a replay reuses the same [`QueryId`].
+    pub fn run_incarnation(&self) -> u64 {
+        self.run_incarnation
+    }
+
     /// Live counters, retained through completion and reset at the next submission.
     pub fn native_stats(&self) -> &NativeStats {
         &self.native_stats
@@ -993,7 +1044,7 @@ impl Engine {
             sources::PinOutcome::Changed(_) | sources::PinOutcome::PackStale
                 if self.fetches[&id].started_speculative() =>
             {
-                self.restart_after_speculation(source, true);
+                self.restart_after_speculation(ReplayCause::SpeculativeValidatorChanged { source });
                 return Ok(());
             }
             sources::PinOutcome::PackStale => {
@@ -1007,7 +1058,9 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|q| q.retry_target.is_some())
                 {
-                    self.restart_after_speculation(source, true);
+                    self.restart_after_speculation(ReplayCause::SpeculativeValidatorChanged {
+                        source,
+                    });
                     return Ok(());
                 }
                 let message = if meta.status == 412 {
@@ -1148,7 +1201,10 @@ impl Engine {
             if fetch.started_speculative() && !fetch.is_background() {
                 let source = fetch.source;
                 self.discard_fetch(id, true);
-                self.restart_after_speculation(source, false);
+                self.restart_after_speculation(ReplayCause::SpeculativeStreamFailed {
+                    source,
+                    key: None,
+                });
                 return;
             }
             if !fetch.is_background()
@@ -1458,6 +1514,9 @@ impl Engine {
         {
             return self.fail_query(ExecError::Plan(error));
         }
+        if self.query.as_ref().is_some_and(|q| q.pending_publish) {
+            self.commit_planned();
+        }
         if let Some(action) = self
             .query
             .as_mut()
@@ -1518,6 +1577,7 @@ impl Engine {
                     if let Some(manifest) = manifest {
                         run.pack_actions.push_front(manifest);
                     }
+                    q.pending_publish = true;
                     let mut queued = false;
                     for source in unconfirmed {
                         queued |= self.sources.queue_identity(source);
@@ -1525,24 +1585,27 @@ impl Engine {
                     if queued {
                         return Action::Yield;
                     }
-                    published = run.pack_actions.pop_front();
+                    self.commit_planned();
+                    published = self
+                        .query
+                        .as_mut()
+                        .and_then(|q| q.phase.run_mut()?.pack_actions.pop_front());
                     break;
                 }
                 StepOutcome::Pending {
                     manifest: Some(blob),
                     cost,
                 } => {
-                    let q = self.query.as_mut().unwrap();
-                    if !q
-                        .inputs
-                        .iter()
-                        .any(|i| self.sources.needs_identity(i.source))
-                    {
+                    let needs_identity = self.query.as_ref().unwrap().inputs.iter().any(|i| {
+                        self.sources.needs_identity(i.source)
+                    });
+                    if !needs_identity {
+                        self.publish_rendered();
                         return blob;
                     }
                     // Finish deriving block dependencies before exposing a view
                     // whose only evidence may still be packed geometry.
-                    if let Some(stage) = q.phase.planning_mut() {
+                    if let Some(stage) = self.query.as_mut().unwrap().phase.planning_mut() {
                         stage.pack_actions.push_back(blob);
                     }
                     remaining = remaining.saturating_sub(cost.max(1));

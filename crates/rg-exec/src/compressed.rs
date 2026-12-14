@@ -150,12 +150,22 @@ impl CompressedStore {
         self.reserved += u64::from(block.len);
     }
 
-    pub fn eviction_candidate(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Option<BlockKey> {
-        self.entries
+    /// Evictable entries (no producer, no replay) with their charges, in
+    /// eviction order: lowest score, then least recently touched.
+    pub fn eviction_order(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Vec<(BlockKey, u64)> {
+        let mut order: Vec<_> = self
+            .entries
             .iter()
             .filter(|(_, e)| e.producer.is_none() && e.replay.is_none())
-            .min_by_key(|(k, e)| (score(k, e), e.touched, **k))
-            .map(|(k, _)| *k)
+            .map(|(k, e)| ((score(k, e), e.touched, *k), e.charge()))
+            .collect();
+        order.sort_unstable_by_key(|(rank, _)| *rank);
+        order.into_iter().map(|((_, _, k), c)| (k, c)).collect()
+    }
+
+    #[cfg(test)]
+    pub fn eviction_candidate(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Option<BlockKey> {
+        self.eviction_order(score).first().map(|(k, _)| *k)
     }
 
     pub fn expired(&self, now: f64) -> Vec<BlockKey> {
@@ -244,6 +254,7 @@ impl Engine {
 
 pub(super) struct Governor {
     pub stats: PrefetchStats,
+    probation_budget: u64,
     probation_left: u64,
     probation_resolved: u64,
     resolved_gate: u64,
@@ -258,6 +269,7 @@ impl Default for Governor {
     fn default() -> Self {
         Self {
             stats: Default::default(),
+            probation_budget: 1 << 20,
             probation_left: 1 << 20,
             probation_resolved: 0,
             resolved_gate: 512 << 10,
@@ -272,8 +284,13 @@ impl Default for Governor {
 
 impl Governor {
     pub fn allowance(&self) -> u64 {
+        self.allowance_after_refund(0)
+    }
+
+    /// Allowance once `refund` pending bytes are retired (resolved or refunded).
+    pub fn allowance_after_refund(&self, refund: u64) -> u64 {
         MAX_PENDING
-            .saturating_sub(self.stats.pending_bytes)
+            .saturating_sub(self.stats.pending_bytes.saturating_sub(refund))
             .min(match self.stats.state {
                 GovernorState::Disabled => 0,
                 GovernorState::Probation => self.probation_left,
@@ -289,6 +306,16 @@ impl Governor {
         s.predicted_hit_rate += (p - s.predicted_hit_rate) * size as f64 / s.issued_bytes as f64;
         if s.state == GovernorState::Probation {
             self.probation_left -= size;
+        }
+    }
+
+    /// Retire a cancelled prediction: its bytes leave the pending window
+    /// without counting as a hit or a miss.
+    pub fn refund(&mut self, size: u64) {
+        self.stats.pending_bytes -= size;
+        if self.stats.state == GovernorState::Probation {
+            let cap = self.probation_budget.saturating_sub(self.probation_resolved);
+            self.probation_left = self.probation_left.saturating_add(size).min(cap);
         }
     }
 
@@ -331,6 +358,7 @@ impl Governor {
     pub fn tick(&mut self, now: f64) {
         if self.stats.state == GovernorState::Disabled && now >= self.retry_ms {
             self.stats.state = GovernorState::Probation;
+            self.probation_budget = 256 << 10;
             self.probation_left = 256 << 10;
             self.probation_resolved = 0;
             self.resolved_gate = 128 << 10;
