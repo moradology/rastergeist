@@ -330,6 +330,13 @@ impl StreamBlockDecoder {
         }
     }
 
+    /// Constrain per-block working memory before the worker decodes a Blosc header.
+    pub fn set_blosc_working_limit(&mut self, bytes: u64) {
+        if let Codec::Zarr(c) = &mut self.codec {
+            c.set_blosc_working_limit(bytes);
+        }
+    }
+
     /// Recover an admitted destination buffer when moving decode to another actor.
     pub fn into_buffer(self) -> Vec<u8> {
         self.sink.into_buffer()

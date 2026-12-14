@@ -12,7 +12,7 @@ pub mod zarr;
 #[cfg(feature = "metadata")]
 pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
 #[cfg(feature = "zarr")]
-pub use zarr::ZarrIndex;
+pub use zarr::{VirtualArrayLayout, VirtualChunkRef, ZarrIndex};
 
 pub use block::{BlockSpec, SampleLayout};
 pub use codec::{
@@ -60,6 +60,13 @@ pub enum FormatError {
     Zstd(&'static str),
     #[error("Zstandard decompression error: {0}")]
     ZstdDecode(#[from] ruzstd::decoding::errors::FrameDecoderError),
+    #[error("Blosc decompression error: {0}")]
+    Blosc(#[from] blosc_decode::Error),
+    #[error("Blosc block working memory {requested} exceeds limit {max}")]
+    BloscWorkingBudget { requested: u64, max: u64 },
+    #[cfg(feature = "zarr")]
+    #[error("virtual Zarr store error: {0}")]
+    VirtualStore(#[from] zarr_virtual::Error),
     #[error(
         "unsupported streaming codec configuration: compression={compression:?}, predictor={predictor:?}, sample_type={sample_type:?}"
     )]
@@ -84,6 +91,15 @@ impl FormatError {
                 requested,
                 max,
             }) => Some((*requested, *max)),
+            _ => None,
+        }
+    }
+
+    /// The Blosc block's working-memory requirement and configured ceiling, when
+    /// admission must be retried on a decoder with a larger memory budget.
+    pub fn exceeded_blosc_budget(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::BloscWorkingBudget { requested, max } => Some((*requested, *max)),
             _ => None,
         }
     }

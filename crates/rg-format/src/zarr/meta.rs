@@ -1,10 +1,10 @@
 use super::{
-    ChunkCodec, Crc32c,
+    ChunkCodec, ChunkCompression, Crc32c,
     json::{self, Value},
     shard::{Entries, IndexLayout},
 };
 use crate::{BlockLocation, BlockSpec, FormatError, SampleLayout, TiffByteOrder};
-use cogzilla_codec::{BlockLayout, Compression, PlanarConfig, Predictor};
+use cogzilla_codec::{BlockLayout, PlanarConfig, Predictor};
 use cogzilla_raster::{Affine2D, GeoKeys, SampleType, is_geographic_epsg};
 use cogzilla_tiff::{CogIndex, Georef, IfdMeta};
 use rg_core::{ByteOrder, ObjectId};
@@ -95,15 +95,54 @@ fn unflatten(mut n: u32, shape: &[u32]) -> Vec<u32> {
     coords
 }
 
-fn json(bytes: &[u8]) -> Result<Value> {
+fn json_any(bytes: &[u8]) -> Result<Value> {
     if bytes.len() > 16 << 20 {
         return Err(Zarr("metadata exceeds size limit"));
     }
-    let v = json::parse(bytes)?;
+    json::parse(bytes)
+}
+
+fn json(bytes: &[u8]) -> Result<Value> {
+    let v = json_any(bytes)?;
     if v["zarr_format"].as_u64() != Some(3) {
         return Err(Zarr("expected zarr_format 3"));
     }
     Ok(v)
+}
+
+pub(super) fn parse_v3_dtype(name: &str) -> Result<SampleType> {
+    match name {
+        "uint8" => Ok(SampleType::Uint8),
+        "uint16" => Ok(SampleType::Uint16),
+        "uint32" => Ok(SampleType::Uint32),
+        "int8" => Ok(SampleType::Int8),
+        "int16" => Ok(SampleType::Int16),
+        "int32" => Ok(SampleType::Int32),
+        "float32" => Ok(SampleType::Float32),
+        "float64" => Ok(SampleType::Float64),
+        _ => Err(Zarr("unsupported sample type")),
+    }
+}
+
+pub(super) fn parse_v2_dtype(dtype: &str) -> Result<(SampleType, ByteOrder)> {
+    let mut chars = dtype.chars();
+    let order = match chars.next() {
+        Some('<' | '|') => ByteOrder::Little,
+        Some('>') => ByteOrder::Big,
+        _ => return Err(Zarr("unsupported sample type")),
+    };
+    let sample = match chars.as_str() {
+        "u1" => SampleType::Uint8,
+        "i1" => SampleType::Int8,
+        "u2" => SampleType::Uint16,
+        "i2" => SampleType::Int16,
+        "u4" => SampleType::Uint32,
+        "i4" => SampleType::Int32,
+        "f4" => SampleType::Float32,
+        "f8" => SampleType::Float64,
+        _ => return Err(Zarr("unsupported sample type")),
+    };
+    Ok((sample, order))
 }
 
 fn scalar(v: &Value) -> Result<Option<f64>> {
@@ -122,22 +161,19 @@ fn scalar(v: &Value) -> Result<Option<f64>> {
     Ok(Some(n))
 }
 
-/// Numeric v3 arrays require a fill value representable by their declared
-/// dtype. Rejecting malformed metadata here keeps absent chunks unambiguous.
-fn fill_value(value: &Value, dtype: SampleType) -> Result<f64> {
-    let n = if let Some(hex) = value.as_str().and_then(|s| s.strip_prefix("0x")) {
-        match dtype {
-            SampleType::Float32 if hex.len() == 8 => f64::from(f32::from_bits(
-                u32::from_str_radix(hex, 16).map_err(|_| Zarr("invalid float32 fill bits"))?,
-            )),
-            SampleType::Float64 if hex.len() == 16 => f64::from_bits(
-                u64::from_str_radix(hex, 16).map_err(|_| Zarr("invalid float64 fill bits"))?,
-            ),
-            _ => return Err(Zarr("invalid fill bits for dtype")),
-        }
-    } else {
-        scalar(value)?.ok_or(Zarr("numeric array requires a fill value"))?
-    };
+pub(super) fn parse_hex_fill(hex: &str, dtype: SampleType) -> Result<f64> {
+    match dtype {
+        SampleType::Float32 if hex.len() == 8 => Ok(f64::from(f32::from_bits(
+            u32::from_str_radix(hex, 16).map_err(|_| Zarr("invalid float32 fill bits"))?,
+        ))),
+        SampleType::Float64 if hex.len() == 16 => Ok(f64::from_bits(
+            u64::from_str_radix(hex, 16).map_err(|_| Zarr("invalid float64 fill bits"))?,
+        )),
+        _ => Err(Zarr("invalid fill bits for dtype")),
+    }
+}
+
+pub(super) fn validate_fill_value(n: f64, dtype: SampleType) -> Result<f64> {
     let valid = match dtype {
         SampleType::Int8 => f64::from(n as i8) == n,
         SampleType::Uint8 => f64::from(n as u8) == n,
@@ -159,6 +195,17 @@ fn fill_value(value: &Value, dtype: SampleType) -> Result<f64> {
     })
 }
 
+/// Numeric v3 arrays require a fill value representable by their declared
+/// dtype. Rejecting malformed metadata here keeps absent chunks unambiguous.
+fn fill_value(value: &Value, dtype: SampleType) -> Result<f64> {
+    let n = if let Some(hex) = value.as_str().and_then(|s| s.strip_prefix("0x")) {
+        parse_hex_fill(hex, dtype)?
+    } else {
+        scalar(value)?.ok_or(Zarr("numeric array requires a fill value"))?
+    };
+    validate_fill_value(n, dtype)
+}
+
 fn codecs(codecs: &Value, index: bool) -> Result<ChunkCodec> {
     let chain = codecs.as_array().ok_or(Zarr("missing codecs"))?;
     let (bytes, rest) = chain.split_first().ok_or(Zarr("missing bytes codec"))?;
@@ -175,7 +222,7 @@ fn codecs(codecs: &Value, index: bool) -> Result<ChunkCodec> {
     };
     let mut result = ChunkCodec {
         endian,
-        compression: Compression::None,
+        compression: ChunkCompression::None,
         crc32c: Crc32c::None,
     };
     for codec in rest {
@@ -183,12 +230,12 @@ fn codecs(codecs: &Value, index: bool) -> Result<ChunkCodec> {
             Some("crc32c") if result.crc32c == Crc32c::None => {
                 result.crc32c = Crc32c::Outer;
             }
-            Some("gzip" | "zstd") if !index && result.compression == Compression::None => {
-                result.compression = if codec["name"] == "gzip" {
-                    Compression::Deflate
-                } else {
-                    Compression::Zstd
-                };
+            Some(name)
+                if !index
+                    && result.compression == ChunkCompression::None
+                    && ChunkCompression::from_v3_name(name).is_some() =>
+            {
+                result.compression = ChunkCompression::from_v3_name(name).unwrap();
                 if result.crc32c == Crc32c::Outer {
                     result.crc32c = Crc32c::Inner;
                 }
@@ -238,10 +285,11 @@ fn dataset_path(dataset: &Value) -> Result<&str> {
 
 impl ZarrIndex {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::build(
-            vec![(String::new(), json(bytes)?, Value::Null)],
-            &Value::Null,
-        )
+        let doc = json_any(bytes)?;
+        match doc["zarr_format"].as_u64() {
+            Some(2 | 3) => Self::build(vec![(String::new(), doc, Value::Null)], &Value::Null),
+            _ => Err(Zarr("expected zarr_format 2 or 3")),
+        }
     }
 
     pub fn dataset_paths(bytes: &[u8]) -> Result<Vec<String>> {
@@ -279,8 +327,11 @@ impl ZarrIndex {
             let base = object_count
                 .checked_add(1)
                 .ok_or(Zarr("too many shard objects"))?;
-            let (array, ifd, epsg, spatial) =
-                Array::parse(path, &doc, group_attrs, &dataset, base)?;
+            let (array, ifd, epsg, spatial) = if doc["zarr_format"].as_u64() == Some(2) {
+                Array::parse_v2(path, &doc, group_attrs, &dataset, base)?
+            } else {
+                Array::parse(path, &doc, group_attrs, &dataset, base)?
+            };
             object_count = object_count
                 .checked_add(array.objects)
                 .ok_or(Zarr("too many shard objects"))?;
@@ -898,17 +949,10 @@ impl Array {
             }
             None => None,
         };
-        let sample_type = match doc["data_type"].as_str() {
-            Some("uint8") => SampleType::Uint8,
-            Some("uint16") => SampleType::Uint16,
-            Some("uint32") => SampleType::Uint32,
-            Some("int8") => SampleType::Int8,
-            Some("int16") => SampleType::Int16,
-            Some("int32") => SampleType::Int32,
-            Some("float32") => SampleType::Float32,
-            Some("float64") => SampleType::Float64,
-            _ => return Err(Zarr("unsupported sample type")),
-        };
+        let sample_type = doc["data_type"]
+            .as_str()
+            .ok_or(Zarr("unsupported sample type"))
+            .and_then(parse_v3_dtype)?;
         let plane_count = |dims: &[u32]| -> Result<u16> {
             let n = product(
                 dims.iter()
@@ -961,7 +1005,7 @@ impl Array {
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression,
+            compression: codec.compression.tiff_compression(),
             predictor: Predictor::None,
             byte_order,
             photometric: 1,
@@ -984,7 +1028,7 @@ impl Array {
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression,
+            compression: codec.compression.tiff_compression(),
             predictor: Predictor::None,
             photometric: 1,
             extra_samples: vec![],
@@ -1023,6 +1067,189 @@ impl Array {
                 separator,
                 key_prefix,
                 index,
+                codec,
+                fill,
+                nodata,
+                layout,
+            },
+            ifd,
+            geocode,
+            spatial,
+        ))
+    }
+
+    fn parse_v2(
+        path: String,
+        doc: &Value,
+        group: &Value,
+        dataset: &Value,
+        object_base: u32,
+    ) -> Result<(Self, IfdMeta, Option<u16>, bool)> {
+        if let Some(order) = doc.get("order").filter(|v| !v.is_null())
+            && order.as_str() != Some("C")
+        {
+            return Err(Zarr("unsupported array order"));
+        }
+        match doc.get("filters") {
+            None | Some(Value::Null) => {}
+            Some(v) => match v.as_array() {
+                Some(a) if a.is_empty() => {}
+                _ => return Err(Zarr("unsupported v2 filters")),
+            },
+        }
+        let shape = dimensions(&doc["shape"])?;
+        let chunk = dimensions(&doc["chunks"])?;
+        if chunk.len() != shape.len() {
+            return Err(Zarr("chunk shape rank mismatch"));
+        }
+        let (y, x) = spatial_axes(doc, group, shape.len())?;
+        let attrs = &doc["attributes"];
+        let separator = match doc.get("dimension_separator") {
+            None | Some(Value::Null) => '.',
+            Some(v) => match v.as_str() {
+                Some(".") => '.',
+                Some("/") => '/',
+                _ => return Err(Zarr("unsupported key separator")),
+            },
+        };
+        let (sample_type, endian) = doc["dtype"]
+            .as_str()
+            .ok_or(Zarr("unsupported sample type"))
+            .and_then(parse_v2_dtype)?;
+        let compression = match doc.get("compressor") {
+            None | Some(Value::Null) => ChunkCompression::None,
+            Some(comp) => {
+                let id = comp["id"].as_str().ok_or(Zarr("unsupported v2 compressor"))?;
+                ChunkCompression::from_v2_id(Some(id))
+                    .ok_or(Zarr("unsupported v2 compressor"))?
+            }
+        };
+        let codec = ChunkCodec {
+            endian,
+            compression,
+            crc32c: Crc32c::None,
+        };
+        let chunk_grid: Vec<u32> = shape
+            .iter()
+            .zip(&chunk)
+            .map(|(&n, &c)| n.div_ceil(c))
+            .collect();
+        let chunks_per_shard = vec![1u32; shape.len()];
+        let blocks = product(chunk_grid.iter().copied())?;
+        let plane_count = |dims: &[u32]| -> Result<u16> {
+            let n = product(
+                dims.iter()
+                    .enumerate()
+                    .filter_map(|(i, &n)| (i != x && i != y).then_some(n)),
+            )?;
+            u16::try_from(n).map_err(|_| Zarr("plane count exceeds u16"))
+        };
+        let bands = plane_count(&shape)?;
+        let planes = plane_count(&chunk)?;
+        let layout = if x == shape.len() - 1 && shape.len() > 2 {
+            SampleLayout::PlaneSequential { planes }
+        } else {
+            SampleLayout::Interleaved { spp: planes }
+        };
+        let planar_config = if (0..shape.len()).any(|i| i != x && i != y && chunk_grid[i] > 1) {
+            PlanarConfig::Planar
+        } else {
+            PlanarConfig::Chunky
+        };
+        let bytes: u64 = u64::from(chunk[x]) * u64::from(chunk[y]);
+        if bytes
+            .checked_mul(u64::from(planes) * sample_type.bytes_per_sample() as u64)
+            .is_none_or(|n| n > u64::from(u32::MAX))
+        {
+            return Err(Zarr("decoded chunk exceeds u32 address space"));
+        }
+        let geometry_blocks = product(
+            [
+                chunk_grid[x],
+                chunk_grid[y],
+                if planar_config == PlanarConfig::Planar {
+                    u32::from(bands)
+                } else {
+                    1
+                },
+            ]
+            .into_iter(),
+        )?;
+        let byte_order = match codec.endian {
+            ByteOrder::Little => TiffByteOrder::Little,
+            ByteOrder::Big => TiffByteOrder::Big,
+        };
+        let geocode = epsg(attrs, group)?;
+        let (pixel_to_crs, spatial) = transform(attrs, group, dataset, &shape, y, x)?;
+        let crs_to_pixel = pixel_to_crs.invert().ok_or(Zarr("singular affine"))?;
+        let layout_meta = BlockLayout {
+            tile_width: chunk[x],
+            tile_height: chunk[y],
+            sample_type,
+            samples_per_pixel: bands,
+            planar_config,
+            compression: codec.compression.tiff_compression(),
+            predictor: Predictor::None,
+            byte_order,
+            photometric: 1,
+            extra_samples: vec![],
+            jpeg_tables: None,
+            is_stripped: false,
+            ycbcr: None,
+        };
+        let ifd = IfdMeta {
+            width: shape[x],
+            height: shape[y],
+            tile_width: chunk[x],
+            tile_height: chunk[y],
+            tiles_across: chunk_grid[x],
+            tiles_down: chunk_grid[y],
+            sample_type,
+            samples_per_pixel: bands,
+            planar_config,
+            compression: codec.compression.tiff_compression(),
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: vec![],
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            layout: layout_meta,
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: Box::new([0]),
+            tile_byte_counts: Box::new([]),
+        };
+        let fill = if doc["fill_value"].is_null() {
+            None
+        } else {
+            Some(fill_value(&doc["fill_value"], sample_type)?)
+        };
+        let nodata = scalar(
+            attrs
+                .get("_FillValue")
+                .or(attrs.get("nodata"))
+                .or(attrs.get("spatial:nodata"))
+                .unwrap_or(&Value::Null),
+        )?;
+        Ok((
+            Self {
+                path,
+                shape,
+                chunk,
+                shard_grid: chunk_grid.clone(),
+                chunk_grid,
+                chunks_per_shard,
+                y,
+                x,
+                object_base,
+                objects: blocks,
+                blocks,
+                geometry_blocks,
+                separator,
+                key_prefix: false,
+                index: None,
                 codec,
                 fill,
                 nodata,
