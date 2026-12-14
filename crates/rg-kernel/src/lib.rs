@@ -12,11 +12,13 @@ pub use sketch::{CoarseSketch, DdSketch};
 pub mod stretch;
 pub use stretch::{Affine1, mixture_quantile};
 
+pub mod bandmath;
 pub mod composite;
 #[cfg(feature = "contours")]
 pub mod contour;
 #[cfg(feature = "contours")]
 pub use contour::{GridLayout, ScalarGrid};
+pub mod focal;
 mod histogram;
 pub use histogram::{Histogram, HistogramStrip};
 #[cfg(feature = "zonal-stats")]
