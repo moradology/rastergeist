@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { RawPass } from "../host/gl/raw_pass.js";
+import { MockWebGL2 } from "./maplibre_harness.mjs";
 import { ExpressionRing, ShaderCache } from "../host/gl/shader_cache.js";
 
 function device(parallel) {
@@ -115,4 +117,36 @@ test("expression UBO guards lost-context alignment and overflows cleanly", () =>
   assert.equal(ring.stride, 256);
   assert.equal(ring.size, 768);
   assert.throws(() => ring.update([{ words: new Uint32Array(5) }]), /Expression UBO overflow/);
+});
+
+test("17 visible shapes stop linking at the Tier 2 limit and recover on cull", () => {
+  const gl = new MockWebGL2();
+  const ext = { COMPLETION_STATUS_KHR: 0x91b1 };
+  const parameter = gl.getProgramParameter.bind(gl);
+  gl.getExtension = name => name === "KHR_parallel_shader_compile" ? ext : null;
+  gl.getProgramParameter = (p, key) => key === ext.COMPLETION_STATUS_KHR || parameter(p, key);
+  const pass = new RawPass(gl);
+  // One band followed by a different number of negations, all sharing Tier 1.
+  const layers = Array.from({ length: 17 }, (_, n) => {
+    const words = new Uint32Array(4 + Math.ceil((n + 1) / 4) * 4 + 4);
+    words.set([n + 1, 0, 1, 0x101]);
+    words.fill(4 << 8, 5, 5 + n);
+    return { bindings: [{ dtype: 2 }], segments: [{ words }] };
+  });
+  pass.install(layers[0], layers);
+  assert.equal(pass.shapes.size, 17);
+  function frame(visible) {
+    pass.beginFrame();
+    for (const layer of visible) assert.ok(pass.pass(layer));
+    return pass.pending;
+  }
+  assert.equal(frame(layers), true);
+  assert.equal(frame(layers), true);
+  for (let i = 0; i < 4; i++) assert.equal(frame(layers), false);
+  assert.equal(pass.cache.links, 16);
+  assert.equal(pass.cache.entries.size, 16);
+  assert.equal(frame(layers.slice(1)), true);
+  assert.equal(frame(layers.slice(1)), false);
+  assert.equal(pass.cache.links, 17);
+  pass.dispose();
 });
