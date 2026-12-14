@@ -160,6 +160,8 @@ pub(crate) struct PlanStage {
     /// What the page pool asks of a paged view (Manifest v4); `None` for a
     /// non-paged view.
     pub(crate) paged: Option<PagedTiles>,
+    /// Visible scenes still awaiting admission. Some(0) marks the full second wave.
+    pub(crate) deferred_scenes: Option<usize>,
     pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
     pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
     pub(crate) pack_actions: VecDeque<Action>,
@@ -173,6 +175,7 @@ impl PlanStage {
             staged: None,
             retained_rows: BTreeMap::new(),
             paged: None,
+            deferred_scenes: None,
             mosaic_extra: Vec::new(),
             mosaic_raw_work: None,
             pack_actions: VecDeque::new(),
@@ -2072,7 +2075,8 @@ impl Engine {
     pub(crate) fn stamp_coarse_coverage(&mut self) {
         let now = self.clock_ms;
         let Some(q) = self.query.as_mut() else { return };
-        if q.stats.timeline.coarse_coverage_ms.is_none()
+        if q.progressive.is_none()
+            && q.stats.timeline.coarse_coverage_ms.is_none()
             && q.phase.run().is_some_and(RunState::coarse_covered)
         {
             q.stats.timeline.coarse_coverage_ms = Self::since(now, q.submitted_ms);
@@ -2451,6 +2455,9 @@ impl Engine {
         else {
             return;
         };
+        if scenes.len() < PROGRESSIVE_MIN_SCENES {
+            return;
+        }
         let visible: Vec<usize> = scenes
             .iter()
             .enumerate()
@@ -2473,16 +2480,30 @@ impl Engine {
         if ready_top < PROGRESSIVE_WAVE1_SCENES || ready_top == visible.len() {
             return;
         }
-        let any_unready = visible[..visible.len() - ready_top].iter().any(|&idx| {
-            scenes[idx]
-                .inputs
-                .iter()
-                .any(|b| !self.sources.is_ready(b.source))
-        });
-        if !any_unready {
+        // The next visible scene below this maximal suffix is unready. Only
+        // lower discovery may overlap Wave 1. Verify packed geometry up front,
+        // before even a failed fit or an offscreen result can be observed.
+        let deferred = visible.len() - ready_top;
+        let mut verifying = false;
+        for &idx in &visible[deferred..] {
+            for input in &scenes[idx].inputs {
+                let source = input.source;
+                if self.sources.needs_identity(source) {
+                    verifying = true;
+                    if !self
+                        .fetches
+                        .values()
+                        .any(|f| f.source() == source && f.is_metadata())
+                    {
+                        self.sources.queue_identity(source);
+                    }
+                }
+            }
+        }
+        if verifying {
             return;
         }
-        let split_idx = visible[visible.len() - ready_top];
+        let split_idx = visible[deferred];
         let q = self.query.as_mut().expect("checked above");
         let QueryPhase::Discovering(full_target) =
             std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
@@ -2495,13 +2516,14 @@ impl Engine {
             scenes,
             have,
             pixels,
+            analytics,
             ..
         } = &full_target
         else {
             unreachable!()
         };
         let wave1_target = Target::Mosaic {
-            analytics: false,
+            analytics: *analytics,
             camera: *camera,
             projection: *projection,
             scenes: scenes.clone(),
@@ -2512,7 +2534,9 @@ impl Engine {
         q.progressive = Some(ProgressiveMosaic::Wave1 {
             full_target: Box::new(full_target),
         });
-        q.phase = QueryPhase::Planning(PlanStage::new(wave1_target));
+        let mut stage = PlanStage::new(wave1_target);
+        stage.deferred_scenes = Some(deferred);
+        q.phase = QueryPhase::Planning(stage);
     }
 
     /// Transition a completed Wave 1 progressive mosaic into Wave 2 (the full
@@ -2520,6 +2544,15 @@ impl Engine {
     /// the ledger so Wave 2 reuses them without re-fetching or double-decoding.
     pub(crate) fn advance_progressive_wave2(&mut self) {
         self.settle_residency();
+        // Cache per-tile reductions under their exact clip masks. Wave 2
+        // merges hits in full painter order, never adding a Wave 1 subtotal.
+        if let Some(q) = self.query.as_mut()
+            && q.residency_gen == self.residency.generation()
+            && let Some(run) = q.phase.run_mut()
+            && let Analytics::Native(hist) = std::mem::replace(&mut run.analytics, Analytics::None)
+        {
+            hist.cache_tiles(&mut self.histogram_cache);
+        }
         self.histogram_cache.release_leases();
         self.reset_block_uses();
         self.fetches.clear_head_start();
@@ -2539,7 +2572,9 @@ impl Engine {
         q.residency_gen = residency_gen;
         q.physical_offsets.clear();
         q.largest_admitted_output = 0;
-        q.phase = QueryPhase::Planning(PlanStage::new(full_target));
+        let mut stage = PlanStage::new(full_target);
+        stage.deferred_scenes = Some(0);
+        q.phase = QueryPhase::Planning(stage);
     }
 
     /// Bring the ledger to the submitted layer and, when it owns residency,
@@ -2618,7 +2653,10 @@ impl Engine {
             QueryPhase::Planning(stage) => {
                 let mut target = std::mem::replace(&mut stage.target, Target::Probe);
                 Self::read_ledger_evidence(&mut self.residency, &q.inputs, &mut target);
-                *stage = PlanStage::new(target);
+                *stage = PlanStage {
+                    deferred_scenes: stage.deferred_scenes,
+                    ..PlanStage::new(target)
+                };
             }
             _ => return,
         }

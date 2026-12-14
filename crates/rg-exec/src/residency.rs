@@ -325,6 +325,7 @@ impl ResidencyLedger {
         PagedLimits {
             band: false,
             mosaic: self.mode == Some(Mode::Mosaic),
+            deferred_scenes: None,
             cap,
             fixed: self.fixed_bytes,
             max_texture: self.max_texture_size.unwrap_or(MIN_TEXTURE_SIZE),

@@ -8,11 +8,23 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Build a minimal valid uncompressed 16x16 Uint8 tiled GeoTIFF in EPSG:3857
 /// covering `bounds = [min_x, min_y, max_x, max_y]`, with all 256 pixels set to `fill`.
 fn build_test_geotiff(bounds: [f64; 4], fill: u8) -> Vec<u8> {
-    const SIDE: u32 = 16;
-    const TILE_BYTES: u32 = SIDE * SIDE;
+    tiled_geotiff(bounds, fill, 16, 1, 8, 3857)
+}
+
+fn tiled_geotiff(
+    bounds: [f64; 4],
+    fill: u8,
+    tile: u32,
+    across: u32,
+    bits: u16,
+    epsg: u16,
+) -> Vec<u8> {
+    let side = tile * across;
+    let count = across * across;
+    let tile_bytes = tile * tile * u32::from(bits / 8);
     let [min_x, min_y, max_x, max_y] = bounds;
-    let sx = (max_x - min_x) / f64::from(SIDE);
-    let sy = (max_y - min_y) / f64::from(SIDE);
+    let sx = (max_x - min_x) / f64::from(side);
+    let sy = (max_y - min_y) / f64::from(side);
 
     let mut buf = Vec::new();
     // Classic little-endian TIFF header: "II", 42, IFD offset = 8.
@@ -48,16 +60,26 @@ fn build_test_geotiff(bounds: [f64; 4], fill: u8) -> Vec<u8> {
         buf.extend_from_slice(&val.to_le_bytes());
     };
     // Type 3 = SHORT, 4 = LONG, 12 = DOUBLE
-    push_entry(256, 4, 1, SIDE); // ImageWidth
-    push_entry(257, 4, 1, SIDE); // ImageLength
-    push_entry(258, 3, 1, 8); // BitsPerSample = 8
+    push_entry(256, 4, 1, side); // ImageWidth
+    push_entry(257, 4, 1, side); // ImageLength
+    push_entry(258, 3, 1, u32::from(bits)); // BitsPerSample = 8
     push_entry(259, 3, 1, 1); // Compression = None
     push_entry(262, 3, 1, 1); // Photometric = MinIsBlack
     push_entry(277, 3, 1, 1); // SamplesPerPixel = 1
-    push_entry(322, 4, 1, SIDE); // TileWidth
-    push_entry(323, 4, 1, SIDE); // TileLength
-    push_entry(324, 4, 1, tile_off); // TileOffsets (inline single LONG)
-    push_entry(325, 4, 1, TILE_BYTES); // TileByteCounts (inline single LONG)
+    push_entry(322, 4, 1, tile); // TileWidth
+    push_entry(323, 4, 1, tile); // TileLength
+    let offsets = geokey_off + 32;
+    push_entry(324, 4, count, if count == 1 { tile_off } else { offsets });
+    push_entry(
+        325,
+        4,
+        count,
+        if count == 1 {
+            tile_bytes
+        } else {
+            offsets + count * 4
+        },
+    );
     push_entry(339, 3, 1, 1); // SampleFormat = Uint
     push_entry(33550, 12, 3, scale_off); // ModelPixelScaleTag
     push_entry(33922, 12, 6, tiepoint_off); // ModelTiepointTag
@@ -75,27 +97,45 @@ fn build_test_geotiff(bounds: [f64; 4], fill: u8) -> Vec<u8> {
         1, 1, 0, 3, // header: version 1.1.0, 3 keys
         1024, 0, 1, 1, // GTModelTypeGeoKey = ModelTypeProjected
         1025, 0, 1, 1, // GTRasterTypeGeoKey = RasterPixelIsArea
-        3072, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
+        3072, 0, 1, epsg,
     ];
     for k in geokeys {
         buf.extend_from_slice(&k.to_le_bytes());
     }
+    if count > 1 {
+        for i in 0..count {
+            buf.extend_from_slice(&(tile_off + i * tile_bytes).to_le_bytes());
+        }
+        for _ in 0..count {
+            buf.extend_from_slice(&tile_bytes.to_le_bytes());
+        }
+    }
     buf.resize(tile_off as usize, 0);
-    buf.extend(std::iter::repeat_n(fill, TILE_BYTES as usize));
+    for _ in 0..side * side {
+        buf.push(fill);
+        if bits == 16 {
+            buf.push(0);
+        }
+    }
     buf
 }
 
 fn paged_engine(gpu_expr: bool) -> Engine {
-    let mut cfg = Config {
+    paged_engine_with_limits(gpu_expr, 64 << 20, 16 << 20)
+}
+
+fn paged_engine_with_limits(gpu_expr: bool, cap: u64, arena_bytes: usize) -> Engine {
+    let cfg = Config {
+        arena_bytes,
+        streaming_band_rows: 16,
         gpu_expr,
         max_inflight_fetches: 8,
         header_probe_bytes: 2048,
         ..Config::default()
     };
-    cfg.streaming_band_rows = 16;
     let mut engine = Engine::new(cfg);
     engine.set_ledger_residency(true);
-    engine.set_native_residency_cap(64 << 20);
+    engine.set_native_residency_cap(cap);
     engine.set_paged_native(true, 4096);
     engine
 }
@@ -272,76 +312,165 @@ fn progressive_wave1_emits_manifest_and_strips_before_wave2_headers_arrive() {
     );
 }
 
+struct MosaicRun {
+    stats: QueryStats,
+    manifests: Vec<manifest_v4::Decoded>,
+    strips: Vec<usize>,
+}
+
+fn run_mosaic(
+    gpu_expr: bool,
+    warm: bool,
+    cap: u64,
+    arena_bytes: usize,
+    camera: Camera3857,
+    scenes: &[MosaicScene],
+    files: &BTreeMap<SourceId, Vec<u8>>,
+) -> MosaicRun {
+    let mut engine = paged_engine_with_limits(gpu_expr, cap, arena_bytes);
+    if warm {
+        for (&src, bytes) in files {
+            engine.register_source_index(src, rg_format::parse_cog(bytes).unwrap());
+        }
+    }
+    engine.set_clock_ms(0.);
+    engine.submit_native_mosaic_with_sketch(
+        scenes.to_vec(),
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+        true,
+        Some((0., 255., 32)),
+    );
+    let mut manifests = Vec::new();
+    let mut strips = Vec::new();
+    for tick in 1..5000 {
+        engine.set_clock_ms(tick as f64);
+        if let Some(q) = &engine.query
+            && q.progressive.is_some()
+        {
+            assert_eq!(q.stats.timeline.coarse_coverage_ms, None);
+        }
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+                ..
+            } => deliver_fetch(&mut engine, files, id, source, offset, len),
+            Action::GpuLayer(bytes) | Action::NativeView(bytes) => {
+                let view = manifest_v4::decode(&bytes).unwrap();
+                let n = scenes.len() as u32;
+                let first = if !warm && manifests.is_empty() {
+                    n - 8
+                } else {
+                    0
+                };
+                assert_eq!(
+                    view.scenes.iter().map(|s| s.index).collect::<Vec<_>>(),
+                    (first..n).rev().collect::<Vec<_>>()
+                );
+                manifests.push(view);
+                strips.push(0);
+            }
+            Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                engine.release(token);
+                *strips.last_mut().unwrap() += 1;
+            }
+            Action::Yield => {}
+            Action::Done { stats, .. } => {
+                assert_eq!(manifests.len(), if warm { 1 } else { 2 });
+                engine.check_page_pool().unwrap();
+                let pools: Vec<_> =
+                    if manifests.last().unwrap().flags & manifest_v4::FLAG_GPU_EXPR != 0 {
+                        engine.band_pool_stats().collect()
+                    } else {
+                        vec![engine.page_pool_stats()]
+                    };
+                let n = scenes.len() as u32;
+                assert_eq!(pools.iter().map(|p| p.mapped).sum::<u32>(), n);
+                assert_eq!(pools.iter().map(|p| p.complete).sum::<u32>(), n);
+                assert_eq!(pools.iter().map(|p| p.truncated).sum::<u32>(), 0);
+                return MosaicRun {
+                    stats,
+                    manifests,
+                    strips,
+                };
+            }
+            other => panic!("warm={warm} strips={strips:?} unexpected action: {other:?}"),
+        }
+    }
+    panic!("mosaic stalled")
+}
+
+#[test]
+fn evaluated_pool_preserves_all_32_pages_and_wave1_uploads() {
+    let (mut camera, scenes, files) = build_scenes(32);
+    camera.bounds[2] = 388.;
+    camera.width = 388;
+    for cap in [4352 << 10, 64 << 20] {
+        let single = run_mosaic(false, true, cap, 16 << 20, camera, &scenes, &files);
+        let prog = run_mosaic(false, false, cap, 16 << 20, camera, &scenes, &files);
+        assert_eq!(prog.strips, [8, 24]);
+        assert_eq!(prog.strips.iter().sum::<usize>(), single.strips[0]);
+        assert!(
+            !prog.manifests[1]
+                .commands
+                .iter()
+                .any(|c| c[0] == manifest_v4::OP_POOL)
+        );
+    }
+}
+
+#[test]
+fn evaluated_wave2_reuses_tile_reductions_after_arena_eviction() {
+    let (camera, scenes, mut files) = build_scenes(20);
+    for scene in &scenes {
+        files.insert(
+            scene.inputs[0].source,
+            tiled_geotiff(scene.bounds.unwrap(), 17, 64, 2, 8, 3857),
+        );
+    }
+    for warm in [true, false] {
+        let run = run_mosaic(false, warm, 64 << 20, 128 << 10, camera, &scenes, &files);
+        assert!(run.stats.blocks_evicted > 0);
+        assert_eq!(run.stats.blocks_fetched, 80);
+        assert_eq!(run.stats.total_planned_block_bytes, 80 * 4096);
+    }
+}
+
+#[test]
+fn mixed_dtype_releases_raw_pools_before_evaluated_repaint() {
+    let (camera, scenes, mut files) = build_scenes(20);
+    files.insert(
+        SourceId(100),
+        tiled_geotiff(scenes[0].bounds.unwrap(), 10, 16, 1, 16, 3857),
+    );
+    let run = run_mosaic(true, false, 64 << 20, 16 << 20, camera, &scenes, &files);
+    assert_ne!(run.manifests[0].flags & manifest_v4::FLAG_GPU_EXPR, 0);
+    assert_eq!(run.manifests[1].flags & manifest_v4::FLAG_GPU_EXPR, 0);
+    assert_eq!(
+        run.manifests[1].commands[0][0] & 255,
+        manifest_v4::OP_FREE_POOL
+    );
+    assert_eq!(run.strips, [8, 20]);
+}
+
 #[test]
 fn progressive_two_wave_matches_single_wave_analytics_and_painter_order_exactly() {
     for gpu_expr in [true, false] {
         let count = 20;
         let (camera, scenes, files) = build_scenes(count);
-        let program = Program::compile(&Expr::band(0)).unwrap();
-        let hist_spec = Some((0.0, 255.0, 32));
 
-        // Run A: single-wave (all headers pre-registered -> unready == 0).
-        let mut single = paged_engine(gpu_expr);
-        for (&src, bytes) in &files {
-            let idx = rg_format::parse_cog(bytes).unwrap();
-            single.register_source_index(src, idx);
-        }
-        single.submit_native_mosaic_with_sketch(
-            scenes.clone(),
-            camera,
-            program.clone(),
-            BTreeMap::new(),
-            true,
-            hist_spec,
-        );
-        let mut single_manifests = 0usize;
-        let single_stats = loop {
-            match single.poll(WorkBudget::UNLIMITED) {
-                Action::Fetch {
-                    id,
-                    source,
-                    offset,
-                    len,
-                    ..
-                } => deliver_fetch(&mut single, &files, id, source, offset, len),
-                Action::GpuLayer(_) | Action::NativeView(_) => single_manifests += 1,
-                Action::NativeBandStrip { .. } | Action::NativeStrip { .. } | Action::Yield => {}
-                Action::Done { stats, .. } => break stats,
-                other => panic!("unexpected single-wave action (gpu_expr={gpu_expr}): {other:?}"),
-            }
-        };
-        assert_eq!(single_manifests, 1, "warm mosaic must stay single-wave");
-
-        // Run B: 2-wave progressive (cold headers).
-        let mut prog = paged_engine(gpu_expr);
-        prog.submit_native_mosaic_with_sketch(
-            scenes,
-            camera,
-            program,
-            BTreeMap::new(),
-            true,
-            hist_spec,
-        );
-        let mut prog_manifests = 0usize;
-        let prog_stats = loop {
-            match prog.poll(WorkBudget::UNLIMITED) {
-                Action::Fetch {
-                    id,
-                    source,
-                    offset,
-                    len,
-                    ..
-                } => deliver_fetch(&mut prog, &files, id, source, offset, len),
-                Action::GpuLayer(_) | Action::NativeView(_) => prog_manifests += 1,
-                Action::NativeBandStrip { .. } | Action::NativeStrip { .. } | Action::Yield => {}
-                Action::Done { stats, .. } => break stats,
-                other => panic!("unexpected 2-wave action (gpu_expr={gpu_expr}): {other:?}"),
-            }
-        };
+        let single = run_mosaic(gpu_expr, true, 64 << 20, 16 << 20, camera, &scenes, &files);
+        let prog = run_mosaic(gpu_expr, false, 64 << 20, 16 << 20, camera, &scenes, &files);
+        assert_eq!(prog.stats.blocks_fetched, single.stats.blocks_fetched);
         assert_eq!(
-            prog_manifests, 2,
-            "cold 20-scene mosaic must emit 2 manifests (gpu_expr={gpu_expr})"
+            prog.stats.total_planned_block_bytes,
+            single.stats.total_planned_block_bytes
         );
+        let (single_stats, prog_stats) = (single.stats, prog.stats);
 
         // Exact parity on histogram and sketch.
         let h_a = single_stats.histogram.as_ref().expect("single histogram");
@@ -684,4 +813,78 @@ fn header_error_on_wave1_or_wave2_scene_fails_cleanly() {
             "Wave 2 header error mid-Wave-1 must emit Action::Failed"
         );
     }
+}
+
+fn stale_top_scene(bounds: [f64; 4], epsg: u16) {
+    let (camera, scenes, files) = build_scenes(20);
+    let mut engine = paged_engine(false);
+    let top = SourceId(119);
+    let stale = tiled_geotiff(bounds, 105, 16, 1, 8, epsg);
+    assert_eq!(
+        engine.install_pack_snapshot(
+            top,
+            [(0, stale)],
+            Some("\"old\"".into()),
+            files[&top].len() as u64,
+            IndexOrigin::Pack { pack_rev: [1; 16] },
+            None,
+            PackTrust::Verified
+        ),
+        InstallStatus::Installed
+    );
+    let query = engine.submit_native_mosaic(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+    );
+    let mut verified = false;
+    let mut live = false;
+    let mut manifests = 0;
+    for _ in 0..1000 {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+                ..
+            } => {
+                if source == top {
+                    if len == 1 {
+                        verified = true;
+                    } else if offset == 0 {
+                        assert!(verified);
+                        live = true;
+                    }
+                }
+                deliver_fetch(&mut engine, &files, id, source, offset, len);
+            }
+            Action::NativeView(bytes) => {
+                assert!(live, "packed geometry escaped before live replay");
+                assert_eq!(manifest_v4::decode(&bytes).unwrap().scenes[0].index, 19);
+                manifests += 1;
+            }
+            Action::NativeStrip { token, .. } => engine.release(token),
+            Action::Cancel { .. } | Action::Yield => {}
+            Action::Done { query: done, .. } => {
+                assert_eq!(done, query);
+                assert_eq!(manifests, 2);
+                assert_eq!(engine.page_pool_stats().complete, 20);
+                return;
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+    panic!("stale pack replay stalled");
+}
+
+#[test]
+fn wave1_verifies_stale_offscreen_top_scene() {
+    stale_top_scene([500., 500., 516., 756.], 3857);
+}
+
+#[test]
+fn wave1_verifies_stale_unsupported_crs_before_plan_error() {
+    stale_top_scene([228., 0., 244., 256.], 9999);
 }
