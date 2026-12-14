@@ -2867,6 +2867,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         slice.measure(() => {
           const words = native.readAnalytics(rec.address, first, width, rows);
+          if (!words) throw new Error("Analytics readback failed");
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
       } else if (code === POLL.emit && msg.composite) {

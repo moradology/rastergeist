@@ -337,10 +337,9 @@ export class PagedView {
     if (this.availability !== RENDERER_STATE.INSTALLED || !this.pool?.geometry) return null;
     if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
     const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
+    // Each scene reads straight into its slice: no per-scene array, no copy.
     for (const [t, scene] of this.pagedScenes.entries()) {
-      const part = this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows);
-      if (!part) return null;
-      words.set(part, t * n);
+      if (!this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows, words, t * n)) return null;
     }
     return words;
   }
