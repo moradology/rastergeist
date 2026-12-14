@@ -8,6 +8,11 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+zonal-stats = ["rg-session/zonal-stats"]
+contours = ["rg-session/contours"]
+
 [dependencies]
 rg-core.workspace = true
 rg-session.workspace = true

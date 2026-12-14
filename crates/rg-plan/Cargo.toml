@@ -9,7 +9,7 @@ license.workspace = true
 rg-core.workspace = true
 rg-format.workspace = true
 rg-expr.workspace = true
-rg-kernel.workspace = true
+rg-kernel = { workspace = true, default-features = false }
 rg-georef.workspace = true
 rg-mesh.workspace = true
 cogzilla-raster.workspace = true
