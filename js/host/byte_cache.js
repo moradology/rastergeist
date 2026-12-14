@@ -81,6 +81,7 @@ export function createByteCache(options = {}, env = globalThis) {
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
   const keys = new Map();
+  const pendingRemovals = new Set();
   let db, files, epoch = 0;
   let init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
   let pending = [], size = 0, tail = Promise.resolve();
@@ -97,6 +98,7 @@ export function createByteCache(options = {}, env = globalThis) {
             await dir.removeEntry(id);
           } catch (e) { if (e.name !== "NotFoundError") throw e; }
         }
+        pendingRemovals.delete(id);
         await targetDb?.finishRemoval(id);
         counters.l2SegmentsRemoved++;
       } catch {} // Retry retiring entries on the next sweep.
@@ -136,7 +138,8 @@ export function createByteCache(options = {}, env = globalThis) {
     db = opened;
     files = opfs;
     counters.backend = files ? "opfs" : "idb";
-    await withTimeout(remove(expired), opTimeoutMs).catch(() => {});
+    const toRemove = pendingRemovals.size ? [...new Set([...expired, ...pendingRemovals])] : expired;
+    await withTimeout(remove(toRemove), opTimeoutMs).catch(() => {});
     if (closedDuringOpen || opened.closed) {
       db = null;
       files = null;
@@ -204,7 +207,7 @@ export function createByteCache(options = {}, env = globalThis) {
     const batch = pending, bytes = size;
     pending = [];
     size = 0;
-    let id, reservation, writeP, writeSettled = false;
+    let id, reservation, writeP, writeSettled = false, publishCalled = false;
     let targetDb, opfs;
     try {
       if ((!db || db.closed) && !await ready()) throw new Error("cache not ready");
@@ -230,23 +233,29 @@ export function createByteCache(options = {}, env = globalThis) {
         writeP.then(() => { writeSettled = true; }, () => { writeSettled = true; });
         await withTimeout(writeP, opTimeoutMs);
       }
+      publishCalled = true;
       if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, counters.backend, payload), opTimeoutMs)) return;
     } catch {}
     if (reservation) {
       // The publish may have timed out here and still committed. The cancel runs after it in
       // IndexedDB's transaction order and reports what the segment became: its file is deleted
-      // only once the segment is retired. An unknown outcome (the cancel timed out as well)
-      // keeps the file; a reservation left behind expires and is swept with its file.
+      // only once the segment is retired. If publish was never called (e.g. the OPFS write
+      // timed out), the segment can never become published, so its file is always safe to
+      // remove even if cancelReservation fails or times out.
       let outcome = null;
       try { outcome = await withTimeout(targetDb.cancelReservation(id, reservation.token), opTimeoutMs); } catch {}
       if (outcome === "published") return;
-      if (RETIRED.has(outcome)) {
+      if (!publishCalled || RETIRED.has(outcome)) {
         if (writeP && !writeSettled) {
           // The write timed out while still in flight: remove the file once it finishes
           // creating it so the delayed write cannot leave an orphan on disk.
-          const cleanup = () => remove([id], targetDb, opfs).catch(() => {});
+          const cleanup = () => {
+            pendingRemovals.add(id);
+            remove([id], targetDb, opfs).catch(() => {});
+          };
           writeP.then(cleanup, cleanup);
-        } else {
+        } else if (writeP || RETIRED.has(outcome)) {
+          if (writeP) pendingRemovals.add(id);
           await withTimeout(remove([id], targetDb, opfs), opTimeoutMs).catch(() => {});
         }
       }
@@ -416,7 +425,8 @@ export function createByteCache(options = {}, env = globalThis) {
           }
           try {
             const ids = await targetDb.clearAll();
-            if (ids?.length) await remove(ids, targetDb);
+            const toRemove = pendingRemovals.size ? [...new Set([...(ids ?? []), ...pendingRemovals])] : ids;
+            if (toRemove?.length) await remove(toRemove, targetDb);
           } finally {
             if (temporary) {
               try { targetDb.close?.(); } catch {}
