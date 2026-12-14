@@ -53,7 +53,7 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
 }
 
 /// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
 #[unsafe(no_mangle)]
@@ -425,30 +425,106 @@ pub extern "C" fn rg_remote_tee(
     ))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rg_ingest_rows(
-    handle: *mut EngineHandle,
+fn strip_at(
     worker: u8,
     epoch: u32,
     key: *const u8,
     generation: u32,
     row_start: u32,
-    ptr: *const u8,
+) -> Option<rg_session::StripId> {
+    Some(rg_session::StripId {
+        worker,
+        epoch,
+        key: key_at(key)?,
+        generation,
+        row_start,
+    })
+}
+
+/// Reserve the destination rows of an ordered decoded strip of `len` bytes.
+/// Returns `0` after writing the destination address to `out` (one native-endian
+/// `usize`), `1` for a stale strip whose slab credit the host returns unused, or
+/// a negative error for a malformed strip.
+///
+/// The host must re-read the memory buffer, write exactly `len` bytes at that
+/// address and call [`rg_remote_commit`] with the same arguments before any
+/// other export: linear memory may grow, and the destination may move, on any
+/// other call. Rows are published only by the commit.
+///
+/// # Safety
+/// If non-null, `handle` must be a live [`EngineHandle`] created by
+/// [`rg_engine_new`], `key` must point to 12 readable bytes, and `out` must
+/// point to `size_of::<usize>()` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_remote_reserve(
+    handle: *mut EngineHandle,
+    worker: u32,
+    epoch: u32,
+    key: *const u8,
+    generation: u32,
+    row_start: u32,
     len: usize,
+    out: *mut u8,
 ) -> i32 {
-    let (Some(h), Some(k), Ok(bytes)) = (hnd(handle), key_at(key), unsafe { ffi_bytes(ptr, len) })
-    else {
+    let Some(h) = hnd(handle) else {
         return ERR_BAD_ARGS;
     };
-    match h
-        .session
-        .ingest_rows(worker, epoch, k, generation, row_start, bytes)
-    {
+    let Ok(worker) = u8::try_from(worker) else {
+        h.session.clear_strip_reservation();
+        return ERR_BAD_ARGS;
+    };
+    let (Some(strip), Some(out)) = (
+        strip_at(worker, epoch, key, generation, row_start),
+        out_slice(out, size_of::<usize>()),
+    ) else {
+        h.session.clear_strip_reservation();
+        return ERR_BAD_ARGS;
+    };
+    match h.session.reserve_rows(strip, len) {
+        Ok(Some(rows)) => {
+            out.copy_from_slice(&(rows.as_mut_ptr() as usize).to_ne_bytes());
+            0
+        }
+        Ok(None) => 1,
+        Err(_) => ERR_REJECTED,
+    }
+}
+
+/// Publish the rows written since the matching [`rg_remote_reserve`]. Worker,
+/// epoch, generation, row order, stride and horizon are all checked again.
+/// Returns `0` when the rows were accepted and `1` when the strip went stale.
+///
+/// # Safety
+/// If non-null, `handle` must be a live [`EngineHandle`] created by
+/// [`rg_engine_new`] and `key` must point to 12 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_remote_commit(
+    handle: *mut EngineHandle,
+    worker: u32,
+    epoch: u32,
+    key: *const u8,
+    generation: u32,
+    row_start: u32,
+    len: usize,
+) -> i32 {
+    let Some(h) = hnd(handle) else {
+        return ERR_BAD_ARGS;
+    };
+    let Ok(worker) = u8::try_from(worker) else {
+        h.session.clear_strip_reservation();
+        return ERR_BAD_ARGS;
+    };
+    let Some(strip) = strip_at(worker, epoch, key, generation, row_start) else {
+        h.session.clear_strip_reservation();
+        return ERR_BAD_ARGS;
+    };
+    match h.session.commit_rows(strip, len) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(_) => ERR_REJECTED,
     }
 }
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_set_bitmap_upload(h: *mut EngineHandle, on: i32) {
     if let Some(h) = hnd(h) {
@@ -781,6 +857,56 @@ mod tests {
             rg_command(std::ptr::null_mut(), [].as_ptr(), 0, out.as_mut_ptr(), 64),
             ERR_BAD_ARGS
         );
+        rg_engine_free(h);
+    }
+
+    #[test]
+    fn remote_reserve_and_commit_reject_bad_pointers_and_unreserved_strips() {
+        let h = rg_engine_new(1 << 20, 16);
+        let key = [0u8; 12];
+        let mut out = [0xa5u8; size_of::<usize>()];
+        let null = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                rg_remote_reserve(null, 0, 1, key.as_ptr(), 1, 0, 4, out.as_mut_ptr()),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_reserve(h, 0, 1, std::ptr::null(), 1, 0, 4, out.as_mut_ptr()),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_reserve(h, 0, 1, key.as_ptr(), 1, 0, 4, null.cast()),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_reserve(h, 511, 1, key.as_ptr(), 1, 0, 4, out.as_mut_ptr()),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_commit(null, 0, 1, key.as_ptr(), 1, 0, 4),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_commit(h, 0, 1, std::ptr::null(), 1, 0, 4),
+                ERR_BAD_ARGS
+            );
+            assert_eq!(
+                rg_remote_commit(h, 511, 1, key.as_ptr(), 1, 0, 4),
+                ERR_BAD_ARGS
+            );
+            // No block is live: the strip is stale, lends no address and cannot be committed.
+            let epoch = rg_decode_epoch(h);
+            assert_eq!(
+                rg_remote_reserve(h, 0, epoch, key.as_ptr(), 1, 0, 4, out.as_mut_ptr()),
+                1
+            );
+            assert_eq!(out, [0xa5; size_of::<usize>()]);
+            assert_eq!(
+                rg_remote_commit(h, 0, epoch, key.as_ptr(), 1, 0, 4),
+                ERR_REJECTED
+            );
+        }
         rg_engine_free(h);
     }
 

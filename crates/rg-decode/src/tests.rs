@@ -171,6 +171,101 @@ fn all_or_nothing_overrun_across_aliased_blocks_and_gaps() {
     assert!(!w.has_fetch(d.fetch));
 }
 
+fn export_all(w: &mut DecodeWorker, seen: &mut BTreeMap<BlockKey, Vec<u8>>) {
+    while let Some(e) = w.next_event(4) {
+        if let Event::Strip {
+            key,
+            generation,
+            rows,
+            bytes,
+            ..
+        } = e
+        {
+            seen.entry(key).or_default().extend_from_slice(bytes);
+            w.ack_rows(key, generation, rows.end);
+        }
+    }
+}
+
+#[test]
+fn immediately_consumed_input_is_borrowed_and_never_staged() {
+    let mut b = block(0, 0, 32);
+    b.sink_mode = SinkMode::Full;
+    let d = desc(vec![b]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    let input: Vec<_> = (0..32).collect();
+    for chunk in input.chunks(12) {
+        w.ingest(d.fetch, chunk).unwrap();
+        assert!(w.staged.is_none());
+        assert!(w.staging.is_empty());
+    }
+    assert_eq!(w.staging.capacity(), STAGING_BYTES);
+    w.fetch_end(d.fetch, true).unwrap();
+    let mut seen = BTreeMap::new();
+    export_all(&mut w, &mut seen);
+    assert_eq!(seen[&b.key], input);
+    assert!(!w.has_fetch(d.fetch));
+}
+
+#[test]
+fn only_the_suffix_blocked_by_slab_credit_is_retained() {
+    let b = block(0, 0, 32);
+    let d = desc(vec![b]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    let input: Vec<_> = (0..32).collect();
+    // Two rows fill the window. The other four rows wait for credit.
+    w.ingest(d.fetch, &input[..24]).unwrap();
+    assert_eq!(w.staging, input[8..24]);
+    let staged = w.staged.as_ref().unwrap();
+    assert_eq!(staged.slices.len(), 1);
+    assert_eq!(staged.slices[0].range, 0..16);
+    assert!(matches!(
+        w.ingest(d.fetch, &input[24..]),
+        Err(DecodeError::WouldOverrun)
+    ));
+    let mut seen = BTreeMap::new();
+    export_all(&mut w, &mut seen);
+    assert!(w.staged.is_none());
+    w.ingest(d.fetch, &input[24..]).unwrap();
+    w.fetch_end(d.fetch, true).unwrap();
+    export_all(&mut w, &mut seen);
+    assert_eq!(seen[&b.key], input);
+    assert_eq!(w.reserved(), 0);
+}
+
+#[test]
+fn retained_suffix_starts_at_the_earliest_byte_an_aliased_block_still_needs() {
+    let first = block(1, 100, 32);
+    let mut second = block(2, 104, 32);
+    second.sink_mode = SinkMode::Full;
+    let d = desc(vec![first, second]);
+    let mut w = DecodeWorker::default();
+    open(&mut w, &d);
+    let input: Vec<_> = (0..36).collect();
+    // The first block stalls after two rows while the second, which shares
+    // bytes 4.., has not started.
+    w.ingest(d.fetch, &input).unwrap();
+    assert_eq!(w.staging, input[4..]);
+    let ranges: Vec<_> = w
+        .staged
+        .as_ref()
+        .unwrap()
+        .slices
+        .iter()
+        .map(|s| s.range.clone())
+        .collect();
+    assert_eq!(ranges, [4..28, 0..32]);
+    w.fetch_end(d.fetch, true).unwrap();
+    let mut seen = BTreeMap::new();
+    export_all(&mut w, &mut seen);
+    assert_eq!(seen[&first.key], input[..32]);
+    assert_eq!(seen[&second.key], input[4..]);
+    assert_eq!(w.reserved(), 0);
+    assert!(!w.has_fetch(d.fetch));
+}
+
 #[test]
 fn high_ratio_deflate_progresses_through_one_row_slabs_at_eof() {
     let pixels: Vec<_> = (0..32768).map(|i| (i % 17) as u8).collect();

@@ -28,7 +28,7 @@ pub struct DecodedBlock {
     pub stride: usize,
     pub height: u32,
     /// Rows actually decoded and predictor-reversed: `height`, or the row horizon of an
-    /// early-stopped block. Bytes past `rows * stride` are zero and must never be read.
+    /// early-stopped block. Bytes past `rows * stride` are unspecified and must never be read.
     pub rows: u32,
 }
 

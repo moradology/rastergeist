@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId, WorkBudget};
-use rg_exec::{Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, StripData, Transport};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, StripData, StripId, Transport,
+};
 use rg_kernel::ColorRamp;
 
 use crate::cmd::{
@@ -558,6 +560,25 @@ impl Session {
     ) -> Result<bool, rg_exec::ExecError> {
         self.engine
             .ingest_rows(worker, epoch, key, generation, row_start, bytes)
+    }
+
+    /// See [`rg_exec::Engine::reserve_rows`].
+    pub fn reserve_rows(
+        &mut self,
+        strip: StripId,
+        len: usize,
+    ) -> Result<Option<&mut [u8]>, rg_exec::ExecError> {
+        self.engine.reserve_rows(strip, len)
+    }
+
+    /// See [`rg_exec::Engine::clear_strip_reservation`].
+    pub fn clear_strip_reservation(&mut self) {
+        self.engine.clear_strip_reservation();
+    }
+
+    /// See [`rg_exec::Engine::commit_rows`].
+    pub fn commit_rows(&mut self, strip: StripId, len: usize) -> Result<bool, rg_exec::ExecError> {
+        self.engine.commit_rows(strip, len)
     }
 
     pub fn with_decoder_host_scratch(mut self, bytes: usize) -> Self {

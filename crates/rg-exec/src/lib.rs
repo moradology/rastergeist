@@ -37,6 +37,7 @@ pub use rg_transport::FetchClass;
 mod codec_headers;
 pub mod decode_pool;
 mod remote;
+pub use remote::StripId;
 #[cfg(test)]
 mod remote_tests;
 use blocks::{Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency};
@@ -459,6 +460,8 @@ pub struct Engine {
     blocks: BlockStore,
     /// Last decoder generation handed out (see `CachedBlock::generation`).
     decoder_generation: u32,
+    /// Strip whose rows the host is writing between reserve and commit.
+    strip_reservation: Option<(StripId, usize)>,
     /// Host-supplied monotonic clock for `QueryStats::timeline`.
     clock_ms: Option<f64>,
     arena: Arena,
@@ -535,6 +538,7 @@ impl Engine {
             zarr: Default::default(),
             blocks: BTreeMap::new(),
             decoder_generation: 0,
+            strip_reservation: None,
             clock_ms: None,
             arena,
             unreleased_frags: BTreeMap::new(),

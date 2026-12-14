@@ -233,7 +233,7 @@ fn wasm_abi_stream_terminal_and_warm_records_agree() {
     use rg_wasm::{rg_abi_version, rg_engine_free, rg_engine_new, rg_ingest_bytes, rg_poll};
     let file = super::inspect_tests::cog_bytes(3857, [0., 0., 512., 512.], 0, false);
     let handle = rg_engine_new(2 << 20, 8);
-    assert_eq!(rg_abi_version(), 5);
+    assert_eq!(rg_abi_version(), 6);
     let x = 1.5;
     let y = 511.5;
     // Two scenes bind the same COG to prove that the scene axis survives deduplicated I/O.

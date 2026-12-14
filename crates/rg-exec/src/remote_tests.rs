@@ -221,6 +221,157 @@ fn remote_malformed_terminals_and_obsolete_strips_leave_live_destination_intact(
     assert!(matches!(next(&mut e), Action::Done { .. }));
 }
 
+fn remote_strip(e: &mut Engine) -> (FetchId, StripId) {
+    let Action::DecodeFetch {
+        id,
+        worker,
+        epoch,
+        desc,
+        ..
+    } = next(e)
+    else {
+        panic!("expected decode")
+    };
+    let b = FetchDescriptor::decode(&desc).unwrap().blocks[0];
+    e.remote_response(id, &meta(0, 4)).unwrap();
+    e.remote_progress(id, 4).unwrap();
+    let strip = StripId {
+        worker,
+        epoch,
+        key: b.key,
+        generation: b.generation,
+        row_start: 0,
+    };
+    (id, strip)
+}
+
+#[test]
+fn reserved_rows_are_written_in_place_and_published_only_by_a_matching_commit() {
+    let mut e = setup(Compression::None, 2, &[4], 1);
+    let (id, first) = remote_strip(&mut e);
+    let StripId {
+        worker,
+        epoch,
+        key,
+        generation,
+        ..
+    } = first;
+
+    // Every identity, ordering and bounds check holds before any byte is lent.
+    for stale in [
+        StripId {
+            epoch: epoch.wrapping_sub(1),
+            ..first
+        },
+        StripId {
+            generation: generation + 1,
+            ..first
+        },
+        StripId {
+            worker: worker + 1,
+            ..first
+        },
+        StripId {
+            worker: u8::MAX,
+            ..first
+        },
+        StripId {
+            row_start: 1,
+            ..first
+        },
+    ] {
+        assert!(e.reserve_rows(stale, 2).unwrap().is_none());
+        assert!(e.commit_rows(stale, 2).is_err());
+    }
+    for malformed in [0, 1, 3, 6] {
+        assert!(e.reserve_rows(first, malformed).is_err());
+        assert!(e.commit_rows(first, malformed).is_err());
+    }
+    assert!(e.commit_rows(first, 2).is_err());
+
+    // A reservation is exact, single use, and invisible until committed.
+    let rows = e.reserve_rows(first, 2).unwrap().unwrap();
+    assert_eq!(rows.len(), 2);
+    let address = rows.as_ptr();
+    rows.copy_from_slice(&[10, 11]);
+    assert!(
+        e.remote_block_event(
+            worker,
+            epoch,
+            key,
+            generation,
+            BlockEnd::Stopped { rows: 1 }
+        )
+        .is_err()
+    );
+    assert!(e.commit_rows(first, 4).is_err());
+    assert!(e.commit_rows(first, 2).is_err());
+    let rows = e.reserve_rows(first, 2).unwrap().unwrap();
+    assert_eq!((rows.as_ptr(), &*rows), (address, &[10, 11][..]));
+    assert!(e.commit_rows(first, 2).unwrap());
+    assert!(e.commit_rows(first, 2).is_err());
+    assert!(e.reserve_rows(first, 2).unwrap().is_none());
+
+    // The next strip lands directly after the first, without a staging copy.
+    let second = StripId {
+        row_start: 1,
+        ..first
+    };
+    assert!(e.reserve_rows(second, 4).is_err());
+    let rows = e.reserve_rows(second, 2).unwrap().unwrap();
+    assert_eq!(rows.as_ptr(), address.wrapping_add(2));
+    rows.copy_from_slice(&[12, 13]);
+    // A superseded reservation cannot be committed in place of the latest one.
+    assert!(e.reserve_rows(first, 2).unwrap().is_none());
+    assert!(e.commit_rows(second, 2).is_err());
+    assert!(e.reserve_rows(second, 2).unwrap().is_some());
+    assert!(e.commit_rows(second, 2).unwrap());
+    assert!(
+        e.remote_block_event(
+            worker,
+            epoch,
+            key,
+            generation,
+            BlockEnd::Settled { rows: 2 }
+        )
+        .unwrap()
+    );
+    assert!(e.reserve_rows(second, 2).unwrap().is_none());
+    e.fetch_end(id, Ok(()));
+    e.assert_arena_accounting();
+    let Action::Emit { token, data, .. } = next(&mut e) else {
+        panic!("expected rendered tile")
+    };
+    assert_eq!(
+        data.as_slice(),
+        [10_f32, 11., 12., 13.].map(f32::to_le_bytes).as_flattened()
+    );
+    e.release(token);
+    assert!(matches!(next(&mut e), Action::Done { .. }));
+}
+
+#[test]
+fn reservation_does_not_survive_worker_loss_or_cancel_between_reserve_and_commit() {
+    // The lane dies after the host wrote its rows: the replayed generation
+    // must not inherit the watermark of the lost one.
+    let mut e = setup(Compression::None, 2, &[4], 1);
+    let (_, strip) = remote_strip(&mut e);
+    e.reserve_rows(strip, 4).unwrap().unwrap().fill(99);
+    e.decoder_lost(strip.worker);
+    assert!(!e.commit_rows(strip, 4).unwrap());
+    assert!(e.reserve_rows(strip, 4).unwrap().is_none());
+    e.assert_arena_accounting();
+
+    // The query is cancelled mid-strip and its block is forgotten.
+    let mut e = setup(Compression::None, 2, &[4], 1);
+    let (_, strip) = remote_strip(&mut e);
+    e.reserve_rows(strip, 2).unwrap().unwrap().fill(99);
+    e.cancel_active();
+    assert!(!e.commit_rows(strip, 2).unwrap());
+    assert!(e.reserve_rows(strip, 2).unwrap().is_none());
+    e.assert_arena_accounting();
+}
+
 // Gray 8x8 baseline JPEG: DQT=1, one DC=0 code and one EOB code.
 // The entropy byte (00 + six pad bits) is followed by EOI.
 fn gray_jpeg() -> Vec<u8> {

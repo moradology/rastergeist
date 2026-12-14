@@ -71,6 +71,69 @@ pub(super) fn bitmap_layer(
         })
 }
 
+/// Identity of one ordered strip of decoded rows from a decoder lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripId {
+    /// Decoder lane, or `u8::MAX` for the planner's own external JPEG decode.
+    pub worker: u8,
+    pub epoch: u32,
+    pub key: BlockKey,
+    pub generation: u32,
+    pub row_start: u32,
+}
+
+/// The live destination of `strip` and its exclusive end row, or `None` when
+/// the strip is stale. Never allocates and never changes engine state.
+fn strip_dest(
+    epoch: u32,
+    blocks: &mut BlockStore,
+    strip: StripId,
+    len: usize,
+) -> Result<Option<(&mut DecodedBlock, u32)>, ExecError> {
+    if strip.epoch != epoch {
+        return Ok(None);
+    }
+    let Some(cb) = blocks
+        .get_mut(&strip.key)
+        .filter(|b| b.generation == strip.generation)
+    else {
+        return Ok(None);
+    };
+    let (dest, limit) = match &mut cb.state {
+        BlockState::Remote {
+            worker,
+            dest,
+            stop_row,
+            ..
+        } if *worker == strip.worker => (dest, *stop_row),
+        BlockState::External {
+            dest, ready: true, ..
+        } if strip.worker == u8::MAX => {
+            let height = dest.height;
+            (dest, height)
+        }
+        _ => return Ok(None),
+    };
+    if dest.rows != strip.row_start {
+        return Ok(None);
+    }
+    if len == 0 || dest.stride == 0 || !len.is_multiple_of(dest.stride) {
+        return Err(ExecError::DecodeProtocol("strip is not whole rows"));
+    }
+    let end = u32::try_from(len / dest.stride)
+        .ok()
+        .and_then(|n| strip.row_start.checked_add(n))
+        .filter(|&r| r <= limit)
+        .ok_or(ExecError::DecodeProtocol("strip exceeds row horizon"))?;
+    Ok(Some((dest, end)))
+}
+
+fn count_stale_strip(query: &mut Option<ActiveQuery>) {
+    if let Some(q) = query {
+        q.stats.stale_strips += 1;
+    }
+}
+
 impl Engine {
     pub(super) fn external_jpeg_enabled(&self, key: BlockKey) -> bool {
         self.external_jpeg && !self.jpeg_fallback.contains(&(key.source, key.ifd))
@@ -291,8 +354,54 @@ impl Engine {
         }
     }
 
-    /// Returns false for a late, repeated, or out-of-order strip. Its host still
-    /// owns the transfer slab and can immediately return the credit.
+    /// Validate an ordered strip and lend the destination rows it must fill.
+    /// `None` is a late, repeated, or out-of-order strip: its host still owns
+    /// the transfer slab and can immediately return the credit.
+    ///
+    /// The rows are not visible to any consumer until [`Engine::commit_rows`]
+    /// revalidates the same strip. This call never allocates, so a host that
+    /// writes the rows before its next engine call writes into stable memory.
+    pub fn reserve_rows(
+        &mut self,
+        strip: StripId,
+        len: usize,
+    ) -> Result<Option<&mut [u8]>, ExecError> {
+        self.strip_reservation = None;
+        let Some((dest, end)) = strip_dest(self.epoch, &mut self.blocks, strip, len)? else {
+            count_stale_strip(&mut self.query);
+            return Ok(None);
+        };
+        self.strip_reservation = Some((strip, len));
+        let stride = dest.stride;
+        Ok(Some(
+            &mut dest.buf[strip.row_start as usize * stride..end as usize * stride],
+        ))
+    }
+
+    /// Discard any pending strip reservation without publishing rows.
+    pub fn clear_strip_reservation(&mut self) {
+        self.strip_reservation = None;
+    }
+
+    /// Publish the rows written into the latest reservation. Every identity,
+    /// ordering and bounds check of [`Engine::reserve_rows`] is repeated against
+    /// live state, so a reservation cannot outlive its block generation.
+    pub fn commit_rows(&mut self, strip: StripId, len: usize) -> Result<bool, ExecError> {
+        if self.strip_reservation.take() != Some((strip, len)) {
+            return Err(ExecError::DecodeProtocol(
+                "strip commit without its reservation",
+            ));
+        }
+        let Some((dest, end)) = strip_dest(self.epoch, &mut self.blocks, strip, len)? else {
+            count_stale_strip(&mut self.query);
+            return Ok(false);
+        };
+        dest.rows = end;
+        self.notify_watermark_advanced(strip.key);
+        Ok(true)
+    }
+
+    /// Copying form of [`Engine::reserve_rows`] and [`Engine::commit_rows`].
     pub fn ingest_rows(
         &mut self,
         worker: u8,
@@ -302,53 +411,18 @@ impl Engine {
         row_start: u32,
         bytes: &[u8],
     ) -> Result<bool, ExecError> {
-        let mut stale = || {
-            if let Some(q) = self.query.as_mut() {
-                q.stats.stale_strips += 1;
-            }
-            Ok(false)
+        let strip = StripId {
+            worker,
+            epoch,
+            key,
+            generation,
+            row_start,
         };
-        if epoch != self.epoch {
-            return stale();
-        }
-        let Some(cb) = self
-            .blocks
-            .get_mut(&key)
-            .filter(|b| b.generation == generation)
-        else {
-            return stale();
+        let Some(rows) = self.reserve_rows(strip, bytes.len())? else {
+            return Ok(false);
         };
-        let (dest, limit) = match &mut cb.state {
-            BlockState::Remote {
-                worker: w,
-                dest,
-                stop_row,
-                ..
-            } if *w == worker => (dest, *stop_row),
-            BlockState::External {
-                dest, ready: true, ..
-            } if worker == u8::MAX => {
-                let h = dest.height;
-                (dest, h)
-            }
-            _ => return stale(),
-        };
-        if dest.rows != row_start {
-            return stale();
-        }
-        if bytes.is_empty() || dest.stride == 0 || !bytes.len().is_multiple_of(dest.stride) {
-            return Err(ExecError::DecodeProtocol("strip is not whole rows"));
-        }
-        let rows = u32::try_from(bytes.len() / dest.stride)
-            .ok()
-            .and_then(|n| row_start.checked_add(n))
-            .filter(|&r| r <= limit)
-            .ok_or(ExecError::DecodeProtocol("strip exceeds row horizon"))?;
-        let start = row_start as usize * dest.stride;
-        dest.buf[start..rows as usize * dest.stride].copy_from_slice(bytes);
-        dest.rows = rows;
-        self.notify_watermark_advanced(key);
-        Ok(true)
+        rows.copy_from_slice(bytes);
+        self.commit_rows(strip, bytes.len())
     }
 
     pub fn remote_cancelled(&mut self, worker: u8, epoch: u32, id: FetchId, _freed: u64) {

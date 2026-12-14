@@ -185,8 +185,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
               break;
             }
             assert.equal(m.slab.byteLength, slabBytes);
-            new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
-            abi.ingestRows(m, stage, m.byteLen);
+            abi.ingestRows(m, new Uint8Array(m.slab, 0, m.byteLen));
             break;
           }
           case "block":
@@ -414,8 +413,7 @@ test("K=0 native JPEG settles block and second identical query reuses it with 0 
               pixels[j + 2] = 45;
             }
           }
-          new Uint8Array(wasm.memory.buffer, stage, pixels.length).set(pixels);
-          assert.ok(abi.ingestRows({ ...r, worker: 255, rowStart: 0 }, stage, pixels.length));
+          assert.ok(abi.ingestRows({ ...r, worker: 255, rowStart: 0 }, pixels));
           abi.remoteBlock({ ...r, worker: 255, end: 0, rows: height });
           break;
         }
@@ -568,8 +566,7 @@ test("decode_worker jumbo-row JPEG emission completes without spinning and conse
           assert.equal(m.rows, 1);
           assert.equal(m.byteLen, 48);
           jumboStrips++;
-          new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
-          abi.ingestRows(m, stage, m.byteLen);
+          abi.ingestRows(m, new Uint8Array(m.slab, 0, m.byteLen));
           break;
         case "block":
           abi.remoteBlock(m);
@@ -662,8 +659,7 @@ for (const inverted of [false, true]) test(inverted ?
         const target = abi.bitmapTile(q, rec);
         if (inverted) {
           assert.equal(target, null);
-          new Uint8Array(wasm.memory.buffer, stage, 768).fill(113);
-          assert.ok(abi.ingestRows({...rec, worker: 255, rowStart: 0}, stage, 768));
+          reserveCommitContract(wasm, abi, {...rec, worker: 255});
           abi.remoteBlock({...rec, worker: 255, end: 0, rows: 16});
           continue;
         }
@@ -687,6 +683,88 @@ for (const inverted of [false, true]) test(inverted ?
     assert.equal(offers, view === 0 ? 1 : 0);
   }
 });
+
+// Drive the raw reserve/commit exports over one 16x16 RGB block (stride 48).
+function reserveCommitContract(wasm, abi, strip) {
+  const {worker, epoch, key, gen} = strip;
+  const pixels = new Uint8Array(768).fill(113);
+  const reserve = (s, len) => {
+    new Uint32Array(wasm.memory.buffer, abi.inPtr, 3).set(s.key);
+    const rc = wasm.rg_remote_reserve(abi.handle, s.worker, s.epoch, abi.inPtr, s.gen, s.rowStart, len, abi.outPtr);
+    return rc === 0 ? new DataView(wasm.memory.buffer).getUint32(abi.outPtr, true) : rc;
+  };
+  const commit = (s, len) =>
+    wasm.rg_remote_commit(abi.handle, s.worker, s.epoch, abi.inPtr, s.gen, s.rowStart, len);
+  const first = {worker, epoch, key, gen, rowStart: 0};
+
+  // Stale identities and out-of-order rows keep the slab with the host.
+  for (const stale of [{epoch: epoch + 1}, {gen: gen + 1}, {worker: 0}, {rowStart: 1}, {key: [key[0], key[1], key[2] + 1]}]) {
+    assert.equal(reserve({...first, ...stale}, 48), 1);
+    assert.equal(abi.ingestRows({...first, ...stale}, pixels.subarray(0, 48)), false);
+  }
+  // Partial rows, an empty strip and rows past the block are protocol errors.
+  for (const len of [0, 47, 816]) {
+    assert.ok(reserve(first, len) < 0);
+    assert.ok(commit(first, len) < 0);
+  }
+  assert.throws(() => abi.ingestRows(first, pixels.subarray(0, 47)), /invalid decoded strip/);
+  assert.ok(commit(first, 48) < 0, "commit needs a reservation");
+
+  // The reserved address is inside the block and repeats until it is committed.
+  const ptr = reserve(first, 384);
+  assert.ok(ptr > 1 && ptr + 768 <= wasm.memory.buffer.byteLength);
+  assert.ok(commit(first, 48) < 0, "commit must match the reserved length");
+  assert.ok(commit(first, 384) < 0, "a failed commit consumes the reservation");
+
+  // Worker IDs outside u8 must return ERR_BAD_ARGS (-4), never alias worker 255.
+  assert.equal(reserve(first, 384), ptr);
+  assert.equal(
+    wasm.rg_remote_reserve(abi.handle, 511, epoch, abi.inPtr, gen, 0, 384, abi.outPtr),
+    -4,
+    "out-of-range worker ID must return ERR_BAD_ARGS"
+  );
+  assert.equal(commit(first, 384), -1, "bad-arg reserve must consume prior reservation");
+
+  assert.equal(reserve(first, 384), ptr);
+  assert.equal(
+    wasm.rg_remote_commit(abi.handle, 511, epoch, abi.inPtr, gen, 0, 384),
+    -4,
+    "out-of-range worker ID on commit must return ERR_BAD_ARGS"
+  );
+  assert.equal(commit(first, 384), -1, "bad-arg commit must consume prior reservation");
+
+  // Null out on reserve or null key on commit must consume any prior reservation.
+  assert.equal(reserve(first, 384), ptr);
+  assert.equal(
+    wasm.rg_remote_reserve(abi.handle, worker, epoch, abi.inPtr, gen, 0, 384, 0),
+    -4,
+    "null out pointer must return ERR_BAD_ARGS"
+  );
+  assert.equal(commit(first, 384), -1, "null-out reserve must consume prior reservation");
+
+  assert.equal(reserve(first, 384), ptr);
+  assert.equal(
+    wasm.rg_remote_commit(abi.handle, worker, epoch, 0, gen, 0, 384),
+    -4,
+    "null key pointer must return ERR_BAD_ARGS"
+  );
+  assert.equal(commit(first, 384), -1, "null-key commit must consume prior reservation");
+
+  assert.equal(reserve(first, 384), ptr);
+  new Uint8Array(wasm.memory.buffer, ptr, 384).set(pixels.subarray(0, 384));
+  assert.equal(commit(first, 384), 0);
+  assert.equal(reserve(first, 384), 1, "a repeated strip is stale");
+  assert.ok(commit(first, 384) < 0);
+
+  // The wrapper survives a heap that grew, and moved its buffer, since the last strip.
+  const before = wasm.memory.buffer, grown = wasm.rg_alloc(32 << 20);
+  assert.ok(grown && before.byteLength === 0 && wasm.memory.buffer !== before);
+  const second = {...first, rowStart: 8};
+  assert.equal(abi.ingestRows(second, pixels.subarray(384)), true);
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, ptr, 768), pixels);
+  assert.equal(abi.ingestRows(second, pixels.subarray(384)), false);
+  wasm.rg_free(grown, 32 << 20);
+}
 
 test("remote compressed tee replays after complete planner eviction on a single shared slab per lane", async (t) => {
   trackAllocations(t);

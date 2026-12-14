@@ -1,7 +1,8 @@
 //! Sans-IO remote TIFF block decoding. The host supplies response headers and
 //! chunks, copies complete strips into transfer slabs, and acknowledges rows.
-//! A single 64 KiB staging buffer services every fetch on this worker, even
-//! when one highly compressed chunk requires many windows of output.
+//! Decoders consume each chunk in place. A single 64 KiB staging buffer holds
+//! only the suffix of a chunk that is waiting for slab credit, for every fetch
+//! on this worker, even when that chunk requires many windows of output.
 mod descriptor;
 pub use descriptor::*;
 
@@ -156,6 +157,48 @@ struct Request {
 struct Staged {
     fetch: FetchId,
     slices: VecDeque<BlockSlice>,
+}
+
+/// Feed queued slices of `input` to their decoders. Returns false when the
+/// front slice is waiting for slab credit, leaving it and its successors queued.
+fn drain(
+    staged: &mut Staged,
+    input: &[u8],
+    transport: &mut FetchTable,
+    slots: &mut BTreeMap<SlotId, Slot>,
+) -> bool {
+    while let Some(s) = staged.slices.front_mut() {
+        let rg_transport::ShareSink::Decoder(generation) =
+            transport[&staged.fetch].shares()[s.share].sink
+        else {
+            unreachable!("worker streams have a decoder")
+        };
+        if let Some(slot) = slots.get_mut(&(s.key, generation)) {
+            match slot.push(&input[s.range.clone()], s.completes_block) {
+                Ok((_, true)) => {}
+                Ok((n, false)) => {
+                    s.range.start += n;
+                    return false;
+                }
+                Err(error) => {
+                    let exceeds_credit = matches!(error, FormatError::JpegNeedsLocal)
+                        || error
+                            .exceeded_zstd_window()
+                            .is_some_and(|(_, limit)| limit == slot.desc.zstd_window() as u64);
+                    slot.end = Some(if exceeds_credit {
+                        BlockEnd::NeedsLocal
+                    } else {
+                        BlockEnd::Failed
+                    });
+                }
+            }
+        }
+        if s.finishes_share {
+            transport.mark_share_delivered(staged.fetch, s.share);
+        }
+        staged.slices.pop_front();
+    }
+    true
 }
 
 pub struct DecodeWorker {
@@ -421,53 +464,39 @@ impl DecodeWorker {
             .ingest(id, chunk, false, |_| None)
             .map_err(DecodeError::Range)?
             .slices;
-        self.staging.clear();
-        self.staging.extend_from_slice(chunk);
-        self.staged = Some(Staged {
+        self.requests.get_mut(&id).unwrap().progress = Some(end);
+        // Decoders consume the caller's chunk in place. Only a suffix that is
+        // waiting for slab credit outlives this call in the staging slab.
+        let mut staged = Staged {
             fetch: id,
             slices: slices.into(),
-        });
-        self.requests.get_mut(&id).unwrap().progress = Some(end);
-        self.pump();
+        };
+        if !drain(&mut staged, chunk, &mut self.transport, &mut self.slots) {
+            // Aliased blocks may share bytes, so the retained suffix starts at
+            // the earliest byte any waiting slice still needs.
+            let base = staged
+                .slices
+                .iter()
+                .map(|s| s.range.start)
+                .min()
+                .unwrap_or(chunk.len());
+            self.staging.clear();
+            self.staging.extend_from_slice(&chunk[base..]);
+            for s in &mut staged.slices {
+                s.range.start -= base;
+                s.range.end -= base;
+            }
+            self.staged = Some(staged);
+        }
         Ok(())
     }
 
     fn pump(&mut self) {
-        let Some(p) = self.staged.as_mut() else {
-            return;
-        };
-        while let Some(s) = p.slices.front_mut() {
-            let rg_transport::ShareSink::Decoder(generation) =
-                self.transport[&p.fetch].shares()[s.share].sink
-            else {
-                unreachable!("worker streams have a decoder")
-            };
-            if let Some(slot) = self.slots.get_mut(&(s.key, generation)) {
-                match slot.push(&self.staging[s.range.clone()], s.completes_block) {
-                    Ok((_, true)) => {}
-                    Ok((n, false)) => {
-                        s.range.start += n;
-                        return;
-                    }
-                    Err(error) => {
-                        let exceeds_credit = matches!(error, FormatError::JpegNeedsLocal)
-                            || error
-                                .exceeded_zstd_window()
-                                .is_some_and(|(_, limit)| limit == slot.desc.zstd_window() as u64);
-                        slot.end = Some(if exceeds_credit {
-                            BlockEnd::NeedsLocal
-                        } else {
-                            BlockEnd::Failed
-                        });
-                    }
-                }
-            }
-            if s.finishes_share {
-                self.transport.mark_share_delivered(p.fetch, s.share);
-            }
-            p.slices.pop_front();
+        if let Some(staged) = self.staged.as_mut()
+            && drain(staged, &self.staging, &mut self.transport, &mut self.slots)
+        {
+            self.staged = None;
         }
-        self.staged = None;
     }
 
     pub fn ack_rows(&mut self, key: BlockKey, generation: u32, upto: u32) {

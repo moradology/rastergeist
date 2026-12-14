@@ -391,8 +391,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
           }
           if (m.type === "headers") abi.remoteResponse(m);
           else if (m.type === "strip") {
-            new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
-            abi.ingestRows(m, stage, m.byteLen);
+            abi.ingestRows(m, new Uint8Array(m.slab, 0, m.byteLen));
           } else if (m.type === "block") abi.remoteBlock(m);
           else if (m.type === "cancelled") abi.remoteCancelled(m);
           else if (m.type === "end") {

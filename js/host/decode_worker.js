@@ -401,7 +401,7 @@ export function serveDecoder(port, env = globalThis) {
       x = (await WebAssembly.instantiate(m.module, {})).exports;
       if (!(x.memory.buffer instanceof ArrayBuffer))
         throw new Error("decoder requires ordinary linear memory");
-      if (x.rg_abi_version() !== 5) throw new Error("decoder ABI mismatch");
+      if (x.rg_abi_version() !== 6) throw new Error("decoder ABI mismatch");
       worker = m.worker;
       epoch = m.epoch;
       plannerOrigin = m.timeOrigin;
