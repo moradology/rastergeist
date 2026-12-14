@@ -21,12 +21,12 @@ mod header_pack;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     write_geotiff_with_options,
 };
 use cogzilla_tiff::{CogIndex, parse_cog};
+use pure_proj::CrsModel;
 use rg_core::{FetchId, SourceId, TileCoord, WorkBudget};
 use rg_exec::{Action, Config, Engine, ResponseMeta};
 use rg_expr::{Expr, Program};
@@ -169,7 +169,9 @@ pub fn build_mosaic_fixtures() -> (Vec<MosaicFixture>, Camera3857) {
 
     let geo = CrsModel::from_epsg(4326).unwrap();
     let (cx, cy) = geo
-        .transform_point(&CrsModel::Epsg3857, -120.0, 39.0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-120.0, 39.0)
+        .ok()
         .unwrap();
     let half_span = 16_000.0; // 32 km x 32 km in EPSG:3857
     let camera = Camera3857 {
@@ -469,7 +471,7 @@ fn seam(
 ) -> ((usize, usize, usize), f64) {
     let crs: Vec<_> = fixtures
         .iter()
-        .map(|f| CrsModel::from_geo_keys(&f.cog.geo_keys).unwrap())
+        .map(|f| rg_georef::crs_from_geo_keys(&f.cog.geo_keys).unwrap())
         .collect();
     let sharp_ifds: BTreeMap<_, _> = meshes.iter().map(|m| (m.key.0, m.key.1.ifd)).collect();
     let [x0, y0, x1, y1] = camera.bounds;
@@ -481,7 +483,11 @@ fn seam(
             let y = y0 + (y1 - y0) * (gy as f64 + 0.5) / 64.;
             let (mut covering, mut expected, mut rendered) = (0, None, None);
             for (f, src) in fixtures.iter().zip(&crs) {
-                let (sx, sy) = CrsModel::Epsg3857.transform_point(src, x, y).unwrap();
+                let (sx, sy) = CrsModel::WEB_MERCATOR
+                    .transformer_to(src)
+                    .point(x, y)
+                    .ok()
+                    .unwrap();
                 let ifd = sharp_ifds.get(&f.scene_id).copied().unwrap_or(0);
                 let m = &f.cog.ifds[usize::from(ifd)];
                 let (px, py) = m.crs_to_pixel.forward(sx, sy);
@@ -505,7 +511,11 @@ fn seam(
                 };
                 let (sid, TileCoord { ifd, tx, ty }) = mesh.key;
                 let m = &fixtures[sid].cog.ifds[usize::from(ifd)];
-                let (sx, sy) = CrsModel::Epsg3857.transform_point(&crs[sid], x, y).unwrap();
+                let (sx, sy) = CrsModel::WEB_MERCATOR
+                    .transformer_to(&crs[sid])
+                    .point(x, y)
+                    .ok()
+                    .unwrap();
                 let (px, py) = m.crs_to_pixel.forward(sx, sy);
                 error = error.max(
                     (f64::from(tx * m.tile_width) + uv[0] - px)
@@ -535,7 +545,7 @@ fn seam(
 fn scene(f: &MosaicFixture) -> rg_exec::MosaicScene {
     // Catalog envelopes for these small UTM fixtures. Expand the transformed
     // corners by 1 km to enclose curved edges as well.
-    let src = CrsModel::from_epsg(f.epsg).unwrap();
+    let src = CrsModel::from_epsg(u32::from(f.epsg)).unwrap();
     let mut bounds = [
         f64::INFINITY,
         f64::INFINITY,
@@ -544,7 +554,11 @@ fn scene(f: &MosaicFixture) -> rg_exec::MosaicScene {
     ];
     for x in [f.bbox[0], f.bbox[2]] {
         for y in [f.bbox[1], f.bbox[3]] {
-            let (x, y) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
+            let (x, y) = src
+                .transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(x, y)
+                .ok()
+                .unwrap();
             bounds[0] = bounds[0].min(x - 1000.);
             bounds[1] = bounds[1].min(y - 1000.);
             bounds[2] = bounds[2].max(x + 1000.);

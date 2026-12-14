@@ -114,7 +114,7 @@ impl Scene {
         let keys = view.tiles.iter().map(|m| m.tile.coord()).collect();
         let level = view.resolved_ifd as usize;
         let d = &cog.ifds[level];
-        let crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+        let crs = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
         let (lo, hi, n) = self.bins;
         let [x0, y0, x1, y1] = camera.bounds;
         let mut total = Histogram::new(lo, hi, n);
@@ -144,7 +144,9 @@ impl Scene {
                                 f64::from(ty * d.tile_height + y) + 0.5,
                             );
                             let inside = crs
-                                .transform_point(&CrsModel::Epsg3857, a, b)
+                                .transformer_to(&CrsModel::WEB_MERCATOR)
+                                .point(a, b)
+                                .ok()
                                 .is_some_and(|(wx, wy)| {
                                     let wx = unwrap(wx, (x0 + x1) * 0.5);
                                     (x1 - x0 >= WORLD || (x0..=x1).contains(&wx))
@@ -209,9 +211,13 @@ fn assert_hist(stats: &QueryStats, oracle: &Histogram) {
 fn projected_curves_and_antimeridian_match_every_native_center() {
     let geo = CrsModel::from_epsg(4326).unwrap();
     for (code, lon, lat) in [(3413, 13.224009, 78.622254), (3031, 179.98, -75.)] {
-        let src = CrsModel::from_epsg(code).unwrap();
-        let (a, b) = geo.transform_point(&src, lon, lat).unwrap();
-        let (x, y) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let src = CrsModel::from_epsg(u32::from(code)).unwrap();
+        let (a, b) = geo.transformer_to(&src).point(lon, lat).ok().unwrap();
+        let (x, y) = geo
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(lon, lat)
+            .ok()
+            .unwrap();
         let cog = if code == 3413 {
             parse_cog(TIFF).unwrap()
         } else {
@@ -243,8 +249,8 @@ fn rotated_viewport_sketch_matches_sorted_pixels_across_seeds_and_resident_pans(
         })
         .collect();
     for (code, lon, lat) in [(3413, 15., 78.), (3031, 112., -72.), (32610, -122.4, 37.7)] {
-        let crs = CrsModel::from_epsg(code).unwrap();
-        let (x, y) = geo.transform_point(&crs, lon, lat).unwrap();
+        let crs = CrsModel::from_epsg(u32::from(code)).unwrap();
+        let (x, y) = geo.transformer_to(&crs).point(lon, lat).ok().unwrap();
         let bytes = encode_geotiff_f32_with_options(
             96,
             96,
@@ -263,7 +269,11 @@ fn rotated_viewport_sketch_matches_sorted_pixels_across_seeds_and_resident_pans(
         d.pixel_to_crs = Affine2D::from_gdal([x - 48. * 14., 8., 6., y + 48. * 2., 6., -8.]);
         d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
         let scene = Scene::single(cog, &bytes);
-        let (wx, wy) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let (wx, wy) = geo
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(lon, lat)
+            .ok()
+            .unwrap();
         let res = 6. / lat.to_radians().cos();
         let start = view(wx, wy, 240, 240, res);
         let pan = view(wx + 3. * res, wy, 151, 123, res);
@@ -409,7 +419,9 @@ fn sentinel_ndvi_resident_pan_matches_cold_with_invalids_and_partial_chunks() {
     let scene = sentinel_scene();
     let (x, y) = CrsModel::from_epsg(32610)
         .unwrap()
-        .transform_point(&CrsModel::Epsg3857, 553300., 4178000.)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(553300., 4178000.)
+        .ok()
         .unwrap();
     let before = view(x, y, 520, 450, 14.);
     let pan = view(x + 540., y - 120., 520, 450, 14.);
@@ -616,7 +628,9 @@ fn geographic_grid_spanning_antimeridian_counts_both_sides_once() {
     let scene = Scene::single(parse_cog(&bytes).unwrap(), &bytes);
     let crs = CrsModel::from_epsg(4326).unwrap();
     let (_, y) = crs
-        .transform_point(&CrsModel::Epsg3857, 180., 10.5)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(180., 10.5)
+        .ok()
         .unwrap();
     let cfg = Config::default();
     let mut previous = None;
@@ -745,8 +759,8 @@ fn projected_edges_resolve_one_ulp_at_a_native_center() {
         (32610, -122.4, 37.7),
         (5070, -105., 40.),
     ] {
-        let crs = CrsModel::from_epsg(code).unwrap();
-        let (x, y) = geo.transform_point(&crs, lon, lat).unwrap();
+        let crs = CrsModel::from_epsg(u32::from(code)).unwrap();
+        let (x, y) = geo.transformer_to(&crs).point(lon, lat).ok().unwrap();
         let bytes = encode_geotiff_f32_with_options(
             64,
             64,
@@ -762,7 +776,11 @@ fn projected_edges_resolve_one_ulp_at_a_native_center() {
         .to_vec();
         let cog = parse_cog(&bytes).unwrap();
         let (a, b) = cog.ifds[0].pixel_to_crs.forward(24.5, 27.5);
-        let (wx, wy) = crs.transform_point(&CrsModel::Epsg3857, a, b).unwrap();
+        let (wx, wy) = crs
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(a, b)
+            .ok()
+            .unwrap();
         let scene = Scene::single(cog, &bytes);
         for right in [wx.next_down(), wx, wx.next_up()] {
             let cam = Camera3857 {

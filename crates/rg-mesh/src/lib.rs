@@ -1,13 +1,13 @@
 //! Native image selection in the periodic Web Mercator display domain.
 use std::collections::{BTreeMap, BTreeSet};
 
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, IfdMeta};
+use pure_proj::{CrsModel, Projection as CrsProjection};
 use rg_core::mercator::{Bounds, CAP, EMPTY, MAX_LAT, WORLD, extend, wrap_near};
 use rg_core::{PixelFormat, SourceId, TileCoord};
 use rg_georef::{
-    Footprint, GeoGrid, Point, SourceGrids, ViewProjection, contains, corners, coverage_scale, mix,
-    source_grids,
+    Footprint, GeoGrid, Point, SourceGrids, ViewProjection, contains, corners, coverage_scale,
+    crs_from_geo_keys, mix, source_grids,
 };
 use rg_georef::{InputBinding, NativeLevel, NativeTileSpec, PlanError};
 use std::borrow::Cow;
@@ -115,7 +115,7 @@ pub struct Projection<'a> {
 impl<'a> Projection<'a> {
     /// A self-contained projection of one resolved IFD, for analytics clipping.
     pub fn for_ifd(cog: &'a CogIndex, ifd: u16, points: &'a Cell<u64>) -> Result<Self, PlanError> {
-        let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+        let src = crs_from_geo_keys(&cog.geo_keys)?;
         let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
         let grids = SourceGrids::new(cog);
         Ok(Self {
@@ -134,8 +134,25 @@ impl<'a> Projection<'a> {
         self.points.set(self.points.get() + 1);
         let (x, y) = self.grid.project_edge(p[0], p[1]);
         self.src
-            .transform_point(&CrsModel::Epsg3857, x, y)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x, y)
+            .ok()
             .map(|(x, y)| [x, y])
+    }
+
+    /// Batch-project pixel-edge coordinates into `EPSG:3857` using `Transformer::points_soa`.
+    /// Matches `ViewProjection::forward`.
+    pub(crate) fn forward_batch_soa(&self, xs: &mut [f64], ys: &mut [f64]) {
+        let n = xs.len().min(ys.len());
+        self.points.set(self.points.get() + n as u64);
+        for (x, y) in xs[..n].iter_mut().zip(ys[..n].iter_mut()) {
+            let (cx, cy) = self.grid.project_edge(*x, *y);
+            *x = cx;
+            *y = cy;
+        }
+        self.src
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .points_soa(&mut xs[..n], &mut ys[..n]);
     }
 }
 
@@ -149,118 +166,40 @@ impl ViewProjection for Projection<'_> {
     fn forward(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
         let (x, y) = self.grid.project_edge(p[0], p[1]);
-        if let CrsModel::PolarStereographic(ps) = &*self.src {
-            if let Some(world) = mesh::polar_mercator(ps, x, y) {
-                return Some(world);
-            }
-        }
         self.src
-            .transform_point(&CrsModel::Epsg3857, x, y)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x, y)
+            .ok()
             .map(|(x, y)| [x, y])
     }
     fn concentric_polar_cap(&self) -> Option<(Point, f64)> {
-        let CrsModel::PolarStereographic(ps) = self.src.unshifted() else {
+        let CrsProjection::PolarStereographic(ps) = self.src.projection() else {
             return None;
         };
         // A translated datum moves the WGS84 cap off the source pole.
-        if matches!(*self.src, CrsModel::DatumShifted { .. }) {
+        if !self.src.datum_bridge().is_wgs84() {
             return None;
         }
-        Some((
-            [ps.false_easting, ps.false_northing],
-            if ps.south { -CAP } else { CAP },
-        ))
+        let fe = ps.false_easting();
+        let fn_ = ps.false_northing();
+        let south = ps.inverse(fe, fn_).1 < 0.0;
+        Some(([fe, fn_], if south { -CAP } else { CAP }))
     }
 
-    // Enclose the entire TM raster, including texel support, before asking the
-    // inverse to trace screen edges. Interval bounds on the Krüger series avoid
-    // mistaking the extrema of a sparse forward sample for a conservative box.
+    // `pure-proj` encapsulates TransverseMercator's Krüger series coefficients
+    // and Helmert parameters, so we cannot compute a proven conservative interval
+    // bound here without heuristic edge sampling. Return `None` so `Footprint::new`
+    // traces the full view window conservatively.
     fn tm_envelope(&self) -> Option<Bounds> {
-        let CrsModel::TransverseMercator(tm) = self.src.unshifted() else {
-            return None;
-        };
-        let [_, _, w, h] = self.rect();
-        let mut b = EMPTY;
-        for [u, v] in corners([-2., -2., w + 2., h + 2.]) {
-            let (x, y) = self.grid.project_edge(u, v);
-            let scale = tm.k0 * tm.rect_a;
-            extend(
-                &mut b,
-                [
-                    ((x - tm.false_easting) * tm.unit) / scale,
-                    ((y - tm.false_northing) * tm.unit + tm.m0) / scale,
-                ],
-            );
-        }
-        let eta = b[0].abs().max(b[2].abs());
-        let mut de = 0.;
-        let mut dx = 0.;
-        for (i, beta) in tm.beta.iter().enumerate() {
-            let phase = (2 * (i + 1)) as f64 * eta;
-            de += beta.abs() * phase.sinh();
-            dx += beta.abs() * phase.cosh();
-        }
-        let xi = [b[1] - dx, b[3] + dx];
-        let max_xi = xi[0].abs().max(xi[1].abs());
-        if max_xi >= std::f64::consts::FRAC_PI_2 || !de.is_finite() {
-            return None;
-        }
-        let eta = [b[0] - de, b[2] + de];
-        let mut geo = EMPTY;
-        // lon = lon0 + atan2(sinh(eta'), cos(xi')),
-        // sin(chi) = sin(xi') / cosh(eta').  Each denominator is positive.
-        for e in eta {
-            for divisor in [1., max_xi.cos()] {
-                let lon = tm.lon0 + e.sinh().atan2(divisor);
-                geo[0] = geo[0].min(lon);
-                geo[2] = geo[2].max(lon);
-            }
-        }
-        let correction: f64 = tm.delta.iter().map(|d| d.abs()).sum();
-        for x in xi {
-            for divisor in [1., eta[0].abs().max(eta[1].abs()).cosh()] {
-                let chi = (x.sin() / divisor).asin();
-                geo[1] = geo[1].min(chi - correction);
-                geo[3] = geo[3].max(chi + correction);
-            }
-        }
-        let radius = WORLD / std::f64::consts::TAU;
-        let max_lat = MAX_LAT.to_radians();
-        if let CrsModel::DatumShifted { helmert, .. } = &*self.src {
-            // Longitude is also the ECEF azimuth. Bound its change by the
-            // Helmert translation and rotation relative to the smallest
-            // horizontal radius in the TM latitude interval.
-            let ellip = helmert.local_ellip;
-            let lat = geo[1].abs().max(geo[3].abs());
-            if lat >= std::f64::consts::FRAC_PI_2 {
-                return None;
-            }
-            let radius_xy = helmert.scale * ellip.a * lat.cos();
-            let rotation = helmert.rx.hypot(helmert.ry).hypot(helmert.rz);
-            let movement = helmert.dx.hypot(helmert.dy) + helmert.scale * ellip.a * rotation;
-            if movement >= radius_xy {
-                return None;
-            }
-            let pad = (movement / radius_xy).asin();
-            geo[0] -= pad;
-            geo[2] += pad;
-            // The TM latitude interval is on the local ellipsoid. Trace the
-            // full display latitude range within the bounded longitude strip.
-            geo[1] = -max_lat;
-            geo[3] = max_lat;
-        }
-        let northing = |phi: f64| radius * phi.clamp(-max_lat, max_lat).tan().asinh();
-        Some([
-            geo[0] * radius,
-            northing(geo[1]),
-            geo[2] * radius,
-            northing(geo[3]),
-        ])
+        None
     }
 
     fn inverse(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
-        let (x, y) = CrsModel::Epsg3857.transform_point(&self.src, p[0], p[1])?;
+        let (x, y) = CrsModel::WEB_MERCATOR
+            .transformer_to(&self.src)
+            .point(p[0], p[1])
+            .ok()?;
         // Unproject in the canonical pixel-edge grid, on the periodic copy
         // nearest the raster.
         let (x, y) = self.grid.unproject_in_crs(&self.src, x, y);
@@ -268,7 +207,7 @@ impl ViewProjection for Projection<'_> {
         if !uv.iter().all(|v| v.is_finite()) {
             return None;
         }
-        if matches!(self.src.unshifted(), CrsModel::TransverseMercator(_)) {
+        if matches!(self.src.projection(), CrsProjection::TransverseMercator(_)) {
             let q = self.forward(uv)?;
             // Accept the local TM chart only if it closes in display space and
             // preserves the orientation of the raster affine.
@@ -597,7 +536,7 @@ fn search_levels(
     let cog = sources
         .get(&primary)
         .ok_or(PlanError::MissingSource(primary))?;
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+    let src = crs_from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
@@ -887,33 +826,6 @@ mod tests {
     use rg_georef::Trace;
 
     #[test]
-    fn direct_polar_mercator_matches_checked_projection_on_display_band() {
-        for epsg in [3031, 3413] {
-            let CrsModel::PolarStereographic(mut ps) = CrsModel::from_epsg(epsg).unwrap() else {
-                unreachable!()
-            };
-            ps.false_easting = 48_000.;
-            ps.false_northing = -31_000.;
-            ps.unit = 0.3048;
-            let src = CrsModel::PolarStereographic(ps);
-            for j in -50i32..=50 {
-                let t = 2f64.powf(f64::from(j) / 10.);
-                let r = t * ps.scale_factor / ps.unit;
-                for i in 0..32 {
-                    let (s, c) = (f64::from(i) * std::f64::consts::TAU / 32.).sin_cos();
-                    let (x, y) = (ps.false_easting + r * c, ps.false_northing + r * s);
-                    let Some(q) = mesh::polar_mercator(&ps, x, y) else {
-                        assert_eq!(j.abs(), 50);
-                        continue;
-                    };
-                    let (ex, ey) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
-                    assert!((wrap_near(q[0], ex, WORLD) - ex).hypot(q[1] - ey) < 1e-6);
-                }
-            }
-            assert!(mesh::polar_mercator(&ps, ps.false_easting, ps.false_northing).is_none());
-        }
-    }
-    #[test]
     fn continuous_footprint_edge_resolves_beyond_eight_bisections() {
         let bytes = include_bytes!("../../../js/demo/fixtures/svalbard_deflate_3413.tif");
         let mut cog = cogzilla_tiff::parse_cog(bytes).unwrap();
@@ -925,7 +837,7 @@ mod tests {
         let grids = SourceGrids::new(&cog);
         let points = Cell::new(0);
         let proj = Projection {
-            src: Cow::Borrowed(&CrsModel::Geographic),
+            src: Cow::Borrowed(&CrsModel::WGS84),
             ifd: &cog.ifds[0],
             grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,

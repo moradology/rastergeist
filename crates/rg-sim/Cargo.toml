@@ -16,7 +16,7 @@ rg-mosaic.workspace = true
 rg-exec.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-proj.workspace = true
+pure-proj.workspace = true
 
 [dev-dependencies]
 cogzilla-tiff = { workspace = true, features = ["test-util"] }

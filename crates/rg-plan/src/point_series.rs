@@ -157,11 +157,13 @@ impl SeriesSlot {
             if !cog.has_geo_transform() || b.band >= dir.samples_per_pixel {
                 return Self::Error;
             }
-            let Ok(crs) = CrsModel::from_geo_keys(&cog.geo_keys) else {
+            let Ok(crs) = rg_georef::crs_from_geo_keys(&cog.geo_keys) else {
                 return Self::Error;
             };
-            let loc = CrsModel::Epsg3857
-                .transform_point(&crs, x, y)
+            let loc = CrsModel::WEB_MERCATOR
+                .transformer_to(&crs)
+                .point(x, y)
+                .ok()
                 .and_then(|(sx, sy)| point_block(cog, &crs, b, idx, sx, sy));
             if locs.is_empty() {
                 if loc.is_none() {

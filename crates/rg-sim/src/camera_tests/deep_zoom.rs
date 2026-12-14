@@ -182,8 +182,8 @@ fn curved_deep_zoom_vertices_match_projected_screen_positions() {
         (4326, 12., 79., 0.002),
         (3413, 13., 78.6, 1200.),
     ] {
-        let src = CrsModel::from_epsg(epsg).unwrap();
-        let (x, y) = geo.transform_point(&src, lon, lat).unwrap();
+        let src = CrsModel::from_epsg(u32::from(epsg)).unwrap();
+        let (x, y) = geo.transformer_to(&src).point(lon, lat).ok().unwrap();
         let mut cog = grid(epsg, [x, y], span);
         if epsg == 4326 {
             cog.geo_keys.model_type = Some(2);
@@ -198,7 +198,10 @@ fn curved_deep_zoom_vertices_match_projected_screen_positions() {
         let affine = cog.ifds[0].pixel_to_crs;
         let project = |u, v| {
             let (x, y) = affine.forward(u, v);
-            src.transform_point(&CrsModel::Epsg3857, x, y).unwrap()
+            src.transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(x, y)
+                .ok()
+                .unwrap()
         };
         let (cx, cy) = project(128., 128.);
         let sources = BTreeMap::from([(SourceId(1), cog)]);

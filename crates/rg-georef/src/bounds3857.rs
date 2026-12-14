@@ -1,6 +1,7 @@
 //! Geographic footprint of a source in `EPSG:3857`.
-use cogzilla_proj::CrsModel;
+use crate::crs_from_geo_keys;
 use cogzilla_tiff::CogIndex;
+use pure_proj::CrsModel;
 use rg_core::mercator::{CAP as MERCATOR_CAP, EARTH_RADIUS, MAX_LAT as MERCATOR_MAX_LAT};
 use std::f64::consts::FRAC_PI_4;
 
@@ -61,9 +62,28 @@ pub fn footprint_3857(cog: &CogIndex) -> Option<SourceBounds3857> {
     if ifd.width == 0 || ifd.height == 0 {
         return None;
     }
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).ok()?;
+    let src = crs_from_geo_keys(&cog.geo_keys).ok()?;
     let (w, h) = (f64::from(ifd.width), f64::from(ifd.height));
     let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+
+    // Batch-project the closed perimeter into WGS84 via SoA chunked transform.
+    const TOTAL_SAMPLES: usize = 4 * EDGE_SAMPLES as usize;
+    let mut xs = [0.0f64; TOTAL_SAMPLES];
+    let mut ys = [0.0f64; TOTAL_SAMPLES];
+    for edge in 0..4 {
+        let (a, b) = (corners[edge], corners[(edge + 1) % 4]);
+        let base = edge * EDGE_SAMPLES as usize;
+        for i in 0..EDGE_SAMPLES as usize {
+            let t = i as f64 / f64::from(EDGE_SAMPLES);
+            let (x, y) = ifd
+                .pixel_to_crs
+                .forward(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+            xs[base + i] = x;
+            ys[base + i] = y;
+        }
+    }
+    src.transformer_to(&CrsModel::WGS84)
+        .points_soa(&mut xs, &mut ys);
 
     // Walk the closed perimeter, unwrapping longitude so antimeridian crossings stay continuous.
     let (mut lon_lo, mut lon_hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -80,40 +100,31 @@ pub fn footprint_3857(cog: &CogIndex) -> Option<SourceBounds3857> {
             0.0
         }
     };
-    for edge in 0..4 {
-        let (a, b) = (corners[edge], corners[(edge + 1) % 4]);
-        for i in 0..EDGE_SAMPLES {
-            let t = f64::from(i) / f64::from(EDGE_SAMPLES);
-            let (x, y) = ifd
-                .pixel_to_crs
-                .forward(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
-            let (lon, lat) = src.to_lonlat_deg(x, y);
-            if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
-                continue;
-            }
-            if let Some(p) = prev_lon {
-                unwrap += step(lon - p);
-            }
-            first_lon.get_or_insert(lon);
-            prev_lon = Some(lon);
-            let u = lon + unwrap;
-            lon_lo = lon_lo.min(u);
-            lon_hi = lon_hi.max(u);
-            lat_lo = lat_lo.min(lat);
-            lat_hi = lat_hi.max(lat);
+    for (&lon, &lat) in xs.iter().zip(ys.iter()) {
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            continue;
         }
+        if let Some(p) = prev_lon {
+            unwrap += step(lon - p);
+        }
+        first_lon.get_or_insert(lon);
+        prev_lon = Some(lon);
+        let u = lon + unwrap;
+        lon_lo = lon_lo.min(u);
+        lon_hi = lon_hi.max(u);
+        lat_lo = lat_lo.min(lat);
+        lat_hi = lat_hi.max(lat);
     }
     let (first, last) = (first_lon?, prev_lon?);
     // A perimeter that winds once around the axis encloses a pole.
     let winding = unwrap + step(first - last);
 
+    let from_wgs84 = pure_proj::Transformer::new(CrsModel::WGS84, &src);
     let pole_inside = |lat: f64| {
-        CrsModel::Geographic
-            .transform_point(&src, 0.0, lat)
-            .is_some_and(|(x, y)| {
-                let (u, v) = ifd.crs_to_pixel.forward(x, y);
-                (0.0..=w).contains(&u) && (0.0..=h).contains(&v)
-            })
+        from_wgs84.point(0.0, lat).ok().is_some_and(|(x, y)| {
+            let (u, v) = ifd.crs_to_pixel.forward(x, y);
+            (0.0..=w).contains(&u) && (0.0..=h).contains(&v)
+        })
     };
     let mut north = pole_inside(90.0);
     let mut south = pole_inside(-90.0);

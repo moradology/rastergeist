@@ -83,8 +83,11 @@ impl Engine {
             if let Some(&seen) = self.prefetch.previous_view.get(k) {
                 let anchor = anchors.entry((k.source, k.ifd)).or_insert_with(|| {
                     let [x, y] = f.anchor?;
-                    let src = cogzilla_proj::CrsModel::from_geo_keys(&cog.geo_keys).ok()?;
-                    let (x, y) = cogzilla_proj::CrsModel::Epsg3857.transform_point(&src, x, y)?;
+                    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).ok()?;
+                    let (x, y) = pure_proj::CrsModel::WEB_MERCATOR
+                        .transformer_to(&src)
+                        .point(x, y)
+                        .ok()?;
                     let point = rg_georef::point_block(
                         cog,
                         &src,

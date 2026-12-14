@@ -1,7 +1,9 @@
 //! Native-level resolution: which IFD of each input matches the primary pixel-edge grid.
-use crate::{IfdChoice, InputBinding, PlanError, ResolvedBinding, SourceGrids, source_grids};
+use crate::{
+    IfdChoice, InputBinding, PlanError, ResolvedBinding, SourceGrids, crs_from_geo_keys,
+    source_grids,
+};
 use cogzilla_codec::Compression;
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, IfdMeta};
 use rg_core::{Rect, SourceId, TileCoord};
 use std::collections::BTreeMap;
@@ -62,7 +64,7 @@ pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
     {
         return false;
     }
-    matches!((CrsModel::from_geo_keys(a), CrsModel::from_geo_keys(b)), (Ok(x), Ok(y)) if x == y)
+    matches!((crs_from_geo_keys(a), crs_from_geo_keys(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Resolve an explicit primary image level to actual compatible IFDs in input-slot order.

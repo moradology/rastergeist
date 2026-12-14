@@ -4,9 +4,9 @@ use super::{
     BlockStorage, Camera3857, IfdChoice, InputBinding, PlannedBlock, ReprojTarget, ResolvedBinding,
     TargetProjection, overview_scale, resolve_tile_blocks,
 };
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::CogIndex;
+use pure_proj::CrsModel;
 use rg_core::{BlockKey, ObjectId, SourceId};
 use rg_georef::{Footprint, SourceGrids, ViewProjection, corners, overview_levels};
 use std::collections::BTreeMap;
@@ -127,7 +127,7 @@ fn visibility(b: [f64; 4], size: [f64; 2], sigma: [f64; 2]) -> f64 {
 fn target(camera: Camera3857) -> ReprojTarget {
     let [l, b, r, t] = camera.bounds;
     ReprojTarget {
-        dst_crs: CrsModel::Epsg3857,
+        dst_crs: CrsModel::WEB_MERCATOR,
         dst_pixel_to_crs: Affine2D {
             a: (r - l) / f64::from(camera.width),
             b: 0.,
@@ -359,7 +359,7 @@ fn predict(
         if cog.ifds.is_empty() || !cog.has_geo_transform() || budget_bytes(input.source) == 0 {
             continue;
         }
-        let Ok(crs) = CrsModel::from_geo_keys(&cog.geo_keys) else {
+        let Ok(crs) = rg_georef::crs_from_geo_keys(&cog.geo_keys) else {
             continue;
         };
         let grids = SourceGrids::new(cog);

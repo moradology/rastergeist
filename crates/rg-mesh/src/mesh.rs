@@ -4,7 +4,6 @@ use super::*;
 
 mod adaptive;
 mod ring;
-pub(super) use ring::polar_mercator;
 
 // Leave headroom below 0.25 px for f32 UVs and off-probe extrema.
 pub(super) const TARGET_ERROR_PX: f64 = 0.19;
@@ -290,22 +289,35 @@ impl<'a, 'b> Builder<'a, 'b> {
         let r = self.draft.tile.valid_rect;
         let (w, h) = (f64::from(r.width()), f64::from(r.height()));
         let origin_x = self.draft.origin[0];
-        let mut grid = vec![];
+        let stride = usize::from(n) + 1;
+        let total = stride * stride;
+        let mut xs = Vec::with_capacity(total);
+        let mut ys = Vec::with_capacity(total);
+        let mut uvs = Vec::with_capacity(total);
         for y in 0..=n {
+            let v = h * f64::from(y) / f64::from(n);
+            let py = f64::from(r.y0) + v;
             for x in 0..=n {
-                let p = self.sample([
-                    w * f64::from(x) / f64::from(n),
-                    h * f64::from(y) / f64::from(n),
-                ]);
-                // Preseed ordinary grids in row-major order to share a GL index buffer.
-                if domain.is_regular() && side(p) == 0 {
-                    self.vertex(p, origin_x)?;
-                }
-                grid.push(p);
+                let u = w * f64::from(x) / f64::from(n);
+                uvs.push([u, v]);
+                xs.push(f64::from(r.x0) + u);
+                ys.push(py);
             }
         }
+        self.proj.forward_batch_soa(&mut xs, &mut ys);
+        let mut grid = Vec::with_capacity(total);
+        for k in 0..total {
+            let uv = uvs[k];
+            let world = (xs[k].is_finite() && ys[k].is_finite()).then_some([xs[k], ys[k]]);
+            let p = Sample { uv, world };
+            self.samples.insert((uv[0].to_bits(), uv[1].to_bits()), p);
+            // Preseed ordinary grids in row-major order to share a GL index buffer.
+            if domain.is_regular() && side(p) == 0 {
+                self.vertex(p, origin_x)?;
+            }
+            grid.push(p);
+        }
         let n = usize::from(n);
-        let stride = n + 1;
         for y in 0..n {
             for x in 0..n {
                 let i = y * stride + x;
@@ -1164,7 +1176,7 @@ mod tests {
     // on a nonlinear chart, and the oppositely wound seam edges cancel exactly.
     #[test]
     fn adjacent_regular_tiles_pack_bit_identical_seam_vertices() {
-        with_ifd(CrsModel::Geographic, [9.5, 60.5], 1e-4, |proj| {
+        with_ifd(CrsModel::WGS84, [9.5, 60.5], 1e-4, |proj| {
             let domain = Domain::for_ifd(proj);
             let Domain::Regular(step) = domain else {
                 panic!("expected a regular domain");
@@ -1218,7 +1230,7 @@ mod tests {
     fn coincident_tiles_of_shifted_same_grid_scenes_pack_identically() {
         let res = 2f64.powi(-13);
         let mesh = |corner: f64, tx: u32| {
-            with_ifd(CrsModel::Geographic, [corner, 60.5], res, |proj| {
+            with_ifd(CrsModel::WGS84, [corner, 60.5], res, |proj| {
                 let domain = Domain::for_ifd(proj);
                 let tile = spec(proj, tx, 0);
                 let a = proj.forward([f64::from(tile.valid_rect.x0), 0.]).unwrap();
@@ -1240,7 +1252,7 @@ mod tests {
     // shared index grid. A typical anchor costs nothing measurable.
     #[test]
     fn a_shared_anchor_over_the_precision_gate_falls_back_to_the_tile_center() {
-        with_ifd(CrsModel::Epsg3857, [1000.3, 1000.7], 1e-3, |proj| {
+        with_ifd(CrsModel::WEB_MERCATOR, [1000.3, 1000.7], 1e-3, |proj| {
             let tile = spec(proj, 0, 0);
             let center = local_origin(proj, tile);
             let [cx, cy] = [center[0] + 0.0123, center[1] - 0.0321];
@@ -1283,7 +1295,7 @@ mod tests {
         let c = 2f64.powi(22) + 3. / 16.;
         // n = 8 grid vertices lie on 64 px multiples: the first is P.
         let res = 2f64.powi(-34);
-        with_ifd(CrsModel::Epsg3857, [c, 1.], res, |proj| {
+        with_ifd(CrsModel::WEB_MERCATOR, [c, 1.], res, |proj| {
             let tile = spec(proj, 0, 0);
             // Every pixel edge is exactly representable in f64 here.
             let p = proj.forward([64., 0.]).unwrap()[0];
@@ -1349,7 +1361,7 @@ mod tests {
         // The step and the (tile, origin, vertices) of the four top-left tiles.
         let scene = |w: u32| {
             with_grid(
-                CrsModel::Epsg3857,
+                CrsModel::WEB_MERCATOR,
                 corner,
                 1.,
                 Some([w, 512, 256, 256]),
@@ -1401,7 +1413,7 @@ mod tests {
         ))
         .unwrap();
         let grids = SourceGrids::new(&cog);
-        let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+        let src = crs_from_geo_keys(&cog.geo_keys).unwrap();
         let points = Cell::new(0);
         let proj = Projection {
             src: Cow::Borrowed(&src),

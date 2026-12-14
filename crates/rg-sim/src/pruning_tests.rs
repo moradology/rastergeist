@@ -135,7 +135,7 @@ fn window(format: PixelFormat, warp: bool, program: Program) -> QuerySpec {
         window: Rect::new(0, 0, W, H),
         program,
         reproj: warp.then(|| ReprojTarget {
-            dst_crs: cogzilla_proj::CrsModel::from_epsg(3857).unwrap(),
+            dst_crs: pure_proj::CrsModel::from_epsg(3857).unwrap(),
             dst_pixel_to_crs: Affine2D::from_gdal([0.25, 1., 0., H as f64 + 0.25, 0., -1.]),
             width: W,
             height: H,

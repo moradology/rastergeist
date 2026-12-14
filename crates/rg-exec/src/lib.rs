@@ -1,13 +1,13 @@
 //! Sans-IO deterministic streaming execution engine with fixed byte-budgeted arena,
 //! atomic consumer-side admission, streaming HTTP range coalescing, Belady's MIN eviction,
-//! dual output ports (display + deterministic histogram), `cogzilla-proj` reprojection,
+//! dual output ports (display + deterministic histogram), `pure-proj` reprojection,
 //! and monotone row-watermark readiness.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, SparseParseResult};
+use pure_proj::CrsModel;
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, TileCoord, UnitId,
     WorkBudget,
@@ -218,7 +218,7 @@ pub struct OutputSpec {
 pub struct QuerySpec {
     pub inputs: Vec<InputBinding>,
     pub window: Rect,
-    /// If `Some`, reprojects inputs into the target CRS & grid using `cogzilla-proj`.
+    /// If `Some`, reprojects inputs into the target CRS & grid using `pure-proj`.
     pub reproj: Option<ReprojTarget>,
     pub resample: ResampleMode,
     pub program: Program,
@@ -1628,9 +1628,13 @@ impl Engine {
                     manifest: Some(blob),
                     cost,
                 } => {
-                    let needs_identity = self.query.as_ref().unwrap().inputs.iter().any(|i| {
-                        self.sources.needs_identity(i.source)
-                    });
+                    let needs_identity = self
+                        .query
+                        .as_ref()
+                        .unwrap()
+                        .inputs
+                        .iter()
+                        .any(|i| self.sources.needs_identity(i.source));
                     if !needs_identity {
                         self.publish_rendered();
                         return blob;

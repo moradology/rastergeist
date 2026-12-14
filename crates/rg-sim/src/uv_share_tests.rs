@@ -1,12 +1,12 @@
 //! Reprojection coordinates are shared only between inputs whose grids, CRS models
 //! and window origins match bit for bit. Values, nodata and masks stay per band.
 use super::*;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
 };
 use cogzilla_tiff::parse_cog;
+use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, OutputSpec};
 use rg_expr::{Expr, Program};
@@ -87,11 +87,13 @@ const SCENARIOS: [Scenario; 4] = [
 ];
 
 fn target(s: &Scenario) -> ReprojTarget {
-    let src = CrsModel::from_epsg(s.epsg).unwrap();
-    let dst = CrsModel::Epsg3857;
+    let src = CrsModel::from_epsg(u32::from(s.epsg)).unwrap();
+    let dst = CrsModel::WEB_MERCATOR;
     let [l, b, r, t] = s.bbox;
     let at = |f: f64, g: f64| {
-        src.transform_point(&dst, l + (r - l) * f, t - (t - b) * g)
+        src.transformer_to(&dst)
+            .point(l + (r - l) * f, t - (t - b) * g)
+            .ok()
             .unwrap()
     };
     let corners = [

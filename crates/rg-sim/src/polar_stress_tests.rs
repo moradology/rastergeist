@@ -6,9 +6,9 @@
 //! 5. Partially Mercator-cap-clipped (±85.05°) and wholly outside-cap / out-of-zone views
 
 use super::*;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, parse_cog};
+use pure_proj::CrsModel;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
 use rg_plan::{Camera3857, InputBinding, NativeView, plan_native_view};
@@ -142,7 +142,7 @@ fn evaluate_case(
     cog: &CogIndex,
     camera: Camera3857,
 ) -> (CaseMetrics, Option<NativeView>) {
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
 
     let t0 = Instant::now();
@@ -163,7 +163,7 @@ fn evaluate_case(
     let ifd = &cog.ifds[check_ifd];
     let projected = |u: f64, v: f64| -> Option<(f64, f64)> {
         let (x, y) = ifd.pixel_to_crs.forward(u, v);
-        src.transform_point(&CrsModel::Epsg3857, x, y)
+        src.transformer_to(&CrsModel::WEB_MERCATOR).point(x, y).ok()
     };
 
     // Ground-truth forward oracle: dense 160x160 grid over the source IFD pixels.
@@ -267,7 +267,7 @@ fn evaluate_case(
                 let m_ifd = &cog.ifds[usize::from(m.tile.primary_ifd)];
                 let m_proj = |u: f64, v: f64| -> Option<(f64, f64)> {
                     let (x, y) = m_ifd.pixel_to_crs.forward(u, v);
-                    src.transform_point(&CrsModel::Epsg3857, x, y)
+                    src.transformer_to(&CrsModel::WEB_MERCATOR).point(x, y).ok()
                 };
                 total_verts += m.vertices.len();
                 total_tris += m.indices.len() / 3;
@@ -363,22 +363,26 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     //    (a) EPSG:4326 straddling 180° (lon in [176°, 184°], lat in [16°, 24°])
     let cog_4326_am = make_geographic_cog([180.0, 20.0], 8.0);
     let (_, y20) = geo
-        .transform_point(&CrsModel::Epsg3857, 180.0, 20.0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(180.0, 20.0)
+        .ok()
         .unwrap();
     let cam_4326_am = view(CAP, y20, 512, 512, 3_000.0);
 
     //    (b) EPSG:32601 (UTM 1N, CM = -177°) extending west across 180°
     let utm1 = CrsModel::from_epsg(32601).unwrap();
-    let (u1x, u1y) = geo.transform_point(&utm1, 180.0, 52.0).unwrap();
+    let (u1x, u1y) = geo.transformer_to(&utm1).point(180.0, 52.0).ok().unwrap();
     let (_, y52) = geo
-        .transform_point(&CrsModel::Epsg3857, 180.0, 52.0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(180.0, 52.0)
+        .ok()
         .unwrap();
     let cog_32601_am = make_projected_cog(32601, [u1x, u1y], 120_000.0, 0);
     let cam_32601_am = view(CAP, y52, 512, 512, 600.0);
 
     //    (c) EPSG:32660 (UTM 60N, CM = +177°) extending east across 180°
     let utm60 = CrsModel::from_epsg(32660).unwrap();
-    let (u60x, u60y) = geo.transform_point(&utm60, 180.0, 52.0).unwrap();
+    let (u60x, u60y) = geo.transformer_to(&utm60).point(180.0, 52.0).ok().unwrap();
     let cog_32660_am = make_projected_cog(32660, [u60x, u60y], 120_000.0, 0);
     let cam_32660_am = view(-CAP, y52, 512, 512, 600.0);
 
@@ -387,9 +391,11 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     //    Camera spans ~150° of longitude (res ~ 20 km/px) -> MUST pick coarsest IFD (3), NOT IFD0,
     //    and MUST NOT miss the tile!
     let utm10 = CrsModel::from_epsg(32610).unwrap();
-    let (u10x, u10y) = geo.transform_point(&utm10, -122.4, 37.7).unwrap();
+    let (u10x, u10y) = geo.transformer_to(&utm10).point(-122.4, 37.7).ok().unwrap();
     let (m10x, m10y) = geo
-        .transform_point(&CrsModel::Epsg3857, -122.4, 37.7)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-122.4, 37.7)
+        .ok()
         .unwrap();
     let cog_32610_pyr = make_projected_cog(32610, [u10x, u10y], 100_000.0, 3);
     // Wide view: ±65° from CM (-123° -> [-188°, -58°]), ~800x400 at 20 km/px
@@ -403,14 +409,18 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
 
     //    (c) Wide UTM view centered 55° east of CM (-68°), with UTM 10N tile near the western edge
     let (m_east_x, m_east_y) = geo
-        .transform_point(&CrsModel::Epsg3857, -68.0, 37.7)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-68.0, 37.7)
+        .ok()
         .unwrap();
     let cam_32610_offset_far = view(m_east_x, m_east_y, 800, 400, 18_000.0);
 
     //    (d) Wide UTM view extending >55° west of CM, grazing only a sliver of a large 600km UTM raster
     let cog_32610_large = make_projected_cog(32610, [u10x, u10y], 600_000.0, 3);
     let (m_west_x, m_west_y) = geo
-        .transform_point(&CrsModel::Epsg3857, -172.0, 37.7)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-172.0, 37.7)
+        .ok()
         .unwrap();
     let cam_32610_sliver_west = view(m_west_x, m_west_y, 700, 400, 16_000.0);
 
@@ -437,7 +447,9 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     //    (c) Camera wholly outside UTM zone (Europe, ~130° away from UTM 10N CM -123°)
     //        -> MUST emit 0 tiles (immune to TM inverse fold-back)!
     let (eux, euy) = geo
-        .transform_point(&CrsModel::Epsg3857, 10.0, 48.0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(10.0, 48.0)
+        .ok()
         .unwrap();
     let cam_utm_far_away = view(eux, euy, 512, 512, 10_000.0);
     //    (d) South Pole EPSG:3031 partially clipped by -CAP at fine zoom (6 km/px)

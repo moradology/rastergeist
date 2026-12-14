@@ -1,8 +1,8 @@
 //! Validation and lowering of [`Submit`] into engine submissions. Error strings match the
 //! legacy `rg-wasm` `last_error` text so the shim can forward them unchanged.
 
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord as XyzTile, tile_bounds_3857};
+use pure_proj::CrsModel;
 use rg_core::mercator::CAP;
 use rg_core::{PixelFormat, Rect, SourceId, TileCoord};
 use rg_exec::{MosaicResidency, MosaicScene, OutputSpec, QuerySpec};

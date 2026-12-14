@@ -1,9 +1,9 @@
 //! Source footprints in Web Mercator and exact `value @ cursor` inspection from the warm cache,
 //! checked against a dense independent projection oracle, rendered output, and cogzilla-tiff.
 use super::*;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::{BandIndex, SampleValue};
 use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{
     Config, MERCATOR_CAP, OutputSpec, PointInspection, SourceBounds3857, footprint_3857,
@@ -121,17 +121,21 @@ const CASES: [Case; 7] = [
 ];
 
 fn case_bbox(c: &Case) -> [f64; 4] {
-    let src = CrsModel::from_epsg(c.epsg).unwrap();
-    let (cx, cy) = CrsModel::Geographic
-        .transform_point(&src, c.lon, c.lat)
+    let src = CrsModel::from_epsg(u32::from(c.epsg)).unwrap();
+    let (cx, cy) = CrsModel::WGS84
+        .transformer_to(&src)
+        .point(c.lon, c.lat)
+        .ok()
         .unwrap();
     let h = c.span / 2.0;
     [cx - h, cy - h, cx + h, cy + h]
 }
 
 fn to_3857(lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::Geographic
-        .transform_point(&CrsModel::Epsg3857, lon, lat)
+    CrsModel::WGS84
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(lon, lat)
+        .ok()
         .unwrap()
 }
 
@@ -160,7 +164,7 @@ fn probed(files: &[Vec<u8>]) -> (Engine, SimNet, QueryStats) {
 
 /// Dense, independent perimeter projection through `CrsModel::transform_point`.
 fn dense_oracle(cog: &CogIndex, reference_x: f64) -> [f64; 4] {
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let d = cog.full_res();
     let (w, h) = (f64::from(d.width), f64::from(d.height));
     let mut b = [
@@ -173,7 +177,11 @@ fn dense_oracle(cog: &CogIndex, reference_x: f64) -> [f64; 4] {
         let t = f64::from(i) / 4096.0;
         for (u, v) in [(t * w, 0.0), (w, t * h), (t * w, h), (0.0, t * h)] {
             let (x, y) = d.pixel_to_crs.forward(u, v);
-            let (mx, my) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
+            let (mx, my) = src
+                .transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(x, y)
+                .ok()
+                .unwrap();
             let mx = unwrap_near(mx, reference_x);
             b = [b[0].min(mx), b[1].min(my), b[2].max(mx), b[3].max(my)];
         }
@@ -182,7 +190,7 @@ fn dense_oracle(cog: &CogIndex, reference_x: f64) -> [f64; 4] {
 }
 
 fn corner_bbox(cog: &CogIndex, reference_x: f64) -> [f64; 4] {
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let d = cog.full_res();
     let mut b = [
         f64::INFINITY,
@@ -192,7 +200,11 @@ fn corner_bbox(cog: &CogIndex, reference_x: f64) -> [f64; 4] {
     ];
     for (u, v) in [(0, 0), (d.width, 0), (d.width, d.height), (0, d.height)] {
         let (x, y) = d.pixel_to_crs.forward(f64::from(u), f64::from(v));
-        let (mx, my) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
+        let (mx, my) = src
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x, y)
+            .ok()
+            .unwrap();
         let mx = unwrap_near(mx, reference_x);
         b = [b[0].min(mx), b[1].min(my), b[2].max(mx), b[3].max(my)];
     }
@@ -288,12 +300,15 @@ fn source_bounds_3857_is_none_without_metadata_or_crs() {
 }
 
 fn pixel_center_3857(cog: &CogIndex, ifd: usize, px: u32, py: u32) -> (f64, f64) {
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let d = &cog.ifds[ifd];
     let (x, y) = d
         .pixel_to_crs
         .forward(f64::from(px) + 0.5, f64::from(py) + 0.5);
-    src.transform_point(&CrsModel::Epsg3857, x, y).unwrap()
+    src.transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(x, y)
+        .ok()
+        .unwrap()
 }
 
 #[test]

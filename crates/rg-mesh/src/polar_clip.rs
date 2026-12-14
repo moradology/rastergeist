@@ -14,9 +14,10 @@ pub(super) struct PolarClip {
 impl PolarClip {
     pub(super) fn new(camera: Camera3857, proj: &Projection) -> Option<Self> {
         let [x0, y0, x1, y1] = camera.bounds;
+        let to_src = pure_proj::Transformer::new(CrsModel::WEB_MERCATOR, &*proj.src);
         let project = |x, y| {
             proj.points.set(proj.points.get() + 1);
-            CrsModel::Epsg3857.transform_point(&proj.src, x, y)
+            to_src.point(x, y).ok()
         };
         let r = |y| project(0., y).map(|(x, y)| x.hypot(y));
         let mut radii = [r(y0.clamp(-CAP, CAP))?, r(y1.clamp(-CAP, CAP))?];

@@ -275,10 +275,10 @@ fn cold_block_config() -> rg_exec::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_proj::CrsModel;
     use cogzilla_raster::{Affine2D, BandIndex, SampleValue, TileCoord, tile_bounds_3857};
     use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
     use cogzilla_tiff::parse_cog;
+    use pure_proj::CrsModel;
     use rg_core::{PixelFormat, Rect, r32ui};
     use rg_exec::{Config, OutputSpec};
     use rg_expr::{Expr, Program};
@@ -609,7 +609,7 @@ mod tests {
             )
         });
         let cog = parse_cog(&bytes).expect("parse albers5070");
-        let src_crs = CrsModel::from_epsg(cog.epsg().unwrap()).unwrap();
+        let src_crs = CrsModel::from_epsg(u32::from(cog.epsg().unwrap())).unwrap();
         let dst_crs = CrsModel::from_epsg(3857).unwrap();
 
         // Compute destination Web Mercator bbox covering the center 50% of the Albers raster.
@@ -620,8 +620,16 @@ mod tests {
         let (x1_src, y1_src) = ifd
             .pixel_to_crs
             .forward(ifd.width as f64 * 0.75, ifd.height as f64 * 0.75);
-        let (mx0, my0) = src_crs.transform_point(&dst_crs, x0_src, y0_src).unwrap();
-        let (mx1, my1) = src_crs.transform_point(&dst_crs, x1_src, y1_src).unwrap();
+        let (mx0, my0) = src_crs
+            .transformer_to(&dst_crs)
+            .point(x0_src, y0_src)
+            .ok()
+            .unwrap();
+        let (mx1, my1) = src_crs
+            .transformer_to(&dst_crs)
+            .point(x1_src, y1_src)
+            .ok()
+            .unwrap();
         let min_x = mx0.min(mx1);
         let max_x = mx0.max(mx1);
         let min_y = my0.min(my1);
@@ -1044,7 +1052,7 @@ mod tests {
             )
         });
         let cog = parse_cog(&bytes).unwrap();
-        let src_crs = CrsModel::from_epsg(cog.epsg().unwrap()).unwrap();
+        let src_crs = CrsModel::from_epsg(u32::from(cog.epsg().unwrap())).unwrap();
         let dst_crs = CrsModel::from_epsg(3857).unwrap();
         let ifd = &cog.ifds[0];
         let (x0_s, y0_s) = ifd
@@ -1053,8 +1061,16 @@ mod tests {
         let (x1_s, y1_s) = ifd
             .pixel_to_crs
             .forward(ifd.width as f64 * 0.65, ifd.height as f64 * 0.65);
-        let (mx0, my0) = src_crs.transform_point(&dst_crs, x0_s, y0_s).unwrap();
-        let (mx1, my1) = src_crs.transform_point(&dst_crs, x1_s, y1_s).unwrap();
+        let (mx0, my0) = src_crs
+            .transformer_to(&dst_crs)
+            .point(x0_s, y0_s)
+            .ok()
+            .unwrap();
+        let (mx1, my1) = src_crs
+            .transformer_to(&dst_crs)
+            .point(x1_s, y1_s)
+            .ok()
+            .unwrap();
         let (min_x, max_x) = (mx0.min(mx1), mx0.max(mx1));
         let (min_y, max_y) = (my0.min(my1), my0.max(my1));
         let w = 256u32;

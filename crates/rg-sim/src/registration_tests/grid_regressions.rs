@@ -11,7 +11,7 @@ fn query(
         inputs,
         window: Rect::new(0, 0, width, height),
         reproj: affine.map(|dst_pixel_to_crs| ReprojTarget {
-            dst_crs: CrsModel::Epsg3857,
+            dst_crs: CrsModel::WEB_MERCATOR,
             dst_pixel_to_crs,
             width,
             height,
@@ -99,9 +99,13 @@ fn curved_screen_patch_nearest_matches_f64_owners() {
     )
     .to_vec();
     let cog = parse_cog(&bytes).unwrap();
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
-    let merc = CrsModel::Epsg3857;
-    let (cx, cy) = src.transform_point(&merc, 1_000_000., -700_000.).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
+    let merc = CrsModel::WEB_MERCATOR;
+    let (cx, cy) = src
+        .transformer_to(&merc)
+        .point(1_000_000., -700_000.)
+        .ok()
+        .unwrap();
     let dst = Affine2D::from_gdal([cx - 2_100_000., 17_369., 0., cy + 2_000_000., 0., -19_123.]);
     let (width, height) = (244, 213);
     let mut net = SimNet::new(27, 512, 4096);
@@ -126,7 +130,7 @@ fn curved_screen_patch_nearest_matches_f64_owners() {
             (i % width as usize) as f64 + 0.5,
             (i / width as usize) as f64 + 0.5,
         );
-        let (x, y) = merc.transform_point(&src, x, y).unwrap();
+        let (x, y) = merc.transformer_to(&src).point(x, y).ok().unwrap();
         let (u, v) = (
             (x - bbox[0]) * f64::from(w) / (bbox[2] - bbox[0]),
             (bbox[3] - y) * f64::from(h) / (bbox[3] - bbox[1]),
@@ -296,7 +300,7 @@ fn reordered_anisotropic_levels_use_both_axis_decimations() {
             .reproj
             .unwrap();
         assert_eq!(
-            rg_plan::select_overview_for_target(&cog, &CrsModel::Epsg3857, &t),
+            rg_plan::select_overview_for_target(&cog, &CrsModel::WEB_MERCATOR, &t),
             expected
         );
         let camera = Camera3857 {
@@ -332,7 +336,11 @@ fn zoomed_out_global_geographic_pyramid_covers_both_polar_edges() {
         let meshes = || view.tiles.iter().filter(|t| t.level == level);
         for lat in [-85.02, -84.9, 0.1, 84.9, 85.02] {
             for lon in [-179.9, -83.1, 0.1, 89.9, 179.9] {
-                let (x, y) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+                let (x, y) = geo
+                    .transformer_to(&CrsModel::WEB_MERCATOR)
+                    .point(lon, lat)
+                    .ok()
+                    .unwrap();
                 let covers = meshes().any(|t| {
                     t.indices.chunks_exact(3).any(|tri| {
                         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| world(t, i));

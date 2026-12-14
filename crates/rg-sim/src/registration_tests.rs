@@ -9,10 +9,10 @@ mod grid_regressions;
 pub(crate) mod shader;
 
 use super::*;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 use cogzilla_tiff::{CogIndex, parse_cog};
+use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
 use rg_expr::{Expr, Program};
@@ -226,7 +226,7 @@ fn measure_native_mesh_outer_edge_error(
     let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
     let view = plan_native_view(&sources, &[InputBinding::auto(SourceId(1), 0)], cam).unwrap();
     let ifd0 = &cog.ifds[0];
-    let src_crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src_crs = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let px_size_m = ifd0.pixel_to_crs.a.hypot(ifd0.pixel_to_crs.d);
 
     let (x_tl, y_tl) = ifd0.pixel_to_crs.forward(0.0, 0.0);
@@ -234,10 +234,14 @@ fn measure_native_mesh_outer_edge_error(
         .pixel_to_crs
         .forward(f64::from(ifd0.width), f64::from(ifd0.height));
     let expected_tl = src_crs
-        .transform_point(&CrsModel::Epsg3857, x_tl, y_tl)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(x_tl, y_tl)
+        .ok()
         .unwrap();
     let expected_br = src_crs
-        .transform_point(&CrsModel::Epsg3857, x_br, y_br)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(x_br, y_br)
+        .ok()
         .unwrap();
 
     let mut max_err_m = 0.0f64;
@@ -380,7 +384,7 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
                 inputs: vec![InputBinding::fixed(SourceId(1), 0, 0)],
                 window: Rect::new(0, 0, 1, 1),
                 reproj: Some(ReprojTarget {
-                    dst_crs: CrsModel::Epsg3857,
+                    dst_crs: CrsModel::WEB_MERCATOR,
                     dst_pixel_to_crs: dst_near,
                     width: 1,
                     height: 1,
@@ -414,7 +418,7 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
                 inputs: vec![InputBinding::fixed(SourceId(1), 0, 0)],
                 window: Rect::new(0, 0, 2, 1),
                 reproj: Some(ReprojTarget {
-                    dst_crs: CrsModel::Epsg3857,
+                    dst_crs: CrsModel::WEB_MERCATOR,
                     dst_pixel_to_crs: dst_oob,
                     width: 2,
                     height: 1,
@@ -447,15 +451,19 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
 fn odd_pyramid_10020_arcticdem_overview_and_corner_tile_2505() {
     for raster_type in [1u16, 2u16] {
         let cog = synthetic_arcticdem_10020_index(raster_type);
-        let src_crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+        let src_crs = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
         let ifd0 = &cog.ifds[0];
         let (x0, y0) = ifd0.pixel_to_crs.forward(0.0, 0.0);
         let (x1, y1) = ifd0.pixel_to_crs.forward(10020.0, 10020.0);
         let tl = src_crs
-            .transform_point(&CrsModel::Epsg3857, x0, y0)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x0, y0)
+            .ok()
             .unwrap();
         let br = src_crs
-            .transform_point(&CrsModel::Epsg3857, x1, y1)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x1, y1)
+            .ok()
             .unwrap();
         let (min_x, max_x) = (tl.0.min(br.0), tl.0.max(br.0));
         let (min_y, max_y) = (tl.1.min(br.1), tl.1.max(br.1));
@@ -691,7 +699,7 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
         &BTreeMap::from([(SourceId(0), parse_cog(&bytes).unwrap())]),
         &[InputBinding::fixed(SourceId(0), 0, 1)],
         &ReprojTarget {
-            dst_crs: CrsModel::Epsg3857,
+            dst_crs: CrsModel::WEB_MERCATOR,
             dst_pixel_to_crs: Affine2D::from_gdal([0.0, 10.0, 0.0, 25_050.0, 0.0, -10.0]),
             width: 16,
             height: 16,
@@ -727,16 +735,20 @@ fn report_alignment_metrics() {
 
     let cog_10020_area = synthetic_arcticdem_10020_index(1);
     let cog_10020_pt = synthetic_arcticdem_10020_index(2);
-    let src_crs = CrsModel::from_geo_keys(&cog_10020_area.geo_keys).unwrap();
+    let src_crs = rg_georef::crs_from_geo_keys(&cog_10020_area.geo_keys).unwrap();
     let (x0, y0) = cog_10020_area.ifds[0].pixel_to_crs.forward(0.0, 0.0);
     let (x1, y1) = cog_10020_area.ifds[0]
         .pixel_to_crs
         .forward(10020.0, 10020.0);
     let tl = src_crs
-        .transform_point(&CrsModel::Epsg3857, x0, y0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(x0, y0)
+        .ok()
         .unwrap();
     let br = src_crs
-        .transform_point(&CrsModel::Epsg3857, x1, y1)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(x1, y1)
+        .ok()
         .unwrap();
     let cam_10020 = Camera3857 {
         bounds: [
@@ -874,7 +886,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                         inputs: vec![InputBinding::fixed(SourceId(1), 1, 0)],
                         window: Rect::new(0, 0, width, height),
                         reproj: Some(ReprojTarget {
-                            dst_crs: CrsModel::Epsg3857,
+                            dst_crs: CrsModel::WEB_MERCATOR,
                             dst_pixel_to_crs: dst,
                             width,
                             height,
@@ -996,7 +1008,7 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
     };
     d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
     let target = ReprojTarget {
-        dst_crs: CrsModel::Epsg3857,
+        dst_crs: CrsModel::WEB_MERCATOR,
         dst_pixel_to_crs: Affine2D {
             a: base.a * 4.,
             b: base.b * 4.,
@@ -1010,7 +1022,7 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
         resample_halo: 0,
     };
     assert_eq!(
-        rg_plan::select_overview_for_target(&cog, &CrsModel::Epsg3857, &target),
+        rg_plan::select_overview_for_target(&cog, &CrsModel::WEB_MERCATOR, &target),
         1
     );
     let id = SourceId(7);
@@ -1066,7 +1078,7 @@ fn overview_footprint_owns_both_lower_edges_and_excludes_upper_edges() {
     ] {
         let (x, y) = base.forward(u * 95. / 48., v * 75. / 38.);
         let target = ReprojTarget {
-            dst_crs: CrsModel::Epsg3857,
+            dst_crs: CrsModel::WEB_MERCATOR,
             dst_pixel_to_crs: Affine2D::from_gdal([x - 0.5, 1., 0., y + 0.5, 0., -1.]),
             width: 1,
             height: 1,
@@ -1107,11 +1119,14 @@ fn overview_footprint_owns_both_lower_edges_and_excludes_upper_edges() {
 fn arctic_mesh_perimeter_interpolates_ifd0_edges() {
     for registration in [1, 2] {
         let cog = synthetic_arcticdem_10020_index(registration);
-        let crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+        let crs = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
         let affine = cog.ifds[0].pixel_to_crs;
         let project = |u, v| {
             let (x, y) = affine.forward(u, v);
-            crs.transform_point(&CrsModel::Epsg3857, x, y).unwrap()
+            crs.transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(x, y)
+                .ok()
+                .unwrap()
         };
         let mut bounds = [
             f64::INFINITY,

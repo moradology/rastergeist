@@ -1,7 +1,7 @@
 use super::*;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, parse_cog};
+use pure_proj::CrsModel;
 use rg_core::TileCoord;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
@@ -42,7 +42,7 @@ fn unwrap(x: f64, reference: f64) -> f64 {
 }
 
 fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
-    let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
     let sources = BTreeMap::from([(SourceId(1), cog)]);
     let v = plan_native_view(&sources, &[binding()], camera).unwrap();
     let d = &sources[&SourceId(1)].ifds[usize::from(v.resolved_ifd)];
@@ -53,7 +53,7 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
     ];
     let projected = |u: f64, v: f64| {
         let (x, y) = d.pixel_to_crs.forward(u, v);
-        src.transform_point(&CrsModel::Epsg3857, x, y)
+        src.transformer_to(&CrsModel::WEB_MERCATOR).point(x, y).ok()
     };
     assert!(v.max_err_micro_px <= 250000);
     // Independent dense pixel-edge sweep and inverse framebuffer sampling; the
@@ -106,7 +106,11 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
             if y.abs() > CAP {
                 continue;
             }
-            if let Some((a, b)) = CrsModel::Epsg3857.transform_point(&src, unwrap(x, 0.), y) {
+            if let Some((a, b)) = CrsModel::WEB_MERCATOR
+                .transformer_to(&src)
+                .point(unwrap(x, 0.), y)
+                .ok()
+            {
                 let (u, v) = d.crs_to_pixel.forward(a, b);
                 if (0.0..1024.).contains(&u) && (0.0..1024.).contains(&v) {
                     assert!(seen.contains(&(u as u32 / 512, v as u32 / 512)));
@@ -164,20 +168,28 @@ fn curved_mesh_dense_reference_across_projected_grids_and_world_copies() {
         (5070, -105., 40.),
         (32610, -122.4, 37.7),
     ] {
-        let src = CrsModel::from_epsg(epsg).unwrap();
-        let (cx, cy) = geo.transform_point(&src, lon, lat).unwrap();
-        let (x, y) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let src = CrsModel::from_epsg(u32::from(epsg)).unwrap();
+        let (cx, cy) = geo.transformer_to(&src).point(lon, lat).ok().unwrap();
+        let (x, y) = geo
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(lon, lat)
+            .ok()
+            .unwrap();
         let cog = grid(epsg, [cx, cy], 24000.);
         let (tiles, _) = check(cog.clone(), view(x + 2. * WORLD, y, 380, 320, 250.));
         assert_eq!(tiles, 4);
         let inside = cog.ifds[0].pixel_to_crs.forward(217., 242.);
         let (ix, iy) = src
-            .transform_point(&CrsModel::Epsg3857, inside.0, inside.1)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(inside.0, inside.1)
+            .ok()
             .unwrap();
         assert_eq!(check(cog.clone(), view(ix, iy, 8, 8, 4.)).0, 1);
         let edge = cog.ifds[0].pixel_to_crs.forward(1023., 225.);
         let (ex, ey) = src
-            .transform_point(&CrsModel::Epsg3857, edge.0, edge.1)
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(edge.0, edge.1)
+            .ok()
             .unwrap();
         assert_eq!(check(cog, view(ex, ey, 32, 16, 4.)).0, 1);
     }
@@ -264,7 +276,9 @@ fn common_level_uses_covered_sliver_and_actual_decimation() {
 fn native_camera_refines_uniformly_and_reports_an_unattainable_tolerance() {
     let src = CrsModel::from_epsg(3413).unwrap();
     let (x, y) = src
-        .transform_point(&CrsModel::Epsg3857, 1080000., -650000.)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(1080000., -650000.)
+        .ok()
         .unwrap();
     let sources = BTreeMap::from([(SourceId(1), grid(3413, [1080000., -650000.], 80_000.))]);
     let mut chosen = std::collections::BTreeSet::new();
@@ -313,7 +327,9 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
     engine.register_source_index(SourceId(1), cog);
     let geo = CrsModel::from_epsg(4326).unwrap();
     let (x, y) = geo
-        .transform_point(&CrsModel::Epsg3857, 13.224009, 78.622254)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(13.224009, 78.622254)
+        .ok()
         .unwrap();
     engine.submit_native_camera(
         vec![binding()],
@@ -604,7 +620,7 @@ mod histogram;
 fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
     let geo = CrsModel::from_epsg(4326).unwrap();
     let tm = CrsModel::from_epsg(32660).unwrap();
-    let (x, y) = geo.transform_point(&tm, 180., 52.).unwrap();
+    let (x, y) = geo.transformer_to(&tm).point(180., 52.).ok().unwrap();
     let mut arctic = grid(3413, [250_000., -250_000.], 1_600_000.);
     let d = &mut std::sync::Arc::make_mut(&mut arctic.ifds)[0];
     d.pixel_to_crs.b = 123.;
@@ -676,16 +692,20 @@ fn tm_pole_and_datum_shifted_utm_match_forward_oracle() {
     check(grid(32631, [500_000., 9_950_000.], 1_600_000.), camera);
 
     let nad27 = CrsModel::from_epsg(26710).unwrap();
-    assert!(matches!(nad27, CrsModel::DatumShifted { .. }));
+    assert!(!nad27.datum_bridge().is_wgs84());
     let center = [540_000., 4_170_000.];
     let cog = grid(26710, center, 1_200.);
     // A few metres of datum shift would be visible at this resolution.
     let (x, y) = nad27
-        .transform_point(&CrsModel::Epsg3857, center[0], center[1])
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(center[0], center[1])
+        .ok()
         .unwrap();
     check(cog.clone(), view(x, y, 160, 160, 0.3));
     let (ex, ey) = nad27
-        .transform_point(&CrsModel::Epsg3857, center[0] + 599., center[1] + 300.)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(center[0] + 599., center[1] + 300.)
+        .ok()
         .unwrap();
     check(cog, view(ex, ey, 24, 24, 0.3));
 }
@@ -696,7 +716,10 @@ fn regular_classifier_falls_back_on_hidden_tm_cap_crossing() {
     let tm = CrsModel::from_epsg(32631).unwrap();
     let at = |u, v| {
         let (x, y) = cog.ifds[0].pixel_to_crs.forward(u, v);
-        tm.transform_point(&CrsModel::Epsg3857, x, y).unwrap()
+        tm.transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(x, y)
+            .ok()
+            .unwrap()
     };
     for v in [0., 512., 1024.] {
         for u in [0., 512., 1024.] {
