@@ -83,8 +83,9 @@ function plannedCamera(m, width, height) {
 // A half-drawable-pixel deadband is relative to the *submitted* camera. Tiny
 // deltas accumulate into a replan on a slow drag. Testing each corner retains
 // pitch and bearing, including rotations that leave the axis-aligned bounds equal.
+// A failed plan covers nothing: the next camera change plans again, however small.
 function coversCamera(plan, m, width, height) {
-  if (!plan || width !== plan.width || height !== plan.height) return false;
+  if (!plan || plan.status === "failed" || width !== plan.width || height !== plan.height) return false;
   return plan.corners.every(([x, y, w, nx, ny]) => {
     const cw = m[3] * x + m[7] * y + m[15] * w;
     const cx = m[0] * x + m[4] * y + m[12] * w, cy = m[1] * x + m[5] * y + m[13] * w;
@@ -1051,9 +1052,17 @@ export class RastergeistLayer {
     const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
     if (!plan) return false;
     const boundsKey = this._pagedActive() ? null : plan.bounds.map(v => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
-    const sameBounds = boundsKey !== null && boundsKey === this._lastPlan?.boundsKey;
-    this._lastPlan = { ...plannedCamera(this._matrix, width, height), boundsKey };
-    if (!force && sameBounds) return false;
+    const last = this._lastPlan;
+    const camera = { ...plannedCamera(this._matrix, width, height), boundsKey };
+    // The same worker query as the last plan: only its camera moves, unless that plan failed.
+    if (!force && last && boundsKey !== null && boundsKey === last.boundsKey && last.status !== "failed") {
+      this._lastPlan = { ...camera, status: last.status };
+      return false;
+    }
+    // The submitted camera and how far its query got:
+    //   "posted"  sent to the worker    "viewed"  its first manifest arrived (`nativeView`)
+    //   "done"    completed             "failed"  the worker reported an error for it
+    this._lastPlan = { ...camera, status: "posted" };
     this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
     this._paint = this._newPaint(this._lastPlanAt);
@@ -1160,7 +1169,7 @@ export class RastergeistLayer {
     }
     for (const w of this._waiters.values()) {
       clearTimeout(w.timer);
-      w.resolve(null);
+      w.resolve?.(null); // a tombstone has nobody left to answer
     }
     this._waiters.clear();
   }
@@ -1188,14 +1197,47 @@ export class RastergeistLayer {
     const sourceRev = this._sourceRev;
     return new Promise((resolve) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
+        const waiter = this._waiters.get(seq);
         if (!this._waiters.delete(seq)) return;
-        if (msg.type === "inspectSeries") this._post({type:"cancelSeries",seq});
+        if (msg.type === "inspectSeries") {
+          // A fetching series supersedes the render in the worker. If its `seriesStarted` was
+          // seen, inspectSeries() re-plans as it settles. If not, that message (or the reply
+          // ending the series) may still be on its way: leave a tombstone so it restarts the
+          // tile stream instead of finding nobody to tell.
+          if (this._post({type:"cancelSeries",seq}) && msg.fetch !== false && !waiter.started) {
+            this._waiters.set(seq, { tombstone: true, viewportId, sourceRev });
+          }
+        }
         if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
         resolve(null);
       }, timeoutMs) : 0;
       this._waiters.set(seq, { resolve, timer, onSample, viewportId, sourceRev });
       this._post({ ...msg, seq });
     });
+  }
+
+  /**
+   * A late `seriesStarted` / `seriesError` / `inspectedSeries` of a fetching series that already
+   * timed out: nothing awaits it, but the series may have superseded the plan in the worker.
+   * Re-plan if that plan is still the latest; a newer plan or source has replaced it otherwise.
+   */
+  _recoverFromSeries(seq, tombstone) {
+    this._waiters.delete(seq);
+    if (tombstone.viewportId !== this._viewportId || tombstone.sourceRev !== this._sourceRev) return;
+    if (this._pendingFetchingSeries > 0) {
+      this._t.inFlight = false;
+      if (!this._interruptedBySeries) {
+        this._interruptedBySeries = { seq, viewportId: tombstone.viewportId, sourceRev: tombstone.sourceRev };
+      }
+      return;
+    }
+    this._lastPlan = null;
+    if (!this._plan(true)) this._requestRepaint();
+  }
+
+  /** Record how far the latest plan's query got (see `_plan`). */
+  _markPlan(status) {
+    if (this._lastPlan) this._lastPlan = { ...this._lastPlan, status };
   }
 
   _whenReady(timeoutMs) {
@@ -1243,6 +1285,7 @@ export class RastergeistLayer {
         if (!this._isCurrent(m, true)) return; // superseded plan or source
         this._claimBudgetExceeded = false;
         this._trackPaint(m.qid ?? null);
+        this._markPlan("viewed");
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
@@ -1270,6 +1313,7 @@ export class RastergeistLayer {
         }
         t.done++;
         t.inFlight = false;
+        this._markPlan("done");
         this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
         this._interruptedBySeries = null;
         this._foldRun();
@@ -1297,6 +1341,8 @@ export class RastergeistLayer {
       case "seriesStarted": {
         const waiter = this._waiters.get(m.seq);
         if (!waiter) break;
+        if (waiter.tombstone) { this._recoverFromSeries(m.seq, waiter); break; }
+        waiter.started = true;
         if (waiter.viewportId === this._viewportId && waiter.sourceRev === this._sourceRev) {
           t.inFlight = false;
           this._interruptedBySeries = { seq: m.seq, viewportId: waiter.viewportId, sourceRev: waiter.sourceRev };
@@ -1305,6 +1351,7 @@ export class RastergeistLayer {
       }
       case "seriesSample": {
         const waiter = this._waiters.get(m.seq);
+        if (waiter?.tombstone) return;
         try { waiter?.onSample?.(m.sample); }
         catch (error) {
           this._waiters.delete(m.seq);
@@ -1321,6 +1368,7 @@ export class RastergeistLayer {
       case "probeError": {
         const w = this._waiters.get(m.seq);
         if (!w) return;
+        if (w.tombstone) { this._recoverFromSeries(m.seq, w); break; }
         this._waiters.delete(m.seq);
         clearTimeout(w.timer);
         w.resolve(m);
@@ -1337,7 +1385,10 @@ export class RastergeistLayer {
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;
-        if (m.viewportId !== undefined) this._trackPaint(null); // a failed plan paints nothing more
+        if (m.viewportId !== undefined) {
+          this._trackPaint(null); // a failed plan paints nothing more
+          this._markPlan("failed");
+        }
         this._claimBudgetExceeded = m.claimTarget === "budget-exceeded";
         this._emit("error", { message: m.message, fatal: false });
         this._emitTelemetry();

@@ -1919,3 +1919,70 @@ describe("STAC discovery & coverage validity (#13a, #13b, #13c)", () => {
     assert.deepEqual(catalog.visibleItems(v2), []);
   });
 });
+
+// ---- Sweep #5: re-rank intent has one owner per painter stack ----
+describe("single-owner rerank", () => {
+  const opts = { filter: { dedupeByGridCode: false }, sticky: true, rankKey: 1 };
+  const seeded = () => {
+    const catalog = new LazyStacCatalog();
+    catalog.addItems([makeItem("old", undefined, { cloud: 9 })]);
+    return catalog;
+  };
+
+  test("catalog.rerank() never leaks into builds that own their painter stack", () => {
+    const catalog = seeded();
+    let mine = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: null });
+    assert.equal(mine.stack.reason, "initial");
+    mine = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: mine.painterStack });
+    assert.equal(mine.stack.reason, "pan");
+
+    catalog.rerank();
+    // Before: the catalog flag was read by isolated builds but only ever reset by catalog-wide
+    // ones, so every per-viewport build reported "rerank" from here on.
+    for (let i = 0; i < 3; i++) {
+      mine = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: mine.painterStack });
+      assert.equal(mine.stack.reason, "pan", `isolated build ${i} after catalog.rerank()`);
+      assert.equal(mine.stack.pinned, 1, "and its pins are untouched");
+    }
+    // The catalog-wide stack still consumes its own request, exactly once.
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "rerank");
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "pan");
+  });
+
+  test("`rerank: true` marks one build as a re-rank and ranks it from scratch", () => {
+    const catalog = seeded();
+    let mine = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: null });
+    catalog.addItems([makeItem("better", undefined, { cloud: 1 })]);
+    mine = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: mine.painterStack });
+    assert.deepEqual(mine.scenes.map((s) => s.id), ["better", "old"], "sticky: the incumbent stays on top");
+    assert.equal(mine.stack.outranked, 1);
+
+    const reranked = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: mine.painterStack, rerank: true });
+    assert.equal(reranked.stack.reason, "rerank");
+    assert.deepEqual([reranked.stack.mode, reranked.stack.pinned, reranked.stack.outranked], ["ranked", 0, 0]);
+    assert.deepEqual(reranked.scenes.map((s) => s.id), ["old", "better"], "the sort applies despite sticky: true");
+    // The intent lived in that call's options only.
+    const next = catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: reranked.painterStack });
+    assert.equal(next.stack.reason, "pan");
+    assert.equal(next.stack.pinned, 2);
+  });
+
+  test("an isolated re-rank neither sets nor consumes the catalog-wide request", () => {
+    const catalog = seeded();
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "initial");
+    catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: null, rerank: true });
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "pan", "not set by an isolated re-rank");
+    catalog.rerank();
+    catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: null, rerank: true });
+    catalog.buildVisibleMosaic(TAHOE, { ...opts, painterStack: null });
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "rerank", "not consumed by isolated builds");
+  });
+
+  test("clear() leaves no re-rank request behind", () => {
+    const catalog = seeded();
+    catalog.rerank();
+    catalog.clear();
+    catalog.addItems([makeItem("old", undefined, { cloud: 9 })]);
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "initial");
+  });
+});

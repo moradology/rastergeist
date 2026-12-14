@@ -477,7 +477,7 @@
 
     // Persistent HUD alerts (context loss, init/render/formula/STAC failures) that 20 Hz progress
     // text cannot overwrite. Each kind owns its own slot; the highest-priority active alert wins.
-    const ALERT_PRIORITY = ["context", "init", "render", "formula", "stac"];
+    const ALERT_PRIORITY = ["context", "init", "worker", "render", "formula", "stac"];
     const alerts = new Map();
     function syncAlert() {
       const el = $("alert");
@@ -498,6 +498,15 @@
     function clearAlert(kind) {
       if (!alerts.delete(kind)) return;
       syncAlert();
+    }
+    // A "render" alert belongs to the render it reports on (`renderId`), and ends with it: a new
+    // submit or a blanked frame clears it. A worker-wide failure (`renderId == null`) lives in the
+    // higher-priority "worker" slot and stays until a render completes.
+    function showRenderAlert(text, renderId) {
+      showAlert(renderId == null ? "worker" : "render", text);
+    }
+    function endRenderAlert() {
+      clearAlert("render");
     }
 
     // ---- View size: cached by ResizeObserver, never read in input handlers ----
@@ -725,6 +734,7 @@
     function clearFrame() {
       acceptedMosaic = null;
       lastRenderedBounds = null;
+      endRenderAlert(); // the render it reported on is no longer shown
       if (singleViewport) {
         paintedBounds = null;
         pendingPaintedBounds = null;
@@ -812,6 +822,7 @@
           };
         }
         if (opts?.bounds) lastRenderedBounds = opts.bounds;
+        endRenderAlert(); // it reported on the render this one replaces
         frameCleared = false; // the worker un-blanks on the new render
         resetProgress();
         setStatus(result.status === "queued"
@@ -912,7 +923,12 @@
       fillGapRequests: 6,
       getRankKey: () => `${activeMode().key}:${currentFormula()}`,
       sticky: () => $("stickyStack").checked,
-      render: (mosaic, info) => submitMosaic(mosaic, info),
+      render: (mosaic, info) => {
+        // A settled cache-only refresh answers this viewport without a search, and reports no
+        // discovery event: an earlier search's failure no longer describes what is shown.
+        if (info?.phase === "final" && info.searched === false) clearAlert("stac");
+        submitMosaic(mosaic, info);
+      },
       autoFetch: () => $("autoFetchOnPan").checked,
       queryButton: $("queryBtn"),
       setStatus,
@@ -1314,6 +1330,7 @@
     client.on("done", (m) => {
       if (isStale(m)) return; // a superseded viewport's completion must not overwrite the HUD
       lastProgress = null;
+      clearAlert("worker");
       clearAlert("render");
       showTiles(m.proof);
       const s = m.stats;
@@ -1348,10 +1365,13 @@
     });
     client.on("restored", () => setStatus("WebGL context restored — re-streaming the current mosaic…"));
     client.on("error", (m) => {
-      showAlert("render", (m.error !== undefined ? "Worker error: " : "Error: ") + m.message);
+      // A blanked or superseded render's failure is not about what is on screen.
+      if (m.viewportId !== undefined && isStale(m)) return;
+      showRenderAlert((m.error !== undefined ? "Worker error: " : "Error: ") + m.message, m.viewportId);
     });
     client.on("renderError", (m) => {
-      showAlert("render", "Frame draw failed (streaming continues, next frame retries): " + m.message);
+      if (isStale(m)) return;
+      showRenderAlert("Frame draw failed (streaming continues, next frame retries): " + m.message, m.viewportId ?? client.renderId);
     });
 
     // STAC discovery starts now, in parallel with worker/WASM start-up; a render submitted

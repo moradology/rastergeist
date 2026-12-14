@@ -37,7 +37,7 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /current\.to\(outcome\)/);
 });
 
-async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false, location = workerUrl } = {}) {
+async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false, location = workerUrl, pagedNative } = {}) {
   const requests = [], events = [];
   let failCommand = null;
   const origInstantiate = WebAssembly.instantiateStreaming;
@@ -96,7 +96,8 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
   const driver = gpu();
   if (relay) await send({ type: "init", relay: true, epoch: 1, testHooks: true,
     capabilities: { maxTextureSize: 4096, maxArrayTextureLayers: 256, pagedNative: true, gpuBudgetBytes: 64 << 20 } });
-  else await send({ type: "init", canvas: { getContext: () => driver.gl, addEventListener() {} }, testHooks: true });
+  else await send({ type: "init", canvas: { getContext: () => driver.gl, addEventListener() {} }, testHooks: true,
+    ...(pagedNative !== undefined && { pagedNative }) });
   driver.failPool = oomOnTiles;
   const view = (extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
@@ -1148,4 +1149,212 @@ test("retire() draining a multi-turn manifest install schedules a draw frame and
   assert.equal(s.presentedRevision, s.installedRevision, "scheduled draw frame must present the installed manifest");
   // Let any queued slice turn settle before test teardown deletes globalThis.self.
   await new Promise(r => setTimeout(r, 10));
+});
+
+// ---- Sweep #5: two-phase render submit, lastRender, superseding kind, fallback scope ----
+
+const SUBMIT_OP = 16; // abi.submit
+const settle = async (h, pred, turns = 500) => {
+  for (let i = 0; i < turns && !pred(); i++) await flush();
+  return pred();
+};
+const count = (h, type) => h.events.filter(e => e.type === type).length;
+const failNextSubmit = (h) => {
+  let armed = true;
+  h.setFailCommand(op => (armed && op === SUBMIT_OP ? (armed = false, "injected submit failure") : null));
+};
+
+test("a submit is prepared until the engine returns its qid, then accepted", async t => {
+  const h = await setup(t, { autoAll: true });
+  assert.equal((await h.rendererState()).replayPhase, null);
+  // Deferred while hidden: recorded, not accepted, nothing submitted.
+  await h.send({ type: "visibility", hidden: true });
+  await h.view({ viewportId: 1 });
+  let s = await h.rendererState();
+  assert.equal(s.replayPhase, "prepared");
+  assert.equal(s.submittedQid, 0);
+  assert.equal(s.lastRender, null);
+  // Shown: the replay is its first attempt, and commits.
+  await h.send({ type: "visibility", hidden: false });
+  assert.ok(await settle(h, () => count(h, "done") === 1), JSON.stringify(h.events.filter(e => e.type === "error")));
+  s = await h.rendererState();
+  assert.equal(s.replayPhase, "accepted");
+  assert.ok(s.submittedQid > 0);
+  assert.deepEqual(s.lastRender, { qid: s.submittedQid, viewportId: 1, sketch: true });
+});
+
+test("a submit that throws before its qid rolls back: no replay on show, and a cleared frame stays blank", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ viewportId: 1 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  await h.send({ type: "cancel", clear: true });
+  let s = await h.rendererState();
+  assert.equal(s.frameCleared, true);
+  assert.equal(s.replayPhase, null);
+
+  failNextSubmit(h);
+  await h.view({ viewportId: 2, bounds: [1004, 1976, 1024, 1992] });
+  const errors = h.events.filter(e => e.type === "error");
+  assert.equal(errors.length, 1, JSON.stringify(h.events.map(e => e.type)));
+  assert.match(errors[0].message, /injected submit failure/);
+  assert.equal(errors[0].viewportId, 2);
+  s = await h.rendererState();
+  assert.equal(s.replayPhase, null, "the rejected submit must not stay as the replay token");
+  assert.equal(s.frameCleared, true, "a rejected submit must not un-blank the cleared frame");
+  assert.ok(!(s.live && s.retiring));
+
+  // Hide/show: there is nothing to replay, so no second error and no stale `done`.
+  const before = h.events.length;
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ type: "visibility", hidden: false });
+  for (let i = 0; i < 20; i++) await flush();
+  assert.deepEqual(h.events.slice(before).filter(e => ["error", "done", "progress"].includes(e.type)), []);
+  assert.equal((await h.rendererState()).frameCleared, true);
+
+  // The next good submit commits and un-blanks.
+  await h.view({ viewportId: 3 });
+  assert.ok(await settle(h, () => count(h, "done") === 2));
+  s = await h.rendererState();
+  assert.equal(s.replayPhase, "accepted");
+  assert.equal(s.frameCleared, false);
+});
+
+test("a rejected submit over a displayed render is not replayed by a relay resync", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  await h.view({ viewportId: 1 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  failNextSubmit(h);
+  await h.view({ viewportId: 2, bounds: [1004, 1976, 1024, 1992] });
+  assert.equal(count(h, "error"), 1);
+  assert.equal((await h.rendererState()).replayPhase, null);
+  const before = h.events.length;
+  await h.send({ type: "relayResync", epoch: 2 });
+  for (let i = 0; i < 20; i++) await flush();
+  assert.deepEqual(h.events.slice(before).filter(e => ["error", "done"].includes(e.type)), []);
+});
+
+test("lastRender outlives a probe: restyle bins still come from the displayed render's sketch", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ viewportId: 7 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  const done = h.events.find(e => e.type === "done");
+  assert.ok(done.sketch, "the native render completes with a sketch");
+  await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 0, vmax: 128 } });
+  const direct = h.events.find(e => e.type === "nativeStyled" && e.seq === 1);
+  assert.equal(direct.bins?.length, 64);
+
+  // A header probe replaces `current` (and zeroes the render qid the counters read)...
+  await h.probe(2);
+  assert.ok(await settle(h, () => h.events.some(e => e.type === "probed" && e.seq === 2)));
+  let s = await h.rendererState();
+  assert.equal(s.submittedQid, 0);
+  assert.deepEqual(s.lastRender, { qid: done.qid, viewportId: 7, sketch: true });
+  // ...but the displayed render's sketch still re-bins.
+  await h.send({ type: "nativeStyle", seq: 3, style: { vmin: 0, vmax: 128 } });
+  const afterProbe = h.events.find(e => e.type === "nativeStyled" && e.seq === 3);
+  assert.equal(afterProbe.applied, true);
+  assert.deepEqual(afterProbe.bins, direct.bins, "same style, same sketch: same bins after the probe");
+
+  // The next accepted render clears it until its own `done`.
+  await h.view({ viewportId: 8, bounds: [1004, 1976, 1024, 1992] });
+  assert.ok(await settle(h, () => count(h, "done") === 2));
+  s = await h.rendererState();
+  assert.equal(s.lastRender.viewportId, 8);
+  assert.notEqual(s.lastRender.qid, done.qid);
+});
+
+test("lastRender outlives a fetching inspectSeries", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ viewportId: 1 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 0, vmax: 200 } });
+  const direct = h.events.find(e => e.type === "nativeStyled" && e.seq === 1);
+  await h.send({
+    type: "inspectSeries", seq: 2, x: 1020.5, y: 1980.5, level: 0xfffffffe, fetch: true,
+    scenes: [{ inputs: [{ url: "https://tiles.s3.amazonaws.com/other-drill.tif" }] }],
+    irBytes: compileFormula("b0", { b0: 0 }),
+  });
+  assert.ok(await settle(h, () => h.events.some(e => e.type === "inspectedSeries" && e.seq === 2)),
+    JSON.stringify(h.events.filter(e => e.type === "seriesError")));
+  assert.ok(h.events.some(e => e.type === "seriesStarted" && e.seq === 2), "the drill fetched, replacing the render run");
+  await h.send({ type: "nativeStyle", seq: 3, style: { vmin: 0, vmax: 200 } });
+  const after = h.events.find(e => e.type === "nativeStyled" && e.seq === 3);
+  assert.equal(after.applied, true);
+  assert.equal(after.bins?.length, 64);
+  assert.deepEqual(after.bins, direct.bins);
+});
+
+test("a probe whose submit throws leaves the displayed render's qid and sketch in place", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ viewportId: 1 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  const before = await h.rendererState();
+  failNextSubmit(h);
+  await h.probe(5);
+  assert.match(h.events.find(e => e.type === "probeError" && e.seq === 5)?.message ?? "", /injected submit failure/);
+  const after = await h.rendererState();
+  assert.equal(after.submittedQid, before.submittedQid, "no probe was accepted: the render qid stays accurate");
+  assert.deepEqual(after.lastRender, before.lastRender);
+  assert.equal(after.replayPhase, "accepted");
+});
+
+test("a filter upgrade superseded by a render leaves the style to that render; a series hands it back", async t => {
+  const h = await setup(t, { autoAll: true });
+  const scenes = [{ inputs: [{ url: "https://t/a.tif" }] }, { inputs: [{ url: "https://t/b.tif" }] }];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  assert.ok(await settle(h, () => count(h, "done") === 1));
+  let hold = true;
+  const origPoll = Abi.prototype.poll;
+  t.mock.method(Abi.prototype, "poll", function (...args) {
+    return hold ? { code: 0 } : origPoll.apply(this, args);
+  });
+  await h.send({ type: "nativeStyle", seq: 1, style: { resample: 1 } });
+  await new Promise(r => setTimeout(r, 10));
+  let s = await h.rendererState();
+  assert.equal(s.filter, "upgrading");
+  assert.equal(s.bilinear, false);
+
+  // Superseded by a render that asks for nearest: the old run must not re-apply bilinear over it.
+  // (The held upgrade run is still live; the replacement pumps normally.)
+  hold = false;
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0, bounds: [1004, 1976, 1024, 1992] });
+  s = await h.rendererState();
+  assert.equal(s.bilinear, false, "the superseding render's style stands");
+  assert.equal(s.replayStyle.resample, 0);
+  assert.ok(await settle(h, () => count(h, "done") === 2));
+
+  // Superseded by a fetching series: the render stays on screen, so its desired style comes back.
+  hold = true;
+  await h.send({ type: "nativeStyle", seq: 2, style: { resample: 1 } });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal((await h.rendererState()).filter, "upgrading");
+  hold = false;
+  await h.send({
+    type: "inspectSeries", seq: 3, x: 1020.5, y: 1980.5, level: 0xfffffffe, fetch: true,
+    scenes: [{ inputs: [{ url: "https://t/other-drill.tif" }] }], irBytes: compileFormula("b0", { b0: 0 }),
+  });
+  assert.ok(await settle(h, () => h.events.some(e => e.type === "seriesStarted" && e.seq === 3)));
+  s = await h.rendererState();
+  assert.equal(s.bilinear, true, "a series superseding the upgrade restores the host's bilinear style");
+});
+
+test("fallback messages carry their scope: a GPU budget miss is per-query", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ viewportId: 1, gpuBytes: 1024 });
+  const mode = h.events.find(e => e.type === "mode");
+  const fb = h.events.find(e => e.type === "fallback");
+  assert.ok(fb, JSON.stringify(h.events.map(e => e.type)));
+  assert.match(fb.reason, /GPU budget/);
+  assert.equal(fb.scope, "query");
+  assert.deepEqual([mode.mode, mode.scope, mode.viewportId], ["patches", "query", 1]);
+});
+
+test("fallback messages carry their scope: a disabled page pool is device-wide", async t => {
+  const h = await setup(t, { autoAll: true, pagedNative: false });
+  await h.view({ viewportId: 1 });
+  const mode = h.events.find(e => e.type === "mode");
+  const fb = h.events.find(e => e.type === "fallback");
+  assert.ok(fb, JSON.stringify(h.events.map(e => e.type)));
+  assert.equal(fb.scope, "device");
+  assert.deepEqual([mode.mode, mode.scope], ["patches", "device"]);
 });

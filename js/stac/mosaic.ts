@@ -1687,6 +1687,12 @@ export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
    * other viewports cannot destabilize this one. Absent: the catalog-wide stack is used.
    */
   painterStack?: PainterStack | null;
+  /**
+   * This build is an explicit re-rank: it ignores pins (as `sticky: false`) and reports
+   * `stack.reason: "rerank"`. The owner of a per-viewport `painterStack` passes it for as long
+   * as its re-rank is pending; the catalog keeps no re-rank state for such stacks.
+   */
+  rerank?: boolean;
 }
 
 /** The sticky ranking a build leaves behind: painter order by scene key, and its ranking identity. */
@@ -2083,6 +2089,7 @@ export class LazyStacCatalog {
   /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
   private catalogGeneration = 0;
   private revisionSeq = 0;
+  /** `rerank()` was called and the catalog-wide stack has not been rebuilt since. Never read or written by builds with their own `painterStack`. */
   private rerankRequested = false;
   private recentDelta = emptyDelta();
   private totalDelta = emptyDelta();
@@ -2573,9 +2580,12 @@ export class LazyStacCatalog {
       }
       return value;
     });
-    const sticky = opts.sticky === true;
     // An explicit painter stack belongs to one viewport; the catalog-wide one is the legacy default.
     const isolated = opts.painterStack !== undefined;
+    // Re-rank intent has one owner per stack: the caller's `rerank` option, or for the
+    // catalog-wide stack `rerank()`. A catalog-wide request never leaks into isolated builds.
+    const reranking = opts.rerank === true || (!isolated && this.rerankRequested);
+    const sticky = opts.sticky === true && opts.rerank !== true;
     const prev = (isolated ? opts.painterStack : this.painterStack) ?? { key: "", pins: new Map<string, number>() };
     const sameRank = prev.key === key;
     // Ignore sub-micrometre roundoff from an inverse camera movement, and fall back to the
@@ -2644,7 +2654,7 @@ export class LazyStacCatalog {
         }
       }
     }
-    const reason = this.rerankRequested ? "rerank" : !prev.key ? "initial" :
+    const reason = reranking ? "rerank" : !prev.key ? "initial" :
       !sameRank ? "rank-change" : sticky ? "pan" : "ranked";
     const stack: SceneStackInfo = { mode: sticky ? "sticky" : "ranked", reason,
       kept: 0, pinned: 0, appended: 0, dropped: 0, outranked: 0,
@@ -2695,7 +2705,10 @@ export class LazyStacCatalog {
     return { ...built, stack, painterStack, footprintCoverage };
   }
 
-  /** Discard the previous stack. The next build uses the current ranking from scratch. */
+  /**
+   * Discard the catalog-wide stack. The next build on it uses the current ranking from scratch.
+   * Builds with their own `painterStack` are unaffected: their owner passes `rerank: true`.
+   */
   rerank(): void {
     this.painterStack = null;
     this.rerankRequested = true;

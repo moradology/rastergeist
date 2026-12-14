@@ -1216,4 +1216,102 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.doesNotMatch(p.$("alert").textContent, /Formula error/);
     assert.equal(p.status(), "Renderer unavailable.");
   });
+
+  // ---- Sweep #5: render alerts are scoped to their render; cache-only refreshes settle STAC alerts ----
+  const DONE_STATS = { httpBlockFetches: 1, bytesBlocks: 1, blocksFetched: 1 };
+
+  test("a render alert belongs to its render: the next submit clears it", async () => {
+    const p = await boot();
+    const failed = p.client.renderId;
+    p.worker.emit({ type: "error", viewportId: failed, qid: 3, message: "Native mosaic unavailable: GPU budget" });
+    assert.equal(p.$("alert").hidden, false);
+    assert.match(p.$("alert").textContent, /Error: Native mosaic unavailable: GPU budget/);
+
+    // A different stack is submitted: the failure was about the render it replaces.
+    p.set("maxCloud", 10);
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 2);
+    assert.notEqual(p.client.renderId, failed);
+    assert.equal(p.$("alert").hidden, true, "the new submit ends the old render's alert");
+    // The old render's late failure must not come back over the new one.
+    p.worker.emit({ type: "error", viewportId: failed, qid: 3, message: "late failure of the old render" });
+    assert.equal(p.$("alert").hidden, true);
+  });
+
+  test("a render alert is cleared with the frame, and a blanked render cannot raise one", async () => {
+    const p = await boot();
+    const id = p.client.renderId;
+    p.worker.emit({ type: "error", viewportId: id, qid: 3, message: "Engine returned failure state" });
+    assert.equal(p.$("alert").hidden, false);
+    p.set("maxCloud", 0); // nothing matches: clearFrame()
+    p.frame();
+    await flush();
+    assert.deepEqual(p.worker.of("cancel"), [{ type: "cancel", clear: true }]);
+    assert.equal(p.$("alert").hidden, true, "clearFrame() ends the blanked render's alert");
+    // The worker reports the abort of the render that was just blanked.
+    p.worker.emit({ type: "error", viewportId: id, qid: 3, message: "aborted mid-install" });
+    p.worker.emit({ type: "renderError", message: "draw failed" });
+    assert.equal(p.$("alert").hidden, true);
+    assert.match(p.status(), /^0 visible scenes match/);
+  });
+
+  test("a worker-wide failure is not render-scoped: it survives a new submit until a render completes", async () => {
+    const p = await boot();
+    p.worker.emit({ type: "error", message: "WASM trap" }); // no viewportId
+    assert.match(p.$("alert").textContent, /Error: WASM trap/);
+    // A subsequent render-scoped failure must neither clobber the worker alert nor make it clear on submit.
+    p.worker.emit({ type: "error", viewportId: p.client.renderId, message: "render failed" });
+    assert.match(p.$("alert").textContent, /Error: WASM trap/, "worker slot takes priority over render slot");
+    p.set("maxCloud", 10);
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 2);
+    assert.match(p.$("alert").textContent, /Error: WASM trap/, "nothing proved the worker recovered");
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats: DONE_STATS, firstEmitMs: 1, elapsedMs: 2 });
+    assert.equal(p.$("alert").hidden, true);
+  });
+
+  test("a frame-draw failure is scoped to the render on screen", async () => {
+    const p = await boot();
+    p.worker.emit({ type: "renderError", message: "INVALID_OPERATION" });
+    assert.match(p.$("alert").textContent, /Frame draw failed.*INVALID_OPERATION/);
+    p.set("maxCloud", 10);
+    p.frame();
+    await flush();
+    assert.equal(p.$("alert").hidden, true);
+  });
+
+  test("a settled cache-only refresh clears the STAC alert of an earlier failed search", async () => {
+    const p = await boot();
+    p.$("queryBtn").dispatch("click");
+    p.net.calls.at(-1).fail(new Error("HTTP 503"));
+    await flush();
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/);
+    const searches = p.net.calls.length;
+
+    // The viewport is already covered: this refresh settles from the cache, with no search and
+    // therefore no discovery event to clear the alert.
+    const toggle = p.$("stickyStack");
+    toggle.checked = false;
+    toggle.dispatch("change");
+    await flush();
+    assert.equal(p.net.calls.length, searches, "cache-only: no new search");
+    assert.equal(p.$("alert").hidden, true, "the stale STAC error is gone");
+  });
+
+  test("a preview while a search is still running does not clear the STAC alert", async () => {
+    const p = await boot();
+    p.$("queryBtn").dispatch("click");
+    p.net.calls.at(-1).fail(new Error("HTTP 503"));
+    await flush();
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/);
+    // A forced search previews cached scenes first: only its own outcome may settle the alert.
+    p.$("queryBtn").dispatch("click");
+    await flush();
+    assert.match(p.$("alert").textContent, /STAC error: HTTP 503/);
+    p.net.calls.at(-1).respond(TAHOE_ITEMS);
+    await flush();
+    assert.equal(p.$("alert").hidden, true);
+  });
 });

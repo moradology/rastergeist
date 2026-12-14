@@ -296,6 +296,11 @@ const WORKER_EVENT = {
   statsError: "statsError",
   provisionalStretch: "provisionalStretch",
 };
+// Phases in which the latest render is closed to the worker (see `RastergeistClient._render`):
+// cancelled, cleared or never posted.
+const RENDER_CLOSED = new Set(["cancelled", "cleared", "queued"]);
+// Render-scoped reports a closed render must not surface (nor the `sketch` derived from them).
+const RENDER_FENCED = new Set(["progress", "firstPaint", "done", "provisionalStretch"]);
 const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
@@ -586,7 +591,8 @@ export class RastergeistClient {
     this._renderer = null;
     this._contextState = null;
     this._listeners = new Map();
-    // Pending coalesced render: { task, cancelTimer, promise, resolve }.
+    // Pending coalesced render: { task, force, stylePatch, cancelTimer, promise, resolve }.
+    // `stylePatch` accumulates only the style keys changed by native setStyle() calls while it waits.
     this._pending = null;
     // Dedup key of the last submitted render (see the module header), or null.
     this._lastKey = null;
@@ -600,12 +606,20 @@ export class RastergeistClient {
     this.lastRenderOpts = null;
     this._seriesIr = null;
     this.lastStyle = {};
-    this._renderSeq = 0;
+    // The latest render, as one record (replaced on every submit; see `_beginRender`):
+    //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
+    //   phase    "queued"     waiting for `ready`, not posted yet
+    //            "live"       posted; its progress, first paint, analytics and `done` are surfaced
+    //            "done"       completed (a worker replay of it reports again)
+    //            "cancelled"  `cancel()`: everything the worker still reports for it is dropped
+    //            "cleared"    `cancel({ clear: true })`: cancelled, and its sketch is gone
+    //            "failed"     the worker reported an error for it
+    //   mode     the mode it actually runs in ("patches" after any fallback, whatever its scope)
+    //   painted  its first paint was reported (one per render)
+    // Before the first submit, id 0 stands in as "live": nothing has been cancelled, so a
+    // worker message that names no render (a host driving the worker directly) passes through.
+    this._render = { id: 0, phase: "live", mode: null, painted: false };
     this._sketch = null;
-    // Render id blanked by `cancel({ clear: true })`: its late analytics are ignored.
-    this._clearedId = 0;
-    // Renders up to this id may no longer report a first paint: cancelled, failed or already reported.
-    this._paintClosedId = 0;
     this._requestSeq = 0;
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
@@ -616,10 +630,11 @@ export class RastergeistClient {
   get disposed() { return this._state === "disposed"; }
   /** True once `init()` has failed; the client then only accepts `dispose()`. */
   get failed() { return this._failure !== null; }
-  get mode() { return this._mode; }
+  /** Mode of the latest render ("patches" once it fell back), else the mode the next one starts in. */
+  get mode() { return this._render.mode ?? this._mode; }
   get renderer() { return this._renderer; }
   /** ID of the latest submitted render; echoed as `viewportId` on its `done`/`styled`/`sketch`. */
-  get renderId() { return this._renderSeq; }
+  get renderId() { return this._render.id; }
   /** Viewport sketch of the latest completed native render, re-binned on each restyle. */
   get sketch() { return this._sketch; }
   /** True when the last render used the 3-band True-Color (RGB) path. */
@@ -653,8 +668,8 @@ export class RastergeistClient {
       this._queued = null;
       this._lastKey = null;
       this._takePending()?.resolve(next === "failed"
-        ? { status: "error", renderId: this._renderSeq, error: err }
-        : { status: "disposed", renderId: this._renderSeq });
+        ? { status: "error", renderId: this._render.id, error: err }
+        : { status: "disposed", renderId: this._render.id });
       this._rejectAll(err);
       if (next === "disposed") this._listeners.clear();
       this._terminate();
@@ -775,38 +790,39 @@ export class RastergeistClient {
       if (this._queued && !this.disposed) {
         const q = this._queued;
         this._queued = null;
-        try { if (this._post(q)) this._seriesIr = Uint8Array.from(q.rgbIrBytes?.[0] ?? q.irBytes); } catch (e) { this._lastKey = null; setTimeout(() => { throw e; }, 0); }
+        try {
+          if (this._post(q)) {
+            this._seriesIr = Uint8Array.from(q.rgbIrBytes?.[0] ?? q.irBytes);
+            if (this._render.id === q.viewportId && this._render.phase === "queued") this._render.phase = "live";
+          }
+        } catch (e) {
+          this._lastKey = null;
+          if (this._render.id === q.viewportId) this._render.phase = "failed";
+          setTimeout(() => { throw e; }, 0);
+        }
       }
       this._emit("ready", m);
       return;
     }
     // Render-scoped messages of a superseded render must not touch mode, dedup key, style acks or
     // analytics. Worker-wide failures (no viewportId) take the unscoped path below.
-    if (RENDER_SCOPED.has(m.type) && m.viewportId !== undefined && m.viewportId !== this._renderSeq) {
+    if (RENDER_SCOPED.has(m.type) && m.viewportId !== undefined && m.viewportId !== this._render.id) {
       if (m.type === "nativeStyled" && m.seq !== undefined) this._restyles = this._restyles.filter((r) => r.seq !== m.seq);
       return;
     }
-    // One first paint per render, and none once it was cancelled or failed: a `firstPaint` the
-    // worker posted before it saw the cancel must not follow the host's own `cancel()`.
-    if (m.type === "firstPaint") {
-      const id = m.viewportId ?? this._renderSeq;
-      if (id <= this._paintClosedId) return;
-      this._paintClosedId = id;
-    } else if (m.type === "error" && m.viewportId !== undefined) {
-      this._paintClosedId = Math.max(this._paintClosedId, m.viewportId);
-    }
+    if (!this._advanceRender(m)) return;
     if (m.type === "pixelsUnavailable") {
       this._pixelWaiters.shift()?.reject(new Error(m.reason));
       return;
     }
-    if (m.type === "nativeView") this._mode = "native";
+    if (m.type === "nativeView") this._mode = this._render.mode = "native";
     if (m.type === "pixels") {
       this._pixelWaiters.shift()?.resolve(m);
       return;
     }
     if (m.type === "seriesStarted") {
       const w = this._inspectWaiters.get(m.seq);
-      if (w && w.renderSeq === this._renderSeq) {
+      if (w && w.renderSeq === this._render.id) {
         this._lastKey = null;
         this._restyles = [];
       }
@@ -862,7 +878,7 @@ export class RastergeistClient {
       return;
     }
     if (m.type === "mode" || m.type === "fallback") {
-      this._adoptMode(m.type === "mode" ? m.mode : "patches", m.viewportId);
+      this._adoptMode(m.type === "mode" ? m.mode : "patches", m.viewportId, m.scope);
     }
     if (m.type === "nativeStyled" && !this._onStyleAck(m)) return;
     if (m.type === "context") {
@@ -889,7 +905,7 @@ export class RastergeistClient {
   // Only the latest render's analytics are surfaced. Late results of a
   // superseded render must not overwrite the HUD for the current viewport.
   _trackSketch(m) {
-    if (m.viewportId !== this._renderSeq || m.viewportId === this._clearedId) return;
+    if (m.viewportId !== this._render.id || RENDER_CLOSED.has(this._render.phase)) return;
     if (m.type === "done") {
       this._sketch = m.sketch ? { ...m.sketch, bins: [...m.sketch.bins] } : null;
     } else if (m.type === "nativeStyled" && this._sketch && m.bins) {
@@ -960,9 +976,54 @@ export class RastergeistClient {
     this._worker = null;
   }
 
-  /** The worker owns the render mode; a report about a superseded render is ignored. */
-  _adoptMode(mode, viewportId) {
-    if (viewportId !== undefined && viewportId !== this._renderSeq) return;
+  /** Replace the render record: every submit starts a new render in `phase`. */
+  _beginRender(id, phase, mode) {
+    this._render = { id, phase, mode, painted: false };
+    this._sketch = null;
+  }
+
+  /**
+   * Advance the latest render's phase on a worker message, and fence what a closed render may
+   * still surface. Returns false when the message must be dropped. Callers have already dropped
+   * messages stamped with another render's id; an unstamped one is taken to be about the latest.
+   */
+  _advanceRender(m) {
+    const r = this._render;
+    if (m.type === "error") {
+      // A worker-wide error (no viewportId) fails no render. A cancelled render stays cancelled.
+      if (m.viewportId !== undefined && !RENDER_CLOSED.has(r.phase)) r.phase = "failed";
+      return true;
+    }
+    if (!RENDER_FENCED.has(m.type)) return true;
+    // `cancel()` (and a render that was never posted) fences everything the worker still
+    // reports for it: a message posted before the worker saw the cancel must not follow it.
+    if (RENDER_CLOSED.has(r.phase)) return false;
+    if (r.phase === "failed") {
+      // Progress, firstPaint, or completion can only come from the worker replaying the render
+      // (tab shown, context restored): it is live again.
+      r.phase = "live";
+    }
+    if (m.type === "firstPaint") {
+      if (r.painted) return false;
+      r.painted = true;
+    } else if (m.type === "done") {
+      r.phase = "done";
+    } else if (r.phase === "done") {
+      r.phase = "live"; // a replay of the completed render
+    }
+    return true;
+  }
+
+  /**
+   * The worker owns the render mode; a report about a superseded render is ignored. Every
+   * fallback moves the latest render to `mode`, but only a device-wide one (`scope: "device"`,
+   * or a worker that reports no scope) latches it for later renders: a per-query GPU budget
+   * miss leaves the next render free to try native again.
+   */
+  _adoptMode(mode, viewportId, scope = "device") {
+    if (viewportId !== undefined && viewportId !== this._render.id) return;
+    this._render.mode = mode;
+    if (scope !== "device") return;
     this._mode = mode;
     // Re-renders from `lastRenderOpts` (restyle, clearCache) must not go back to the old mode.
     if (this.lastRenderOpts) this.lastRenderOpts = { ...this.lastRenderOpts, mode };
@@ -972,12 +1033,12 @@ export class RastergeistClient {
   _onStyleAck(m) {
     const i = m.seq === undefined ? 0 : this._restyles.findIndex((r) => r.seq === m.seq);
     const [sent] = i < 0 ? [] : this._restyles.splice(i, 1);
-    const current = sent?.renderId === this._renderSeq;
+    const current = sent?.renderId === this._render.id;
     if (m.applied === true && current) this._restyleKey(sent.posted);
     if (m.applied !== false) return true;
     // Refused because the render fell back to patches: re-render with the new style. A newer
     // or pending render already carries it.
-    if (current && this._mode === "patches" && this.lastRenderOpts && !this._pending) this.render(this.lastRenderOpts);
+    if (current && this.mode === "patches" && this.lastRenderOpts && !this._pending) this.render(this.lastRenderOpts);
     return false;
   }
 
@@ -1095,7 +1156,7 @@ export class RastergeistClient {
     try {
       result = this._submit(opts, force);
     } catch (error) {
-      pending?.resolve({ status: "error", renderId: this._renderSeq, error });
+      pending?.resolve({ status: "error", renderId: this._render.id, error });
       throw error;
     }
     pending?.resolve(result);
@@ -1103,8 +1164,8 @@ export class RastergeistClient {
   }
 
   _submit(opts, forceSubmit = false) {
-    if (this.disposed) return { status: "disposed", renderId: this._renderSeq };
-    if (this._failure) return { status: "error", renderId: this._renderSeq, error: this._failure };
+    if (this.disposed) return { status: "disposed", renderId: this._render.id };
+    if (this._failure) return { status: "error", renderId: this._render.id, error: this._failure };
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
     const key = renderKey(msg);
     this._mode = mode;
@@ -1122,9 +1183,9 @@ export class RastergeistClient {
     const force = forceSubmit || !this._dedupe || Boolean(opts.force || opts.forceReplay || opts.coldReload);
     const last = this._expectedKey();
     if (!force && last && sameKey(last, key)) {
-      return { status: "deduped", renderId: this._renderSeq };
+      return { status: "deduped", renderId: this._render.id };
     }
-    const viewportId = this._renderSeq + 1;
+    const viewportId = this._render.id + 1;
     msg.viewportId = viewportId;
     if (!this.ready) {
       // A queued message has not crossed the structured-clone boundary yet: snapshot the
@@ -1148,8 +1209,7 @@ export class RastergeistClient {
       else queued.irBytes = Uint8Array.from(queued.irBytes);
       this._queued = queued;
       this._lastKey = key;
-      this._renderSeq = viewportId;
-      this._sketch = null;
+      this._beginRender(viewportId, "queued", mode);
       return { status: "queued", renderId: viewportId };
     }
     // A render posted from a `ready` listener supersedes the queued pre-ready one. The dedup key
@@ -1158,8 +1218,7 @@ export class RastergeistClient {
     if (posted) this._seriesIr = Uint8Array.from(msg.rgbIrBytes?.[0] ?? msg.irBytes);
     this._queued = null;
     this._lastKey = key;
-    this._renderSeq = viewportId;
-    this._sketch = null;
+    this._beginRender(viewportId, posted ? "live" : "cancelled", mode);
     return { status: posted ? "submitted" : "disposed", renderId: viewportId };
   }
 
@@ -1170,8 +1229,8 @@ export class RastergeistClient {
    * returns the same promise, resolved with the eventual `RenderResult` (never rejected).
    */
   scheduleRender(optsOrFactory, delayOrOptions) {
-    if (this.disposed) return Promise.resolve({ status: "disposed", renderId: this._renderSeq });
-    if (this._failure) return Promise.resolve({ status: "error", renderId: this._renderSeq, error: this._failure });
+    if (this.disposed) return Promise.resolve({ status: "disposed", renderId: this._render.id });
+    if (this._failure) return Promise.resolve({ status: "error", renderId: this._render.id, error: this._failure });
     const o = typeof delayOrOptions === "object" && delayOrOptions !== null ? delayOrOptions : { delayMs: delayOrOptions };
     const delayMs = o.delayMs ?? this._debounceMs;
     let pending = this._pending;
@@ -1180,17 +1239,28 @@ export class RastergeistClient {
     } else {
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
-      pending = this._pending = { task: null, force: false, cancelTimer: () => {}, promise, resolve };
+      pending = this._pending = { task: null, force: false, stylePatch: null, cancelTimer: () => {}, promise, resolve };
     }
+    // These options are newer than any style a native setStyle() stamped on the batch.
+    pending.stylePatch = null;
     // An explicit force anywhere in the batch survives later unforced calls.
     pending.force ||= Boolean(o.force);
-    pending.task = (styleOverride) => {
+    pending.task = (styleOverride, stylePatch) => {
       const opts = typeof optsOrFactory === "function" ? optsOrFactory() : optsOrFactory;
-      if (!opts) return { status: "skipped", renderId: this._renderSeq };
+      if (!opts) return { status: "skipped", renderId: this._render.id };
       if (styleOverride) {
         const next = { ...opts };
         for (const k of STYLE_KEYS) delete next[k];
         Object.assign(next, styleOverride);
+        return this._submit(next, pending.force);
+      }
+      if (stylePatch) {
+        const next = { ...opts };
+        if (hasOwn(stylePatch, "rampKind")) {
+          delete next.ramp;
+          if (!hasOwn(stylePatch, "paletteBytes")) delete next.paletteBytes;
+        }
+        Object.assign(next, stylePatch);
         return this._submit(next, pending.force);
       }
       return this._submit(opts, pending.force);
@@ -1218,9 +1288,9 @@ export class RastergeistClient {
     if (!p) return null;
     let result;
     try {
-      result = p.task(styleOverride);
+      result = p.task(styleOverride, styleOverride ? null : p.stylePatch);
     } catch (error) {
-      result = { status: "error", renderId: this._renderSeq, error };
+      result = { status: "error", renderId: this._render.id, error };
     }
     p.resolve(result);
     return result;
@@ -1237,7 +1307,7 @@ export class RastergeistClient {
 
   /** Drops any pending scheduled render; its promise resolves `{ status: "cancelled" }`. */
   cancelPendingRender() {
-    this._takePending()?.resolve({ status: "cancelled", renderId: this._renderSeq });
+    this._takePending()?.resolve({ status: "cancelled", renderId: this._render.id });
   }
 
   /**
@@ -1257,7 +1327,7 @@ export class RastergeistClient {
   _expectedKey() {
     let key = this._lastKey;
     if (!key) return null;
-    for (const r of this._restyles) if (r.renderId === this._renderSeq) key = restyledKey(key, r.posted);
+    for (const r of this._restyles) if (r.renderId === this._render.id) key = restyledKey(key, r.posted);
     return key;
   }
 
@@ -1286,15 +1356,27 @@ export class RastergeistClient {
         this.render(this.lastRenderOpts);
       }
     };
-    if (this._mode === "native" && !restretch) {
+    if (this.mode === "native" && !restretch) {
+      // The GPU restyle is immediate, but a debounced render still waiting holds options built
+      // before it: accumulate only the keys touched by this patch so unrelated keys scheduled on
+      // the pending render (e.g. a new vmin/vmax) are preserved.
+      if (this._pending) {
+        const nextPatch = { ...(this._pending.stylePatch ?? {}) };
+        for (const k of Object.keys(patch)) {
+          nextPatch[k] = k === "paletteBytes" ? clonePaletteBytes(stored.paletteBytes) : stored[k];
+        }
+        if (hasOwn(patch, "rampKind") && !hasOwn(patch, "paletteBytes")) delete nextPatch.paletteBytes;
+        if (hasOwn(patch, "discrete") && stored.discrete && !rgb) nextPatch.resample = stored.resample;
+        this._pending.stylePatch = nextPatch;
+      }
       if (this.ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
         const snapshot = hasOwn(posted, "paletteBytes")
           ? { ...posted, paletteBytes: clonePaletteBytes(posted.paletteBytes) }
           : posted;
         const seq = ++this._requestSeq;
-        this._restyles = this._restyles.filter((r) => r.renderId === this._renderSeq);
-        this._restyles.push({ seq, posted: snapshot, renderId: this._renderSeq });
+        this._restyles = this._restyles.filter((r) => r.renderId === this._render.id);
+        this._restyles.push({ seq, posted: snapshot, renderId: this._render.id });
         this._post({ type: "nativeStyle", seq, style: posted });
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the
@@ -1353,12 +1435,10 @@ export class RastergeistClient {
     this._queued = null;
     this._lastKey = null;
     this._restyles = [];
-    this._paintClosedId = this._renderSeq;
     const clear = Boolean(opts?.clear);
-    if (clear) {
-      this._sketch = null;
-      this._clearedId = this._renderSeq;
-    }
+    // Closes the latest render: whatever the worker still reports for it is dropped.
+    this._render.phase = clear ? "cleared" : "cancelled";
+    if (clear) this._sketch = null;
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
@@ -1366,7 +1446,7 @@ export class RastergeistClient {
   async inspectSeries(x,y,opts = {}) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
     const msg = seriesRequest(x, y, opts, this._seriesIr);
-    const renderSeq = this._renderSeq;
+    const renderSeq = this._render.id;
     // Synchronously fence dedup for fetching drills: the worker may supersede the active render
     // before `seriesStarted` reaches the main thread. Warm/cache-only (`fetch: false`) stays non-disruptive.
     if (msg.fetch) {

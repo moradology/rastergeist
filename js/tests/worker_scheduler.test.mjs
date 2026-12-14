@@ -443,7 +443,8 @@ test("nativeStyle is always answered, and a patches fallback owns the mode", asy
   await h.send({ ...query, viewportId: 2, gpuBytes: 1024 }); // too small for native: falls back
   await h.send({ type: "nativeStyle", seq: 3, style: { vmin: 3 } });
   assert.deepEqual(acks(), [[1, false, undefined], [2, true, 1], [3, false, 2]]);
-  assert.deepEqual(h.events.filter((e) => e.type === "mode"), [{ type: "mode", mode: "patches", viewportId: 2 }]);
+  // A GPU budget too small for this query is a per-query miss, not a device-wide fallback.
+  assert.deepEqual(h.events.filter((e) => e.type === "mode"), [{ type: "mode", mode: "patches", viewportId: 2, scope: "query" }]);
   assert.equal(h.count("fallback"), 1);
 });
 
