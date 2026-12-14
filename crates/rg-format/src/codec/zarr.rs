@@ -79,6 +79,12 @@ impl ZarrDecoder {
         })
     }
 
+    pub(super) fn set_zstd_window_limit(&mut self, bytes: u64) {
+        if let Inner::Zstd(codec) = &mut self.codec {
+            codec.window_limit = bytes;
+        }
+    }
+
     pub(super) fn push(&mut self, input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
         let Some(crc) = &mut self.outer_crc else {
             return self.codec.push(input, sink);
