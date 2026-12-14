@@ -46,7 +46,8 @@ pub struct NativeStats {
     pub evaluated_lanes: u64,
     /// Adaptive coordinate grids actually evaluated during raster execution (one per input patch).
     pub warp_calls: u64,
-    /// Destination pixels in those grids, summed across input bindings.
+    /// Destination pixels in those grids, summed across evaluated grids. Inputs
+    /// with bit-identical grids and window origins share one grid.
     pub warp_px: u64,
     pub proj_points: u64,
     pub tiles_visible: u64,

@@ -32,6 +32,10 @@ mod evict_score;
 mod prefetch;
 #[cfg(test)]
 mod prefetch_tests;
+#[cfg(test)]
+mod scan_bench_tests;
+#[cfg(test)]
+mod scan_parity_tests;
 pub use compressed::{CompressedOrigin, GovernorState, PrefetchPolicy, PrefetchStats};
 pub use rg_transport::FetchClass;
 mod codec_headers;
@@ -436,6 +440,10 @@ pub use rg_transport::ResponseMeta;
 
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
+    /// Route replay selection and warm eviction through the linear scans they
+    /// replaced (`scan_parity_tests`), to prove the indexed paths equivalent.
+    #[cfg(test)]
+    reference_scans: bool,
     prefetch: prefetch::Prefetch,
     decode_pool: DecodePool,
     decoder_host_scratch: usize,
@@ -566,6 +574,8 @@ impl Engine {
         let mut residency = ResidencyLedger::default();
         residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
+            #[cfg(test)]
+            reference_scans: false,
             prefetch: Default::default(),
             decode_pool: DecodePool::default(),
             decoder_host_scratch: 0,
@@ -752,8 +762,17 @@ impl Engine {
     /// The query planned around it is cancelled. False if `seq` is no longer the
     /// latest manifest's rollback snapshot (nothing to undo).
     pub fn manifest_failed(&mut self, seq: u32) -> bool {
+        let owner = self.residency.view_query();
         let undone = self.residency.failed(seq);
-        self.residency_event(undone);
+        if undone {
+            self.clear_pending_manifests();
+            if let Some(q) = &self.query
+                && (q.phase.run().is_some() || Some(q.id) == owner)
+            {
+                self.residency_cancellation = Some(q.id);
+                self.finish_query(QueryExit::Cancelled);
+            }
+        }
         undone
     }
 
@@ -1020,6 +1039,12 @@ impl Engine {
     /// Live counters, retained through completion and reset at the next submission.
     pub fn native_stats(&self) -> &NativeStats {
         &self.native_stats
+    }
+
+    /// Bytes allocated for the reusable per-patch (u, v) reprojection scratch. Inputs
+    /// with bit-identical grids and window origins share one coordinate grid.
+    pub fn warp_scratch_bytes(&self) -> usize {
+        (self.warp_u_scratch.capacity() + self.warp_v_scratch.capacity()) * size_of::<f32>()
     }
 
     /// The current source pin for this GET, scoped to the engine's source lifetime.
@@ -1516,6 +1541,9 @@ impl Engine {
         }
         if self.query.as_ref().is_some_and(|q| q.pending_publish) {
             self.commit_planned();
+            if let Err(err) = self.reconcile_planned_ranges() {
+                return self.fail_query(err);
+            }
         }
         if let Some(action) = self
             .query
@@ -1552,7 +1580,6 @@ impl Engine {
                         .expect("an active query reports its failure");
                 }
                 StepOutcome::Planned { manifest } => {
-                    self.reconcile_ranges();
                     let q = self.query.as_mut().unwrap();
                     let run = q.phase.run_mut().expect("installed plan");
                     let mut unconfirmed: BTreeSet<_> = q
@@ -1586,6 +1613,9 @@ impl Engine {
                         return Action::Yield;
                     }
                     self.commit_planned();
+                    if let Err(err) = self.reconcile_planned_ranges() {
+                        return self.fail_query(err);
+                    }
                     published = self
                         .query
                         .as_mut()
@@ -1868,9 +1898,9 @@ impl Engine {
                         && self
                             .prefetch
                             .store
-                            .entries
+                            .entries()
                             .get(&b.key)
-                            .is_some_and(|e| e.replay.is_some())
+                            .is_some_and(|e| e.replay().is_some())
                 }) {
                     return false;
                 }

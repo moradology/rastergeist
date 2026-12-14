@@ -1211,7 +1211,8 @@ export class RastergeistLayer {
         if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
         resolve(null);
       }, timeoutMs) : 0;
-      this._waiters.set(seq, { resolve, timer, onSample, viewportId, sourceRev });
+      const fetching = msg.type === "inspectSeries" && msg.fetch !== false;
+      this._waiters.set(seq, { resolve, timer, onSample, viewportId, sourceRev, fetching });
       this._post({ ...msg, seq });
     });
   }
@@ -1369,6 +1370,15 @@ export class RastergeistLayer {
         const w = this._waiters.get(m.seq);
         if (!w) return;
         if (w.tombstone) { this._recoverFromSeries(m.seq, w); break; }
+        // A fetching series refused after retiring the active render reports `seriesError`
+        // without `seriesStarted`: mark the plan interrupted so `inspectSeries()`'s finally
+        // re-plans once no fetching series remain.
+        if (m.type === "seriesError" && w.fetching && !w.started &&
+            w.viewportId === this._viewportId && w.sourceRev === this._sourceRev &&
+            (t.inFlight || (this._lastPlan !== null && this._lastPlan.status !== "done" && this._lastPlan.status !== "failed"))) {
+          t.inFlight = false;
+          this._interruptedBySeries = { seq: m.seq, viewportId: w.viewportId, sourceRev: w.sourceRev };
+        }
         this._waiters.delete(m.seq);
         clearTimeout(w.timer);
         w.resolve(m);

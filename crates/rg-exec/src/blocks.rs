@@ -1,6 +1,11 @@
 //! Moved verbatim from `lib.rs`.
 
 use super::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// Warm eviction candidates as a min-heap of `(score bucket, last touch, key)`.
+pub(super) type WarmVictims = BinaryHeap<Reverse<(i8, u64, BlockKey)>>;
 
 /// Engine-wide arena ledger: live bytes, the hard budget, and peaks. Every
 /// `charge` records the peak itself, so call sites never track it by hand.
@@ -456,9 +461,13 @@ impl Engine {
         let blocks = &self.blocks;
         let ingest = self
             .fetches
-            .ingest(id, chunk, self.query.is_some(), |key| {
-                blocks.get(key).map(|cb| cb.generation)
-            })
+            .ingest_at_generation(
+                id,
+                chunk,
+                self.query.is_some(),
+                self.decoder_generation,
+                |key| blocks.get(key).map(|cb| cb.generation),
+            )
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
         if let Some(q) = self.query.as_mut() {
             q.stats.bytes_ingested_blocks += ingest.block_bytes;
@@ -711,7 +720,7 @@ impl Engine {
 
     /// Keep an evicted block's buffer in the reuse pool when the arena has room for it
     /// beyond `reserve` bytes.
-    fn recycle_block_buf(&mut self, mut buf: Vec<u8>, reserve: usize) {
+    pub(super) fn recycle_block_buf(&mut self, mut buf: Vec<u8>, reserve: usize) {
         let cap = buf.capacity();
         if cap > 0
             && self.block_buf_pool.len() < 4
@@ -837,7 +846,33 @@ impl Engine {
         }
     }
 
-    fn evictable_block(&self, key: &BlockKey) -> bool {
+    /// Every warm block outside `protected`, ranked for eviction: lowest score
+    /// bucket first, then least recently touched, then key. Keys are unique,
+    /// so popping yields exactly the sequence of repeated minimum scans.
+    ///
+    /// Evicting a ranked block changes neither the score nor the residency
+    /// of the others (both depend only on the forecast, the compressed store
+    /// and the active query's liveness), so one ranking serves a whole
+    /// reclaim. Building the heap is linear, and each victim costs one pop.
+    pub(super) fn warm_victims(&self, protected: &BTreeSet<BlockKey>) -> WarmVictims {
+        self.blocks
+            .iter()
+            .filter(|(k, cb)| {
+                cb.residency(self.remaining_uses(k), self.pins(k)) == Residency::Warm
+                    && !protected.contains(k)
+            })
+            .map(|(key, cb)| {
+                Reverse((
+                    self.score_bucket(key, cb.state.allocated_bytes(), true),
+                    cb.last_touch,
+                    *key,
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    pub(super) fn evictable_block(&self, key: &BlockKey) -> bool {
         match self.residency(key) {
             Some(Residency::Warm) => true,
             // Composite admission assumes a block survives from first to last use.
@@ -869,6 +904,10 @@ impl Engine {
         current_order_idx: usize,
         protected: &BTreeSet<BlockKey>,
     ) -> bool {
+        #[cfg(test)]
+        if self.reference_scans {
+            return self.evict_for_reference(needed, current_order_idx, protected);
+        }
         // First reclaim any idle pooled buffers before evicting live cached blocks.
         self.trim_pools_for(needed);
         let reclaim = self
@@ -879,34 +918,26 @@ impl Engine {
             &mut self.arena,
             self.readout_cache.bytes.saturating_sub(reclaim),
         );
+        // Warm victims are ranked once and reused for as long as nothing but
+        // the evictions themselves changes the engine.
+        let mut warm: Option<WarmVictims> = None;
         while self.arena.used() > self.arena.budget().saturating_sub(needed)
             || needed > self.arena.budget()
         {
             // Reclaim the single speculative reservation before useful cached blocks.
             if let Some(id) = self.fetches.draining() {
                 self.discard_fetch(id, true);
+                // Tearing down a fetch can drop blocks and compressed entries.
+                warm = None;
                 continue;
             }
-            let victim = {
-                let plan = self.query.as_ref().and_then(|q| q.plan());
-                // Restrict eviction strictly to Complete blocks (never evict a live Decoding stream!).
-                let warm = self
-                    .blocks
-                    .iter()
-                    .filter(|(k, _)| {
-                        self.residency(k) == Some(Residency::Warm) && !protected.contains(k)
-                    })
-                    .min_by_key(|(key, cb)| {
-                        (
-                            self.score_bucket(key, cb.state.allocated_bytes(), true),
-                            cb.last_touch,
-                            **key,
-                        )
-                    })
-                    .map(|(k, _)| *k);
-                if warm.is_some() {
-                    warm
-                } else {
+            // Restrict eviction strictly to Complete blocks (never evict a live Decoding stream!).
+            let victim = warm
+                .get_or_insert_with(|| self.warm_victims(protected))
+                .pop()
+                .map(|Reverse((_, _, key))| key)
+                .or_else(|| {
+                    let plan = self.query.as_ref().and_then(|q| q.plan());
                     self.blocks
                         .iter()
                         .filter(|(k, _)| !protected.contains(k) && self.evictable_block(k))
@@ -919,8 +950,7 @@ impl Engine {
                             )
                         })
                         .map(|(k, _)| *k)
-                }
-            };
+                });
             let Some(v) = victim else {
                 return false;
             };
@@ -941,6 +971,10 @@ impl Engine {
     /// `arena.used() + headroom <= limit`. Never mutates if the target is
     /// unreachable, and never evicts `Residency::Live` blocks.
     pub(crate) fn reclaim_warm_for(&mut self, limit: usize, headroom: usize) -> bool {
+        #[cfg(test)]
+        if self.reference_scans {
+            return self.reclaim_warm_for_reference(limit, headroom);
+        }
         if headroom > limit {
             return false;
         }
@@ -981,20 +1015,12 @@ impl Engine {
                 self.readout_cache.bytes.saturating_sub(excess),
             );
         }
+        if self.arena.used() <= target {
+            return true;
+        }
+        let mut warm = self.warm_victims(&BTreeSet::new());
         while self.arena.used() > target {
-            let Some(victim) = self
-                .blocks
-                .iter()
-                .filter(|(k, _)| self.residency(k) == Some(Residency::Warm))
-                .min_by_key(|(key, cb)| {
-                    (
-                        self.score_bucket(key, cb.state.allocated_bytes(), true),
-                        cb.last_touch,
-                        **key,
-                    )
-                })
-                .map(|(k, _)| *k)
-            else {
+            let Some(Reverse((_, _, victim))) = warm.pop() else {
                 break;
             };
             if self.drop_if(&victim, |_| true).is_some()

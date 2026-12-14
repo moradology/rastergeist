@@ -167,17 +167,124 @@ pub enum FetchBody {
     Blocks(BlocksBody),
 }
 
+/// Monotone sweep over stable share indices. The prefix holds intervals
+/// spanning the last chunk boundary, the suffix holds unseen starts. Reuse
+/// the space between them to compact survivors without per-chunk allocation.
+#[derive(Debug, Clone)]
+struct ShareSweep {
+    order: Vec<usize>,
+    active: usize,
+    next: usize,
+    reordered: bool,
+}
+
+impl ShareSweep {
+    fn new(blocks: &[CoalescedBlock]) -> Self {
+        let mut order: Vec<_> = (0..blocks.len()).collect();
+        let reordered = !blocks.is_sorted_by_key(|b| b.offset);
+        if reordered {
+            order.sort_unstable_by_key(|&i| (blocks[i].offset, i));
+        }
+        Self {
+            order,
+            active: 0,
+            next: 0,
+            reordered,
+        }
+    }
+
+    /// Append a stable descriptor index, inserting only into the unseen suffix.
+    /// Starts at the cursor have not entered the active set yet.
+    fn subscribe(&mut self, shares: &[BlockShare], offset: u64) {
+        let pos = self.next
+            + self.order[self.next..].partition_point(|&i| shares[i].block.offset <= offset);
+        self.reordered |= pos < self.order.len();
+        self.order.insert(pos, shares.len());
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        shares: &'a [BlockShare],
+        end: u64,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.order[..self.active]
+            .iter()
+            .chain(
+                self.order[self.next..]
+                    .iter()
+                    .take_while(move |&&i| shares[i].block.offset < end),
+            )
+            .copied()
+    }
+
+    fn slices(
+        &mut self,
+        shares: &[BlockShare],
+        start: u64,
+        end: u64,
+        range_end: u64,
+    ) -> Vec<BlockSlice> {
+        let mut count = self.active;
+        while let Some(&i) = self.order.get(self.next) {
+            if shares[i].block.offset >= end {
+                break;
+            }
+            self.order[count] = i;
+            count += 1;
+            self.next += 1;
+        }
+        // Only out-of-order descriptors need a merge back into caller
+        // order, and only when additional intervals enter the active set.
+        if self.reordered && count > self.active {
+            self.order[..count].sort_unstable();
+        }
+
+        let mut out = Vec::new();
+        self.active = 0;
+        for pos in 0..count {
+            let i = self.order[pos];
+            let s = &shares[i];
+            if !s.is_pending() {
+                continue;
+            }
+            if s.end() > end {
+                self.order[self.active] = i;
+                self.active += 1;
+            }
+            if let Some(slice) = block_slice(i, s, start, end, range_end) {
+                out.push(slice);
+            }
+        }
+        out
+    }
+}
+
 /// The block-carrying half of a fetch. Ownership and shares change only through
 /// [`FetchTable`] transitions.
 #[derive(Debug, Clone)]
 pub struct BlocksBody {
-    from_speculation: bool,
+    // Only original speculative descriptors have a compressed-store reservation.
+    compressed_count: usize,
     shares: Vec<BlockShare>,
+    sweep: Option<ShareSweep>,
+    checked_generation: Option<u32>,
     owner: FetchOwner,
     policy: DrainPolicy,
 }
 
 impl BlocksBody {
+    fn claim(&mut self, end: u64, cursor: u64, range_end: u64) {
+        let end = match self.owner {
+            FetchOwner::Foreground => return,
+            FetchOwner::SharedUntil(old) => old.max(end),
+            _ => end,
+        };
+        self.owner = match Fetch::normalized(FetchOwner::SharedUntil(end), cursor, range_end) {
+            FetchOwner::Detached => self.idle_owner(cursor),
+            other => other,
+        };
+    }
+
     /// The background owner of a GET no live consumer claims past `cursor`.
     ///
     /// The single idle-ownership rule behind [`FetchTable::detach_all`],
@@ -186,10 +293,8 @@ impl BlocksBody {
     /// `Speculative` (governed by the prefetch budget) while the compressed
     /// store is still owed bytes past the cursor; anything else is a
     /// `Detached` tail that the drain election either finishes or cancels.
-    /// Compressed sinks only exist on speculative GETs, so `from_speculation`
-    /// is implied but checked to keep the rule self-contained.
     fn idle_owner(&self, cursor: u64) -> FetchOwner {
-        let feeds_store = self.from_speculation
+        let feeds_store = self.compressed_count != 0
             && self
                 .shares
                 .iter()
@@ -275,7 +380,13 @@ impl Fetch {
             phase: FetchPhase::Prepared,
             head_start: None,
             body: FetchBody::Blocks(BlocksBody {
-                from_speculation: owner == FetchOwner::Speculative,
+                compressed_count: if owner == FetchOwner::Speculative {
+                    blocks.len()
+                } else {
+                    0
+                },
+                sweep: (blocks.len() > 1).then(|| ShareSweep::new(&blocks)),
+                checked_generation: None,
                 shares: blocks
                     .into_iter()
                     .map(|block| BlockShare {
@@ -297,6 +408,7 @@ impl Fetch {
     /// Stamp each share with the generation of the decoder it feeds.
     pub fn with_generations(mut self, generation: impl Fn(&BlockKey) -> u32) -> Self {
         if let FetchBody::Blocks(b) = &mut self.body {
+            b.checked_generation = None;
             for s in &mut b.shares {
                 s.sink = ShareSink::Decoder(generation(&s.block.key));
             }
@@ -343,19 +455,52 @@ impl Fetch {
 
     /// Traffic class at dispatch, independent of later promotion or detachment.
     pub fn started_speculative(&self) -> bool {
-        matches!(&self.body, FetchBody::Blocks(b) if b.from_speculation)
+        matches!(&self.body, FetchBody::Blocks(b) if b.compressed_count != 0)
     }
 
     /// A codec header may have temporarily raised this producer's priority.
     /// A failed response still has no query-owned decoder to fail.
     pub fn compressed_only(&self) -> bool {
-        matches!(&self.body, FetchBody::Blocks(b) if b.from_speculation
+        matches!(&self.body, FetchBody::Blocks(b) if b.compressed_count != 0
             && b.shares.iter().all(|s| !s.is_pending() || s.sink == ShareSink::Compressed))
+    }
+
+    /// Only coalesced requests can have gaps. Single-block requests may
+    /// instead be segments of a split or row-window decoder.
+    pub fn can_subscribe(&self, block: CoalescedBlock) -> bool {
+        self.phase.is_issued()
+            && self.source == block.key.source
+            && self.object == block.object
+            && self.cursor <= block.offset
+            && block.len != 0
+            && block
+                .offset
+                .checked_add(u64::from(block.len))
+                .is_some_and(|end| end <= self.range.end)
+            && self.shares().len() > 1
+            && !self.pending_shares().any(|s| s.block.key == block.key)
     }
 
     /// Shares still owed bytes.
     pub fn pending_shares(&self) -> impl Iterator<Item = &BlockShare> {
         self.shares().iter().filter(|s| s.is_pending())
+    }
+
+    /// Read-only admission check for the next chunk. A refused chunk can
+    /// be retried with a different length without moving the sweep.
+    pub fn any_pending_until(&self, end: u64, test: impl Fn(&BlockShare) -> bool) -> bool {
+        let FetchBody::Blocks(b) = &self.body else {
+            return false;
+        };
+        let blocked = |s: &BlockShare| {
+            s.is_pending() && s.block.offset < end && self.cursor < s.end() && test(s)
+        };
+        match &b.sweep {
+            Some(sweep) => sweep
+                .candidates(&b.shares, end)
+                .any(|i| blocked(&b.shares[i])),
+            None => b.shares.iter().any(blocked),
+        }
     }
 
     /// End of the furthest pending share whose block `is_live` says a consumer wants.
@@ -472,22 +617,31 @@ pub fn demux(
         if !s.is_pending() || !is_current(s, &current) {
             continue;
         }
-        let blk_start = s.block.offset;
-        let blk_end = blk_start + u64::from(s.block.len);
-        let ov_start = chunk_start.max(blk_start);
-        let ov_end = chunk_end.min(blk_end);
-        if ov_start < ov_end {
-            out.push(BlockSlice {
-                share,
-                key: s.block.key,
-                offset: ov_start,
-                range: (ov_start - chunk_start) as usize..(ov_end - chunk_start) as usize,
-                completes_block: chunk_end >= blk_end,
-                finishes_share: chunk_end >= blk_end.min(range_end),
-            });
+        if let Some(slice) = block_slice(share, s, chunk_start, chunk_end, range_end) {
+            out.push(slice);
         }
     }
     out
+}
+
+fn block_slice(
+    share: usize,
+    s: &BlockShare,
+    chunk_start: u64,
+    chunk_end: u64,
+    range_end: u64,
+) -> Option<BlockSlice> {
+    let ov_start = chunk_start.max(s.block.offset);
+    let blk_end = s.end();
+    let ov_end = chunk_end.min(blk_end);
+    (ov_start < ov_end).then(|| BlockSlice {
+        share,
+        key: s.block.key,
+        offset: ov_start,
+        range: (ov_start - chunk_start) as usize..(ov_end - chunk_start) as usize,
+        completes_block: chunk_end >= blk_end,
+        finishes_share: chunk_end >= blk_end.min(range_end),
+    })
 }
 
 /// Cursor movement shared by local byte ingestion and remote progress reports.
@@ -658,27 +812,44 @@ impl FetchTable {
         }
     }
 
+    /// Attach an admitted local decoder without changing existing share indices.
+    pub fn subscribe(&mut self, id: FetchId, block: CoalescedBlock, generation: u32) -> bool {
+        let Some(f) = self.fetches.get_mut(&id).filter(|f| f.can_subscribe(block)) else {
+            return false;
+        };
+        let FetchBody::Blocks(body) = &mut f.body else {
+            return false;
+        };
+        let Some(sweep) = &mut body.sweep else {
+            return false;
+        };
+        sweep.subscribe(&body.shares, block.offset);
+        body.shares.push(BlockShare {
+            block,
+            state: ShareState::Pending,
+            sink: ShareSink::Decoder(generation),
+        });
+        body.checked_generation = None;
+        body.claim(block.offset + u64::from(block.len), f.cursor, f.range.end);
+        true
+    }
+
     /// Bind a compressed share to a newly admitted decoder. Other shares retain
     /// their sinks. A second subscriber can extend an existing shared prefix.
     pub fn promote(&mut self, id: FetchId, key: BlockKey, generation: u32) -> bool {
-        let Some((body, _, range_end)) = self.blocks_mut(id) else {
+        let Some((body, cursor, range_end)) = self.blocks_mut(id) else {
             return false;
         };
-        let Some(share) = body
-            .shares
+        let Some(share) = body.shares[..body.compressed_count]
             .iter_mut()
-            .find(|s| s.block.key == key && s.is_pending() && body.from_speculation)
+            .find(|s| s.block.key == key && s.is_pending())
         else {
             return false;
         };
+        body.checked_generation = None;
         share.sink = ShareSink::Decoder(generation);
-        let live_end = match body.owner {
-            FetchOwner::Foreground => range_end,
-            FetchOwner::SharedUntil(end) => end.max(share.end()),
-            _ => share.end(),
-        };
-        body.owner = FetchOwner::Speculative;
-        self.reassign(id, Some(live_end));
+        let end = share.end();
+        body.claim(end, cursor, range_end);
         true
     }
 
@@ -688,10 +859,10 @@ impl FetchTable {
         let Some((body, cursor, end)) = self.blocks_mut(id) else {
             return false;
         };
-        if !body.from_speculation {
+        if body.compressed_count == 0 {
             return false;
         }
-        let Some(share) = body.shares.iter_mut().find(|s| {
+        let Some(share) = body.shares[..body.compressed_count].iter_mut().find(|s| {
             s.is_pending() && s.block.key == key && s.sink == ShareSink::Decoder(generation)
         }) else {
             return false;
@@ -736,10 +907,10 @@ impl FetchTable {
                 continue;
             };
             let mut any = false;
-            for s in &mut b.shares {
+            for (i, s) in b.shares.iter_mut().enumerate() {
                 if s.is_pending() && s.block.key == key && s.sink == ShareSink::Decoder(generation)
                 {
-                    if b.from_speculation {
+                    if i < b.compressed_count {
                         s.sink = ShareSink::Compressed;
                     } else {
                         s.state = ShareState::Abandoned;
@@ -943,6 +1114,32 @@ impl FetchTable {
         is_live: bool,
         current: impl Fn(&BlockKey) -> Option<u32>,
     ) -> Result<Ingest, RangeContract> {
+        self.ingest_inner(id, chunk, is_live, None, current)
+    }
+
+    /// Like [Self::ingest], with a decoder registry revision. Change it
+    /// whenever a key can acquire a different generation. Removing a decoder
+    /// alone cannot make a current share stale. Recheck *all* pending shares
+    /// on revision changes, including future intervals and gap-only reads.
+    pub fn ingest_at_generation(
+        &mut self,
+        id: FetchId,
+        chunk: &[u8],
+        is_live: bool,
+        revision: u32,
+        current: impl Fn(&BlockKey) -> Option<u32>,
+    ) -> Result<Ingest, RangeContract> {
+        self.ingest_inner(id, chunk, is_live, Some(revision), current)
+    }
+
+    fn ingest_inner(
+        &mut self,
+        id: FetchId,
+        chunk: &[u8],
+        is_live: bool,
+        revision: Option<u32>,
+        current: impl Fn(&BlockKey) -> Option<u32>,
+    ) -> Result<Ingest, RangeContract> {
         let Some(f) = self.fetches.get_mut(&id) else {
             return Ok(Ingest::default());
         };
@@ -966,22 +1163,30 @@ impl FetchTable {
             }
             FetchBody::Blocks(BlocksBody {
                 shares,
-                from_speculation,
+                compressed_count,
+                sweep,
+                checked_generation,
                 ..
             }) => {
                 if chunk_end > f.range.end {
                     return Err(RangeContract("body exceeds requested range".into()));
                 }
-                for s in shares.iter_mut() {
-                    if s.is_pending() && !is_current(s, &current) {
-                        if *from_speculation {
-                            s.sink = ShareSink::Compressed;
-                        } else {
-                            s.state = ShareState::Abandoned;
+                if revision.is_none() || revision != *checked_generation {
+                    for (i, s) in shares.iter_mut().enumerate() {
+                        if s.is_pending() && !is_current(s, &current) {
+                            if i < *compressed_count {
+                                s.sink = ShareSink::Compressed;
+                            } else {
+                                s.state = ShareState::Abandoned;
+                            }
                         }
                     }
+                    *checked_generation = revision;
                 }
-                let slices = demux(shares, chunk_start, chunk.len(), f.range.end, &current);
+                let slices = match sweep {
+                    Some(sweep) => sweep.slices(shares, chunk_start, chunk_end, f.range.end),
+                    None => demux(shares, chunk_start, chunk.len(), f.range.end, |_| None),
+                };
                 let advance = self.advance(id, chunk_end)?;
                 Ok(Ingest {
                     slices,
@@ -1038,6 +1243,227 @@ mod tests {
             owner,
             DrainPolicy::default(),
         )
+    }
+
+    #[test]
+    fn late_shares_keep_indices_preflight_and_exact_ownership() {
+        let id = FetchId(1);
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
+        let gap = blk(2, 110, 10);
+        assert!(!t.subscribe(id, gap, 7));
+        t.mark_issued(id);
+        t.ingest_at_generation(id, &[0; 5], true, 7, |_| None)
+            .unwrap();
+        t.reassign(id, Some(110));
+        for mut bad in [blk(3, 104, 1), blk(3, 129, 2), blk(3, u64::MAX, 1)] {
+            assert!(!t.subscribe(id, bad, 7));
+            bad.offset = 110;
+            bad.object = rg_core::ObjectId(1);
+            assert!(!t.subscribe(id, bad, 7));
+            bad.object = gap.object;
+            bad.key.source = SourceId(2);
+            assert!(!t.subscribe(id, bad, 7));
+        }
+        assert!(t.subscribe(id, gap, 7));
+        assert!(!t.subscribe(id, gap, 7));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(120)));
+        assert!(t.subscribe(id, blk(3, 108, 15), 8));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(123)));
+        assert!(!t[&id].any_pending_until(110, |s| s.block.key == gap.key));
+        assert!(t[&id].any_pending_until(111, |s| s.block.key == gap.key));
+        for len in [6, 11, 8] {
+            let f = &t[&id];
+            let expected = demux(f.shares(), f.cursor, len, 130, |_| None);
+            let out = t
+                .ingest_at_generation(id, &[0; 11][..len], true, 7, |_| None)
+                .unwrap();
+            assert_eq!(out.slices, expected);
+        }
+    }
+
+    #[test]
+    fn late_share_has_no_speculative_reservation_and_rechecks_generation() {
+        let id = FetchId(1);
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Speculative).issued());
+        t.ingest_at_generation(id, &[0; 10], true, 5, |_| None)
+            .unwrap();
+        let gap = blk(2, 110, 10);
+        assert!(t.subscribe(id, gap, 4));
+        let out = t
+            .ingest_at_generation(id, &[0; 1], true, 5, |_| Some(5))
+            .unwrap();
+        assert!(out.slices.is_empty());
+        assert_eq!(t[&id].shares()[2].state, ShareState::Abandoned);
+        t.reassign(id, None);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Speculative));
+        let suffix = blk(3, 111, 9);
+        assert!(t.subscribe(id, suffix, 6));
+        assert!(t.abandon(suffix.key, 5).is_empty());
+        assert_eq!(t.abandon(suffix.key, 6), [id]);
+        assert_eq!(t[&id].shares()[3].state, ShareState::Abandoned);
+        assert!(!t.promote(id, suffix.key, 7));
+    }
+
+    #[test]
+    fn sweep_preserves_descriptor_order_through_aliases_and_gaps() {
+        let id = FetchId(1);
+        let mut t = table_with(
+            1,
+            Fetch::blocks(
+                S,
+                100..140,
+                vec![
+                    blk(0, 110, 8),
+                    blk(1, 100, 20),
+                    blk(2, 110, 4),
+                    blk(3, 110, 8),
+                    blk(4, 130, 10),
+                ],
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            ),
+        );
+        for (len, expected) in [
+            (10, vec![1]),
+            (4, vec![0, 1, 2, 3]),
+            (6, vec![0, 1, 3]),
+            (10, vec![]),
+            (10, vec![4]),
+        ] {
+            let f = &t[&id];
+            let end = f.cursor + len as u64;
+            assert_eq!(f.any_pending_until(end, |_| true), !expected.is_empty());
+            let linear = demux(f.shares(), f.cursor, len, 140, |_| None);
+            let out = t
+                .ingest_at_generation(id, &[0; 10][..len], true, 0, |_| None)
+                .unwrap();
+            assert_eq!(out.slices, linear);
+            assert_eq!(
+                out.slices.iter().map(|s| s.share).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn revision_settles_future_shares_even_in_a_gap_and_promotion_forces_recheck() {
+        let id = FetchId(1);
+        for owner in [FetchOwner::Foreground, FetchOwner::Speculative] {
+            let mut t = table_with(1, two_block_fetch(owner).with_generations(|_| 1));
+            t.ingest_at_generation(id, &[0; 10], true, 1, |_| Some(1))
+                .unwrap();
+            t.mark_share_delivered(id, 0);
+            t.ingest_at_generation(id, &[0; 3], true, 1, |_| panic!("unchanged revision"))
+                .unwrap();
+            assert!(
+                t.ingest_at_generation(id, &[0; 3], true, 2, |_| Some(2))
+                    .unwrap()
+                    .slices
+                    .is_empty()
+            );
+            assert_eq!(t[&id].shares()[0].state, ShareState::Delivered);
+            if owner == FetchOwner::Speculative {
+                assert_eq!(t[&id].shares()[1].sink, ShareSink::Compressed);
+                assert!(t.promote(id, blk(1, 120, 10).key, 1));
+                t.ingest_at_generation(id, &[0; 4], true, 2, |_| Some(2))
+                    .unwrap();
+                assert_eq!(t[&id].shares()[1].sink, ShareSink::Compressed);
+                t.detach_all();
+                assert_eq!(t[&id].owner(), Some(FetchOwner::Speculative));
+                let out = t
+                    .ingest_at_generation(id, &[0; 10], true, 2, |_| Some(2))
+                    .unwrap();
+                assert_eq!(out.slices[0].share, 1);
+                let FetchBody::Blocks(body) = &t[&id].body else {
+                    unreachable!()
+                };
+                assert_eq!(body.idle_owner(t[&id].cursor), FetchOwner::Detached);
+            } else {
+                assert_eq!(t[&id].shares()[1].state, ShareState::Abandoned);
+                assert!(
+                    t.ingest_at_generation(id, &[0; 14], true, 3, |_| None)
+                        .unwrap()
+                        .slices
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_sweep_matches_linear_scan_and_pending_preflight() {
+        let mut seed = 91u32;
+        let mut random = |limit| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % limit
+        };
+        let id = FetchId(1);
+        for case in 0..256 {
+            let count = 1 + random(80);
+            let mut blocks: Vec<_> = (0..count)
+                .map(|i| blk(i, u64::from(random(48)) * 4, 1 + random(60)))
+                .collect();
+            if case % 2 == 0 {
+                blocks.sort_by_key(|b| b.offset);
+            }
+            let speculative = case % 3 == 0;
+            let owner = if speculative {
+                FetchOwner::Speculative
+            } else {
+                FetchOwner::Foreground
+            };
+            // Both a prefix and a suffix may be clipped by this GET.
+            let mut t = table_with(
+                1,
+                Fetch::blocks(S, 8..200, blocks, owner, DrainPolicy::default()),
+            );
+            let mut reference = t[&id].shares().to_vec();
+            let mut generations = vec![0; count as usize];
+            let mut revision = 0;
+            let mut cursor = 8;
+            while cursor < 200 {
+                if random(4) == 0 {
+                    revision += 1;
+                    generations[random(count) as usize] = revision;
+                }
+                let current = |k: &BlockKey| Some(generations[k.block_idx as usize]);
+                let len = u64::from(random(18)).min(200 - cursor);
+                let end = cursor + len;
+                let key = random(count);
+                let test = |s: &BlockShare| s.block.key.block_idx == key;
+                assert_eq!(
+                    t[&id].any_pending_until(end, test),
+                    reference.iter().any(|s| s.is_pending()
+                        && s.block.offset < end
+                        && cursor < s.end()
+                        && test(s))
+                );
+                for s in &mut reference {
+                    if s.is_pending() && !is_current(s, &current) {
+                        if speculative {
+                            s.sink = ShareSink::Compressed;
+                        } else {
+                            s.state = ShareState::Abandoned;
+                        }
+                    }
+                }
+                let expected = demux(&reference, cursor, len as usize, 200, current);
+                let out = t
+                    .ingest_at_generation(id, &[0; 18][..len as usize], true, revision, current)
+                    .unwrap();
+                assert_eq!(out.slices, expected, "case {case} at {cursor}");
+                for (s, r) in t[&id].shares().iter().zip(&reference) {
+                    assert_eq!((s.state, s.sink), (r.state, r.sink));
+                }
+                for s in expected {
+                    if s.finishes_share {
+                        t.mark_share_delivered(id, s.share);
+                        reference[s.share].state = ShareState::Delivered;
+                    }
+                }
+                cursor = end;
+            }
+        }
     }
 
     // --- demux ---

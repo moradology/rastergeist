@@ -232,13 +232,7 @@ impl Engine {
         self.histogram_cache.release_leases();
         // Subscriptions are owned by this query, the compressed producer is
         // independent. A replacement may replay the same bytes from offset zero.
-        let mut unsubscribe = Vec::new();
-        for (&key, entry) in &mut self.prefetch.store.entries {
-            if let Some((generation, _)) = entry.replay.take() {
-                unsubscribe.push((key, generation, entry.producer));
-            }
-        }
-        for (key, generation, producer) in unsubscribe {
+        for (key, generation, producer) in self.prefetch.store.take_replays() {
             if let Some(id) = producer {
                 self.fetches.unpromote(id, key, generation);
             }
@@ -458,19 +452,23 @@ impl Engine {
         }
     }
 
-    pub(super) fn reconcile_ranges(&mut self) {
+    pub(super) fn reclaim_ranges(&mut self) {
         if self.query.as_ref().and_then(|q| q.phase.run()).is_some() {
             // Background tails a block of this plan still needs are reclaimed.
             let claims: Vec<_> = self
                 .fetches
                 .iter()
-                .filter(|(_, f)| f.is_background() && f.owner() != Some(FetchOwner::Speculative))
+                .filter(|(_, f)| f.is_background() && !f.compressed_only())
                 .map(|(&id, _)| id)
                 .collect();
             for id in claims {
                 self.reassign_fetch(id);
             }
         }
+    }
+
+    pub(super) fn reconcile_ranges(&mut self) {
+        self.reclaim_ranges();
         self.limit_detached();
     }
 

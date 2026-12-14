@@ -465,7 +465,7 @@ fn remote_tee_requires_validated_generation_and_discards_unsettled_bytes_on_loss
     assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
     assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 8, &[0; 9]));
     assert!(e.remote_tee(worker, epoch, id, b.key, b.generation, 8, &[0; 8]));
-    assert!(e.prefetch.store.entries[&b.key].producer.is_some());
+    assert!(e.prefetch.store.entries()[&b.key].producer.is_some());
     assert_eq!(e.prefetch_stats().compressed_bytes, 16);
     e.decoder_lost(worker);
     let s = e.prefetch_stats();

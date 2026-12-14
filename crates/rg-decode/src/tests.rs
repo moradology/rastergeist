@@ -615,3 +615,39 @@ fn failed_fetch_end_drops_incomplete_staged_codec_slices() {
     assert!(w.staged.is_none());
     assert_eq!(w.slots[&(b.key, 11)].end, Some(BlockEnd::Failed));
 }
+
+#[test]
+fn cancelling_an_active_alias_sweep_allows_fresh_delivery_on_id_reuse() {
+    let mut w = DecodeWorker::default();
+    let d = desc(vec![
+        block(0, 140, 32),
+        block(1, 100, 32),
+        block(2, 100, 32),
+    ]);
+    open(&mut w, &d);
+    w.ingest(d.fetch, &[1; 20]).unwrap();
+    assert!(w.cancel(d.fetch) > 0);
+    assert!(w.next_event(99).is_none());
+    assert!(matches!(
+        w.ingest(d.fetch, &[2; 8]),
+        Err(DecodeError::Inactive)
+    ));
+    open(&mut w, &d);
+    w.ingest(d.fetch, &[3; 8]).unwrap();
+    let mut seen = Vec::new();
+    while let Some(event) = w.next_event(99) {
+        if let Event::Strip {
+            key,
+            bytes,
+            rows,
+            generation,
+            ..
+        } = event
+        {
+            assert_eq!(bytes, &[3; 8]);
+            w.ack_rows(key, generation, rows.end);
+            seen.push(key.block_idx);
+        }
+    }
+    assert_eq!(seen, [1, 2]);
+}

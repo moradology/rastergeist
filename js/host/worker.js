@@ -3346,11 +3346,14 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
     const started = performance.now();
     onHttpGet?.();
+    // Chromium can serialize same-URL ranges behind its HTTP cache entry.
+    // Keep the validator-aware L2 policy independent of the browser cache.
+    const bypassHttpCache = !head || noStore;
     const request = headers => fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
       headers,
-      cache: noStore ? "no-store" : "default",
+      cache: bypassHttpCache ? "no-store" : "default",
       signal: ctrl.signal,
     });
     const last = offset + len - 1n;
@@ -3497,7 +3500,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const entry = timings.entry(ticket);
     if (observeProto(url, entry ?? latestEntry(href.href))) configureTransport(url, sourceId);
     const sample = transfer.measure && networkSample(entry, href.origin === self.location.origin,
-      started, headersAt, performance.now(), noStore);
+      started, headersAt, performance.now(), bypassHttpCache);
     if (sample && sample.rtt > 0 && sample.end > sample.start) {
       abi.observeFetch(fetchId, sample.rtt, sample.start, sample.end);
     }

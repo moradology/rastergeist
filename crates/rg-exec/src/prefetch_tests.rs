@@ -6,8 +6,8 @@ use cogzilla_codec::Compression;
 use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_transport::ShareSink;
 
-const SOURCE: SourceId = SourceId(7);
-fn engine() -> Engine {
+pub(super) const SOURCE: SourceId = SourceId(7);
+pub(super) fn engine() -> Engine {
     let mut e = Engine::new(Config::default());
     e.set_prefetch(PrefetchPolicy {
         enabled: true,
@@ -17,7 +17,7 @@ fn engine() -> Engine {
     e.set_clock_ms(0.);
     e
 }
-fn block(i: u32, len: u32) -> CoalescedBlock {
+pub(super) fn block(i: u32, len: u32) -> CoalescedBlock {
     CoalescedBlock {
         key: BlockKey {
             source: SOURCE,
@@ -29,7 +29,7 @@ fn block(i: u32, len: u32) -> CoalescedBlock {
         len,
     }
 }
-fn index(e: &mut Engine, side: u32, count: u32, len: u32, codec: Compression) {
+pub(super) fn index(e: &mut Engine, side: u32, count: u32, len: u32, codec: Compression) {
     let width = side * count;
     let ifd = IfdMetaBuilder::new(width, side)
         .tile_size(side, side)
@@ -42,7 +42,7 @@ fn index(e: &mut Engine, side: u32, count: u32, len: u32, codec: Compression) {
         .build();
     e.register_source_index(SOURCE, CogIndexBuilder::from_ifd(ifd).epsg(3857).build());
 }
-fn submit(e: &mut Engine, rect: Rect) -> QueryId {
+pub(super) fn submit(e: &mut Engine, rect: Rect) -> QueryId {
     e.submit(QuerySpec {
         inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
         window: rect,
@@ -56,7 +56,7 @@ fn submit(e: &mut Engine, rect: Rect) -> QueryId {
         },
     })
 }
-fn response(start: u64, size: usize, etag: &str) -> ResponseMeta {
+pub(super) fn response(start: u64, size: usize, etag: &str) -> ResponseMeta {
     ResponseMeta {
         status: 206,
         content_range_start: Some(start),
@@ -66,7 +66,7 @@ fn response(start: u64, size: usize, etag: &str) -> ResponseMeta {
         validator: Some(etag.into()),
     }
 }
-fn issued(e: &mut Engine, blocks: &[CoalescedBlock]) -> FetchId {
+pub(super) fn issued(e: &mut Engine, blocks: &[CoalescedBlock]) -> FetchId {
     let id = e.alloc_fetch_id();
     for &b in blocks {
         e.prefetch
@@ -300,7 +300,7 @@ fn ordinary_tiff_etag_change_from_speculation_restarts_same_query() {
     let stale = issued(&mut e, &[b]);
     e.response_begin(stale, &response(b.offset, b.len as usize, "new"))
         .unwrap();
-    assert!(!e.prefetch.store.entries.contains_key(&b.key));
+    assert!(!e.prefetch.store.entries().contains_key(&b.key));
     assert!(!e.fetches.contains_key(&stale));
     let pixels = drain(&mut e, q, |e, id, off, len| {
         let start = off as usize;
@@ -368,7 +368,7 @@ fn idle_forecast_orders_compressed_and_decoded_warm_by_touch_then_key() {
     e.set_forecast(None);
     for (b, touch) in blocks.iter().zip([9, 3, 3]) {
         e.blocks.get_mut(&b.key).unwrap().last_touch = touch;
-        e.prefetch.store.entries.get_mut(&b.key).unwrap().touched = touch;
+        e.prefetch.store.entry_mut(&b.key).unwrap().touched = touch;
         assert_eq!(e.score_bucket(&b.key, 16, true), 0);
     }
     for &i in &[1, 2, 0] {
@@ -446,7 +446,7 @@ fn zstd_planning_reads_header_from_the_existing_producer() {
     assert_eq!(pixels, vec![91.; 16]);
 }
 
-fn moving() -> rg_plan::predict::CameraForecast {
+pub(super) fn moving() -> rg_plan::predict::CameraForecast {
     rg_plan::predict::CameraForecast {
         bounds: [0., 0., 16., 16.],
         viewport_px: [16; 2],
@@ -577,7 +577,7 @@ fn tee_requires_successful_eof_and_drops_both_truncated_and_rejected_bodies() {
         let (_, id) = demand_share(&mut e, 0);
         e.response_begin(id, &response(b.offset, 16, "v1")).unwrap();
         e.ingest_bytes(id, &[29; 16][..length]).unwrap();
-        assert!(!e.prefetch.store.entries[&b.key].can_subscribe(true));
+        assert!(!e.prefetch.store.entries()[&b.key].can_subscribe(true));
         assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
         e.fetch_end(
             id,
@@ -588,7 +588,7 @@ fn tee_requires_successful_eof_and_drops_both_truncated_and_rejected_bodies() {
             },
         );
         assert_eq!(e.prefetch.store.reserved, 0);
-        assert!(!e.prefetch.store.entries.contains_key(&b.key));
+        assert!(!e.prefetch.store.entries().contains_key(&b.key));
         assert_eq!(e.prefetch_stats().miss_bytes, 0);
     }
 }
@@ -608,8 +608,8 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
 
     let _ = submit(&mut e, Rect::new(0, 0, 4, 4));
     for _ in 0..100 {
-        if e.prefetch.store.entries[&b.key]
-            .replay
+        if e.prefetch.store.entries()[&b.key]
+            .replay()
             .is_some_and(|(_, offset)| offset > 0)
         {
             break;
@@ -619,13 +619,13 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
             Action::Yield | Action::Idle
         ));
     }
-    let (_, offset) = e.prefetch.store.entries[&b.key]
-        .replay
+    let (_, offset) = e.prefetch.store.entries()[&b.key]
+        .replay()
         .expect("partial replay");
     assert!((1..16).contains(&offset));
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
     e.cancel_active();
-    assert!(e.prefetch.store.entries[&b.key].replay.is_none());
+    assert!(e.prefetch.store.entries()[&b.key].replay().is_none());
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), Some(b.key));
     e.set_forecast(Some(moving()));
     let q = submit(&mut e, Rect::new(0, 0, 4, 4));
@@ -658,7 +658,7 @@ fn tee_invalidates_completed_bytes_on_changed_foreground_validator() {
             .is_err()
     );
     assert_eq!(e.prefetch.store.reserved, 0);
-    assert!(!e.prefetch.store.entries.contains_key(&b.key));
+    assert!(!e.prefetch.store.entries().contains_key(&b.key));
 }
 
 #[test]
@@ -685,12 +685,12 @@ fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
         }
     }
     let (id, off, len) = inflight.expect("overlapping foreground GET");
-    assert!(e.prefetch.store.entries[&a.key].replay.is_some());
+    assert!(e.prefetch.store.entries()[&a.key].replay().is_some());
     assert_eq!(off, block(1, 16).offset);
     e.response_begin(id, &response(off, len as usize, "v2"))
         .unwrap();
     assert_eq!(e.active_query_id(), Some(q));
-    assert!(e.prefetch.store.entries.is_empty());
+    assert!(e.prefetch.store.entries().is_empty());
     assert!(!e.blocks.contains_key(&a.key));
     assert!(!e.has_fetch(id));
     assert!(!e.sources.is_ready(SOURCE));
@@ -771,7 +771,7 @@ fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
                 [31.; 16]
             );
             assert_eq!(e.prefetch.store.reserved, 16);
-            assert!(e.prefetch.store.entries.contains_key(&b.key));
+            assert!(e.prefetch.store.entries().contains_key(&b.key));
         }
         assert_eq!(gets, 1);
     }
@@ -797,7 +797,7 @@ fn lost_pin_or_precondition_failure_retires_the_index_and_fails_once() {
         assert!(e.response_begin(id, &meta).is_err());
         assert!(!e.has_fetch(id));
         assert!(!e.sources.is_ready(SOURCE));
-        assert!(e.prefetch.store.entries.is_empty());
+        assert!(e.prefetch.store.entries().is_empty());
         e.fetch_end(id, Err("late host failure".into()));
         let mut failures = 0;
         for _ in 0..8 {
@@ -825,7 +825,7 @@ fn forecast_tick_discards_failed_predictions_before_probation() {
     assert!(e.fetches.get(&id).is_some());
     e.forecast_tick();
     assert!(e.fetches.get(&id).is_none());
-    assert!(!e.prefetch.store.entries.contains_key(&stale.key));
+    assert!(!e.prefetch.store.entries().contains_key(&stale.key));
     let g = &e.prefetch.governor;
     assert_eq!(g.stats.pending_bytes, 0);
     assert_eq!(g.stats.state, GovernorState::Probation);
@@ -840,22 +840,22 @@ fn governor_disable_during_promoted_get_clears_pending_bytes() {
     // Simulate a promoted foreground fetch whose compressed entry is still unresolved.
     assert!(e.fetches.promote(id, promoted.key, 1));
     assert_eq!(e.prefetch.governor.stats.pending_bytes, 128 << 10);
-    assert!(!e.prefetch.store.entries[&promoted.key].resolved);
+    assert!(!e.prefetch.store.entries()[&promoted.key].resolved);
 
     e.prefetch.governor.stats.state = GovernorState::Disabled;
     e.limit_speculative();
 
-    assert!(e.prefetch.store.entries[&promoted.key].resolved);
+    assert!(e.prefetch.store.entries()[&promoted.key].resolved);
     assert_eq!(e.prefetch.governor.stats.pending_bytes, 0);
     // The promoted foreground fetch itself must not be cancelled.
     assert!(e.fetches.get(&id).is_some());
 }
 
 /// A complete compressed entry with no producer: evictable.
-fn cached(e: &mut Engine, b: CoalescedBlock) {
+pub(super) fn cached(e: &mut Engine, b: CoalescedBlock) {
     let id = issued(e, &[b]);
-    let entry = e.prefetch.store.entries.get_mut(&b.key).unwrap();
-    entry.bytes.resize(b.len as usize, 0);
+    let entry = e.prefetch.store.entry_mut(&b.key).unwrap();
+    entry.bytes_mut().resize(b.len as usize, 0);
     entry.producer = None;
     e.fetches.remove(&id);
 }
@@ -879,7 +879,7 @@ fn removal_cause_scores_evictions_and_expiry_but_refunds_cancellations() {
     e.cancel_active();
     let stats = e.prefetch_stats();
     assert_eq!((stats.miss_bytes, stats.pending_bytes), (32, 0));
-    assert!(e.prefetch.store.entries.is_empty());
+    assert!(e.prefetch.store.entries().is_empty());
     assert_eq!(e.prefetch.store.reserved, 0);
 }
 
@@ -920,7 +920,7 @@ fn dispatch_speculative_preflights_eviction_before_touching_cache_or_span() {
     // 32 bytes are needed but only 16 are evictable: nothing is evicted or
     // scored, and the span stays queued.
     assert!(e.dispatch_speculative().is_none());
-    assert!(e.prefetch.store.entries.contains_key(&c.key));
+    assert!(e.prefetch.store.entries().contains_key(&c.key));
     assert_eq!(e.prefetch.ranges.len(), 1);
     let after = e.prefetch_stats();
     assert_eq!(
@@ -930,20 +930,19 @@ fn dispatch_speculative_preflights_eviction_before_touching_cache_or_span() {
     // Once the producer finishes, both entries are evictable and it dispatches.
     e.prefetch
         .store
-        .entries
-        .get_mut(&d.key)
+        .entry_mut(&d.key)
         .unwrap()
-        .bytes
+        .bytes_mut()
         .resize(16, 0);
-    e.prefetch.store.entries.get_mut(&d.key).unwrap().producer = None;
+    e.prefetch.store.entry_mut(&d.key).unwrap().producer = None;
     e.fetches.remove(&producer);
     assert!(matches!(
         e.dispatch_speculative(),
         Some(Action::Fetch { .. })
     ));
     assert!(e.prefetch.ranges.is_empty());
-    assert!(!e.prefetch.store.entries.contains_key(&c.key));
-    assert!(!e.prefetch.store.entries.contains_key(&d.key));
+    assert!(!e.prefetch.store.entries().contains_key(&c.key));
+    assert!(!e.prefetch.store.entries().contains_key(&d.key));
 }
 
 #[test]
@@ -978,8 +977,8 @@ fn same_revision_stream_failure_replays_without_invalidating_the_source() {
     // Same revision: settled blocks and unrelated compressed bytes survive;
     // only the failed key's compressed entry (and its partial block) go.
     assert!(e.blocks.contains_key(&a.key));
-    assert!(e.prefetch.store.entries.contains_key(&c.key));
-    assert!(!e.prefetch.store.entries.contains_key(&b.key));
+    assert!(e.prefetch.store.entries().contains_key(&c.key));
+    assert!(!e.prefetch.store.entries().contains_key(&b.key));
     assert!(generation.is_none() || e.blocks.get(&b.key).map(|cb| cb.generation) != generation);
     assert_eq!(drain(&mut e, q, serve), vec![3.; 16]);
 
@@ -990,7 +989,7 @@ fn same_revision_stream_failure_replays_without_invalidating_the_source() {
             .unwrap()
     );
     assert!(!e.blocks.contains_key(&a.key));
-    assert!(e.prefetch.store.entries.is_empty());
+    assert!(e.prefetch.store.entries().is_empty());
     assert_eq!(e.query.as_ref().map(|q| q.id), Some(q));
 }
 
@@ -1051,6 +1050,6 @@ fn coalesced_speculative_expiry_scores_all_siblings_as_misses() {
 
     assert_eq!(e.prefetch.governor.stats.miss_bytes, 32);
     assert_eq!(e.prefetch.governor.stats.pending_bytes, 0);
-    assert!(e.prefetch.store.entries.is_empty());
+    assert!(e.prefetch.store.entries().is_empty());
     assert!(e.fetches.get(&id).is_none());
 }

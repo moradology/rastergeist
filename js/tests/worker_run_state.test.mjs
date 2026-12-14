@@ -61,6 +61,8 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     };
     return { module: res.module, instance: { exports: wrapped } };
   });
+  // Each imported worker normally owns a separate Performance instance.
+  t.mock.method(performance, "addEventListener", () => {});
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
     if (url instanceof URL && url.pathname.endsWith(".wasm")) {
