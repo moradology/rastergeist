@@ -1025,11 +1025,27 @@ let decodeOptions = {}, decodePool, stagePtr = 0, stageCap = 0;
 let localJpeg = new JpegFallback();
 const portRequests = new Map(), handedPorts = new Map();
 let portSequence = 0;
-function requestDecodePort(url) {
+function requestDecodePort(url, _worker, signal) {
+  if (signal?.aborted) return Promise.reject(new Error("decoder port request aborted"));
   const token = ++portSequence;
-  return new Promise((resolve,reject) => {
-    portRequests.set(token,{resolve,reject});
-    self.postMessage({type:"requestDecodePort",token,url:String(url)});
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      if (!portRequests.delete(token)) return;
+      self.postMessage({ type: "releaseDecodePort", token });
+      reject(new Error("decoder port request aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    portRequests.set(token, {
+      resolve(port) {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(port);
+      },
+      reject(err) {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    });
+    self.postMessage({ type: "requestDecodePort", token, url: String(url) });
   });
 }
 // Decoded strips go straight into their reserved block rows. Only compressed
@@ -1243,7 +1259,7 @@ function retire(kind, by = null) {
     activeControllers.clear();
   }
   if (abi?.handle) {
-    if (kind === "abort") { abi.cancelActive(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }
+    if (kind === "abort") { abi.cancelActive(); localJpeg?.clear(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }
     else if (kind === "supersede") abi.supersedeActive();
   }
   refreshReaders();
@@ -1929,7 +1945,13 @@ self.onmessage = async (ev) => {
         self.postMessage({type:"releaseDecodePort",token:msg.token});
       };
       task.resolve(port);
-    } else { port?.close(); task?.reject(new Error("decoder worker unavailable")); }
+    } else {
+      if (port) {
+        port.close();
+        self.postMessage({type:"releaseDecodePort",token:msg.token});
+      }
+      task?.reject(new Error("decoder worker unavailable"));
+    }
     return;
   }
   if (msg.type === "prefetchPolicy") {

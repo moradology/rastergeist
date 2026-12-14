@@ -27,6 +27,8 @@ export class DecodePool {
     diskCacheBytes = 256 << 20,
     now = () => performance.now(),
     idleMs = 60000,
+    byeAckMs = 350,
+    startTimeoutMs = 5000,
   }) {
     Object.assign(this, {
       module,
@@ -47,14 +49,18 @@ export class DecodePool {
       diskCacheBytes,
       now,
       idleMs,
+      byeAckMs,
+      startTimeoutMs,
     });
     this.lanes = new Map();
     this.routes = new Map();
     this.samples = [];
     this.nextSpawn = 0;
+    this.activateBackoffMs = 0;
     this.loadMs = 0;
     this.firstSample = 0;
     this.priming = null;
+    this.timer = null;
     this.generation = 0;
     this.clearSeq = 0;
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
@@ -93,6 +99,8 @@ export class DecodePool {
   prime(count, timeoutMs = 5000) {
     const target = Math.min(count, this.cap);
     if (!target || this.readyCount() >= target) return Promise.resolve();
+    const hasPending = [...this.lanes.values()].some((l) => !l.ready);
+    if (!hasPending && this.activateBackoffMs > 0 && this.now() < this.nextSpawn) return Promise.resolve();
     if (this.priming && this.primingGen === this.generation) {
       this.primeTarget = Math.max(this.primeTarget ?? 0, target);
       return this.priming;
@@ -102,7 +110,8 @@ export class DecodePool {
     this.primingGen = gen;
     this.primeTarget = target;
     const TIMED_OUT = Symbol("timeout");
-    const run = (async () => {
+    let run;
+    run = (async () => {
       let timer;
       const timeout =
         timeoutMs > 0
@@ -114,6 +123,7 @@ export class DecodePool {
       try {
         while (this.generation === gen && this.readyCount() < this.primeTarget) {
           const pending = [...this.lanes.values()].find((l) => !l.ready);
+          if (!pending && this.activateBackoffMs > 0 && this.now() < this.nextSpawn) break;
           const ready = pending
             ? pending.readyPromise
             : new Promise((resolve) => {
@@ -151,6 +161,7 @@ export class DecodePool {
     const readyPromise = new Promise((resolve) => {
       resolveReady = resolve;
     });
+    const spawnAbort = new AbortController();
     const lane = {
       worker,
       generation: this.generation,
@@ -162,10 +173,19 @@ export class DecodePool {
       held: 0,
       queue: Promise.resolve(),
       clearWaiters: new Map(),
+      startTimer: null,
+      spawnAbort,
     };
     this.lanes.set(worker, lane);
+    if (this.startTimeoutMs > 0) {
+      lane.startTimer = setTimeout(() => {
+        if (this.lanes.get(worker) === lane && !lane.ready) this.drop(lane);
+      }, this.startTimeoutMs);
+      lane.startTimer.unref?.();
+    }
     try {
-      const port = await this.spawn(this.url, worker);
+      const port = await this.spawn(this.url, worker, spawnAbort.signal);
+      lane.spawnAbort = null;
       if (this.lanes.get(worker) !== lane || lane.generation !== this.generation) {
         this.closePort(port);
         this.drop(lane);
@@ -229,9 +249,15 @@ export class DecodePool {
         lane.startupMs = this.now() - lane.started;
         lane.caps = m.caps;
         if (!this.activate(lane.worker, this.budget, this.slabBytes, this.slabs, this.windowRows)) {
+          this.activateBackoffMs = this.activateBackoffMs ? Math.min(30000, this.activateBackoffMs * 2) : 1000;
+          this.nextSpawn = Math.max(this.nextSpawn, this.now() + this.activateBackoffMs);
           this.drop(lane);
           return;
         }
+        this.activateBackoffMs = 0;
+        this.nextSpawn = 0;
+        clearTimeout(lane.startTimer);
+        lane.startTimer = null;
         lane.ready = true;
         const onReady = lane.onReady;
         lane.onReady = undefined;
@@ -369,7 +395,11 @@ export class DecodePool {
     const r = this.routes.get(fetchId);
     if (r && !r.cancelled) {
       r.cancelled = true;
-      r.lane.port.postMessage({ type: "cancel", epoch: r.epoch, fetchId });
+      try {
+        r.lane.port?.postMessage({ type: "cancel", epoch: r.epoch, fetchId });
+      } catch {
+        this.drop(r.lane);
+      }
     }
   }
   reset(epoch) {
@@ -377,30 +407,85 @@ export class DecodePool {
     this.generation++;
     this.priming = null;
     this.primeTarget = 0;
+    this.activateBackoffMs = 0;
+    this.nextSpawn = 0;
     this.clearLoad();
-    for (const id of this.routes.keys()) this.cancel(id);
+    for (const id of [...this.routes.keys()]) this.cancel(id);
     for (const l of [...this.lanes.values()]) {
-      if (!l.ready) this.drop(l);
-      else l.port?.postMessage({ type: "reset", epoch });
+      if (!l.ready) {
+        this.drop(l);
+      } else {
+        try {
+          l.port?.postMessage({ type: "reset", epoch });
+        } catch {
+          this.drop(l);
+        }
+      }
     }
   }
   armIdle() {
     clearTimeout(this.timer);
+    this.timer = null;
     if (!this.lanes.size) return;
     this.timer = setTimeout(() => {
-      if (!this.busy() && !this.routes.size) this.shrink();
+      this.timer = null;
+      const starting = Boolean(this.priming) || [...this.lanes.values()].some((l) => !l.ready);
+      if (!this.busy() && !this.routes.size && !starting) this.shrink();
       else this.armIdle();
     }, this.idleMs);
     this.timer.unref?.();
   }
-  closePort(port) {
-    port.postMessage({ type: "reset", epoch: this.epoch });
-    port.postMessage({ type: "bye", epoch: this.epoch });
-    port.terminate?.();
-    port.close?.();
+  closePort(port, { graceful = false } = {}) {
+    const waitAck = graceful && this.byeAckMs > 0;
+    let finished = false;
+    let timer;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (waitAck) {
+        try {
+          port.onmessage = () => {};
+          port.onerror = null;
+          port.onmessageerror = null;
+        } catch {}
+      }
+      try {
+        port.terminate?.();
+      } catch {}
+      try {
+        port.close?.();
+      } catch {}
+    };
+    if (waitAck) {
+      port.onerror = port.onmessageerror = finish;
+      port.onmessage = ({ data }) => {
+        if (data?.type === "byeAck") finish();
+      };
+    }
+    try {
+      port.postMessage({ type: "reset", epoch: this.epoch });
+      port.postMessage({ type: "bye", epoch: this.epoch });
+    } catch {
+      finish();
+      return;
+    }
+    if (finished || !waitAck) {
+      finish();
+      return;
+    }
+    timer = setTimeout(finish, this.byeAckMs);
+    timer.unref?.();
   }
-  drop(lane) {
+  drop(lane, { graceful = false } = {}) {
     if (this.lanes.get(lane.worker) !== lane) return;
+    clearTimeout(lane.startTimer);
+    lane.startTimer = null;
+    if (lane.spawnAbort) {
+      const ctrl = lane.spawnAbort;
+      lane.spawnAbort = null;
+      if (!ctrl.signal.aborted) ctrl.abort();
+    }
     if (lane.l2) {
       this.l2Retired.l2Hits += lane.l2.l2Hits ?? 0;
       this.l2Retired.l2BytesServed += lane.l2.l2BytesServed ?? 0;
@@ -412,6 +497,10 @@ export class DecodePool {
       lane.l2 = null;
     }
     this.lanes.delete(lane.worker);
+    if (!this.lanes.size) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     if (lane.clearWaiters) {
       for (const waiter of lane.clearWaiters.values()) {
         waiter.reject(new Error("decode worker lost during disk cache clear"));
@@ -428,16 +517,27 @@ export class DecodePool {
       const p = lane.port;
       lane.port = null;
       try {
-        this.closePort(p);
+        this.closePort(p, { graceful });
       } finally {
-        if (lane.ready) this.lost(lane.worker);
+        if (lane.ready) {
+          try {
+            this.lost?.(lane.worker);
+          } catch {}
+        }
       }
     }
   }
   shrink() {
     this.generation++;
     clearTimeout(this.timer);
-    for (const l of this.lanes.values()) this.drop(l);
+    this.timer = null;
+    for (const l of [...this.lanes.values()]) {
+      try {
+        this.drop(l, { graceful: l.ready });
+      } catch {
+        // Keep tearing down remaining lanes even if one lane's lost callback throws.
+      }
+    }
   }
 }
 
