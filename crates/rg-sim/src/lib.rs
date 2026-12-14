@@ -1180,3 +1180,6 @@ mod composite_tests;
 
 #[cfg(test)]
 mod key_first_tests;
+
+#[cfg(test)]
+mod fsm_fuzz_tests;

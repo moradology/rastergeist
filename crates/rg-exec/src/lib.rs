@@ -752,8 +752,17 @@ impl Engine {
     /// The query planned around it is cancelled. False if `seq` is no longer the
     /// latest manifest's rollback snapshot (nothing to undo).
     pub fn manifest_failed(&mut self, seq: u32) -> bool {
+        let owner = self.residency.view_query();
         let undone = self.residency.failed(seq);
-        self.residency_event(undone);
+        if undone {
+            self.clear_pending_manifests();
+            if let Some(q) = &self.query
+                && (q.phase.run().is_some() || Some(q.id) == owner)
+            {
+                self.residency_cancellation = Some(q.id);
+                self.finish_query(QueryExit::Cancelled);
+            }
+        }
         undone
     }
 
