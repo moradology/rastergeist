@@ -167,10 +167,25 @@ fn warped_cells(
     let mut footprint = vec![0; capacity];
     let mut values = vec![0.0; capacity * warps.len()];
     let mut masks = vec![0; capacity * warps.len()];
+    // Group slots by `(uv_class, origin)` in first-appearance order so interleaved
+    // classes reuse the single `(u, v)` scratch once per distinct key while slot 0
+    // still runs first (before any `value_footprint` slot clears `footprint`).
+    let key_of = |slot: usize| {
+        let src = warps[slot].src_rect;
+        (meta.uv_class(slot), [src.x0, src.y0])
+    };
+    let mut order: Vec<usize> = (0..warps.len()).collect();
+    order.sort_by_key(|&slot| {
+        let key = key_of(slot);
+        (0..slot).find(|&prev| key_of(prev) == key).unwrap_or(slot)
+    });
     for cell in rg_plan::composite_cells(rect) {
         let len = cell.area() as usize;
         footprint[..len].fill(0);
-        for (slot, warp) in warps.iter().enumerate() {
+        // `u`/`v` hold this cell's coordinates for (class, origin); only `fill_patch` writes them.
+        let mut computed = None;
+        for &slot in &order {
+            let warp = &warps[slot];
             let start = slot * capacity;
             let valid = &mut masks[start..start + len];
             valid.fill(0);
@@ -182,11 +197,14 @@ fn warped_cells(
                 continue;
             }
             let src = warp.src_rect;
-            let (_, points) =
-                meta.fill_patch(slot, cell, [src.x0, src.y0], &mut u[..len], &mut v[..len]);
-            stats.warp_calls += 1;
-            stats.warp_px += len as u64;
-            stats.proj_points += points;
+            let key = key_of(slot);
+            if computed != Some(key) {
+                let (_, points) = meta.fill_patch(key.0, cell, key.1, &mut u[..len], &mut v[..len]);
+                stats.warp_calls += 1;
+                stats.warp_px += len as u64;
+                stats.proj_points += points;
+                computed = Some(key);
+            }
             let (tw, th) = meta.tile_shape(slot);
             let mut previous_origin = None;
             let mut tile = None;

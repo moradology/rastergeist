@@ -866,29 +866,40 @@ pub(super) fn warped_rows(
         windows[i].read(blocks, dep, warps[i].src_rect);
     }
 
-    // Compute on-the-fly (u, v) grids per input for this patch (`w * h` pixels).
+    // Compute on-the-fly (u, v) grids for this patch (`w * h` pixels), once per
+    // bit-identical (grid, CRS, window origin). Values, masks and alpha stay per input.
     let patch_px = w * h;
-    let total_uv = patch_px * warps.len();
+    let mut keys: Vec<Option<(usize, [u32; 2])>> = Vec::with_capacity(warps.len());
+    let uv_slot: Vec<usize> = warps
+        .iter()
+        .map(|warp| {
+            let key = (!warp.src_rect.is_empty()).then(|| {
+                (
+                    meta.uv_class(usize::from(warp.input_idx)),
+                    [warp.src_rect.x0, warp.src_rect.y0],
+                )
+            });
+            keys.iter().position(|&k| k == key).unwrap_or_else(|| {
+                keys.push(key);
+                keys.len() - 1
+            })
+        })
+        .collect();
+    let total_uv = patch_px * keys.len();
     u_scratch.resize(total_uv, f32::NAN);
     v_scratch.resize(total_uv, f32::NAN);
 
-    for (i, warp) in warps.iter().enumerate() {
-        let u_slice = &mut u_scratch[i * patch_px..(i + 1) * patch_px];
-        let v_slice = &mut v_scratch[i * patch_px..(i + 1) * patch_px];
+    for (slot, key) in keys.iter().enumerate() {
+        let u_slice = &mut u_scratch[slot * patch_px..(slot + 1) * patch_px];
+        let v_slice = &mut v_scratch[slot * patch_px..(slot + 1) * patch_px];
         u_slice.fill(f32::NAN);
         v_slice.fill(f32::NAN);
-        if warp.src_rect.is_empty() {
+        let Some((class, origin)) = *key else {
             continue;
-        }
+        };
         stats.warp_calls += 1;
         stats.warp_px += patch_px as u64;
-        let (_, points) = meta.fill_patch(
-            usize::from(warp.input_idx),
-            rect,
-            [warp.src_rect.x0, warp.src_rect.y0],
-            u_slice,
-            v_slice,
-        );
+        let (_, points) = meta.fill_patch(class, rect, origin, u_slice, v_slice);
         stats.proj_points += points;
     }
 
@@ -906,7 +917,7 @@ pub(super) fn warped_rows(
         }
         let row_off = local_y * w;
         for i in 0..warps.len() {
-            let base = i * patch_px + row_off;
+            let base = uv_slot[i] * patch_px + row_off;
             windows[i].samples.resample_with_alpha(
                 resample,
                 &u_scratch[base..base + w],

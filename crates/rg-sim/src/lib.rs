@@ -1183,3 +1183,6 @@ mod key_first_tests;
 
 #[cfg(test)]
 mod fsm_fuzz_tests;
+
+#[cfg(test)]
+mod uv_share_tests;

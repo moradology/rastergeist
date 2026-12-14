@@ -233,7 +233,28 @@ pub fn plan_scene_mesh(
     }) else {
         return Ok(None);
     };
-    build_scene(sources, inputs, camera, rect, view.resolved_ifd)
+    let grids = source_grids(sources, inputs)?;
+    let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
+    let src = CrsModel::from_geo_keys(&grids[&primary].cog.geo_keys)?;
+    let compatible = compatible_levels(&grids, inputs)?;
+    let scene = SceneInputs {
+        grids: &grids,
+        inputs,
+        src: &src,
+        compatible: &compatible,
+        pieces: &camera.pieces()?,
+    };
+    build_scene(&scene, camera, rect, view.resolved_ifd)
+}
+
+/// Registration already resolved by the caller. The paged planner builds every
+/// grid, CRS model and compatible level once and reuses them for the scene mesh.
+struct SceneInputs<'a> {
+    grids: &'a BTreeMap<SourceId, SourceGrids<'a>>,
+    inputs: &'a [InputBinding],
+    src: &'a CrsModel,
+    compatible: &'a [(f64, u16, bool)],
+    pieces: &'a [rg_core::mercator::Bounds],
 }
 
 /// Build the paged display geometry directly on the source lattice. The outer
@@ -298,7 +319,16 @@ pub fn plan_paged_scene_with_masks(
     }
     view.proj_points = points.get();
     let mesh = match rect {
-        Some(rect) => build_scene(sources, inputs, camera, rect, ifd)?,
+        Some(rect) => {
+            let scene = SceneInputs {
+                grids: &grids,
+                inputs,
+                src: &proj.src,
+                compatible: &compatible,
+                pieces: &pieces,
+            };
+            build_scene(&scene, camera, rect, ifd)?
+        }
         None => None,
     };
     if analytics && mesh.is_some() {
@@ -323,22 +353,25 @@ pub fn plan_paged_scene_with_masks(
 }
 
 fn build_scene(
-    sources: &BTreeMap<SourceId, CogIndex>,
-    inputs: &[InputBinding],
+    scene: &SceneInputs,
     camera: Camera3857,
     rect: Rect,
     reference_ifd: u16,
 ) -> Result<Option<SceneMesh>, PlanError> {
-    let pieces = camera.pieces()?;
+    let SceneInputs {
+        grids,
+        inputs,
+        src,
+        compatible,
+        pieces,
+    } = *scene;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
-    let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
     let cog = cache.cog;
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let reference = cache.require(primary, reference_ifd)?;
     let points = Cell::new(0);
     let proj = Projection {
-        src: Cow::Borrowed(&src),
+        src: Cow::Borrowed(src),
         ifd: &cog.ifds[usize::from(reference_ifd)],
         grid: Cow::Borrowed(reference),
         points: &points,
@@ -359,7 +392,7 @@ fn build_scene(
             role: MeshLevel::Fine,
             refine_perimeter: false,
             camera,
-            pieces: &pieces,
+            pieces,
         };
         match mesh::build(&proj, spec, &domain, config) {
             // A grid too coarse for its chart: refine.
@@ -386,9 +419,9 @@ fn build_scene(
         };
     };
     let mut levels = Vec::new();
-    for (_, ifd, _) in compatible_levels(&grids, inputs)? {
+    for &(_, ifd, _) in compatible {
         let grid = cache.require(primary, ifd)?;
-        if let Some(level) = scene_level(cog, reference, grid, &src, ifd, rect) {
+        if let Some(level) = scene_level(cog, reference, grid, src, ifd, rect) {
             levels.push(level);
         }
     }

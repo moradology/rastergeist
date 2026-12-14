@@ -396,6 +396,7 @@ dependencies = [
  "rg-exec",
  "rg-expr",
  "rg-format",
+ "rg-georef",
  "rg-index",
  "rg-kernel",
  "rg-mosaic",
