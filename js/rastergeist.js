@@ -1350,8 +1350,8 @@ export class RastergeistClient {
     // RGB stretch is applied on the CPU when strips are packed to RGBA8, so a changed
     // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
     const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
-    const rerender = () => {
-      const pending = this._execPending(stored);
+    const rerender = (styleOverride) => {
+      const pending = this._execPending(styleOverride);
       if (!pending || pending.status === "skipped" || pending.status === "error") {
         this.render(this.lastRenderOpts);
       }
@@ -1380,11 +1380,13 @@ export class RastergeistClient {
         this._post({ type: "nativeStyle", seq, style: posted });
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the
-        // first posted frame uses it instead of the pre-edit stretch.
+        // first posted frame uses it instead of the pre-edit stretch. Any waiting
+        // scheduled render runs with only its accumulated stylePatch so its own
+        // style keys (e.g. a scheduled vmin/vmax) are preserved.
         rerender();
       }
     } else if (this.lastRenderOpts) {
-      rerender();
+      rerender(stored);
     }
     return merged;
   }
