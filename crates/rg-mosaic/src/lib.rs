@@ -5,10 +5,18 @@
 
 mod cover;
 mod frontier;
+#[cfg(feature = "geoparquet")]
+pub mod geoparquet;
 mod mosaic;
 mod occlusion;
 
 pub use frontier::{Host, InitialReleases, MosaicFrontier, StripProgress, UnprimedFrontier};
+#[cfg(feature = "geoparquet")]
+pub use geoparquet::{
+    AssetColumn, CatalogError, CatalogFooterRequest, CatalogOpen, CatalogQuery, CatalogReadError,
+    CatalogSearchResult, CatalogSort, ProjectedColumns, SceneAsset, StacGeoParquetCatalog,
+    StacSceneCandidate, bbox_4326_to_3857,
+};
 pub use mosaic::{
     DrawRequirements, MaskCache, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner,
     MosaicReady, MosaicResidency, MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder,
