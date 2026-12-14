@@ -9,6 +9,17 @@ use rg_plan::predict::{
 const INGEST_SLAB_BYTES: usize = 65536;
 const SPAN_CAP: u64 = 256 << 10;
 
+/// One slab of a compressed entry to feed its decoder: `bytes[start..end]`,
+/// with `last` set when it completes the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReplaySlab {
+    pub key: BlockKey,
+    pub generation: u32,
+    pub start: usize,
+    pub end: usize,
+    pub last: bool,
+}
+
 /// Why a compressed entry leaves the store, and so how its prediction resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemovalCause {
@@ -334,17 +345,24 @@ impl Engine {
                 *cap = cap.saturating_sub(f.remaining_bytes());
             }
         }
+        // No fetch starts or ends while candidates are admitted: collect the
+        // in-flight block keys once, and only if a candidate gets that far.
+        let mut in_flight: Option<BTreeSet<BlockKey>> = None;
         for c in candidates {
             let block = &c.block;
             let key = block.key;
             self.prefetch.predicted.insert(key, f64::from(c.p_use));
             if c.p_use < (if throttled { 0.65 } else { 0.5 })
                 || self.blocks.contains_key(&key)
-                || self.prefetch.store.entries.contains_key(&key)
-                || self
-                    .fetches
-                    .values()
-                    .any(|f| f.shares().iter().any(|s| s.block.key == key))
+                || self.prefetch.store.entries().contains_key(&key)
+                || in_flight
+                    .get_or_insert_with(|| {
+                        self.fetches
+                            .values()
+                            .flat_map(|f| f.shares().iter().map(|s| s.block.key))
+                            .collect()
+                    })
+                    .contains(&key)
                 || self
                     .query
                     .as_ref()
@@ -370,7 +388,7 @@ impl Engine {
         }
         self.prefetch.recent.retain(|k, t| {
             now - *t < 30_000.0
-                && (self.blocks.contains_key(k) || self.prefetch.store.entries.contains_key(k))
+                && (self.blocks.contains_key(k) || self.prefetch.store.entries().contains_key(k))
         });
         self.prefetch.governor.stats.horizon_ms_by_origin = horizons;
         for (o, blocks) in pools {
@@ -495,7 +513,7 @@ impl Engine {
         if needed > self.cfg.compressed_bytes as u64
             || span.blocks.iter().any(|b| {
                 self.blocks.contains_key(&b.key)
-                    || self.prefetch.store.entries.contains_key(&b.key)
+                    || self.prefetch.store.entries().contains_key(&b.key)
                     || self
                         .fetches
                         .values()
@@ -511,7 +529,7 @@ impl Engine {
         let victims = self.speculative_victims(needed)?;
         let refund: u64 = victims
             .iter()
-            .filter_map(|k| self.prefetch.store.entries.get(k))
+            .filter_map(|k| self.prefetch.store.entries().get(k))
             .filter(|e| !e.resolved && e.origin == CompressedOrigin::Speculative)
             .map(|e| u64::from(e.block.len))
             .sum();
@@ -581,7 +599,7 @@ impl Engine {
                 || len > budget
                 || b.offset < fetch.range.start
                 || share.end() > fetch.range.end
-                || self.prefetch.store.entries.contains_key(&b.key)
+                || self.prefetch.store.entries().contains_key(&b.key)
                 || !self.blocks.get(&b.key).is_some_and(|cb| {
                     matches!(cb.state, BlockState::Decoding { .. })
                         && !(cb.state.spec().compression == cogzilla_codec::Compression::Jpeg
@@ -594,12 +612,12 @@ impl Engine {
                 let oldest = self
                     .prefetch
                     .store
-                    .entries
+                    .entries()
                     .iter()
                     .filter(|(_, e)| {
                         e.origin != CompressedOrigin::Speculative
                             && e.producer.is_none()
-                            && e.replay.is_none()
+                            && e.replay().is_none()
                     })
                     .min_by_key(|(key, e)| (e.touched, **key))
                     .map(|(&k, _)| k);
@@ -644,7 +662,7 @@ impl Engine {
     }
 
     fn resolve_compressed(&mut self, key: BlockKey, hit: bool) {
-        if let Some(e) = self.prefetch.store.entries.get_mut(&key)
+        if let Some(e) = self.prefetch.store.entry_mut(&key)
             && !e.resolved
             && e.origin == CompressedOrigin::Speculative
         {
@@ -662,7 +680,7 @@ impl Engine {
     /// Retire an unresolved prediction without scoring it: the prediction was
     /// cancelled, not proven wrong.
     fn refund_compressed(&mut self, key: BlockKey) {
-        if let Some(e) = self.prefetch.store.entries.get_mut(&key)
+        if let Some(e) = self.prefetch.store.entry_mut(&key)
             && !e.resolved
             && e.origin == CompressedOrigin::Speculative
         {
@@ -676,9 +694,7 @@ impl Engine {
             RemovalCause::Evicted | RemovalCause::Expired => self.resolve_compressed(key, false),
             RemovalCause::Cancelled => self.refund_compressed(key),
         }
-        if let Some(e) = self.prefetch.store.entries.remove(&key) {
-            self.prefetch.store.reserved -= e.charge();
-        }
+        self.prefetch.store.remove(&key);
     }
 
     pub(super) fn expire_speculative(&mut self, now: f64) {
@@ -693,7 +709,12 @@ impl Engine {
             self.resolve_compressed(k, false);
         }
         for k in expired {
-            let producer = self.prefetch.store.entries.get(&k).and_then(|e| e.producer);
+            let producer = self
+                .prefetch
+                .store
+                .entries()
+                .get(&k)
+                .and_then(|e| e.producer);
             if let Some(id) = producer {
                 if self.fetch_is_speculative(id) {
                     self.discard_fetch(id, true);
@@ -705,7 +726,7 @@ impl Engine {
         self.prefetch.next_expiry = self
             .prefetch
             .store
-            .entries
+            .entries()
             .values()
             .filter(|e| !e.resolved)
             .map(|e| (e.issued_ms + 30_000.0).max(now + 100.))
@@ -733,7 +754,7 @@ impl Engine {
             let stale: Vec<_> = self
                 .prefetch
                 .store
-                .entries
+                .entries()
                 .iter()
                 .filter(|(_, e)| !e.resolved && e.producer.is_none())
                 .map(|(&k, _)| k)
@@ -747,7 +768,7 @@ impl Engine {
             let unresolved: Vec<_> = self
                 .prefetch
                 .store
-                .entries
+                .entries()
                 .iter()
                 .filter(|(_, e)| !e.resolved)
                 .map(|(&k, _)| k)
@@ -778,9 +799,10 @@ impl Engine {
             self.prefetch.governor.stats.promoted_bytes_saved += e.bytes.len() as u64;
         }
         self.resolve_compressed(b.key, true);
-        let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
-        e.touched = self.tick;
-        e.replay = Some((generation, 0));
+        self.prefetch.store.entry_mut(&b.key).unwrap().touched = self.tick;
+        self.prefetch
+            .store
+            .set_replay(&b.key, Some((generation, 0)));
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
         true
     }
@@ -803,9 +825,10 @@ impl Engine {
             return;
         }
         let generation = self.blocks[&b.key].generation;
-        let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
-        e.touched = self.tick;
-        e.replay = Some((generation, 0));
+        self.prefetch.store.entry_mut(&b.key).unwrap().touched = self.tick;
+        self.prefetch
+            .store
+            .set_replay(&b.key, Some((generation, 0)));
         span.start = end;
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
     }
@@ -821,14 +844,13 @@ impl Engine {
         let Some(e) = self
             .prefetch
             .store
-            .entries
-            .get_mut(&slice.key)
+            .entry_mut(&slice.key)
             .filter(|e| e.producer == Some(id))
         else {
             return false;
         };
         debug_assert_eq!(slice.offset, e.block.offset + e.bytes.len() as u64);
-        e.bytes.extend_from_slice(&chunk[slice.range.clone()]);
+        e.bytes_mut().extend_from_slice(&chunk[slice.range.clone()]);
         // A tee also feeds the original foreground decoder on this callback.
         e.origin == CompressedOrigin::Speculative
     }
@@ -836,7 +858,7 @@ impl Engine {
     pub(super) fn producer_ended(&mut self, id: FetchId, fetch: &Fetch, accepted_eof: bool) {
         for share in fetch.shares() {
             let k = share.block.key;
-            if let Some(e) = self.prefetch.store.entries.get_mut(&k)
+            if let Some(e) = self.prefetch.store.entry_mut(&k)
                 && e.producer == Some(id)
             {
                 e.producer = None;
@@ -851,54 +873,77 @@ impl Engine {
         }
     }
 
+    /// The first replaying entry, in key order, with bytes its decoder can
+    /// accept within `budget`. Only replaying entries are visited, so a poll
+    /// with no active replay costs nothing however large the store is.
+    pub(super) fn next_replay(&self, budget: u64) -> Option<ReplaySlab> {
+        self.prefetch.store.replaying().find_map(|(key, e)| {
+            let (generation, start) = e.replay()?;
+            let available = e.bytes.len().saturating_sub(start);
+            if available == 0 {
+                return None;
+            }
+            let credit = self
+                .blocks
+                .get(&key)
+                .and_then(|b| b.state.row_window())
+                .map_or(INGEST_SLAB_BYTES, |(r, d)| {
+                    if d.window_full() {
+                        0
+                    } else {
+                        r.pending.capacity() - r.pending.len()
+                    }
+                });
+            let take = available
+                .min(credit)
+                .min(INGEST_SLAB_BYTES)
+                .min(budget.min(usize::MAX as u64) as usize);
+            (take > 0).then_some(ReplaySlab {
+                key,
+                generation,
+                start,
+                end: start + take,
+                last: start + take == e.block.len as usize,
+            })
+        })
+    }
+
     /// Feed at most one slab per poll, also respecting row-ring backpressure.
     pub(super) fn replay_slab(&mut self, budget: u64) -> Result<bool, ExecError> {
         if budget == 0 {
             return Ok(false);
         }
-        let Some((key, generation, start, end, last)) =
-            self.prefetch.store.entries.iter().find_map(|(&k, e)| {
-                let (generation, start) = e.replay?;
-                let available = e.bytes.len().saturating_sub(start);
-                if available == 0 {
-                    return None;
-                }
-                let credit = self
-                    .blocks
-                    .get(&k)
-                    .and_then(|b| b.state.row_window())
-                    .map_or(INGEST_SLAB_BYTES, |(r, d)| {
-                        if d.window_full() {
-                            0
-                        } else {
-                            r.pending.capacity() - r.pending.len()
-                        }
-                    });
-                let take = available
-                    .min(credit)
-                    .min(INGEST_SLAB_BYTES)
-                    .min(budget.min(usize::MAX as u64) as usize);
-                (take > 0).then_some((
-                    k,
-                    generation,
-                    start,
-                    start + take,
-                    start + take == e.block.len as usize,
-                ))
-            })
+        #[cfg(test)]
+        let next = if self.reference_scans {
+            self.next_replay_reference(budget)
+        } else {
+            self.next_replay(budget)
+        };
+        #[cfg(not(test))]
+        let next = self.next_replay(budget);
+        let Some(ReplaySlab {
+            key,
+            generation,
+            start,
+            end,
+            last,
+        }) = next
         else {
             return Ok(false);
         };
         if self.blocks.get(&key).is_some_and(|b| {
             b.generation == generation && matches!(b.state, BlockState::Decoding { .. })
         }) {
-            let slab = self.prefetch.store.entries[&key].bytes[start..end].to_vec();
-            let advanced = match self.decode_block_chunk(key, &slab, last) {
+            // Share the entry's buffer for the duration of the decode: the
+            // decoder mutates the engine, but never needs a copy of the slab.
+            let bytes = std::sync::Arc::clone(&self.prefetch.store.entries()[&key].bytes);
+            let advanced = match self.decode_block_chunk(key, &bytes[start..end], last) {
                 Ok(advanced) => advanced,
                 Err(err) => {
                     // Reset all derived rows before a foreground refetch. The original
                     // query id and output contract survive the bad cached stream.
-                    let probe = self.prefetch.store.entries[&key].origin == CompressedOrigin::Probe;
+                    let probe =
+                        self.prefetch.store.entries()[&key].origin == CompressedOrigin::Probe;
                     self.remove_compressed(key, RemovalCause::Cancelled);
                     if !probe
                         && self.restart_after_speculation(ReplayCause::SpeculativeStreamFailed {
@@ -918,9 +963,10 @@ impl Engine {
         let streaming = self.blocks.get(&key).is_some_and(|b| {
             b.generation == generation && matches!(b.state, BlockState::Decoding { .. })
         });
-        if let Some(e) = self.prefetch.store.entries.get_mut(&key) {
+        if let Some(e) = self.prefetch.store.entries().get(&key) {
             let prefix_done = e.origin == CompressedOrigin::Probe && end == e.bytes.len();
-            e.replay = (!last && !prefix_done && streaming).then_some((generation, end));
+            let replay = (!last && !prefix_done && streaming).then_some((generation, end));
+            self.prefetch.store.set_replay(&key, replay);
         }
         Ok(true)
     }
@@ -943,7 +989,7 @@ impl Engine {
         let Some(key) = key else {
             return;
         };
-        if self.prefetch.store.entries.contains_key(&key) {
+        if self.prefetch.store.entries().contains_key(&key) {
             self.remove_compressed(key, RemovalCause::Cancelled);
         }
         if self.residency(&key) == Some(Residency::Streaming) {
@@ -954,15 +1000,20 @@ impl Engine {
     /// Drop foreground copies on a validator mismatch. If the active query
     /// was still decoding one, invalidate all of its partial output and retry.
     pub(super) fn invalidate_stale_foreground(&mut self, source: SourceId) -> bool {
+        let stale: Vec<_> = self
+            .prefetch
+            .store
+            .entries()
+            .iter()
+            .filter(|(k, e)| k.source == source && e.origin != CompressedOrigin::Speculative)
+            .map(|(&k, _)| k)
+            .collect();
         let mut replaying = false;
-        self.prefetch.store.entries.retain(|k, e| {
-            if k.source != source || e.origin == CompressedOrigin::Speculative {
-                return true;
+        for key in stale {
+            if let Some(e) = self.prefetch.store.remove(&key) {
+                replaying |= e.replay().is_some();
             }
-            replaying |= e.replay.is_some();
-            self.prefetch.store.reserved -= e.charge();
-            false
-        });
+        }
         replaying
     }
 
@@ -971,7 +1022,7 @@ impl Engine {
         let keys: Vec<_> = self
             .prefetch
             .store
-            .entries
+            .entries()
             .keys()
             .filter(|k| k.source == source)
             .copied()

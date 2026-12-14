@@ -542,7 +542,7 @@ impl Engine {
             b.tee = self
                 .prefetch
                 .store
-                .entries
+                .entries()
                 .get(&b.key)
                 .is_some_and(|e| e.origin == CompressedOrigin::Tee && e.producer == Some(id));
         }

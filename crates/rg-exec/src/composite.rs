@@ -708,7 +708,7 @@ impl Engine {
                         if self.blocks.contains_key(&key) {
                             // The block may belong to a GET adopted from a previous view.
                             cancelled_inflight.insert(key);
-                        } else if !self.prefetch.store.entries.contains_key(&key) {
+                        } else if !self.prefetch.store.entries().contains_key(&key) {
                             q.stats.key_first_value_blocks_skipped += 1;
                             q.stats.key_first_bytes_saved +=
                                 u64::from(run.plan.blocks[&key].compressed_len);
