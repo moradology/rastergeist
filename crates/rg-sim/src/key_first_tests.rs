@@ -1,7 +1,7 @@
 //! Key-first composite planning, execution, and point-inspection tests.
 use super::*;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use cogzilla_tiff::geotiff::*;
 use rg_core::r32ui;
 use rg_exec::{CompositeOp, Config, MosaicScene};
@@ -70,7 +70,7 @@ fn ranked_band(
 }
 
 fn ranked_band_stats(file: &[u8], tag: &str) -> rg_format::stats::BlockStatsTable {
-    let cog = cogzilla_tiff::parse_cog(file).unwrap();
+    let cog = rg_format::parse_cog(file).unwrap();
     let stats = rg_index::index_stats(&mut &file[..], &cog, file.len() as u64, tag, 5).unwrap();
     rg_format::stats::BlockStatsTable::parse(stats).unwrap()
 }

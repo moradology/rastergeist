@@ -53,7 +53,10 @@ fn single_input_rows_execute_on_a_polynomial_gcp_tiff() {
         }
     }
     let cog = parse_cog(&bytes).unwrap();
-    assert_eq!(cog.ifds[0].gcp_poly.as_ref().unwrap().order, 2);
+    assert_eq!(
+        cog.ifds[0].gcp_poly.as_ref().unwrap().order(),
+        rg_format::PolyOrder::Quadratic
+    );
     let source = SourceId(17);
     let mut net = SimNet::new(3, 128, 1024);
     net.add_source(source, bytes, "gcp");

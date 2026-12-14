@@ -1,10 +1,12 @@
-//! Sans-IO COG/TIFF metadata parsing (via `cogzilla-tiff`) and push-incremental
+//! Sans-IO COG/TIFF metadata parsing (via `cog-header`) and push-incremental
 //! `BlockDecoder` implementations with monotone row watermarks.
 
 mod block;
 mod codec;
 #[cfg(feature = "metadata")]
 mod cog;
+#[cfg(all(feature = "metadata", any(test, feature = "test-util")))]
+pub mod fixture;
 mod sink;
 #[cfg(feature = "metadata")]
 pub mod source;
@@ -20,18 +22,22 @@ pub use codec::{
     splice_jpeg_tables, zstd_frame_window, zstd_scratch_bytes,
 };
 #[cfg(feature = "metadata")]
-pub use cog::{SparseCogParser, block_byte_range, tile_block_index};
+pub use cog::{
+    CogIndex, GcpPoly, GeoKeys, Georef, IfdMeta, MaskIfdMeta, ParseLimits, PolyOrder, Rpc,
+    SparseCogParser, SparseParseResult, TiffError, TileLocation, block_byte_range,
+    open_cog_blocking, open_cog_with, parse_cog, parse_cog_with_limits, tile_block_index,
+};
 pub use sink::{DecodedBlock, SinkMode, undo_float_predictor, undo_horizontal_predictor};
 
-use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
 use thiserror::Error;
 
 pub use cogzilla_codec::{
-    ByteOrder as TiffByteOrder, Compression as TiffCompression, Predictor as TiffPredictor,
+    ByteOrder as TiffByteOrder, Compression, Compression as TiffCompression, MaskBlockLayout,
+    PlanarConfig, Predictor, Predictor as TiffPredictor,
 };
 #[cfg(feature = "metadata")]
-pub use cogzilla_tiff::{
+pub use cog::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
 };
 
@@ -41,7 +47,19 @@ pub enum FormatError {
     Zarr(&'static str),
     #[cfg(feature = "metadata")]
     #[error("TIFF metadata error: {0}")]
-    Tiff(#[from] cogzilla_tiff::TiffError),
+    Tiff(#[from] cog_header::TiffError),
+    #[error("TIFF metadata ranges exceed retention limit")]
+    RetentionLimit,
+    #[error("TIFF metadata exceeded max_rounds limit ({rounds} > {max})")]
+    MaxRoundsExceeded { rounds: usize, max: usize },
+    #[error("unsupported TIFF compression code: {0}")]
+    UnsupportedCompression(u16),
+    #[error("unsupported TIFF sample type: {0}")]
+    UnsupportedSampleType(&'static str),
+    #[error("unsupported TIFF predictor code: {0}")]
+    UnsupportedPredictor(u16),
+    #[error("tile coordinates out of range: tx={tx}, ty={ty}, band={band}")]
+    TileOutOfRange { tx: u32, ty: u32, band: u16 },
     #[error("codec error: {0}")]
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("DEFLATE decompression error: {0}")]

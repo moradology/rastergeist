@@ -108,7 +108,7 @@ fn external_registration_retires_live_parse() {
             .unwrap();
             e.register_zarr_source(ID, index);
         } else {
-            use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+            use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
             let index = CogIndexBuilder::from_ifd(IfdMetaBuilder::new(8, 8).build())
                 .epsg(3857)
                 .build();
@@ -144,7 +144,7 @@ fn parser_completion_keeps_identity_until_ready_replacement() {
         InstallStatus::Rejected
     );
     let next = e.submit_probe(&[ID]);
-    e.register_source_index(ID, cogzilla_tiff::parse_cog(TIFF).unwrap());
+    e.register_source_index(ID, rg_format::parse_cog(TIFF).unwrap());
     assert!(
         matches!(e.poll(WorkBudget::UNLIMITED), Action::Failed { query, err: ExecError::SourceReplaced(ID) } if query == next)
     );

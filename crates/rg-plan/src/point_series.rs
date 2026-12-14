@@ -184,13 +184,13 @@ impl SeriesSlot {
 
 /// Mask tile and in-tile position of pixel `(px, py)` in its own (possibly distinct) tiling.
 struct PointMask<'a> {
-    mask: &'a cogzilla_tiff::MaskIfdMeta,
+    mask: &'a rg_format::MaskIfdMeta,
     idx: u32,
     row: u32,
     col: u32,
 }
 
-fn point_mask(dir: &cogzilla_tiff::IfdMeta, px: u32, py: u32) -> Option<PointMask<'_>> {
+fn point_mask(dir: &rg_format::IfdMeta, px: u32, py: u32) -> Option<PointMask<'_>> {
     let mask = composite::eligible_mask(dir)?;
     let (tw, th) = (mask.tile_width, mask.tile_height);
     if tw == 0 || th == 0 || px / tw >= mask.tiles_across || py / th >= mask.tiles_down {
@@ -309,8 +309,8 @@ impl Plan {
 mod tests {
     use super::*;
     use cogzilla_codec::{Compression, Predictor};
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
-    use cogzilla_tiff::{MaskBlockLayout, MaskIfdMeta};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::{MaskBlockLayout, MaskIfdMeta};
     use rg_core::SampleType;
 
     const SIDE: u32 = 8;

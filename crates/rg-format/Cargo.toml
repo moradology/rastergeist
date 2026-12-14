@@ -7,14 +7,15 @@ license.workspace = true
 
 [features]
 default = ["metadata", "zarr"]
-metadata = ["dep:cogzilla-tiff"]
+metadata = ["dep:cog-header"]
 zarr = ["metadata", "dep:zarr-virtual", "dep:serde_json"]
+test-util = ["metadata"]
 
 [dependencies]
 rg-core.workspace = true
 blosc-decode.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-tiff = { workspace = true, optional = true }
+cog-header = { workspace = true, optional = true }
 cogzilla-codec.workspace = true
 deltiff.workspace = true
 zune-jpeg.workspace = true

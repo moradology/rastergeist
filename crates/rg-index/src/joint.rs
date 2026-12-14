@@ -2,7 +2,7 @@
 //! all inputs here are explicit sample planes of that one object.
 use crate::{RangeRead, Result, decode_block};
 use cogzilla_codec::PlanarConfig;
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use rg_core::LANES;
 use rg_expr::Program;
 use rg_format::stats::program::ProgramSketches;

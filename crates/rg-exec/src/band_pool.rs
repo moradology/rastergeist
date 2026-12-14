@@ -1022,7 +1022,7 @@ pub(crate) fn free_pool(id: u32) -> [u32; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_plan::{MeshVertex, SceneLevel};
 
     fn expression(id: u32, expr: Expr, nodata: f64, mesh: &SceneMesh) -> Expression {

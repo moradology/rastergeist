@@ -2,7 +2,8 @@
 //! (the values written into the TIFF), so a clipped tap, a poisoned cache entry or a
 //! missing row shows up as a wrong pixel, never as a matching but wrong oracle.
 use super::*;
-use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, NativeQuerySpec, NativeTileSpec, OutputSpec};
 use rg_expr::{Expr, Program};

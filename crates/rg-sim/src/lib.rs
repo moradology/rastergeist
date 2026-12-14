@@ -277,7 +277,7 @@ mod tests {
     use super::*;
     use cogzilla_raster::{Affine2D, BandIndex, SampleValue, TileCoord, tile_bounds_3857};
     use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-    use cogzilla_tiff::parse_cog;
+    use rg_format::parse_cog;
     use pure_proj::CrsModel;
     use rg_core::{PixelFormat, Rect, r32ui};
     use rg_exec::{Config, OutputSpec};
@@ -493,7 +493,8 @@ mod tests {
         );
 
         // 3. Exact match against cogzilla-tiff whole-block oracle on tile (0, 0).
-        let oracle_block = cog
+        let oracle_cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+        let oracle_block = oracle_cog
             .block(0, (0, 0), BandIndex::new(1).unwrap())
             .unwrap()
             .unwrap();

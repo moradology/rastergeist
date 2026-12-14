@@ -1,5 +1,5 @@
 //! Independent paged mosaic fits, before stack-local tile numbering and masking.
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use rg_core::SourceId;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, NativeView, PageCamera, PlanError, SceneMesh};
@@ -136,7 +136,7 @@ impl SceneFits {
 mod tests {
     use super::*;
     use crate::{Action, Config, Engine, WorkBudget, manifest_v4};
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_expr::{Expr, Program};
     use rg_mosaic::MosaicScene;
     use rg_plan::{Camera3857, GroundProjection};

@@ -19,7 +19,7 @@ use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     write_geotiff_with_options,
 };
-use cogzilla_tiff::{CogIndex, parse_cog};
+use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_core::{FetchId, SourceId, TileCoord, WorkBudget, r32ui};
 use rg_exec::{Action, Config, Engine, MosaicScene, ResponseMeta};

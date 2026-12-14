@@ -4,7 +4,7 @@
 compile_error!("rg-index is an offline native tool. Build rg-wasm for the browser runtime.");
 
 use cogzilla_codec::{Compression, PlanarConfig};
-use cogzilla_tiff::{CogIndex, SparseParseResult};
+use rg_format::{CogIndex, SparseParseResult};
 use rg_core::SampleType;
 use rg_format::stats::{Level, Record, StatsBuilder};
 use rg_format::{BlockSpec, SparseCogParser, StreamBlockDecoder};

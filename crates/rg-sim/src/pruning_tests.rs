@@ -68,7 +68,7 @@ fn file(band: usize) -> Vec<u8> {
 }
 
 fn table(mut file: &[u8], variant: Sidecar) -> BlockStatsTable {
-    let mut cog = cogzilla_tiff::parse_cog(file).unwrap();
+    let mut cog = rg_format::parse_cog(file).unwrap();
     if variant == Sidecar::ChangedSentinel {
         cog.nodata_f64 = Some(4.);
         cog.nodata = Some(4.);
@@ -201,7 +201,7 @@ fn displayed(
     let bins = Some((-1., 2., 17));
     match device {
         Device::Native(format) => {
-            let cog = cogzilla_tiff::parse_cog(&net.files[&SourceId(0)]).unwrap();
+            let cog = rg_format::parse_cog(&net.files[&SourceId(0)]).unwrap();
             let mut tiles = Vec::new();
             for ty in 0..H.div_ceil(TILE) {
                 for tx in 0..W.div_ceil(TILE) {
@@ -473,7 +473,7 @@ fn joint_sketch_requires_exact_bytecode_physical_band_order_and_coverage() {
                 }
             },
         );
-        let cog = cogzilla_tiff::parse_cog(&file).unwrap();
+        let cog = rg_format::parse_cog(&file).unwrap();
         let size = file.len() as u64;
         let mut src = file.as_ref();
         let raw = rg_index::index_stats(&mut src, &cog, size, TAG, 5).unwrap();
@@ -673,7 +673,7 @@ fn cold_packed_stats_emit_provisional_stretch_before_fetch_and_never_prune_stale
         )
         .to_vec();
         let stale_tag = "\"stale-v0\"";
-        let stale_cog = cogzilla_tiff::parse_cog(&stale_f0).unwrap();
+        let stale_cog = rg_format::parse_cog(&stale_f0).unwrap();
         let stale_stats_bytes = rg_index::index_stats(
             &mut &stale_f0[..],
             &stale_cog,
@@ -826,7 +826,7 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
                 );
             }
             if fixture == CoarseHoles && n == 1 {
-                for level in cogzilla_tiff::parse_cog(&f).unwrap().ifds.iter().skip(1) {
+                for level in rg_format::parse_cog(&f).unwrap().ifds.iter().skip(1) {
                     for (&offset, &len) in level.tile_offsets.iter().zip(&level.tile_byte_counts) {
                         f[offset as usize..(offset + u64::from(len)) as usize].fill(255);
                     }

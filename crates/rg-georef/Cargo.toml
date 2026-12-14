@@ -10,6 +10,5 @@ rg-core.workspace = true
 rg-format.workspace = true
 cogzilla-raster.workspace = true
 pure-proj.workspace = true
-cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 thiserror.workspace = true

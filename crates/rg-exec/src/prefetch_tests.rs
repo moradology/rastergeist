@@ -3,7 +3,7 @@
 //! a completed-cache-only test would miss.
 use super::*;
 use cogzilla_codec::Compression;
-use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_transport::ShareSink;
 
 pub(super) const SOURCE: SourceId = SourceId(7);
@@ -270,16 +270,57 @@ fn corrupt_speculative_frame_retries_only_demanded_block() {
 
 #[test]
 fn ordinary_tiff_etag_change_from_speculation_restarts_same_query() {
-    use cogzilla_tiff::{geotiff::encode_geotiff_f32, parse_cog};
+    use rg_format::parse_cog;
     let tif = |v: f32| {
-        encode_geotiff_f32(
-            2,
-            2,
-            &v.to_le_bytes().repeat(4),
-            [0., 0., 2., 2.],
-            3857,
-            false,
-        )
+        // Minimal 2x2 uncompressed f32 EPSG:3857 GeoTIFF covering [0, 0, 2, 2].
+        let mut b = Vec::new();
+        let entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        b.extend_from_slice(b"II*\0");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        let num_entries: u16 = 13;
+        b.extend_from_slice(&num_entries.to_le_bytes());
+        let data_start: u32 = 8 + 2 + u32::from(num_entries) * 12 + 4;
+        let pixel_scale_off = data_start;
+        let tiepoint_off = pixel_scale_off + 24;
+        let geokey_off = tiepoint_off + 48;
+        let strip_off = geokey_off + 32;
+        entry(&mut b, 256, 3, 1, 2); // ImageWidth
+        entry(&mut b, 257, 3, 1, 2); // ImageLength
+        entry(&mut b, 258, 3, 1, 32); // BitsPerSample
+        entry(&mut b, 259, 3, 1, 1); // Compression: None
+        entry(&mut b, 262, 3, 1, 1); // Photometric: MinIsBlack
+        entry(&mut b, 273, 4, 1, strip_off); // StripOffsets
+        entry(&mut b, 277, 3, 1, 1); // SamplesPerPixel
+        entry(&mut b, 278, 3, 1, 2); // RowsPerStrip
+        entry(&mut b, 279, 4, 1, 16); // StripByteCounts
+        entry(&mut b, 339, 3, 1, 3); // SampleFormat: Float
+        entry(&mut b, 33550, 12, 3, pixel_scale_off); // ModelPixelScale
+        entry(&mut b, 33922, 12, 6, tiepoint_off); // ModelTiepoint
+        entry(&mut b, 34735, 3, 16, geokey_off); // GeoKeyDirectory
+        b.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        for x in [1.0f64, 1.0, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [0.0f64, 0.0, 0.0, 0.0, 2.0, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for k in [
+            1u16, 1, 0, 3, // header: version 1.1.0, 3 keys
+            1024, 0, 1, 1, // GTModelTypeGeoKey = Projected
+            1025, 0, 1, 1, // GTRasterTypeGeoKey = PixelIsArea
+            3072, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
+        ] {
+            b.extend_from_slice(&k.to_le_bytes());
+        }
+        for _ in 0..4 {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
     };
     let old = tif(11.);
     let new = tif(93.);

@@ -14,15 +14,15 @@ test-util = []
 
 [dependencies]
 rg-core.workspace = true
+rg-format.workspace = true
 rg-georef.workspace = true
 rg-mesh.workspace = true
 rg-plan.workspace = true
 cogzilla-codec.workspace = true
 pure-proj.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-tiff.workspace = true
 parqour = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
-cogzilla-tiff = { workspace = true, features = ["test-util"] }
+rg-format = { workspace = true, features = ["test-util"] }

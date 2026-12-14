@@ -1,7 +1,7 @@
 //! GeoTIFF registration and the pixel-edge coordinate system shared by all renderers.
 use crate::{InputBinding, PlanError};
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::SourceId;
 use rg_core::mercator::{WORLD, wrap_near};

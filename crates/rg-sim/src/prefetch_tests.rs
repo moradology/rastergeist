@@ -6,7 +6,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::{CogIndex, parse_cog};
 use rg_core::{BlockKey, SourceId, TileCoord};
 use rg_exec::{Action, Config, Engine, FetchClass, PrefetchPolicy, PrefetchStats, QueryStats};
 use rg_expr::{Expr, Program};

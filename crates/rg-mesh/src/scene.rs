@@ -23,7 +23,7 @@
 //! copies.
 use crate::mesh::{self, GeometryKey, MeshConfig, MeshVertex};
 use crate::{Camera3857, MeshLevel, NativeView, Projection};
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::{Rect, SourceId};
 use rg_georef::{

@@ -3,10 +3,12 @@ use super::{
     json::{self, Value},
     shard::{Entries, IndexLayout},
 };
-use crate::{BlockLocation, BlockSpec, FormatError, SampleLayout, TiffByteOrder};
+use crate::{
+    BlockLocation, BlockSpec, CogIndex, FormatError, GeoKeys, Georef, IfdMeta, SampleLayout,
+    TiffByteOrder,
+};
 use cogzilla_codec::{BlockLayout, PlanarConfig, Predictor};
-use cogzilla_raster::{Affine2D, GeoKeys, SampleType, is_geographic_epsg};
-use cogzilla_tiff::{CogIndex, Georef, IfdMeta};
+use cogzilla_raster::{Affine2D, SampleType, is_geographic_epsg};
 use rg_core::{ByteOrder, ObjectId};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -320,9 +322,7 @@ impl ZarrIndex {
         let mut ifds = Vec::new();
         let mut object_count = 0u32;
         let mut common_epsg = None;
-        let mut georef = Georef::None {
-            rpc_unusable: false,
-        };
+        let mut georef = Georef::None;
         for (path, doc, dataset) in sources {
             let base = object_count
                 .checked_add(1)
@@ -355,10 +355,8 @@ impl ZarrIndex {
             arrays.push(array);
             ifds.push(ifd);
         }
-        let mut geo_keys = GeoKeys {
-            raster_type: Some(1),
-            ..Default::default()
-        };
+        let mut geo_keys = GeoKeys::default();
+        geo_keys.raster_type = Some(1);
         if let Some(epsg) = common_epsg {
             if is_geographic_epsg(epsg) {
                 geo_keys.geographic_type = Some(epsg);

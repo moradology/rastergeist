@@ -3,10 +3,10 @@
 //! transparency, for fetched and warm reads, primary and secondary inputs.
 use super::*;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{
+use cogzilla_tiff::geotiff::*;
+use rg_format::{
     CogIndex, Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
-    geotiff::*,
     parse_cog,
 };
 use rg_core::{PixelFormat, Rect};

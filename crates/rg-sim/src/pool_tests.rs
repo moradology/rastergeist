@@ -2,7 +2,8 @@
 //! oracle reads exactly the same TIFF bytes with no workers installed.
 use std::{collections::BTreeMap, sync::Arc};
 
-use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, SourceId};
 use rg_exec::{Action, Config, Engine, MosaicScene, OutputSpec, QuerySpec, QueryStats};
 use rg_expr::{Expr, Program};

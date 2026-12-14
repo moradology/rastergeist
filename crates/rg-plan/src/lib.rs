@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cogzilla_codec::PlanarConfig;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{CogIndex, TileLocation};
+use rg_format::{CogIndex, TileLocation};
 use pure_proj::CrsModel;
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::BlockSpec;
@@ -289,7 +289,7 @@ pub struct PlannedBlock {
 }
 
 /// Only color samples inherit opacity. Explicit reads of extra bands retain their raw values.
-pub fn source_alpha(ifd: &cogzilla_tiff::IfdMeta, band: u16) -> Option<(u16, bool)> {
+pub fn source_alpha(ifd: &rg_format::IfdMeta, band: u16) -> Option<(u16, bool)> {
     let first = usize::from(ifd.samples_per_pixel).checked_sub(ifd.extra_samples.len())?;
     if usize::from(band) >= first {
         return None;
@@ -330,7 +330,7 @@ impl Companion {
 
 /// Internal-mask tile `idx` (in the mask IFD's own tile grid) paired with `data`.
 pub(crate) fn mask_companion(
-    mask: &cogzilla_tiff::MaskIfdMeta,
+    mask: &rg_format::MaskIfdMeta,
     data: BlockKey,
     idx: u32,
     data_spec: BlockSpec,

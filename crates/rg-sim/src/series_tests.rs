@@ -1,6 +1,6 @@
 //! Exercise the real point planner, row-watermark cancellation and warm inspector.
 use super::*;
-use cogzilla_tiff::parse_cog;
+use rg_format::parse_cog;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, MosaicScene, OutputSpec, SeriesLevel, SeriesSample, SeriesStatus};
 use rg_expr::{Expr, Program};

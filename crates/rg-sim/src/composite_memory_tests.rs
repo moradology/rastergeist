@@ -1,6 +1,6 @@
 //! Exercise a full 1024² accumulator under enough pressure to evict decoded scenes.
 use super::*;
-use cogzilla_tiff::parse_cog;
+use rg_format::parse_cog;
 use rg_exec::{Camera3857, CompositeOp, Config, MosaicScene};
 use rg_expr::{Expr, Program};
 use rg_plan::InputBinding;
@@ -582,7 +582,7 @@ fn fifty_scene_median_flat_across_native_export_sizes() {
 
 #[test]
 fn median_rejects_unstreamable_stack_before_fetch() {
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_core::{CompositeKind, Rect};
     use rg_plan::{CompositeGrid, NativeTileSpec, Plan, PlanError};
     use std::collections::BTreeMap;

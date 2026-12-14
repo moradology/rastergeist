@@ -4,7 +4,7 @@ use crate::{
     source_grids,
 };
 use cogzilla_codec::Compression;
-use cogzilla_tiff::{CogIndex, IfdMeta};
+use rg_format::{CogIndex, IfdMeta};
 use rg_core::{Rect, SourceId, TileCoord};
 use std::collections::BTreeMap;
 

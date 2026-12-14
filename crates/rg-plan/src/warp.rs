@@ -310,7 +310,7 @@ impl ReprojPlanMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use pure_proj::Ellipsoid;
 
     #[test]

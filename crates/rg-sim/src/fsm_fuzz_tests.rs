@@ -37,10 +37,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{
+use cogzilla_tiff::geotiff::*;
+use rg_format::{
     CogIndex, Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
-    geotiff::*,
     parse_cog,
 };
 use rg_core::{FetchId, FragToken, QueryId, WorkBudget};

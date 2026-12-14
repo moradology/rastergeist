@@ -19,7 +19,8 @@
 //! 7. **routing** — no strip segment lands in an unmapped slot or another page's slot;
 //! 8. **rollback** — a failed install restores the pool bit for bit.
 use super::*;
-use cogzilla_tiff::{geotiff::*, parse_cog};
+use cogzilla_tiff::geotiff::*;
+use rg_format::parse_cog;
 use rg_exec::manifest_v4::{self, *};
 use rg_exec::{Config, ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry, PoolGeometry};
 use rg_expr::{Expr, Program};

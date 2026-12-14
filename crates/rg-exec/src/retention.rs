@@ -887,13 +887,13 @@ mod tests {
     fn background_validator_change_fails_live_query_on_wiped_source() {
         let mut e = Engine::new(Config::default());
         let source = SourceId(1);
-        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(16, 16)
+        let ifd = rg_format::fixture::IfdMetaBuilder::new(16, 16)
             .tile_size(16, 16)
             .offsets_and_counts(vec![4096], vec![64])
             .build();
         e.register_source_index(
             source,
-            cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build(),
+            rg_format::fixture::CogIndexBuilder::from_ifd(ifd).build(),
         );
         // Pin an initial validator on `source`.
         let pin = crate::ResponseMeta {

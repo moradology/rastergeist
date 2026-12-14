@@ -6,7 +6,7 @@ impl Engine {
     fn origin_pricing(
         &self,
         source: SourceId,
-        level: &cogzilla_tiff::IfdMeta,
+        level: &rg_format::IfdMeta,
     ) -> (rg_transport::NetworkCost, f64, f64) {
         let origin = self.network.origin(source).unwrap_or(u32::MAX);
         let net = self.network.estimate(origin);

@@ -1,6 +1,6 @@
 //! Overview (IFD) selection helpers over canonical pixel-edge grids.
 use crate::SourceGrids;
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 
 /// Select the coarsest overview IFD in `cog` whose pixel scale is still `<= target_scale * 1.15`.
 pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {

@@ -1,6 +1,6 @@
 //! Typed commands in, typed events out.
 
-use cogzilla_tiff::CogIndex;
+use rg_format::CogIndex;
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
 
 /// What a run table entry is. A probe loads TIFF headers only.
