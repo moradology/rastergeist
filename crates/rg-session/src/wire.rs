@@ -307,6 +307,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             bins: r.u32()?,
         },
         27 => Cmd::RampLut(r.u32()?),
+        75 => Cmd::RampLutByName(r.str()?),
         69 => Cmd::ReadCredit {
             fetch: FetchId(r.u64()?),
             limit: r.u32()?,
@@ -836,6 +837,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::RampLut(k) => {
             w.u32(27).u32(*k);
+        }
+        Cmd::RampLutByName(name) => {
+            w.u32(75).bytes(name.as_bytes());
         }
         Cmd::ReadCredit { fetch, limit } => {
             w.u32(69).u64(fetch.0).u32(*limit);

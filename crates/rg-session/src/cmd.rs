@@ -480,6 +480,8 @@ pub enum Cmd {
     },
     /// 1024-byte RGBA8 LUT of a built-in ramp (0..=5).
     RampLut(u32),
+    /// 1024-byte RGBA8 LUT of any named colormap (`cmaps` catalog, plus `"nlcd"`/`"worldcover"`).
+    RampLutByName(String),
     /// Bytes at the current fetch cursor attributable to the active query.
     ReadCredit {
         fetch: FetchId,

@@ -22,6 +22,7 @@ cp js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp "$WASM" dist/wasm/rg_wasm.wasm
+cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
 python3 - "$VER" <<'PY'

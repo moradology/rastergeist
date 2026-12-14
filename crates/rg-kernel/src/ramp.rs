@@ -1,3 +1,5 @@
+use cmaps::{ColormapError, ColormapLut, ColormapName};
+
 /// 256-entry RGBA8 color ramp / discrete palette LUT (1 KiB — stays hot in L1d).
 #[derive(Debug, Clone, Copy)]
 pub struct ColorRamp {
@@ -33,64 +35,45 @@ impl ColorRamp {
         out.copy_from_slice(self.lut.as_flattened());
     }
 
-    pub fn grayscale(min: f32, max: f32) -> Self {
-        let mut lut = [[0u8; 4]; 256];
-        for (i, entry) in lut.iter_mut().enumerate() {
-            let v = i as u8;
-            *entry = [v, v, v, 255];
-        }
+    /// Build a continuous ramp over `[min, max]` from any [`ColormapLut`].
+    pub fn from_lut(min: f32, max: f32, lut: &ColormapLut) -> Self {
         Self {
             min,
             max,
             discrete: false,
-            lut,
+            lut: lut.rgba_u32().map(u32::to_le_bytes),
         }
     }
 
-    /// Classic red-yellow-green NDVI ramp over `[min, max]`.
+    /// Build a continuous ramp over `[min, max]` from a built-in [`ColormapName`].
+    pub fn from_cmaps(min: f32, max: f32, name: ColormapName) -> Self {
+        Self::from_lut(min, max, name.lut())
+    }
+
+    /// Parse any built-in `cmaps` colormap name (case-insensitive, including `_r` reversed
+    /// variants and aliases such as `grey` and `ndvi`) into a continuous ramp over `[min, max]`.
+    pub fn from_name(name: &str, min: f32, max: f32) -> Result<Self, ColormapError> {
+        Ok(Self::from_cmaps(min, max, ColormapName::parse(name)?))
+    }
+
+    /// Identity `0..=255` grayscale ramp over `[min, max]`.
+    pub fn grayscale(min: f32, max: f32) -> Self {
+        Self::from_cmaps(min, max, ColormapName::Grayscale)
+    }
+
+    /// Classic red-yellow-green NDVI (`rdylgn`) ramp over `[min, max]`.
     pub fn ndvi(min: f32, max: f32) -> Self {
-        let mut lut = [[0u8; 4]; 256];
-        for (i, entry) in lut.iter_mut().enumerate() {
-            let t = i as f32 / 255.0;
-            let (r, g, b) = if t < 0.5 {
-                let u = t * 2.0;
-                (215.0 + u * 40.0, 48.0 + u * 207.0, 39.0 + u * 152.0)
-            } else {
-                let u = (t - 0.5) * 2.0;
-                (255.0 - u * 229.0, 255.0 - u * 103.0, 191.0 - u * 111.0)
-            };
-            *entry = [r as u8, g as u8, b as u8, 255];
-        }
-        Self {
-            min,
-            max,
-            discrete: false,
-            lut,
-        }
+        Self::from_cmaps(min, max, ColormapName::Ndvi)
     }
 
     /// Perceptually uniform Viridis colormap over `[min, max]`.
     pub fn viridis(min: f32, max: f32) -> Self {
-        const STOPS: [[f32; 3]; 5] = [
-            [68.0, 1.0, 84.0],
-            [59.0, 82.0, 139.0],
-            [33.0, 145.0, 140.0],
-            [94.0, 201.0, 98.0],
-            [253.0, 231.0, 37.0],
-        ];
-        Self::from_stops(min, max, &STOPS)
+        Self::from_cmaps(min, max, ColormapName::Viridis)
     }
 
     /// High-contrast Magma colormap over `[min, max]`.
     pub fn magma(min: f32, max: f32) -> Self {
-        const STOPS: [[f32; 3]; 5] = [
-            [0.0, 0.0, 4.0],
-            [81.0, 18.0, 124.0],
-            [183.0, 55.0, 121.0],
-            [251.0, 136.0, 97.0],
-            [252.0, 253.0, 191.0],
-        ];
-        Self::from_stops(min, max, &STOPS)
+        Self::from_cmaps(min, max, ColormapName::Magma)
     }
 
     /// Build a discrete categorical palette from `(class_id, [r, g, b, a])` pairs.
@@ -149,30 +132,6 @@ impl ColorRamp {
             (95, [0, 207, 117, 255]),    // Mangroves
             (100, [250, 230, 160, 255]), // Moss and lichen
         ])
-    }
-
-    fn from_stops(min: f32, max: f32, stops: &[[f32; 3]]) -> Self {
-        let mut lut = [[0u8; 4]; 256];
-        let segs = (stops.len() - 1) as f32;
-        for (i, entry) in lut.iter_mut().enumerate() {
-            let t = (i as f32 / 255.0) * segs;
-            let idx = (t.floor() as usize).min(stops.len() - 2);
-            let u = t - idx as f32;
-            let a = stops[idx];
-            let b = stops[idx + 1];
-            *entry = [
-                (a[0] + (b[0] - a[0]) * u) as u8,
-                (a[1] + (b[1] - a[1]) * u) as u8,
-                (a[2] + (b[2] - a[2]) * u) as u8,
-                255,
-            ];
-        }
-        Self {
-            min,
-            max,
-            discrete: false,
-            lut,
-        }
     }
 }
 
@@ -287,5 +246,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cmaps_backed_ramps_and_name_lookup() {
+        let gray = ColorRamp::grayscale(0.0, 1.0);
+        assert!(!gray.discrete);
+        for (i, entry) in gray.lut.iter().enumerate() {
+            let v = i as u8;
+            assert_eq!(*entry, [v, v, v, 255]);
+        }
+
+        assert_eq!(
+            ColorRamp::from_name("grayscale", 0.0, 1.0).unwrap().lut,
+            gray.lut
+        );
+        assert_eq!(
+            ColorRamp::from_name("ndvi", -1.0, 1.0).unwrap().lut,
+            ColorRamp::ndvi(-1.0, 1.0).lut
+        );
+        assert_eq!(
+            ColorRamp::from_name("RdYlGn", -1.0, 1.0).unwrap().lut,
+            ColorRamp::ndvi(-1.0, 1.0).lut
+        );
+        assert_eq!(
+            ColorRamp::from_name("viridis", 0.0, 100.0).unwrap().lut,
+            ColorRamp::viridis(0.0, 100.0).lut
+        );
+        assert_eq!(
+            ColorRamp::from_name("magma", 0.0, 100.0).unwrap().lut,
+            ColorRamp::magma(0.0, 100.0).lut
+        );
+
+        let turbo = ColorRamp::from_name("turbo", 0.0, 1.0).unwrap();
+        let turbo_lut = ColormapName::Turbo.lut();
+        for i in 0..=255u8 {
+            assert_eq!(turbo.lut[usize::from(i)], turbo_lut.rgba(i));
+        }
+
+        let viridis = ColorRamp::viridis(0.0, 1.0);
+        let viridis_r = ColorRamp::from_name("viridis_r", 0.0, 1.0).unwrap();
+        assert_eq!(viridis.lut[0], viridis_r.lut[255]);
+        assert_eq!(viridis.lut[255], viridis_r.lut[0]);
+
+        // Independent golden RGBA endpoint & midpoint assertions (Matplotlib / ColorBrewer):
+        // Canonical NDVI (`RdYlGn`): #a50026 -> #fefebd -> #006837.
+        let ndvi = ColorRamp::ndvi(-1.0, 1.0);
+        assert_eq!(ndvi.lut[0], [165, 0, 38, 255]);
+        assert_eq!(ndvi.lut[128], [254, 254, 189, 255]);
+        assert_eq!(ndvi.lut[255], [0, 104, 55, 255]);
+
+        // Viridis: #440154 -> #20908c -> #fde724.
+        assert_eq!(viridis.lut[0], [68, 1, 84, 255]);
+        assert_eq!(viridis.lut[128], [32, 144, 140, 255]);
+        assert_eq!(viridis.lut[255], [253, 231, 36, 255]);
+
+        // Magma (rio-tiler / Matplotlib 256-entry table): #000003 -> #b63679 -> #fbfcbf.
+        let magma = ColorRamp::magma(0.0, 1.0);
+        assert_eq!(magma.lut[0], [0, 0, 3, 255]);
+        assert_eq!(magma.lut[128], [182, 54, 121, 255]);
+        assert_eq!(magma.lut[255], [251, 252, 191, 255]);
+
+        // Non-opaque custom ColormapLut preserves straight alpha < 255 through ColorRamp::from_lut.
+        let custom_rgba: [[u8; 4]; 256] =
+            std::array::from_fn(|i| [i as u8, 255 - i as u8, 42, (i / 2) as u8]);
+        let custom_lut = ColormapLut::from_rgba(&custom_rgba);
+        let custom_ramp = ColorRamp::from_lut(0.0, 255.0, &custom_lut);
+        assert!(!custom_ramp.discrete);
+        assert_eq!(custom_ramp.lut[0], [0, 255, 42, 0]);
+        assert_eq!(custom_ramp.lut[128], [128, 127, 42, 64]);
+        assert_eq!(custom_ramp.lut[255], [255, 0, 42, 127]);
+
+        assert!(ColorRamp::from_name("not_a_real_colormap", 0.0, 1.0).is_err());
     }
 }

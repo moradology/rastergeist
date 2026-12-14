@@ -906,6 +906,26 @@ fn config_commands_and_palette() {
     assert!(matches!(events.last(), Some(Event::Submitted { .. })));
     assert_eq!(ramp_lut(2).unwrap().len(), 1024);
     assert!(ramp_lut(6).is_none());
+    assert_eq!(ramp_lut_by_name("turbo").unwrap().len(), 1024);
+    assert_eq!(ramp_lut_by_name("viridis_r").unwrap().len(), 1024);
+    assert_eq!(ramp_lut_by_name("nlcd").unwrap(), ramp_lut(4).unwrap());
+    assert_eq!(ramp_lut_by_name("worldcover").unwrap(), ramp_lut(5).unwrap());
+    assert!(ramp_lut_by_name("nonexistent_cmap").is_none());
+
+    // Wire roundtrip for Cmd::RampLutByName (opcode 75) -> Reply::RampLut (EV_RAMP_LUT).
+    let wire_ok = crate::wire::encode_cmd(&Cmd::RampLutByName("turbo".into()));
+    let decoded = crate::wire::decode_cmd(&wire_ok).unwrap();
+    let reply = s.command(decoded);
+    assert!(matches!(
+        reply.as_slice(),
+        [Event::Reply(Reply::RampLut(Some(lut)))] if lut.as_slice() == ramp_lut_by_name("turbo").unwrap().as_slice()
+    ));
+    let wire_miss = crate::wire::encode_cmd(&Cmd::RampLutByName("nonexistent_cmap".into()));
+    let decoded_miss = crate::wire::decode_cmd(&wire_miss).unwrap();
+    assert!(matches!(
+        s.command(decoded_miss).as_slice(),
+        [Event::Reply(Reply::RampLut(None))]
+    ));
     assert_eq!(s.arena_used(), 0);
     assert_eq!(s.native_stats(QueryId(1)), None);
     assert_eq!(s.foreground_bytes(FetchId(1), 10), 0);

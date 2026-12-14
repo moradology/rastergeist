@@ -268,9 +268,18 @@
         <div>
           <label for="ramp">Ramp</label>
           <select id="ramp">
-            <option value="1" selected>NDVI</option>
+            <option value="1" selected>NDVI (RdYlGn)</option>
+            <option value="rdylgn_r">NDVI Reversed</option>
             <option value="2">Viridis</option>
+            <option value="viridis_r">Viridis Reversed</option>
             <option value="3">Magma</option>
+            <option value="turbo">Turbo</option>
+            <option value="plasma">Plasma</option>
+            <option value="inferno">Inferno</option>
+            <option value="cividis">Cividis</option>
+            <option value="terrain">Terrain</option>
+            <option value="coolwarm">Coolwarm</option>
+            <option value="spectral">Spectral</option>
             <option value="0">Grayscale</option>
           </select>
         </div>
@@ -530,8 +539,9 @@
     // ---- Style: transiently empty/invalid vmin/vmax keep the last valid stretch ----
     const readStyle = () => {
       const mode = activeMode();
+      const rawRamp = $("ramp").value;
       return {
-        rampKind: Number($("ramp").value),
+        rampKind: /^[0-5]$/.test(rawRamp) ? Number(rawRamp) : rawRamp,
         vmin: $("vmin").valueAsNumber,
         vmax: $("vmax").valueAsNumber,
         resample: 1,

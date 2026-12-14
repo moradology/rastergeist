@@ -175,6 +175,19 @@ pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
     Some(lut)
 }
 
+/// Write the 256 RGBA8 LUT entries of any named colormap (`cmaps` catalog, plus
+/// `"nlcd"` and `"worldcover"`) as 1024 bytes, or `None` if unknown.
+pub fn ramp_lut_by_name(name: &str) -> Option<[u8; 1024]> {
+    let ramp = match name.trim().to_ascii_lowercase().as_str() {
+        "nlcd" => ColorRamp::nlcd(),
+        "worldcover" => ColorRamp::worldcover(),
+        _ => ColorRamp::from_name(name, 0.0, 1.0).ok()?,
+    };
+    let mut lut = [0u8; 1024];
+    ramp.fill_lut(&mut lut);
+    Some(lut)
+}
+
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
@@ -980,6 +993,10 @@ impl Session {
             }
             Cmd::RampLut(kind) => {
                 let lut = ramp_lut(kind).map(Box::new);
+                return vec![Event::Reply(Reply::RampLut(lut))];
+            }
+            Cmd::RampLutByName(name) => {
+                let lut = ramp_lut_by_name(&name).map(Box::new);
                 return vec![Event::Reply(Reply::RampLut(lut))];
             }
             Cmd::ReadCredit { fetch, limit } => {
