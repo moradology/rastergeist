@@ -1939,6 +1939,8 @@ export class LazyStacCatalog {
         const launch = (planned) => {
             for (const task of planned.toAssess) {
                 const search = this.startAssess(params, task, timeoutMs);
+                if (search === null)
+                    partial = true;
                 if (!search)
                     continue;
                 relied.push(search);
@@ -2085,12 +2087,14 @@ export class LazyStacCatalog {
                     if (footprint)
                         gaps.subtract(scanCached(footprint, grid).spans);
                 }
-                const width = view[2] - view[0];
-                total += grid.ny * width;
+                // Wrapped fragments share a height but sample it with different row counts.
+                total += view[2] - view[0];
+                let missingWidth = 0;
                 for (const row of gaps.rows) {
                     for (let i = 0; i < row.length; i += 2)
-                        missing += row[i + 1] - row[i];
+                        missingWidth += row[i + 1] - row[i];
                 }
+                missing += missingWidth / grid.ny;
             }
             return total ? Math.max(0, 1 - missing / total) : 0;
         };
@@ -2237,7 +2241,7 @@ export class LazyStacCatalog {
     /**
      * A truncated first page already cached for exactly these cells answers for `task.view` once
      * its holes were assessed. Starts that assessment (a gap-fill follow-up) when it needs a
-     * request; records it at once and returns undefined when it does not.
+     * request. Returns undefined for a covered view and null when capacity blocks assessment.
      */
     startAssess(params, task, timeoutMs) {
         const { region, view } = task;
@@ -2258,7 +2262,7 @@ export class LazyStacCatalog {
                 this.linkReused(region, reused);
                 this.markAssessed(region, view);
             }
-            return undefined;
+            return request;
         }
         return this.launch(params, region.cells[0], region.level, timeoutMs, task, (signal) => this.assessRegion(region, view, request, reused, metas, signal));
     }
@@ -2340,7 +2344,7 @@ export class LazyStacCatalog {
         // In fill mode check its drawable extent before trusting it as exhaustive.
         const uncertain = (params.gapCloudCover !== undefined || params.gapAssets !== undefined) && first.features.length > 0 &&
             first.complete === undefined && first.numberMatched === undefined && first.context?.matched === undefined;
-        let complete = isComplete(first, req.limit);
+        const complete = !uncertain && isComplete(first, req.limit);
         const cursor = oldestIfDescending(first.features);
         const found = [...first.features];
         let failed = false, remaining = false;
@@ -2348,10 +2352,8 @@ export class LazyStacCatalog {
         const reused = new Map();
         const metas = new Map();
         const gapEnabled = params.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1];
-        if ((!complete || uncertain) && gapEnabled) {
+        if (!complete && gapEnabled) {
             const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
-            if (followUp !== undefined)
-                complete = false;
             if (followUp === null)
                 failed = true;
             else if (followUp) {
@@ -2369,15 +2371,18 @@ export class LazyStacCatalog {
         // evicting or replacing one invalidates the region, and one already changed voids it.
         // A disabled follow-up budget cannot certify a truncated page. Keep the
         // items for previews, but let the next visit issue a new bbox request.
-        const claim = (params.maxGapRequests > 0 || (complete && !uncertain)) && this.reusedHolds(reused);
+        const claim = (params.maxGapRequests > 0 || complete) && this.reusedHolds(reused);
         const region = claim ? this.newRegion(cellBounds(cells, level), params, complete) : undefined;
         if (region) {
             region.cells = [cells];
             region.level = level;
             if (!complete) {
-                region.assessed = remaining ? [] : [{ rect: view }];
-                if (remaining)
+                if (remaining) {
+                    region.assessed = [];
                     region.gapPass = 1;
+                }
+                else
+                    this.markAssessed(region, view);
                 region.cursor = cursor;
             }
             if (failed)
@@ -2437,13 +2442,14 @@ export class LazyStacCatalog {
                 seen.add(itemKey(item));
                 found.push(item);
             }
-            // A successful POST only proves the sampled points were searched. Recheck
-            // eligible ground even on the final pass so a revisit can resume the holes.
+            if (found.length === before || isComplete(page, request.limit))
+                return { failed: false, remaining: false };
+            // Resume only if a truncated page made progress and left a different request.
             const next = this.gapRequest(params, view, found, null, reused, metas, startPass + pass + 1);
             if (!next)
                 return { failed: next === null, remaining: false };
-            if (found.length === before || isComplete(page, request.limit) || JSON.stringify(next) === JSON.stringify(request))
-                break;
+            if (JSON.stringify(next) === JSON.stringify(request))
+                return { failed: false, remaining: false };
             request = next;
         }
         return { failed: false, remaining: true };

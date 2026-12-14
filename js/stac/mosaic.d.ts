@@ -591,7 +591,7 @@ export declare class LazyStacCatalog {
     /**
      * A truncated first page already cached for exactly these cells answers for `task.view` once
      * its holes were assessed. Starts that assessment (a gap-fill follow-up) when it needs a
-     * request; records it at once and returns undefined when it does not.
+     * request. Returns undefined for a covered view and null when capacity blocks assessment.
      */
     private startAssess;
     private launch;

@@ -982,8 +982,9 @@ test("fill mode revisits a searched eastern half excluded by band scaling", asyn
       const req = JSON.parse(init.body);
       requests.push(req);
       const features = req.bbox ? [makeItem("W1", west), makeItem("W2", west), odd]
-        : requests.length === 2 ? [] : [makeItem("E", east)];
-      return { ok: true, json: async () => ({ features }) };
+        : requests.length === 2 ? [makeItem("strip", [-120.1, 38.7, -120.08, 39.4])] : [makeItem("E", east)];
+      // The first follow-up makes progress but leaves a truncated eastern gap.
+      return { ok: true, json: async () => ({ features, numberMatched: requests.length === 2 ? 2 : undefined }) };
     },
   });
   const { controller, state } = harness({ catalog });

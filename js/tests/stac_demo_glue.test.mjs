@@ -196,7 +196,7 @@ function stacFetch() {
   const fetchImpl = (url, init) => new Promise((resolve, reject) => {
     calls.push({
       url, body: JSON.parse(init.body), signal: init.signal,
-      respond: (features) => resolve({ ok: true, status: 200, statusText: "OK", json: async () => ({ features }) }),
+      respond: (features, numberMatched) => resolve({ ok: true, status: 200, statusText: "OK", json: async () => ({ features, numberMatched }) }),
       fail: reject,
     });
   });
@@ -330,7 +330,8 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(status.getAttribute("aria-live"), "polite");
     assert.equal(button.getAttribute("aria-describedby"), status.id);
     p.$("queryBtn").dispatch("click");
-    p.net.calls[1].respond([...TAHOE_ITEMS, item("T4.9", TAHOE_BOX, 4.9)]);
+    const matches = [...TAHOE_ITEMS, item("T4.9", TAHOE_BOX, 4.9)];
+    p.net.calls[1].respond(matches, matches.length);
     await flush();
     assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T4.9", "T20", "T5"]);
     assert.equal(status.textContent, "Sticky · 2 kept · 1 new beneath · 1 better-ranked held below");
