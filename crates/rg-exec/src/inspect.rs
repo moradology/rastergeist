@@ -174,9 +174,97 @@ pub(super) fn evaluate_point(
     program: &QueryProgram,
     scene: usize,
 ) -> PointInspection {
+    evaluate_point_with(blocks, frame, locs, &[], primary, program, scene)
+}
+
+/// Decode one sample of a resident point read.
+fn point_sample(blocks: &impl BlockRows, read: &PointRead) -> (f64, rg_format::BlockSpec) {
+    let spec = blocks.spec(&read.key);
+    let bps = spec.bytes_per_sample();
+    let band = blocks.plane_rows(&read.key, read.row..read.row + 1, read.band_offset, spec);
+    let off = band.byte_offset(read.col as usize, bps);
+    let raw = decode_sample_f64(
+        &band.bytes[off..off + bps],
+        spec.sample_type,
+        spec.byte_order,
+    );
+    (raw, spec)
+}
+
+/// Whether `opacity` hides an opaque texel, exactly as render's `apply_opacity` does.
+fn transparent(opacity: f32) -> bool {
+    let mut texel = [0, 0, 0, 255];
+    rg_kernel::apply_opacity(&mut texel, &[opacity]);
+    texel[3] == 0
+}
+
+/// [`evaluate_point`] with the internal-mask and alpha reads the render pairs with
+/// each value. With companions, every input is staged as one `f32` lane exactly as
+/// the render's aligned companion path stages its windows: nodata and a mask sample
+/// `<= 0` invalidate the input, associated alpha un-premultiplies it, and the
+/// minimum opacity over all inputs hides the output when the displayed texel
+/// would be fully transparent.
+pub(super) fn evaluate_point_with(
+    blocks: &impl BlockRows,
+    frame: &mut Frame,
+    locs: &[Option<PointBlock>],
+    companions: &[rg_plan::PointCompanion],
+    primary: PointBlock,
+    program: &QueryProgram,
+    scene: usize,
+) -> PointInspection {
     let mut views = vec![RowView::Invalid; locs.len()];
     let mut raw = f64::NAN;
-    for (i, loc) in locs.iter().enumerate() {
+    let mut values = Vec::new();
+    let mut valid = Vec::new();
+    let mut opacity = None::<f32>;
+    if !companions.is_empty() {
+        values.resize(locs.len(), 0f32);
+        valid.resize(locs.len(), 0u8);
+        for (i, loc) in locs.iter().enumerate() {
+            let Some(read) = loc.and_then(|l| l.block) else {
+                continue;
+            };
+            let (sample, spec) = point_sample(blocks, &read);
+            if i == 0 {
+                raw = sample;
+            }
+            values[i] = sample as f32;
+            valid[i] = if rg_kernel::nodata_matches(spec.sample_type, spec.nodata, sample) {
+                0
+            } else {
+                255
+            };
+        }
+        for c in companions {
+            let i = usize::from(c.input_idx);
+            let (sample, spec) = point_sample(blocks, &c.read);
+            match c.role {
+                rg_plan::DepRole::Value => {}
+                rg_plan::DepRole::ValidityMask => {
+                    if !sample.is_finite() || sample <= 0. {
+                        valid[i] = 0;
+                    }
+                }
+                rg_plan::DepRole::Alpha { associated } => {
+                    let a = rg_kernel::source_opacity(sample, spec.sample_type);
+                    opacity = Some(opacity.map_or(a, |o| o.min(a)));
+                    if associated && a > 0. {
+                        values[i] /= a;
+                    }
+                }
+            }
+        }
+        for (i, view) in views.iter_mut().enumerate() {
+            *view = RowView::ResampledF32 {
+                values: std::slice::from_ref(&values[i]),
+                valid: std::slice::from_ref(&valid[i]),
+            };
+        }
+    }
+    // Without companions, inputs bind their native rows directly.
+    let native = if companions.is_empty() { locs } else { &[] };
+    for (i, loc) in native.iter().enumerate() {
         let Some(PointBlock {
             block:
                 Some(PointRead {
@@ -220,7 +308,9 @@ pub(super) fn evaluate_point(
             // Pack exactly as native strips are packed so the readout is the rendered texel.
             let mut word = [0u8; 4];
             frame.pack_r32ui(reg, 1, &mut word);
-            if let Some(v) = r32ui::decode(u32::from_le_bytes(word)) {
+            if let Some(v) = r32ui::decode(u32::from_le_bytes(word))
+                && !opacity.is_some_and(transparent)
+            {
                 hit.valid = true;
                 hit.value = f64::from(v);
             }
@@ -237,7 +327,10 @@ pub(super) fn evaluate_point(
             let mut px = [0u8; 4];
             let [(rf, rm, rs), (gf, gm, gs), (bf, bm, bs)] = &regs;
             pack_rgb_rgba8(rf, rm, *rs, gf, gm, *gs, bf, bm, *bs, 1, stretch, &mut px);
-            hit.valid = channels.iter().all(|c| c.is_finite());
+            if let Some(a) = opacity {
+                rg_kernel::apply_opacity(&mut px, &[a]);
+            }
+            hit.valid = channels.iter().all(|c| c.is_finite()) && px[3] != 0;
             hit.rgb = Some(channels);
             hit.rgba = Some(px);
         }

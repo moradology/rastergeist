@@ -25,7 +25,7 @@ pub use composite::{
 mod native;
 mod point_series;
 pub mod predict;
-pub use point_series::{SeriesLevel, SeriesSlot};
+pub use point_series::{PointCompanion, SeriesLevel, SeriesSlot};
 pub mod prune;
 pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
 mod wanted;
@@ -293,6 +293,83 @@ pub fn source_alpha(ifd: &cogzilla_tiff::IfdMeta, band: u16) -> Option<(u16, boo
         .iter()
         .enumerate()
         .find_map(|(i, &kind)| matches!(kind, 1 | 2).then_some(((first + i) as u16, kind == 1)))
+}
+
+/// A physical companion tile read alongside a value: an internal mask or an alpha sample.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompanionBlock {
+    pub key: BlockKey,
+    pub offset: u64,
+    pub len: u32,
+    pub spec: BlockSpec,
+    pub band_offset: u16,
+}
+
+/// A companion of one value tile. Render and point-series planning share these
+/// lookups so both register identical `ValidityMask` and `Alpha` dependencies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Companion {
+    /// No stored companion tile: every paired value is invalid and need not be read.
+    Sparse,
+    Block(CompanionBlock),
+}
+
+impl Companion {
+    pub(crate) fn block(self) -> Option<CompanionBlock> {
+        match self {
+            Self::Sparse => None,
+            Self::Block(b) => Some(b),
+        }
+    }
+}
+
+/// Internal-mask tile `idx` (in the mask IFD's own tile grid) paired with `data`.
+pub(crate) fn mask_companion(
+    mask: &cogzilla_tiff::MaskIfdMeta,
+    data: BlockKey,
+    idx: u32,
+    data_spec: BlockSpec,
+) -> Companion {
+    match mask
+        .tile_byte_range(idx as usize)
+        .filter(|&(off, _)| off != 0)
+    {
+        Some((offset, len)) => Companion::Block(CompanionBlock {
+            key: mask_block_key(data, idx),
+            offset,
+            len,
+            spec: composite::mask_spec(mask, idx, data_spec),
+            band_offset: 0,
+        }),
+        None => Companion::Sparse,
+    }
+}
+
+/// Alpha sample tile `(tx, ty)` paired with a color `binding`, and whether it is
+/// associated (premultiplied). `None` when the band carries no source opacity.
+pub(crate) fn alpha_companion(
+    cog: &CogIndex,
+    binding: ResolvedBinding,
+    tx: u32,
+    ty: u32,
+) -> Option<(Companion, bool)> {
+    let ifd = cog.ifds.get(usize::from(binding.ifd))?;
+    let (band, associated) = source_alpha(ifd, binding.band)?;
+    let companion = match resolve_tile_blocks(cog, ResolvedBinding { band, ..binding }, tx, ty) {
+        Some((key, offset, len, spec)) => Companion::Block(CompanionBlock {
+            key,
+            offset,
+            len,
+            spec,
+            band_offset: if ifd.planar_config == PlanarConfig::Chunky {
+                band
+            } else {
+                0
+            },
+        }),
+        None => Companion::Sparse,
+    };
+    Some((companion, associated))
 }
 
 /// Resolve a physical source tile through the same sparse/planar/chunky lookup
@@ -695,61 +772,43 @@ impl PlanBuilder {
                     reason: "unsupported internal mask layout or codec",
                 })?;
             let idx = key.block_idx & !composite::MASK_INDEX;
-            let Some((off, n)) = meta
-                .tile_byte_range(idx as usize)
-                .filter(|&(off, _)| off != 0)
-            else {
-                return Ok(());
-            };
-            Some((key, off, n, composite::mask_spec(meta, idx, spec)))
-        } else {
-            None
-        };
-        let alpha = if let Some((band, associated)) = source_alpha(ifd, binding.band) {
-            let Some((key, off, n, alpha_spec)) = resolve_tile_blocks(
-                cog,
-                ResolvedBinding { band, ..binding },
-                dep.block_origin_x / ifd.tile_width,
-                dep.block_origin_y / ifd.tile_height,
-            ) else {
-                return Ok(());
-            };
-            let band_offset = if ifd.planar_config == PlanarConfig::Chunky {
-                band
-            } else {
-                0
-            };
             Some((
-                BlockDep {
-                    role: DepRole::Alpha { associated },
-                    block: key,
-                    band_offset,
-                    ..dep
-                },
-                off,
-                n,
-                alpha_spec,
+                DepRole::ValidityMask,
+                mask_companion(meta, dep.block, idx, spec),
             ))
         } else {
             None
         };
+        let alpha = alpha_companion(
+            cog,
+            binding,
+            dep.block_origin_x / ifd.tile_width,
+            dep.block_origin_y / ifd.tile_height,
+        )
+        .map(|(c, associated)| (DepRole::Alpha { associated }, c));
+        let mut companions = [None, None];
+        for (slot, companion) in companions.iter_mut().zip([mask, alpha]) {
+            if let Some((role, c)) = companion {
+                let Some(block) = c.block() else {
+                    return Ok(());
+                };
+                *slot = Some((role, block));
+            }
+        }
         self.register(dep, offset, len, spec, whole);
-        if let Some((block, off, n, spec)) = mask {
+        for (role, c) in companions.into_iter().flatten() {
             self.register(
                 BlockDep {
-                    role: DepRole::ValidityMask,
-                    block,
-                    band_offset: 0,
+                    role,
+                    block: c.key,
+                    band_offset: c.band_offset,
                     ..dep
                 },
-                off,
-                n,
-                spec,
+                c.offset,
+                c.len,
+                c.spec,
                 whole,
             );
-        }
-        if let Some((alpha, off, n, spec)) = alpha {
-            self.register(alpha, off, n, spec, whole);
         }
         Ok(())
     }

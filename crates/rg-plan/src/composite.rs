@@ -66,18 +66,11 @@ pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
     }
 }
 
-/// Eligible physical internal mask IFD entry matching a data block's grid and tiling.
-pub fn internal_mask_block(
-    cog: &CogIndex,
-    data: BlockKey,
-) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
-    if data.block_idx & MASK_INDEX != 0 {
-        return None;
-    }
-    let ifd = cog.ifds.get(usize::from(data.ifd))?;
+/// Internal mask of `ifd` covering the same raster with a decodable depth and codec.
+/// Its tiling may differ from the data IFD's (see [`internal_mask_block`]).
+pub(super) fn eligible_mask(ifd: &cogzilla_tiff::IfdMeta) -> Option<&cogzilla_tiff::MaskIfdMeta> {
     let mask = ifd.mask_ifd.as_deref()?;
-    if (mask.width, mask.height, mask.tile_width, mask.tile_height)
-        != (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
+    if (mask.width, mask.height) != (ifd.width, ifd.height)
         || !matches!(mask.bits_per_sample, 1 | 8)
         || (mask.bits_per_sample == 1 && mask.predictor != cogzilla_codec::Predictor::None)
         || !matches!(
@@ -89,6 +82,23 @@ pub fn internal_mask_block(
         )
         || ifd.tile_offsets.len() > MASK_INDEX as usize
     {
+        return None;
+    }
+    Some(mask)
+}
+
+/// Eligible physical internal mask IFD entry matching a data block's grid and tiling.
+/// Tile-row consumers reuse the data dependency's rows and columns for the mask.
+pub fn internal_mask_block(
+    cog: &CogIndex,
+    data: BlockKey,
+) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+    if data.block_idx & MASK_INDEX != 0 {
+        return None;
+    }
+    let ifd = cog.ifds.get(usize::from(data.ifd))?;
+    let mask = eligible_mask(ifd)?;
+    if (mask.tile_width, mask.tile_height) != (ifd.tile_width, ifd.tile_height) {
         return None;
     }
     let tiles = ifd
