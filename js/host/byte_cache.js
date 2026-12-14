@@ -20,6 +20,20 @@ function veto(o) {
   return o?.cache === "off" || o?.coldReload || o?.noStore || o?.saveData;
 }
 
+const DEFAULT_HEADER_FRESH_MS = 24 * 60 * 60 * 1000;
+
+function computeFreshUntil(cacheControl, nowMs, defaultFreshMs) {
+  const cc = cacheControl ?? "";
+  if (/\b(no-store|no-cache|must-revalidate)\b/i.test(cc)) return 0;
+  const maxAge = /\bmax-age=(\d+)\b/i.exec(cc);
+  if (maxAge) {
+    const sec = Number(maxAge[1]);
+    return sec > 0 ? nowMs + sec * 1000 : 0;
+  }
+  if (/\bimmutable\b/i.test(cc)) return nowMs + Math.max(defaultFreshMs, DEFAULT_HEADER_FRESH_MS);
+  return defaultFreshMs > 0 ? nowMs + defaultFreshMs : 0;
+}
+
 function select(rows, start, end, canJoin) {
   const covers = rows.filter(r => r.startHex <= start && r.endHex >= end);
   if (covers.length) return [covers.sort((a, b) => a.length - b.length)[0]];
@@ -76,7 +90,8 @@ const RETIRED = new Set(["cancelled", "retiring", "missing"]);
 export function createByteCache(options = {}, env = globalThis) {
   const { mode = "auto", maxBytes = 256 << 20, maxSpanBytes = 2 << 20,
     maxSegmentBytes = 4 << 20, maxSegmentRecords = 256, writerMode = "async",
-    opTimeoutMs = 500, initRetryMs = 1000, initRetryMaxMs = 30000, now = Date.now } = options;
+    opTimeoutMs = 500, initRetryMs = 1000, initRetryMaxMs = 30000,
+    headerFreshMs = DEFAULT_HEADER_FRESH_MS, now = Date.now } = options;
   const segmentCap = Math.min(maxSegmentBytes, maxBytes);
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
@@ -290,7 +305,8 @@ export function createByteCache(options = {}, env = globalThis) {
     const startHex = hex64(start), endHex = hex64(end);
     const object = await objectKey(q);
     if (!object || epoch !== localEpoch) return null;
-    const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil: 0 });
+    const freshUntil = computeFreshUntil(get("Cache-Control"), now(), headerFreshMs);
+    const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil });
     const record = { objectKey: object, versionKey: v.versionKey, generation, epoch: cacheEpoch, completeLength,
       startHex, endHex, length, crc: 0 };
     let data = new Uint8Array(length), at = 0;
@@ -366,25 +382,44 @@ export function createByteCache(options = {}, env = globalThis) {
   async function find(q) {
     const { start, end, signal } = q;
     const v = version(q.validator);
-    if (!v || end <= start || end - start > 4n * BigInt(maxSpanBytes)) return null;
+    const unvalidated = !v && q.validator == null && Boolean(q.allowUnvalidated);
+    if ((!v && !unvalidated) || end <= start || end - start > 4n * BigInt(maxSpanBytes)) return null;
     const key = await objectKey(q);
     if (!key || signal?.aborted) return null;
-    const lo = hex64(start), hi = hex64(end);
+    const lo = hex64(start);
+    let targetEnd = end;
+    let hi = hex64(targetEnd);
     const lower = start - BigInt(maxSpanBytes);
-    const rows = await db.lookupCandidates(key, v.versionKey, lo, hex64(lower < 0n ? 0n : lower), hi);
-    const parts = select(rows, lo, hi, v.strong);
+    const lookbackHex = hex64(lower < 0n ? 0n : lower);
+    let rows, validator, isStrong;
+    if (v) {
+      rows = await db.lookupCandidates(key, v.versionKey, lo, lookbackHex, hi);
+      validator = v.validator;
+      isStrong = v.strong;
+    } else {
+      const fresh = await db.lookupFreshCandidates(key, lo, lookbackHex, hi, now());
+      if (!fresh) return null;
+      if (fresh.completeLength != null && fresh.completeLength > start && targetEnd > fresh.completeLength) {
+        targetEnd = fresh.completeLength;
+        hi = hex64(targetEnd);
+      }
+      rows = fresh.rows;
+      validator = fresh.validator;
+      isStrong = fresh.strong;
+    }
+    const parts = select(rows, lo, hi, isStrong);
     if (!parts) return null;
     const first = parts[0];
     const hitKind = parts.length > 1 ? "reconstructed" :
       first.startHex === lo && first.endHex === hi ? "exact" : "covering";
-    const bytes = new Uint8Array(Number(end - start));
+    const bytes = new Uint8Array(Number(targetEnd - start));
     const blobCache = new Map();
     let cursor = start;
     for (const r of parts) {
       const data = await read(r, blobCache);
       if (!data || signal?.aborted) return null;
       const offset = BigInt("0x" + r.startHex), stop = BigInt("0x" + r.endHex);
-      const next = stop < end ? stop : end;
+      const next = stop < targetEnd ? stop : targetEnd;
       bytes.set(data.subarray(Number(cursor - offset), Number(next - offset)), Number(cursor - start));
       cursor = next;
     }
@@ -393,7 +428,7 @@ export function createByteCache(options = {}, env = globalThis) {
     if (hitKind === "covering") counters.l2CoveringHits++;
     if (hitKind === "reconstructed") counters.l2ReconstructedHits++;
     return { bytes, backend: first.backend, hitKind, headers: { status: 206, crStart: start,
-      crEnd: end - 1n, completeLength: first.completeLength, len: end - start, validator: v.validator } };
+      crEnd: targetEnd - 1n, completeLength: first.completeLength, len: targetEnd - start, validator } };
   }
 
   return {
@@ -405,6 +440,12 @@ export function createByteCache(options = {}, env = globalThis) {
       } catch {}
       counters.l2Misses++;
       return null;
+    },
+    async expire(q) {
+      try {
+        const key = await withTimeout(objectKey(q), opTimeoutMs);
+        if (key) await withTimeout(db.expireObject(key), opTimeoutMs);
+      } catch {}
     },
     flush: () => enqueue(seal),
     stats: () => ({ ...counters }),

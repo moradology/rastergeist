@@ -1670,6 +1670,12 @@ export interface EnsureCoverageOptions extends CoverageQuery {
    * first page has arrived, expiry keeps what was found instead of rejecting.
    */
   timeoutMs?: number;
+  /**
+   * Called after page 1 arrives when gap-fill follow-ups are about to run. Page-1 items are
+   * staged into the cache (without marking the region covered yet) before invoking `onPage`,
+   * allowing callers to pipeline COG header fetches during follow-up STAC RTTs.
+   */
+  onPage?: (features: readonly StacItem[]) => void;
 }
 
 export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
@@ -2494,7 +2500,7 @@ export class LazyStacCatalog {
         planned.waits.push(this.wait(search, opts.signal));
       }
       for (const { cells, level, view, force } of planned.toStart) {
-        const search = this.startSearch(params, cells, level, view, timeoutMs, force);
+        const search = this.startSearch(params, cells, level, view, timeoutMs, force, opts.onPage);
         relied.push(search);
         planned.waits.push(this.wait(search, opts.signal));
       }
@@ -2775,6 +2781,7 @@ export class LazyStacCatalog {
     view: Rect,
     timeoutMs: number,
     force = false,
+    onPage?: (features: readonly StacItem[]) => void,
   ): InFlightSearch {
     const bounds = cellBounds(cells, level);
     // Gap-fill covers only the viewport part of this search, never its padding.
@@ -2791,7 +2798,7 @@ export class LazyStacCatalog {
       level,
       timeoutMs,
       undefined,
-      (signal) => this.discover(params, cells, level, gapView, req, signal, force),
+      (signal) => this.discover(params, cells, level, gapView, req, signal, force, onPage),
       gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined,
     );
   }
@@ -2896,6 +2903,7 @@ export class LazyStacCatalog {
     req: StacSearchRequest,
     signal: AbortSignal,
     force = false,
+    onPage?: (features: readonly StacItem[]) => void,
   ): Promise<SearchOutcome> {
     const generation = this.catalogGeneration;
     const first = await this.request(req, signal);
@@ -2910,6 +2918,10 @@ export class LazyStacCatalog {
     if (!complete && gapEnabled) {
       const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
       if (followUp) {
+        if (onPage && first.features.length) {
+          this.cacheItems(first.features, undefined, metas);
+          onPage(first.features);
+        }
         failed = await this.fillGaps(params, view, found, followUp, reused, metas, signal, generation);
       }
     }

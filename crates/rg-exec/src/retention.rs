@@ -117,6 +117,16 @@ impl Engine {
 
     /// Supersede the active query for a replacement; see [`QueryExit`].
     pub(super) fn detach_query(&mut self) {
+        self.detach_query_inner(None);
+    }
+
+    /// Supersede the active query for a replacement that still references `keep_sources`,
+    /// preserving their in-flight metadata fetches and `Parsing` state across the handoff.
+    pub(super) fn detach_query_keeping(&mut self, keep_sources: &BTreeSet<rg_core::SourceId>) {
+        self.detach_query_inner(Some(keep_sources));
+    }
+
+    fn detach_query_inner(&mut self, keep_sources: Option<&BTreeSet<rg_core::SourceId>>) {
         // A query that already failed is not handed to a successor.
         let reason = if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
             QueryExit::Failed
@@ -124,7 +134,7 @@ impl Engine {
             QueryExit::Superseded
         };
         // A failed query still owes the host its terminal `Failed` action.
-        if let Some(failed) = self.finish_query(reason) {
+        if let Some(failed) = self.finish_query_keeping(reason, keep_sources) {
             self.pending_actions.push_back(failed);
         }
     }
@@ -150,6 +160,14 @@ impl Engine {
     /// Returns the terminal action for the host: `Done` for `Completed`,
     /// `Failed` for a query in the failed phase, otherwise `None`.
     pub(super) fn finish_query(&mut self, exit: QueryExit) -> Option<Action> {
+        self.finish_query_keeping(exit, None)
+    }
+
+    fn finish_query_keeping(
+        &mut self,
+        exit: QueryExit,
+        keep_sources: Option<&BTreeSet<rg_core::SourceId>>,
+    ) -> Option<Action> {
         if exit != QueryExit::Completed {
             self.clear_pending_manifests();
             self.residency.rollback();
@@ -157,7 +175,7 @@ impl Engine {
         self.settle_residency();
         let Some(mut q) = self.query.take() else {
             if !matches!(exit, QueryExit::Superseded | QueryExit::Completed) {
-                self.apply_exit(exit);
+                self.apply_exit(exit, None);
             }
             return None;
         };
@@ -207,7 +225,7 @@ impl Engine {
                     Analytics::None => q.stats.histogram = histogram,
                 }
                 // After `finish`, which fills the leased layers.
-                self.apply_exit(exit);
+                self.apply_exit(exit, None);
                 q.stats.native = self.native_stats;
                 q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
                 return Some(Action::Done {
@@ -221,13 +239,36 @@ impl Engine {
             },
             QueryExit::Superseded | QueryExit::Cancelled => None,
         };
-        self.apply_exit(exit);
+        self.apply_exit(exit, keep_sources);
         action
     }
 
     /// Apply the cleanup table for a query that is already out of `self.query`.
-    pub(super) fn apply_exit(&mut self, reason: QueryExit) {
+    pub(super) fn apply_exit(
+        &mut self,
+        reason: QueryExit,
+        keep_sources: Option<&BTreeSet<rg_core::SourceId>>,
+    ) {
         let plan = reason.plan();
+        let keep = (reason == QueryExit::Superseded)
+            .then_some(keep_sources)
+            .flatten();
+        // Only preserve `Parsing` state and issued COG metadata fetches for
+        // sources that are both still referenced by the superseding query AND
+        // currently have an issued root metadata fetch in flight.
+        let keep_parsing: Option<BTreeSet<rg_core::SourceId>> = keep.map(|k| {
+            self.fetches
+                .values()
+                .filter(|f| {
+                    f.is_metadata()
+                        && f.phase.is_issued()
+                        && f.object == rg_core::ObjectId::ROOT
+                        && k.contains(&f.source())
+                        && self.sources.is_parsing(f.source())
+                })
+                .map(|f| f.source())
+                .collect()
+        });
         // Leases are released after the caller's final `finish` filled the layers.
         self.histogram_cache.release_leases();
         // Subscriptions are owned by this query, the compressed producer is
@@ -268,7 +309,7 @@ impl Engine {
         }
         self.reset_block_uses();
         if plan.drop_parsing {
-            self.sources.drop_parsing();
+            self.sources.drop_parsing_except(keep_parsing.as_ref());
         }
         if plan.discard_unissued {
             self.discard_unissued_fetches();
@@ -284,7 +325,12 @@ impl Engine {
                 let metadata: Vec<_> = self
                     .fetches
                     .iter()
-                    .filter(|(_, f)| f.is_metadata())
+                    .filter(|(_, f)| {
+                        f.is_metadata()
+                            && !(keep_parsing.as_ref().is_some_and(|k| k.contains(&f.source()))
+                                && f.phase.is_issued()
+                                && f.object == rg_core::ObjectId::ROOT)
+                    })
                     .map(|(&id, _)| id)
                     .collect();
                 for id in metadata {
@@ -1017,7 +1063,7 @@ mod tests {
 
             if completed {
                 engine.query = None;
-                engine.apply_exit(e.exit);
+                engine.apply_exit(e.exit, None);
             } else {
                 assert!(engine.query.is_some(), "{ctx}");
                 engine.finish_query(e.exit);
@@ -1077,5 +1123,69 @@ mod tests {
             }
             engine.assert_arena_accounting();
         }
+    }
+
+    #[test]
+    fn supersede_preserves_inflight_metadata_fetches_for_shared_sources() {
+        use crate::WorkBudget;
+        let mut engine = Engine::new(Config::default());
+        let shared = SourceId(1);
+        let dropped = SourceId(2);
+        let added = SourceId(3);
+
+        // Query 1: probes `shared` and `dropped`. Poll until both header GETs are issued.
+        engine.submit_probe(&[shared, dropped]);
+        let mut issued = std::collections::BTreeMap::new();
+        for _ in 0..4 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch { id, source, .. } => {
+                    issued.insert(source, id);
+                }
+                Action::Idle => break,
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+        assert_eq!(issued.len(), 2);
+        let shared_fid = issued[&shared];
+        let dropped_fid = issued[&dropped];
+
+        // Query 2 supersedes Query 1, sharing `shared`, dropping `dropped`, and adding `added`.
+        engine.submit_probe(&[shared, added]);
+
+        // `shared`'s in-flight metadata fetch and Parsing state survive; `dropped` is cancelled.
+        assert!(
+            engine.fetches.contains_key(&shared_fid),
+            "shared source's in-flight metadata fetch must survive supersede"
+        );
+        assert!(
+            !engine.fetches.contains_key(&dropped_fid),
+            "unshared source's metadata fetch must be cancelled on supersede"
+        );
+        assert!(
+            engine.sources.parser_mut(shared).is_some(),
+            "shared source's Parsing state must survive supersede"
+        );
+        assert!(
+            engine.sources.parser_mut(dropped).is_none(),
+            "unshared source's Parsing state must be dropped on supersede"
+        );
+
+        // Polling Query 2 emits Cancel for `dropped` and Fetch only for `added` (NOT a duplicate for `shared`).
+        let mut saw_cancel_dropped = false;
+        let mut fetched_sources = Vec::new();
+        for _ in 0..8 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Cancel { id } if id == dropped_fid => saw_cancel_dropped = true,
+                Action::Fetch { source, .. } => fetched_sources.push(source),
+                Action::Idle => break,
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+        assert!(saw_cancel_dropped, "expected Cancel for dropped source");
+        assert_eq!(
+            fetched_sources,
+            vec![added],
+            "must only fetch newly added source, not re-fetch shared source"
+        );
     }
 }

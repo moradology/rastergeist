@@ -290,7 +290,14 @@ export class StacViewportController {
       // The accelerator shares the search deadline. A missing, slow or corrupt pack
       // leaves uncovered sources on the ordinary parser path.
       void this._readHeaderPacks(bounds, query, wait.signal);
-      const pending = this.catalog.ensureCoverage(bounds, { ...query, force: forceStac, signal: wait.signal });
+      const onPage = () => {
+        if (seq !== this._seq) return;
+        const page1Built = this._build(this.getBounds(), effectiveOpts);
+        if (page1Built.scenes.length) {
+          this.renderMosaic(page1Built, { phase: "preview", seq, searched: false });
+        }
+      };
+      const pending = this.catalog.ensureCoverage(bounds, { ...query, force: forceStac, signal: wait.signal, onPage });
       // Abandon the superseded wait only now, after this refresh had the chance to join its search.
       abandonPrevious();
       const result = await pending;

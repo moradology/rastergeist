@@ -3288,6 +3288,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         start: offset,
         end: offset + len,
         validator: reqValidator,
+        allowUnvalidated: reqValidator == null && offset === 0n,
         signal: ctrl.signal,
       });
       if (stale()) return;
@@ -3371,6 +3372,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       abi.responseHeaders(headers);
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
+      if (resp.status === 412 || /validator changed/i.test(err.message ?? "")) {
+        void byteCache.expire?.({ url: href.href, revision });
+      }
       cause = resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
         : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : err.message || "Range response rejected";

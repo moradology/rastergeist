@@ -1875,7 +1875,7 @@ export class LazyStacCatalog {
                 planned.waits.push(this.wait(search, opts.signal));
             }
             for (const { cells, level, view, force } of planned.toStart) {
-                const search = this.startSearch(params, cells, level, view, timeoutMs, force);
+                const search = this.startSearch(params, cells, level, view, timeoutMs, force, opts.onPage);
                 relied.push(search);
                 planned.waits.push(this.wait(search, opts.signal));
             }
@@ -2149,7 +2149,7 @@ export class LazyStacCatalog {
             partial,
         };
     }
-    startSearch(params, cells, level, view, timeoutMs, force = false) {
+    startSearch(params, cells, level, view, timeoutMs, force = false, onPage) {
         const bounds = cellBounds(cells, level);
         // Gap-fill covers only the viewport part of this search, never its padding.
         const gapView = [
@@ -2159,7 +2159,7 @@ export class LazyStacCatalog {
             Math.min(bounds[3], view[3]),
         ];
         const req = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
-        return this.launch(params, cells, level, timeoutMs, undefined, (signal) => this.discover(params, cells, level, gapView, req, signal, force), gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined);
+        return this.launch(params, cells, level, timeoutMs, undefined, (signal) => this.discover(params, cells, level, gapView, req, signal, force, onPage), gapView[2] > gapView[0] && gapView[3] > gapView[1] ? gapView : undefined);
     }
     /**
      * A truncated first page already cached for exactly these cells answers for `task.view` once
@@ -2241,7 +2241,7 @@ export class LazyStacCatalog {
      * was truncated and holes remain in `view`. Everything is cached at once; an abort caches
      * nothing.
      */
-    async discover(params, cells, level, view, req, signal, force = false) {
+    async discover(params, cells, level, view, req, signal, force = false, onPage) {
         const generation = this.catalogGeneration;
         const first = await this.request(req, signal);
         this.assertLive(generation, signal);
@@ -2255,6 +2255,10 @@ export class LazyStacCatalog {
         if (!complete && gapEnabled) {
             const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
             if (followUp) {
+                if (onPage && first.features.length) {
+                    this.cacheItems(first.features, undefined, metas);
+                    onPage(first.features);
+                }
                 failed = await this.fillGaps(params, view, found, followUp, reused, metas, signal, generation);
             }
         }

@@ -1506,7 +1506,7 @@ impl Engine {
 
         let queued = self.sources.queued_sources();
         if !queued.is_empty() {
-            if let Some(idx) = self.fair_position(queued) {
+            if let Some(idx) = self.header_position(&queued) {
                 let (source, offset, len) = self.sources.take_queued(idx).unwrap();
                 self.preempt_background_for(source);
                 let id = self.alloc_fetch_id();
@@ -1756,6 +1756,25 @@ impl Engine {
         let tok = FragToken(self.next_frag_token);
         self.next_frag_token += 1;
         tok
+    }
+
+    /// Next queued metadata range to dispatch during Phase 1 discovery.
+    /// For mosaics, dispatch top-most scenes first (descending painter index),
+    /// fetching all bands of scene `i` before scene `i - 1` (preserving band
+    /// order within each scene). Non-mosaic queries preserve queue order.
+    fn header_position(&self, sources: &[SourceId]) -> Option<usize> {
+        let budget = self.budget();
+        let Some(slots) = self.query.as_ref().and_then(|q| q.mosaic_slots.as_ref()) else {
+            return sources
+                .iter()
+                .position(|&s| budget.foreground_fits(self.network.origin(s)));
+        };
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| budget.foreground_fits(self.network.origin(**s)))
+            .max_by_key(|(pos, s)| (slots.owner(**s), std::cmp::Reverse(*pos)))
+            .map(|(pos, _)| pos)
     }
 
     /// First dispatchable queued GET, in order. A mosaic instead gives the next
@@ -2192,5 +2211,73 @@ impl Engine {
         }
         (u128::from(self.cfg.worker_decode_bytes_per_sec) * encoded / decoded.max(1))
             .clamp(1, u128::from(u64::MAX)) as u64
+    }
+}
+
+#[cfg(test)]
+mod header_order_tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_header_fetches_dispatch_topmost_scene_first_with_all_bands() {
+        let mut cfg = Config::default();
+        cfg.max_inflight_fetches = 16;
+        let mut engine = Engine::new(cfg);
+        let camera = rg_plan::Camera3857 {
+            bounds: [0.0, 0.0, 100.0, 100.0],
+            width: 256,
+            height: 256,
+        };
+        // 3 painter-ordered scenes (0 = bottom, 1 = middle, 2 = top), 2 bands each.
+        let scenes = vec![
+            rg_mosaic::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(10), 0),
+                    InputBinding::auto(SourceId(11), 0),
+                ],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+            rg_mosaic::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(20), 0),
+                    InputBinding::auto(SourceId(21), 0),
+                ],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+            rg_mosaic::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(30), 0),
+                    InputBinding::auto(SourceId(31), 0),
+                ],
+                bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            },
+        ];
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        engine.submit_native_mosaic(
+            scenes,
+            camera,
+            program,
+            std::collections::BTreeMap::new(),
+        );
+        let mut dispatched = Vec::new();
+        for _ in 0..16 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch { source, .. } => dispatched.push(source),
+                Action::Idle => break,
+                other => panic!("unexpected action during header discovery: {other:?}"),
+            }
+        }
+        assert_eq!(
+            dispatched,
+            vec![
+                SourceId(30),
+                SourceId(31),
+                SourceId(20),
+                SourceId(21),
+                SourceId(10),
+                SourceId(11),
+            ],
+            "top-most scene's bands must all dispatch before lower scenes"
+        );
     }
 }
