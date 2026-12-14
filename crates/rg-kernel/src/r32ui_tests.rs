@@ -534,7 +534,7 @@ fn fallback_clamp_and_div_match_scalar_with_aliased_registers() {
                 frame.f[0].0[i] = f32::from_bits(FLOATS[i % FLOATS.len()]);
             }
             let original = frame.f[0].0;
-            quad::frame_clamp(&mut frame, d, 0, lo, hi);
+            quad::frame_clamp(&mut frame, d, 0, lo, hi, LANES);
             for (i, v) in original.into_iter().enumerate() {
                 let expected = if v < lo {
                     lo

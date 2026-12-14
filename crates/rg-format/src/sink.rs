@@ -385,16 +385,7 @@ impl RowSink {
             self.spec.packed_mask() && self.watermark == self.height && !self.is_window()
         );
         let width = self.spec.width as usize;
-        for y in (0..self.height as usize).rev() {
-            for x in (0..width).rev() {
-                let packed = self.buf[y * self.stride + x / 8];
-                self.buf[y * width + x] = if packed & (0x80 >> (x % 8)) != 0 {
-                    255
-                } else {
-                    0
-                };
-            }
-        }
+        expand(&mut self.buf, width, self.height as usize, self.stride);
         self.stride = width;
         self.limit = self.buf.len();
         self.written = self.limit;
@@ -422,5 +413,70 @@ impl RowSink {
         );
         &self.buf[rows.start as usize * self.stride - self.base
             ..rows.end as usize * self.stride - self.base]
+    }
+}
+
+// Packed mask expansion is MSB first, independent of host byte order.
+#[inline]
+fn expand_byte(byte: u8) -> [u8; 8] {
+    const BITS: u64 = 0x0102_0408_1020_4080;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // Bias each isolated bit so a set bit reaches 0x80 without carrying.
+    let biased = (u64::from_ne_bytes([byte; 8]) & BITS) + (HIGH - BITS);
+    (((biased & HIGH) >> 7) * 255).to_le_bytes()
+}
+
+fn expand(buf: &mut [u8], width: usize, height: usize, stride: usize) {
+    // The packed rows share the output allocation. Work backwards and read
+    // every source byte for a group before overwriting any part of it.
+    for y in (0..height).rev() {
+        let src = y * stride;
+        let dst = y * width;
+        let mut n = width / 8;
+        if width % 8 != 0 {
+            let last = expand_byte(buf[src + n]);
+            buf[dst + n * 8..dst + width].copy_from_slice(&last[..width % 8]);
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        while n >= 2 {
+            use core::arch::wasm32::*;
+            n -= 2;
+            let a = u8x16_splat(buf[src + n]);
+            let b = u8x16_splat(buf[src + n + 1]);
+            let pair = i64x2_shuffle::<0, 2>(a, b);
+            let bits = u64x2_splat(0x0102_0408_1020_4080);
+            let expanded = i8x16_eq(v128_and(pair, bits), bits);
+            let out = &mut buf[dst + n * 8..dst + n * 8 + 16];
+            // SAFETY: the slice bounds check guarantees 16 writable bytes.
+            // v128_store permits unaligned addresses.
+            unsafe { v128_store(out.as_mut_ptr().cast(), expanded) };
+        }
+        while n != 0 {
+            n -= 1;
+            let bytes = expand_byte(buf[src + n]);
+            buf[dst + n * 8..dst + n * 8 + 8].copy_from_slice(&bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn in_place_msb_rows_ignore_padding() {
+        for width in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
+            let stride = width.div_ceil(8);
+            let height = 256;
+            let packed: Vec<_> = (0..stride * height).map(|i| (i * 73) as u8).collect();
+            let mut buf = vec![0xab; width * height];
+            buf[..packed.len()].copy_from_slice(&packed);
+            expand(&mut buf, width, height, stride);
+            for (row, src) in buf.chunks_exact(width).zip(packed.chunks_exact(stride)) {
+                for (x, &byte) in row.iter().enumerate() {
+                    assert_eq!(byte, ((src[x / 8] >> (7 - x % 8)) & 1) * 255);
+                }
+            }
+        }
     }
 }

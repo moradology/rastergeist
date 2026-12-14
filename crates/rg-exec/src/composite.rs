@@ -455,35 +455,13 @@ fn contribute(
 
                         let dst_v = &mut masked_values[slot * w..(slot + 1) * w];
                         let dst_m = &mut masked_valid[slot * w..(slot + 1) * w];
-                        for i in 0..w {
-                            let moff = mband.byte_offset(i, mbps);
-                            let mraw = decode_sample_f64(
-                                &mband.bytes[moff..moff + mbps],
-                                mspec.sample_type,
-                                mspec.byte_order,
-                            );
-                            if mraw == 0.0 {
-                                dst_v[i] = 0.0;
-                                dst_m[i] = 0;
-                                continue;
-                            }
-                            let voff = vband.byte_offset(i, vbps);
-                            let raw = decode_sample_f64(
-                                &vband.bytes[voff..voff + vbps],
-                                vspec.sample_type,
-                                vspec.byte_order,
-                            );
-                            if vspec
-                                .nodata
-                                .is_some_and(|nd| raw == nd || (raw.is_nan() && nd.is_nan()))
-                            {
-                                dst_v[i] = 0.0;
-                                dst_m[i] = 0;
-                            } else {
-                                dst_v[i] = raw as f32;
-                                dst_m[i] = 0xff;
-                            }
-                        }
+                        rg_kernel::composite::load_masked_row(
+                            (vband, vspec.sample_type, vspec.byte_order),
+                            (mband, mspec.sample_type, mspec.byte_order),
+                            vspec.nodata,
+                            dst_v,
+                            dst_m,
+                        );
                     }
                     let mut views = vec![RowView::Invalid; slots];
                     for slot in 0..slots {
