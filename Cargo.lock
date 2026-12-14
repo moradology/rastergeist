@@ -70,17 +70,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cogzilla-proj"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03bee41fa0de0c69e5d901361c10db2fc87bfc814e430dbbae93ef03ac00abb3"
-dependencies = [
- "cogzilla-raster",
- "cogzilla-rt",
- "thiserror",
-]
-
-[[package]]
 name = "cogzilla-raster"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -185,6 +174,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -212,6 +207,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+dependencies = [
+ "pure-proj-core",
+ "pure-proj-sensor",
+ "thiserror",
+]
+
+[[package]]
+name = "pure-proj-core"
+version = "0.1.0"
+source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "pure-proj-sensor"
+version = "0.1.0"
+source = "git+https://github.com/moradology/pure-proj?rev=7169931#7169931dd42c9cca4e731de545e457c4081f3930"
+dependencies = [
+ "libm",
+ "pure-proj-core",
 ]
 
 [[package]]
@@ -259,9 +281,9 @@ name = "rg-exec"
 version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "pure-proj",
  "rg-core",
  "rg-decode",
  "rg-expr",
@@ -306,9 +328,9 @@ name = "rg-georef"
 version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "pure-proj",
  "rg-core",
  "rg-format",
  "thiserror",
@@ -343,9 +365,9 @@ dependencies = [
 name = "rg-mesh"
 version = "0.1.0"
 dependencies = [
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "pure-proj",
  "rg-core",
  "rg-georef",
 ]
@@ -355,9 +377,9 @@ name = "rg-mosaic"
 version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "pure-proj",
  "rg-core",
  "rg-georef",
  "rg-mesh",
@@ -370,9 +392,9 @@ name = "rg-plan"
 version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "pure-proj",
  "rg-core",
  "rg-expr",
  "rg-format",
@@ -386,10 +408,10 @@ dependencies = [
 name = "rg-session"
 version = "0.1.0"
 dependencies = [
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
  "httpdate",
+ "pure-proj",
  "rg-core",
  "rg-exec",
  "rg-expr",
@@ -402,10 +424,10 @@ dependencies = [
 name = "rg-sim"
 version = "0.1.0"
 dependencies = [
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
  "flate2",
+ "pure-proj",
  "rg-core",
  "rg-decode",
  "rg-exec",

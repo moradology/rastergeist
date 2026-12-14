@@ -15,12 +15,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     write_geotiff_with_options,
 };
 use cogzilla_tiff::{CogIndex, parse_cog};
+use pure_proj::CrsModel;
 use rg_core::{FetchId, SourceId, TileCoord, WorkBudget, r32ui};
 use rg_exec::{Action, Config, Engine, MosaicScene, ResponseMeta};
 use rg_expr::{Expr, Program};
@@ -149,7 +149,7 @@ fn reference_value(f: &SceneFixture, ifd: u16, x: u32, y: u32) -> u16 {
 }
 
 fn scene_spec(f: &SceneFixture) -> MosaicScene {
-    let src = CrsModel::from_epsg(f.epsg).unwrap();
+    let src = CrsModel::from_epsg(u32::from(f.epsg)).unwrap();
     let mut bounds = [
         f64::INFINITY,
         f64::INFINITY,
@@ -158,7 +158,11 @@ fn scene_spec(f: &SceneFixture) -> MosaicScene {
     ];
     for x in [f.bbox[0], f.bbox[2]] {
         for y in [f.bbox[1], f.bbox[3]] {
-            let (x, y) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
+            let (x, y) = src
+                .transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(x, y)
+                .ok()
+                .unwrap();
             bounds[0] = bounds[0].min(x - 1000.);
             bounds[1] = bounds[1].min(y - 1000.);
             bounds[2] = bounds[2].max(x + 1000.);
@@ -172,10 +176,14 @@ fn scene_spec(f: &SceneFixture) -> MosaicScene {
 }
 
 fn camera_centered_on_utm(epsg: u16, bbox: [f64; 4], half_span: f64) -> Camera3857 {
-    let src = CrsModel::from_epsg(epsg).unwrap();
+    let src = CrsModel::from_epsg(u32::from(epsg)).unwrap();
     let mx = 0.5 * (bbox[0] + bbox[2]);
     let my = 0.5 * (bbox[1] + bbox[3]);
-    let (cx, cy) = src.transform_point(&CrsModel::Epsg3857, mx, my).unwrap();
+    let (cx, cy) = src
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(mx, my)
+        .ok()
+        .unwrap();
     Camera3857 {
         bounds: [
             cx - half_span,
@@ -248,7 +256,9 @@ fn build_s3() -> (Vec<SceneFixture>, Camera3857) {
     ];
     let geo = CrsModel::from_epsg(4326).unwrap();
     let (cx, cy) = geo
-        .transform_point(&CrsModel::Epsg3857, -120.0, 39.0)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-120.0, 39.0)
+        .ok()
         .unwrap();
     let half_span = 18_000.0;
     let camera = Camera3857 {
@@ -275,7 +285,9 @@ fn build_s4() -> (Vec<SceneFixture>, Camera3857) {
     ];
     let geo = CrsModel::from_epsg(4326).unwrap();
     let (cx, cy) = geo
-        .transform_point(&CrsModel::Epsg3857, -120.0, 38.92)
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(-120.0, 38.92)
+        .ok()
         .unwrap();
     let half_span = 16_000.0;
     let camera = Camera3857 {
@@ -829,8 +841,12 @@ fn run_scenario_with(
 fn world_point(f: &SceneFixture, x: f64, y: f64) -> [f64; 2] {
     let m = &f.cog.ifds[0];
     let (sx, sy) = m.pixel_to_crs.forward(x, y);
-    let src = CrsModel::from_geo_keys(&f.cog.geo_keys).unwrap();
-    let (wx, wy) = src.transform_point(&CrsModel::Epsg3857, sx, sy).unwrap();
+    let src = rg_georef::crs_from_geo_keys(&f.cog.geo_keys).unwrap();
+    let (wx, wy) = src
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(sx, sy)
+        .ok()
+        .unwrap();
     [wx, wy]
 }
 

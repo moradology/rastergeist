@@ -1,7 +1,7 @@
 //! Header-only probes, `EPSG:3857` source footprints, and exact `value @ cursor` inspection
 //! served from the engine's warm decoded block cache (no fetches, no re-render).
 
-use cogzilla_proj::CrsModel;
+use pure_proj::CrsModel;
 use rg_core::mercator::wrap_x;
 use rg_core::{F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
@@ -111,7 +111,10 @@ fn inspect(
         let cog = sources.index(b.source)?;
         let crs = sources.crs(b.source)?;
         let point = crs.and_then(|crs| {
-            let p = CrsModel::Epsg3857.transform_point(&crs, x, y)?;
+            let p = CrsModel::WEB_MERCATOR
+                .transformer_to(&crs)
+                .point(x, y)
+                .ok()?;
             Some((crs, p))
         });
         points.push((cog, point));

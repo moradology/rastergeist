@@ -200,11 +200,12 @@ pub enum CompositeGrid {
 fn resolution(meta: &ReprojPlanMeta, (x, y): (f64, f64)) -> Option<f64> {
     let src = &meta.src_crs_models[0];
     let grid = &meta.src_grids[0];
-    let (x, y) = meta.dst_crs.transform_point(src, x, y)?;
+    let (x, y) = meta.dst_crs.transformer_to(src).point(x, y).ok()?;
     let (u, v) = grid.unproject_in_crs(src, x, y);
+    let to_dst = src.transformer_to(&meta.dst_crs);
     let project = |u, v| {
         let (x, y) = grid.project_edge(u, v);
-        src.transform_point(&meta.dst_crs, x, y)
+        to_dst.point(x, y).ok()
     };
     let (x, y) = project(u, v)?;
     let (xx, xy) = project(u + 1., v)?;

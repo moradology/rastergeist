@@ -1,8 +1,8 @@
 //! GeoTIFF registration and the pixel-edge coordinate system shared by all renderers.
 use crate::{InputBinding, PlanError};
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::CogIndex;
+use pure_proj::CrsModel;
 use rg_core::SourceId;
 use rg_core::mercator::{WORLD, wrap_near};
 use std::cell::OnceCell;
@@ -180,6 +180,13 @@ impl GeoGrid {
 
     pub fn tile_shape(&self) -> (u32, u32) {
         self.tile_shape
+    }
+
+    /// True when this grid is at full (unreduced) base resolution, so `pixel_to_crs`
+    /// is identical to `base_affine` and `unproject` performs no overview rescaling.
+    #[inline]
+    pub fn is_unreduced(&self) -> bool {
+        self.width == self.base_size[0] && self.height == self.base_size[1]
     }
 
     pub fn decimation(&self) -> f64 {

@@ -4,45 +4,6 @@
 use super::*;
 use std::f64::consts::{LN_2, TAU};
 
-/// Direct composition on the display band. Outside it the caller uses the
-/// general checked transform, including its exact pole singularity handling.
-pub(crate) fn polar_mercator(
-    ps: &cogzilla_proj::PolarStereographic,
-    x: f64,
-    y: f64,
-) -> Option<Point> {
-    let dx = x - ps.false_easting;
-    let dy = y - ps.false_northing;
-    let t = dx.hypot(dy) * ps.unit / ps.scale_factor;
-    // The display caps have t around 0.044 and 23. Limit the shortcut to
-    // terrestrial eccentricities and a small margin around both caps.
-    if !(1. / 32. ..=32.).contains(&t) || !(0. ..=0.1).contains(&ps.e) {
-        return None;
-    }
-    let ellipsoidal = -t.ln();
-    let mut psi = ellipsoidal;
-    // Spherical isometric latitude satisfies psi - e*atanh(e*tanh(psi)) =
-    // -ln(t). Here |initial residual| <= 0.011 and the derivative >= 0.99;
-    // two Newton corrections give double precision inside the display band.
-    let e2 = ps.e * ps.e;
-    let mut sin_lat = (1. - t * t) / (1. + t * t);
-    for i in 0..2 {
-        if i != 0 {
-            sin_lat = psi.tanh();
-        }
-        let es = ps.e * sin_lat;
-        let residual = psi - ellipsoidal - ps.e * es.atanh();
-        psi -= residual * (1. - es * es) / (1. - e2);
-    }
-    let sign = if ps.south { -1. } else { 1. };
-    let mut lon = ps.lon0 + dx.atan2(-sign * dy);
-    if lon.abs() > TAU * 0.5 {
-        lon = (lon + TAU * 0.5).rem_euclid(TAU) - TAU * 0.5;
-    }
-    let radius = WORLD / TAU;
-    Some([lon * radius, sign * psi * radius])
-}
-
 pub(crate) struct PolarRing {
     pub(super) cap_y: f64,
     pole: Point,
@@ -75,9 +36,10 @@ impl PolarRing {
 
     pub(super) fn for_ifd(proj: &Projection) -> Option<Self> {
         let (pole, cap) = proj.concentric_polar_cap()?;
+        let to_src = pure_proj::Transformer::new(CrsModel::WEB_MERCATOR, &*proj.src);
         let radius = |y| {
             proj.points.set(proj.points.get() + 1);
-            let (x, y) = CrsModel::Epsg3857.transform_point(&proj.src, 0., y)?;
+            let (x, y) = to_src.point(0., y).ok()?;
             Some((x - pole[0]).hypot(y - pole[1]))
         };
         let ring = Self {

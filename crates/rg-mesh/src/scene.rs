@@ -23,8 +23,8 @@
 //! copies.
 use crate::mesh::{self, GeometryKey, MeshConfig, MeshVertex};
 use crate::{Camera3857, MeshLevel, NativeView, Projection};
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::CogIndex;
+use pure_proj::CrsModel;
 use rg_core::{Rect, SourceId};
 use rg_georef::{
     Footprint, GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, SourceGrids,
@@ -235,7 +235,7 @@ pub fn plan_scene_mesh(
     };
     let grids = source_grids(sources, inputs)?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
-    let src = CrsModel::from_geo_keys(&grids[&primary].cog.geo_keys)?;
+    let src = rg_georef::crs_from_geo_keys(&grids[&primary].cog.geo_keys)?;
     let compatible = compatible_levels(&grids, inputs)?;
     let scene = SceneInputs {
         grids: &grids,

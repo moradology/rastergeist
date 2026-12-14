@@ -13,7 +13,7 @@ Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 
 - **Primitive SSA DAG + CSE + 256-lane SIMD128 VM:** Compose expressions from primitives (`+`, `-`, `*`, `/`, `>`, `<`, `where`, `clamp`, `abs`, `sqrt`, `log10`, `coalesce`); CSE deduplicates band loads and repeated subexpressions automatically with an explicit 3-state validity algebra (never `NaN`-as-nodata).
 - **Exact liveness & Belady's MIN arena:** Static bipartite graph (`source blocks ↔ output units`) with atomic consumer-side admission, engine-wide warm LRU cache, reusable block/fragment buffer pools, and streaming HTTP range coalescing ($O(1)$ gap discard).
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
-- **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `cogzilla-raster`, `cogzilla-proj` (`fill_adaptive_grid`), `cogzilla-tiff` (sans-IO sparse COG parser), and `cogzilla-codec`.
+- **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `cogzilla-raster`, `pure-proj` (scanline `Warp` + `Transformer::points_soa`), `cogzilla-tiff` (sans-IO sparse COG parser), and `cogzilla-codec`.
 
 ## Quick Embed
 

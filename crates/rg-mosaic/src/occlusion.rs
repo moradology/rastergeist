@@ -29,8 +29,8 @@
 //! smooth curves at tile scale, which cannot enclose a block's interior
 //! without crossing its stencil. Results are identical to the per-pixel
 //! reference (`exclude_occluded_reference`, used by the differential tests).
-use cogzilla_proj::CrsModel;
 use cogzilla_tiff::CogIndex;
+use pure_proj::CrsModel;
 use rg_core::Rect;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend};
 use rg_georef::{PlanError, Point};
@@ -75,7 +75,7 @@ impl Occluder {
             .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
             .clone();
         Ok(Some(Self {
-            src: CrsModel::from_geo_keys(&cog.geo_keys)?,
+            src: rg_georef::crs_from_geo_keys(&cog.geo_keys)?,
             grid,
             bbox,
         }))
@@ -83,7 +83,10 @@ impl Occluder {
 
     /// Full-resolution pixel-edge coordinates of a Mercator point.
     fn uv(&self, [x, y]: Point) -> Option<Point> {
-        let (sx, sy) = CrsModel::Epsg3857.transform_point(&self.src, x, y)?;
+        let (sx, sy) = CrsModel::WEB_MERCATOR
+            .transformer_to(&self.src)
+            .point(x, y)
+            .ok()?;
         let (u, v) = self.grid.unproject_in_crs(&self.src, sx, sy);
         Some([u, v])
     }

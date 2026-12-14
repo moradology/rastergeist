@@ -15,7 +15,7 @@ pub enum PlanError {
     #[error("source {0:?} missing recognizable EPSG/CRS for reprojection")]
     MissingSourceCrs(SourceId),
     #[error("CRS error: {0}")]
-    Proj(#[from] cogzilla_proj::ProjError),
+    Proj(#[from] pure_proj::CrsError),
     #[error("native grid mismatch for source {source_id:?} at primary IFD {primary_ifd}: {reason}")]
     GridMismatch {
         source_id: SourceId,

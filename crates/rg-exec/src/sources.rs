@@ -651,7 +651,7 @@ impl SourceTable {
         Some(
             crs.get_or_init(|| {
                 cog.has_geo_transform()
-                    .then(|| CrsModel::from_geo_keys(&cog.geo_keys).ok())
+                    .then(|| rg_georef::crs_from_geo_keys(&cog.geo_keys).ok())
                     .flatten()
             })
             .clone(),

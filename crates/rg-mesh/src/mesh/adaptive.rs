@@ -85,10 +85,12 @@ impl Builder<'_, '_> {
         };
         // In these two CRSs a cap is an affine level set in source pixel space,
         // even for rotated TIFFs or an endpoint beyond a geographic pole.
-        let level = match *self.proj.src {
-            CrsModel::Epsg3857 => Some(target),
-            CrsModel::Geographic => Some(f64::from(sign) * MAX_LAT),
-            _ => None,
+        let level = if self.proj.src.is_web_mercator() && self.proj.src.datum_bridge().is_wgs84() {
+            Some(target)
+        } else if self.proj.src.is_wgs84_degrees() {
+            Some(f64::from(sign) * MAX_LAT)
+        } else {
+            None
         };
         let mut p = if let Some(level) = level {
             let (a, b) = (ordinate(inside), ordinate(outside));

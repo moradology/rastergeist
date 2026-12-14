@@ -4,12 +4,14 @@
 
 mod binding;
 mod bounds3857;
+mod crs;
 mod error;
 mod footprint;
 mod grid;
 mod native;
 mod overview;
 mod point;
+pub use crs::{crs_from_geo_keys, pure_affine};
 pub use point::{PointBlock, PointRead, point_block};
 
 pub use binding::{IfdChoice, InputBinding, ResolvedBinding};

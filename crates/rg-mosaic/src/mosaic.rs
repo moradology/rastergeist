@@ -1880,9 +1880,9 @@ impl MosaicPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_proj::CrsModel;
     use cogzilla_raster::Affine2D;
     use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use pure_proj::CrsModel;
     use std::ops::Range;
 
     const RES: f64 = 10.;
@@ -2067,8 +2067,10 @@ mod tests {
     #[test]
     fn a_planned_regular_seam_cancels_in_the_upper_outline() {
         let mercator = |lon: f64, lat: f64| {
-            CrsModel::Geographic
-                .transform_point(&CrsModel::Epsg3857, lon, lat)
+            CrsModel::WGS84
+                .transformer_to(&CrsModel::WEB_MERCATOR)
+                .point(lon, lat)
+                .ok()
                 .unwrap()
         };
         let (x0, y0) = mercator(10., 49.9936);
@@ -2253,12 +2255,13 @@ mod tests {
 
     fn project(epsg: u16, lon: f64, lat: f64) -> [f64; 2] {
         let crs = if epsg == 4326 {
-            CrsModel::Geographic
+            CrsModel::WGS84
         } else {
-            CrsModel::from_epsg(epsg).unwrap()
+            CrsModel::from_epsg(u32::from(epsg)).unwrap()
         };
-        let (x, y) = CrsModel::Geographic
-            .transform_point(&crs, lon, lat)
+        let (x, y) = CrsModel::WGS84
+            .transformer_to(&crs)
+            .point(lon, lat)
             .unwrap();
         [x, y]
     }
@@ -2336,13 +2339,10 @@ mod tests {
         let [x, y] = project(3857, -120., 37.);
         let run = |epsg, pad_m, dx, dy, size| {
             let lower = scene(3857, [x, y + 16.], 16, 16, [1., 1.]);
-            let crs = CrsModel::from_epsg(epsg).unwrap();
-            let (west, north) = CrsModel::Epsg3857
-                .transform_point(&crs, x - pad_m, y + 16. + pad_m)
-                .unwrap();
-            let (east, south) = CrsModel::Epsg3857
-                .transform_point(&crs, x + 16. + pad_m, y - pad_m)
-                .unwrap();
+            let crs = CrsModel::from_epsg(u32::from(epsg)).unwrap();
+            let to_crs = pure_proj::Transformer::new(CrsModel::WEB_MERCATOR, &crs);
+            let (west, north) = to_crs.point(x - pad_m, y + 16. + pad_m).unwrap();
+            let (east, south) = to_crs.point(x + 16. + pad_m, y - pad_m).unwrap();
             let upper = scene(
                 epsg,
                 [west, north],
@@ -3162,10 +3162,7 @@ mod tests {
             .copied()
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("");
-        assert!(
-            msg.contains("non-paged"),
-            "unexpected panic message: {msg}"
-        );
+        assert!(msg.contains("non-paged"), "unexpected panic message: {msg}");
 
         // Empty mosaic keeps coarse_preview = true.
         let (_, empty_ready) = run_paged(&[], true, true);
@@ -3222,10 +3219,7 @@ mod tests {
                 }
             };
             let cached_masks = ready.masks.expect("analytics masks");
-            let uncached_masks = ready
-                .layout
-                .clip_masks(camera, &sources, &scenes)
-                .unwrap();
+            let uncached_masks = ready.layout.clip_masks(camera, &sources, &scenes).unwrap();
             assert_eq!(
                 cached_masks, uncached_masks,
                 "cached vs uncached masks differed on pass {pass}"

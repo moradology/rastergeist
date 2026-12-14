@@ -753,7 +753,7 @@ mod tests {
         );
         let points = Cell::new(0);
         let proj = Projection {
-            src: Cow::Owned(CrsModel::Epsg3857),
+            src: Cow::Owned(CrsModel::WEB_MERCATOR),
             ifd: &cog.ifds[1],
             grid: Cow::Owned(grid),
             points: &points,

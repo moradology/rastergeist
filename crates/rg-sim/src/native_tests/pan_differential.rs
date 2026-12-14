@@ -2,7 +2,7 @@
 //! strips. A fresh engine with no GPU residency provides the cold reference frame.
 use super::*;
 use crate::registration_tests::shader::fragments;
-use cogzilla_proj::CrsModel;
+use pure_proj::CrsModel;
 use rg_exec::{MosaicResidency, MosaicScene, ResidentPixels};
 use rg_plan::Camera3857;
 
@@ -173,11 +173,15 @@ fn render(
 fn curved_lower_under_resident_mercator_matches_every_pixel_and_sketch() {
     let (lon, lat) = (-120.01, 37.);
     let utm = CrsModel::from_epsg(32610).unwrap();
-    let (e, n) = CrsModel::Geographic
-        .transform_point(&utm, lon, lat)
+    let (e, n) = CrsModel::WGS84
+        .transformer_to(&utm)
+        .point(lon, lat)
+        .ok()
         .unwrap();
-    let (x, y) = CrsModel::Geographic
-        .transform_point(&CrsModel::Epsg3857, lon, lat)
+    let (x, y) = CrsModel::WGS84
+        .transformer_to(&CrsModel::WEB_MERCATOR)
+        .point(lon, lat)
+        .ok()
         .unwrap();
     let files = [
         cog(32610, e - 800., n + 1200., 20., 120, false),

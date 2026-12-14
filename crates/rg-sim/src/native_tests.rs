@@ -219,7 +219,7 @@ fn compare(
 
 #[test]
 fn identity_geotiff_preserves_bits_in_odd_corner_strips_and_warped_patches() {
-    use cogzilla_proj::CrsModel;
+    use pure_proj::CrsModel;
     use rg_exec::OutputSpec;
     use rg_kernel::ResampleMode;
     use rg_plan::ReprojTarget;

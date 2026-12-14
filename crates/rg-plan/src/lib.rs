@@ -1,12 +1,12 @@
 //! Static bipartite query planner (`source blocks <-> output units`), exact liveness
-//! analysis, overview selection, `cogzilla-proj` reprojection planning, and offline Belady's MIN memory/refetch simulator.
+//! analysis, overview selection, `pure-proj` reprojection planning, and offline Belady's MIN memory/refetch simulator.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cogzilla_codec::PlanarConfig;
-use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
+use pure_proj::CrsModel;
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::BlockSpec;
 use rg_format::source::geometry_tile_block_index;
@@ -500,13 +500,22 @@ impl rg_georef::ViewProjection for TargetProjection<'_> {
     }
     fn forward(&self, p: [f64; 2]) -> Option<[f64; 2]> {
         let (x, y) = self.grid.project_edge(p[0], p[1]);
-        let (x, y) = self.src_crs.transform_point(&self.target.dst_crs, x, y)?;
+        let (x, y) = self
+            .src_crs
+            .transformer_to(&self.target.dst_crs)
+            .point(x, y)
+            .ok()?;
         let x = rg_georef::nearest_world_x(&self.target.dst_crs, x, self.center_x);
         Some(self.inverse.forward(x, y).into())
     }
     fn inverse(&self, p: [f64; 2]) -> Option<[f64; 2]> {
         let (x, y) = self.target.dst_pixel_to_crs.forward(p[0], p[1]);
-        let (x, y) = self.target.dst_crs.transform_point(self.src_crs, x, y)?;
+        let (x, y) = self
+            .target
+            .dst_crs
+            .transformer_to(self.src_crs)
+            .point(x, y)
+            .ok()?;
         Some(self.grid.unproject_in_crs(self.src_crs, x, y).into())
     }
 }
@@ -1005,7 +1014,7 @@ impl PlanBuilder {
 }
 
 impl Plan {
-    /// Build a static bipartite plan with full CRS reprojection using `cogzilla-proj::fill_adaptive_grid`.
+    /// Build a static bipartite plan with full CRS reprojection using `pure-proj` scanline `Warp`.
     ///
     /// - Resolves `IfdChoice::Auto` per input via CRS-agnostic Jacobian overview selection.
     /// - Uses a patch-size feasibility ladder (`patch_size -> 32 -> 16`) so zoomed-out or tight-arena
@@ -1058,7 +1067,7 @@ impl Plan {
             let cog = sources
                 .get(&inp.source)
                 .ok_or(PlanError::MissingSource(inp.source))?;
-            let crs = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|err| {
+            let crs = rg_georef::crs_from_geo_keys(&cog.geo_keys).map_err(|err| {
                 if cog.epsg().is_none() {
                     PlanError::MissingSourceCrs(inp.source)
                 } else {

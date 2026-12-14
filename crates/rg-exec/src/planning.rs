@@ -730,8 +730,8 @@ impl Engine {
                         .iter()
                         .flat_map(|s| &s.inputs)
                         .all(|b| self.sources.geometry_confirmed(b.source));
-                    let witness = crate::occlusion::decide_occlusion(
-                        crate::occlusion::OcclusionContext {
+                    let witness =
+                        crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
                             first_valid: layout.kind == rg_core::CompositeKind::FirstValid,
                             dynamic_coverage: self.cfg.dynamic_coverage,
                             lut_opaque: true,
@@ -742,9 +742,8 @@ impl Engine {
                                 && self.cfg.predecode_occlusion
                                 && q.output.format == PixelFormat::R32ui)
                                 .then_some(crate::occlusion::OpacityEvidence::BlockStats),
-                        },
-                    )
-                    .should_prune();
+                        })
+                        .should_prune();
                     acceleration = Some(apply_stats(
                         &mut plan,
                         &q.program,
@@ -779,9 +778,9 @@ impl Engine {
                                         nearest_sampling: true,
                                         geometry_confirmed,
                                         analytics_needs_tile,
-                                        evidence: hidden
-                                            .contains(&tile.tile_id)
-                                            .then_some(crate::occlusion::OpacityEvidence::BlockStats),
+                                        evidence: hidden.contains(&tile.tile_id).then_some(
+                                            crate::occlusion::OpacityEvidence::BlockStats,
+                                        ),
                                     },
                                 )
                                 .should_prune()
@@ -1438,7 +1437,7 @@ impl Engine {
                     let [left, bottom, right, top] = camera.bounds;
                     camera.intersects(camera.bounds)?;
                     rg_plan::CompositeGrid::Viewport(ReprojTarget {
-                        dst_crs: CrsModel::Epsg3857,
+                        dst_crs: CrsModel::WEB_MERCATOR,
                         dst_pixel_to_crs: cogzilla_raster::Affine2D {
                             a: (right - left) / f64::from(camera.width),
                             b: 0.,

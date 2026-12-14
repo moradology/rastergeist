@@ -238,7 +238,7 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
     let cog = parse_cog(&file).unwrap();
     for (resample, halo) in [(ResampleMode::Bilinear, 1), (ResampleMode::Nearest, 0)] {
         let target = ReprojTarget {
-            dst_crs: cogzilla_proj::CrsModel::from_epsg(3857).unwrap(),
+            dst_crs: pure_proj::CrsModel::from_epsg(3857).unwrap(),
             // 3857 metres = source pixels: rows 40.3..201.1 of the first tile row.
             dst_pixel_to_crs: cogzilla_raster::Affine2D::from_gdal([
                 30.25, 1.37, 0.11, 471.7, 0.07, -1.33,

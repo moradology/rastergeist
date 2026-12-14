@@ -19,7 +19,7 @@ fn render(
         .build();
     engine.register_source_index(SourceId(0), index);
     let reproj = scale.map(|a| ReprojTarget {
-        dst_crs: CrsModel::Epsg3857,
+        dst_crs: CrsModel::WEB_MERCATOR,
         dst_pixel_to_crs: Affine2D {
             a,
             b: 0.,

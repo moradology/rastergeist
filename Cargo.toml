@@ -41,13 +41,13 @@ rg-exec = { path = "crates/rg-exec" }
 rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
 
-# Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT)
-# and moradology/cmaps (MIT code; default `catalog` feature embeds third-party
-# colormap data under BSD-3-Clause, Apache-2.0, PSF-2.0, CC-BY-SA-3.0, and
-# LicenseRef-Yorick — see THIRD_PARTY_NOTICES.md).
+# Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT),
+# moradology/pure-proj (MIT), and moradology/cmaps (MIT code; default `catalog`
+# feature embeds third-party colormap data under BSD-3-Clause, Apache-2.0,
+# PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see THIRD_PARTY_NOTICES.md).
 cmaps = "0.1"
 cogzilla-raster = "0.15"
-cogzilla-proj = "0.15"
+pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "7169931" }
 cogzilla-tiff = { version = "0.15", default-features = false }
 cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
 zune-jpeg = "0.4"
