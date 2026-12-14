@@ -3050,3 +3050,89 @@ fn late_join_unread_gap_cap_rejects_oversized_dead_gaps() {
         assert_eq!(stats.http_block_fetches, 0);
     }
 }
+
+#[test]
+fn late_join_gap_budget_resets_across_clean_completion_on_draining_fetch() {
+    // 16x16 grid of 64x64 uint16 tiles (8 KiB each).
+    let files = [single(1024, 64, 17, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let tile = 64 * 64 * 2; // 8 KiB
+    let view = |coords: &[_]| query(&cog, coords, vec![binding(0, 0)], Expr::band(0));
+
+    let mut engine = register(
+        &files,
+        Config {
+            max_inflight_fetches: 2,
+            retain_warm: true,
+            ..Default::default()
+        },
+    );
+    // Coalesce tile (0, 0) and tile (11, 0) into one 12-tile (96 KiB) span.
+    engine.set_coalescing(11 * tile as u64, 128 * 1024, 2, 65536);
+    engine.submit_native(view(&[(0, 0), (11, 0)]));
+    let (id, _, r) = fetch(&mut engine);
+    assert_eq!(r.len(), 12 * tile);
+
+    // Advance cursor to 7 * tile (56 KiB received, 40 KiB remaining).
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.start + 7 * tile])
+        .unwrap();
+
+    // Tighten fixed max_gap_bytes to exactly 1 tile (8 KiB).
+    engine.set_coalescing(tile as u64, 128 * 1024, 2, 65536);
+
+    // Query 1 supersedes Query 0 and late-joins tile (8, 0), exhausting the 1-tile gap budget.
+    engine.submit_native(view(&[(8, 0)]));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    // Feed through end of tile (8, 0): 9 * tile (72 KiB) received, 3 * tile (24 KiB) remaining.
+    // 72 KiB >= 3 * 24 KiB and 24 KiB <= 64 KiB -> fetch survives clean completion as Draining!
+    engine
+        .ingest_bytes(id, &files[0][r.start + 7 * tile..r.start + 9 * tile])
+        .unwrap();
+    let mut done_q1 = false;
+    loop {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::NativeStrip { token, .. } => engine.release(token),
+            Action::Done { .. } => {
+                done_q1 = true;
+                break;
+            }
+            Action::Idle => break,
+            other => panic!("unexpected action during Q1 completion: {other:?}"),
+        }
+    }
+    assert!(done_q1, "Q1 must complete cleanly");
+    assert!(
+        engine.has_fetch(id),
+        "draining tail must survive Q1 clean completion"
+    );
+
+    // Query 2 starts after clean completion (no active query -> detach_all is not called).
+    // Tile (10, 0) is 1 tile past cursor (9 * tile): must late-join with a fresh gap budget!
+    let q2 = view(&[(10, 0)]);
+    let (expected_q2, _) = native_strips(&files, &q2, 42);
+    engine.submit_native(q2.clone());
+    assert!(
+        matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle),
+        "Q2 should late-join the surviving draining fetch with a fresh gap budget"
+    );
+    engine
+        .ingest_bytes(id, &files[0][r.start + 9 * tile..r.start + 11 * tile])
+        .unwrap();
+    let mut pixels = Vec::new();
+    let stats = SimNet::new(1, 5, 20)
+        .drive(&mut engine, |e, a| {
+            match a {
+                Action::NativeStrip { token, data, .. } => {
+                    pixels.extend_from_slice(&data);
+                    e.release(token);
+                }
+                Action::Cancel { id: old } if old == id => {}
+                other => panic!("unexpected action during Q2: {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pixels, expected_q2[&q2.tiles[0].tile_id]);
+    assert_eq!(stats.http_block_fetches, 0);
+}

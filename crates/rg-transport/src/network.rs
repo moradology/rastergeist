@@ -6,9 +6,11 @@ use crate::{NetworkCost, Transport};
 use rg_core::{FetchId, SourceId};
 
 /// Hard ceiling on dead unread-gap bytes a late-joining query may bridge on an
-/// inherited in-flight Range GET. Even on high-BDP links (e.g. 200 Mbps / 80 ms
-/// S3 where BDP = 2 MB), bridging megabytes of unwanted bytes wastes bandwidth
-/// and risks head-of-line stalling behind an older stream.
+/// inherited in-flight Range GET for measured adaptive links (`Schedule::CostBased`).
+/// Even on high-BDP links (e.g. 200 Mbps / 80 ms S3 where BDP = 2 MB), bridging
+/// megabytes of unwanted bytes wastes bandwidth and risks head-of-line stalling
+/// behind an older stream. Manual `Schedule::Fixed` policies and unregistered
+/// origins respect their explicitly configured gap instead.
 pub const MAX_LATE_JOIN_GAP_BYTES: u64 = 256 * 1024;
 
 /// A link parameter: the cold-start prior until a validated transfer measures it.

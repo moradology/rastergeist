@@ -499,20 +499,26 @@ impl Fetch {
         eligible.then(|| block.offset.saturating_sub(self.foreground_claimed_end()))
     }
 
-    /// Only coalesced requests can have gaps. Single-block requests may
-    /// instead be segments of a split or row-window decoder.
+    /// Single-pass eligibility check returning the extra unread gap bytes that
+    /// subscribing `block` would add, or `None` if `block` is ineligible or
+    /// would exceed `max_gap_bytes`.
     ///
     /// A block that adds zero extra gap bytes (already inside the claimed
     /// foreground prefix) is always eligible; otherwise the fetch's cumulative
     /// bridged late-join gap must stay within `max_gap_bytes`.
-    pub fn can_subscribe(&self, block: CoalescedBlock, max_gap_bytes: u64) -> bool {
-        let Some(extra) = self.subscribe_gap_bytes(block) else {
-            return false;
-        };
+    pub fn eligible_subscribe_gap(&self, block: CoalescedBlock, max_gap_bytes: u64) -> Option<u64> {
+        let extra = self.subscribe_gap_bytes(block)?;
         let FetchBody::Blocks(b) = &self.body else {
-            return false;
+            return None;
         };
-        extra == 0 || b.late_join_gap_bytes.saturating_add(extra) <= max_gap_bytes
+        (extra == 0 || b.late_join_gap_bytes.saturating_add(extra) <= max_gap_bytes)
+            .then_some(extra)
+    }
+
+    /// Only coalesced requests can have gaps. Single-block requests may
+    /// instead be segments of a split or row-window decoder.
+    pub fn can_subscribe(&self, block: CoalescedBlock, max_gap_bytes: u64) -> bool {
+        self.eligible_subscribe_gap(block, max_gap_bytes).is_some()
     }
 
     /// Shares still owed bytes.
@@ -797,14 +803,24 @@ impl FetchTable {
         }
     }
 
-    /// Every block fetch becomes a `Detached` tail, a draining one included.
-    pub fn detach_all(&mut self) {
+    /// Reset per-fetch late-join unread-gap accounting at a new query boundary,
+    /// including fetches that survived a clean completion as `Draining` or `Speculative`.
+    pub fn reset_late_join_gaps(&mut self) {
         for f in self.fetches.values_mut() {
             if let FetchBody::Blocks(b) = &mut f.body {
                 b.late_join_gap_bytes = 0;
-                if b.owner != FetchOwner::Speculative {
-                    b.owner = b.idle_owner(f.cursor);
-                }
+            }
+        }
+    }
+
+    /// Every block fetch becomes a `Detached` tail, a draining one included.
+    pub fn detach_all(&mut self) {
+        self.reset_late_join_gaps();
+        for f in self.fetches.values_mut() {
+            if let FetchBody::Blocks(b) = &mut f.body
+                && b.owner != FetchOwner::Speculative
+            {
+                b.owner = b.idle_owner(f.cursor);
             }
         }
     }
@@ -855,14 +871,12 @@ impl FetchTable {
         generation: u32,
         max_gap_bytes: u64,
     ) -> bool {
-        let Some(f) = self
-            .fetches
-            .get_mut(&id)
-            .filter(|f| f.can_subscribe(block, max_gap_bytes))
-        else {
+        let Some(f) = self.fetches.get_mut(&id) else {
             return false;
         };
-        let extra = block.offset.saturating_sub(f.foreground_claimed_end());
+        let Some(extra) = f.eligible_subscribe_gap(block, max_gap_bytes) else {
+            return false;
+        };
         let FetchBody::Blocks(body) = &mut f.body else {
             return false;
         };
