@@ -51,6 +51,7 @@ pub use registry::Registry;
 pub use rg_exec::{CursorExpression, FetchClass, StripId};
 pub use session::{
     DecodeAttachment, RunOutcome, RunRecord, RunState, Session, SessionConfig, ramp_lut,
+    ramp_lut_by_name,
 };
 pub use wire::{WireCmdError, decode_cmd, encode_cmd, encode_events};
 

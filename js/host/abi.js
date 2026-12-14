@@ -606,6 +606,11 @@ export class Abi {
     const { view, len } = this.one(cmd(27).u32(kind), EV.rampLut);
     return len ? new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + len)) : null;
   }
+  /** 1024-byte RGBA8 LUT of any named `cmaps` colormap (plus "nlcd"/"worldcover"), or null. */
+  rampLutByName(name) {
+    const { view, len } = this.one(cmd(75).str(String(name)), EV.rampLut);
+    return len ? new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + len)) : null;
+  }
   readCredit(fetchId, limit) {
     return this.one(cmd(69).u64(fetchId).u32(limit), EV.readCredit).view.getUint32(0, true);
   }

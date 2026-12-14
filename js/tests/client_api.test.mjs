@@ -477,7 +477,7 @@ describe("style", () => {
 
   test("invalid style throws", async () => {
     const { client } = await readyClient();
-    assert.throws(() => client.setStyle({ ramp: "rainbow" }), RangeError);
+    assert.throws(() => client.setStyle({ ramp: "rainbow-unicorn" }), RangeError);
     assert.throws(() => client.setStyle({ resample: "cubic" }), RangeError);
   });
 });
@@ -638,6 +638,8 @@ describe("geo & camera helpers", () => {
     assert.equal(WORLD_SPAN, ORIGIN_SHIFT * 2);
     assert.ok(Object.isFrozen(RAMP) && Object.isFrozen(RESAMPLE));
     assert.equal(normalizeRamp("ViRiDiS"), 2);
+    assert.equal(normalizeRamp("turbo"), "turbo");
+    assert.equal(normalizeRamp("Viridis_R"), "viridis_r");
     assert.equal(normalizeRamp(5), 5);
     assert.throws(() => normalizeRamp(6), RangeError);
     assert.throws(() => normalizeRamp(1.5), RangeError);

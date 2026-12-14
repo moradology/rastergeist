@@ -25,6 +25,8 @@ pub use load::{
 mod pack;
 pub use pack::{RgbStretch, apply_opacity, pack_rgb_rgba8, source_opacity};
 
+pub use cmaps::{ColormapError, ColormapLut, ColormapName};
+
 mod ramp;
 pub use ramp::{ColorRamp, discrete_index, lut_index};
 

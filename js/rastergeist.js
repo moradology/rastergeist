@@ -53,7 +53,7 @@ export const RESAMPLE = Object.freeze({ nearest: 0, bilinear: 1 });
 
 const hasOwn = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
 
-/** Normalize a ramp id (0..5) or case-insensitive name from `RAMP`; throws on invalid input. */
+/** Normalize a ramp id (0..5), case-insensitive name from `RAMP`, or a `cmaps` colormap name; throws on invalid input. */
 export function normalizeRamp(ramp) {
   if (typeof ramp === "number") {
     if (Number.isInteger(ramp) && ramp >= 0 && ramp <= 5) return ramp;
@@ -61,8 +61,9 @@ export function normalizeRamp(ramp) {
     const key = ramp.trim().toLowerCase();
     if (hasOwn(RAMP, key)) return RAMP[key];
     if (/^[0-5]$/.test(key)) return Number(key);
+    if (/^[a-z][a-z0-9_]*$/.test(key)) return key;
   }
-  throw new RangeError(`Invalid ramp ${JSON.stringify(ramp)} (expected 0..5 or one of ${Object.keys(RAMP).join(", ")})`);
+  throw new RangeError(`Invalid ramp ${JSON.stringify(ramp)} (expected 0..5, one of ${Object.keys(RAMP).join(", ")}, or a cmaps colormap name)`);
 }
 
 /** Normalize a resampling mode (0/1 or "nearest"/"bilinear"); throws on invalid input. */

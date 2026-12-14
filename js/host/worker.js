@@ -1307,7 +1307,7 @@ function resolveStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null,
   const hasCustom = paletteBytes instanceof Uint8Array;
   const isDiscrete = discrete !== null && discrete !== undefined
     ? Boolean(discrete)
-    : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6);
+    : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6 || rampKind === "nlcd" || rampKind === "worldcover");
   let lut = null;
   let nextRampKind = native?.rampKind;
   if (hasCustom) {
@@ -1315,9 +1315,11 @@ function resolveStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null,
     nextRampKind = -1;
   } else if (rampKind !== native?.rampKind) {
     if (abi) {
-      lut = abi.rampLut(rampKind);
+      lut = typeof rampKind === "string"
+        ? abi.rampLutByName(rampKind)
+        : abi.rampLut(rampKind);
       if (!lut) throw Error("Invalid native color ramp");
-    } else if (!Number.isInteger(rampKind) || rampKind < 0 || rampKind > 5) {
+    } else if (typeof rampKind === "string" ? !rampKind.trim() : (!Number.isInteger(rampKind) || rampKind < 0 || rampKind > 5)) {
       throw Error("Invalid native color ramp");
     }
     nextRampKind = rampKind;
@@ -2650,6 +2652,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
       }
       palette = msg.paletteBytes;
+      effectiveRampKind = 6;
+    } else if (!nativeMode && typeof rampKind === "string") {
+      const namedLut = abi.rampLutByName(rampKind);
+      if (!namedLut) throw Error("Invalid color ramp");
+      palette = namedLut;
       effectiveRampKind = 6;
     }
     const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)

@@ -48,6 +48,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmaps"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
+
+[[package]]
 name = "cogzilla-codec"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -320,6 +326,7 @@ dependencies = [
 name = "rg-kernel"
 version = "0.1.0"
 dependencies = [
+ "cmaps",
  "rg-core",
  "rg-expr",
 ]
