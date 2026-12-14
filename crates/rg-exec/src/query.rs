@@ -26,6 +26,9 @@ pub(crate) enum Target {
         have: MosaicResidency,
         /// Opacity of resident textures and the host's sampler state.
         pixels: rg_mosaic::ResidentPixels,
+        /// First painter-order scene index admitted to planning (`0` = all scenes;
+        /// `> 0` during progressive Wave 1 top-first admission).
+        admitted_from: usize,
     },
     Camera {
         analytics: bool,
@@ -451,6 +454,25 @@ impl RunState {
     }
 }
 
+/// Minimum visible scene count to activate 2-wave progressive mosaic admission.
+/// Small mosaics (e.g. `tahoe` with ~8–12 scenes) load all headers quickly and
+/// run as a single wave without an extra manifest transition.
+pub(crate) const PROGRESSIVE_MIN_SCENES: usize = 16;
+
+/// Minimum contiguous top-most visible scenes whose headers must be ready before
+/// launching Wave 1. Because Wave 1 is strictly a top suffix in painter order,
+/// Wave 2 scenes can never paint on top of Wave 1 pixels.
+pub(crate) const PROGRESSIVE_WAVE1_SCENES: usize = 8;
+
+/// Explicit 2-wave progressive admission state for large cold mosaics.
+pub(crate) enum ProgressiveMosaic {
+    /// Wave 1 is planning or running on the contiguous ready top suffix while
+    /// remaining scenes' headers continue loading in parallel. Once Wave 1
+    /// drains and all remaining headers are ready, the query transitions to
+    /// `full_target` (Wave 2) under the same `QueryId`.
+    Wave1 { full_target: Box<Target> },
+}
+
 pub(crate) enum QueryPhase {
     /// Accepted; waiting for source metadata before planning begins.
     Discovering(Target),
@@ -529,6 +551,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) retrying_pack: bool,
     pub(crate) series_programs: Vec<Program>,
     pub(crate) is_view: bool,
+    pub(crate) progressive: Option<ProgressiveMosaic>,
     pub(crate) phase: QueryPhase,
 }
 
@@ -1481,6 +1504,7 @@ impl Engine {
             series_programs: Vec::new(),
             is_view,
             residency_gen: self.residency.generation(),
+            progressive: None,
             phase,
         });
         if !calibration.0.is_empty() || !calibration.1.is_empty() {
@@ -2311,6 +2335,7 @@ impl Engine {
                 scenes,
                 have,
                 pixels,
+                admitted_from: 0,
             },
         )
     }
@@ -2405,6 +2430,116 @@ impl Engine {
     /// `commit()` does: tiles whose strips all executed.
     pub(super) fn settle_residency(&mut self) {
         self.residency.commit();
+    }
+
+    /// If the active query is a large cold mosaic whose contiguous top-most
+    /// visible scenes already have their headers ready while lower visible
+    /// scenes are still loading, launch Wave 1 immediately on that top suffix.
+    pub(crate) fn maybe_start_progressive_wave1(&mut self) {
+        let Some(q) = self.query.as_ref() else {
+            return;
+        };
+        if q.progressive.is_some() {
+            return;
+        }
+        let QueryPhase::Discovering(Target::Mosaic {
+            camera,
+            scenes,
+            admitted_from: 0,
+            ..
+        }) = &q.phase
+        else {
+            return;
+        };
+        let visible: Vec<usize> = scenes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.intersects(*camera).unwrap_or(true))
+            .map(|(i, _)| i)
+            .collect();
+        if visible.len() < PROGRESSIVE_MIN_SCENES {
+            return;
+        }
+        let ready_top = visible
+            .iter()
+            .rev()
+            .take_while(|&&idx| {
+                scenes[idx]
+                    .inputs
+                    .iter()
+                    .all(|b| self.sources.is_ready(b.source))
+            })
+            .count();
+        if ready_top < PROGRESSIVE_WAVE1_SCENES || ready_top == visible.len() {
+            return;
+        }
+        let any_unready = visible[..visible.len() - ready_top].iter().any(|&idx| {
+            scenes[idx]
+                .inputs
+                .iter()
+                .any(|b| !self.sources.is_ready(b.source))
+        });
+        if !any_unready {
+            return;
+        }
+        let split_idx = visible[visible.len() - ready_top];
+        let q = self.query.as_mut().expect("checked above");
+        let QueryPhase::Discovering(full_target) =
+            std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
+        else {
+            unreachable!()
+        };
+        let Target::Mosaic {
+            camera,
+            projection,
+            scenes,
+            have,
+            pixels,
+            ..
+        } = &full_target
+        else {
+            unreachable!()
+        };
+        let wave1_target = Target::Mosaic {
+            analytics: false,
+            camera: *camera,
+            projection: *projection,
+            scenes: scenes.clone(),
+            have: have.clone(),
+            pixels: pixels.clone(),
+            admitted_from: split_idx,
+        };
+        q.progressive = Some(ProgressiveMosaic::Wave1 {
+            full_target: Box::new(full_target),
+        });
+        q.phase = QueryPhase::Planning(PlanStage::new(wave1_target));
+    }
+
+    /// Transition a completed Wave 1 progressive mosaic into Wave 2 (the full
+    /// scene stack with exact analytics), settling Wave 1's resident tiles into
+    /// the ledger so Wave 2 reuses them without re-fetching or double-decoding.
+    pub(crate) fn advance_progressive_wave2(&mut self) {
+        self.settle_residency();
+        self.histogram_cache.release_leases();
+        self.reset_block_uses();
+        self.fetches.clear_head_start();
+        let Some(q) = self.query.as_mut() else {
+            return;
+        };
+        let Some(ProgressiveMosaic::Wave1 { full_target }) = q.progressive.take() else {
+            return;
+        };
+        let mut full_target = *full_target;
+        let inputs = q.inputs.clone();
+        let program = q.program.clone();
+        let output = q.output.clone();
+        self.adopt_ledger_residency(&inputs, &program, &output, &mut full_target);
+        let residency_gen = self.residency.generation();
+        let q = self.query.as_mut().expect("active query");
+        q.residency_gen = residency_gen;
+        q.physical_offsets.clear();
+        q.largest_admitted_output = 0;
+        q.phase = QueryPhase::Planning(PlanStage::new(full_target));
     }
 
     /// Bring the ledger to the submitted layer and, when it owns residency,

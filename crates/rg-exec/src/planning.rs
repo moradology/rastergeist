@@ -305,6 +305,7 @@ impl Engine {
                 have,
                 pixels,
                 projection,
+                admitted_from,
             } => {
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
@@ -329,7 +330,7 @@ impl Engine {
                         Some(StagedView::Mosaic(planner)) => planner,
                         _ if paged => {
                             match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
-                                Ok(planner) => planner,
+                                Ok(planner) => planner.with_min_scene(*admitted_from),
                                 Err(e) => break 'step Err(e),
                             }
                         }
@@ -342,7 +343,7 @@ impl Engine {
                             q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage,
                             rg_core::CompositeKind::FirstValid,
                         ) {
-                            Ok(planner) => planner,
+                            Ok(planner) => planner.with_min_scene(*admitted_from),
                             Err(e) => break 'step Err(e),
                         },
                     };
@@ -400,6 +401,7 @@ impl Engine {
                                 && layout.kind == rg_core::CompositeKind::FirstValid
                                 && scenes
                                     .iter()
+                                    .skip(*admitted_from)
                                     .flat_map(|s| &s.inputs)
                                     .all(|b| self.sources.geometry_confirmed(b.source));
                             // The same shader signature serves the whole instanced scene pass.

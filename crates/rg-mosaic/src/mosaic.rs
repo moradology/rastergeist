@@ -1,7 +1,7 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
-use rg_format::CogIndex;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 use rg_core::{CompositeKind, PixelFormat, SourceId, TileCoord};
+use rg_format::CogIndex;
 use rg_mesh::*;
 use rg_plan::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1532,6 +1532,21 @@ impl MosaicPlanner {
         })
     }
 
+    /// Restrict planning to scenes with painter index `>= min_scene_idx` while
+    /// preserving original scene indices (used for top-first progressive Wave 1).
+    pub fn with_min_scene(mut self, min_scene_idx: usize) -> Self {
+        if min_scene_idx > 0 {
+            match &mut self.stage {
+                PlannerStage::Fit(fit) => fit.visible_ids.retain(|&id| id >= min_scene_idx),
+                PlannerStage::Paged { remaining, .. } => {
+                    remaining.retain(|&id| id >= min_scene_idx);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
     pub fn meshes(&self) -> &[(usize, SceneMesh)] {
         &self.meshes
     }
@@ -1881,8 +1896,8 @@ impl MosaicPlan {
 mod tests {
     use super::*;
     use cogzilla_raster::Affine2D;
-    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use pure_proj::CrsModel;
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use std::ops::Range;
 
     const RES: f64 = 10.;

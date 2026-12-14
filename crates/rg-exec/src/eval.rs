@@ -346,167 +346,181 @@ impl Engine {
                     unit_sketch = None;
                     unit_hist = None;
                 } else {
-                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
-                // Native camera analytics: count only the clip mask's visible pixel
-                // centres, one row at a time in left-to-right order, so each strip's
-                // fixed-bin f64 sum is independent of how its bytes arrived. The
-                // sketch and its moments are integer accumulators and need no order.
-                let mut strip_hist =
-                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
-                let program = q
-                    .program
-                    .scalar()
-                    .expect("camera histograms are scalar-only");
-                let fused_camera = if fill_reg.is_none()
-                    && (histogram_only || q.output.format == PixelFormat::R32ui)
-                {
-                    rg_kernel::R32uiPlan::compile(program)
-                } else {
-                    None
-                };
-                let raw_deps: &[_] = if companions { &[] } else { &unit.deps };
-                let dep_specs: Vec<_> = raw_deps
-                    .iter()
-                    .map(|dep| BlockRows::spec(&self.blocks, &dep.block))
-                    .collect();
-                let mut scratch = if histogram_only && fused_camera.is_some() {
-                    vec![0; w * 4]
-                } else {
-                    Vec::new()
-                };
-                let mut windows = aligned(slots);
-                let mut physical = vec![RowView::Invalid; if companions { 0 } else { slots }];
-                let mut mirrored = if needs_mirrors {
-                    self.residency.bands().analytics_rows(
-                        q.id,
-                        scene.unwrap_or(0),
-                        tile.unwrap(),
-                        &unit.deps,
-                    )
-                } else {
-                    Vec::new()
-                };
-                let mut masked = Vec::with_capacity(windows.len());
-                for local_y in 0..h {
-                    let full = [0..w as u32];
-                    let mut spans = match clip {
-                        ClipMask::Rows(rows) => rows.row(unit.output_rect.y0 as usize + local_y),
-                        ClipMask::Empty => &[],
-                        ClipMask::Full => &full[..],
-                    };
-                    if histogram_only && spans.is_empty() {
-                        continue;
-                    }
-                    for (dep, &spec) in raw_deps.iter().zip(&dep_specs) {
-                        let row = dep.row_start + local_y as u32;
-                        let mut band = self.blocks.plane_rows(
-                            &dep.block,
-                            row..row + 1,
-                            dep.band_offset,
-                            spec,
-                        );
-                        band.bytes = &band.bytes[dep.tile_x_off as usize
-                            * usize::from(band.stride)
-                            * spec.bytes_per_sample()..];
-                        physical[dep.input_idx as usize] =
-                            band.view(spec.sample_type, spec.byte_order, spec.nodata);
-                    }
-                    let row_views = if companions {
-                        read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
-                        masked.extend(windows.iter().map(InputWindow::view));
-                        &masked
-                    } else if !mirrored.is_empty() {
-                        masked.extend_from_slice(&physical);
-                        for input in &mut mirrored {
-                            if let Some(view) = masked.get_mut(input.slot) {
-                                *view = input.view(unit.output_rect.y0 + local_y as u32);
-                            }
-                        }
-                        &masked
+                    let sketch = unit_sketch.as_mut().expect("camera analytics unit");
+                    // Native camera analytics: count only the clip mask's visible pixel
+                    // centres, one row at a time in left-to-right order, so each strip's
+                    // fixed-bin f64 sum is independent of how its bytes arrived. The
+                    // sketch and its moments are integer accumulators and need no order.
+                    let mut strip_hist =
+                        rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
+                    let program = q
+                        .program
+                        .scalar()
+                        .expect("camera histograms are scalar-only");
+                    let fused_camera = if fill_reg.is_none()
+                        && (histogram_only || q.output.format == PixelFormat::R32ui)
+                    {
+                        rg_kernel::R32uiPlan::compile(program)
                     } else {
-                        &physical
+                        None
                     };
-                    let row_out_base = local_y * w * bpp;
-                    if let Some(plan) = &fused_camera {
-                        let row = if histogram_only {
-                            &mut scratch[..]
-                        } else {
-                            &mut out[row_out_base..row_out_base + w * 4]
+                    let raw_deps: &[_] = if companions { &[] } else { &unit.deps };
+                    let dep_specs: Vec<_> = raw_deps
+                        .iter()
+                        .map(|dep| BlockRows::spec(&self.blocks, &dep.block))
+                        .collect();
+                    let mut scratch = if histogram_only && fused_camera.is_some() {
+                        vec![0; w * 4]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut windows = aligned(slots);
+                    let mut physical = vec![RowView::Invalid; if companions { 0 } else { slots }];
+                    let mut mirrored = if needs_mirrors {
+                        self.residency.bands().analytics_rows(
+                            q.id,
+                            scene.unwrap_or(0),
+                            tile.unwrap(),
+                            &unit.deps,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut masked = Vec::with_capacity(windows.len());
+                    for local_y in 0..h {
+                        let full = [0..w as u32];
+                        let mut spans = match clip {
+                            ClipMask::Rows(rows) => {
+                                rows.row(unit.output_rect.y0 as usize + local_y)
+                            }
+                            ClipMask::Empty => &[],
+                            ClipMask::Full => &full[..],
                         };
-                        let writes = if histogram_only { spans } else { &full };
-                        if let Some(lanes) = write_camera_row(plan, row_views, writes, row) {
-                            evaluated_lanes += lanes;
-                            for span in spans {
-                                let start = span.start as usize;
-                                let end = (span.end as usize).min(w);
-                                if start < end {
-                                    strip_hist.accumulate_r32ui_bytes(&row[start * 4..end * 4]);
+                        if histogram_only && spans.is_empty() {
+                            continue;
+                        }
+                        for (dep, &spec) in raw_deps.iter().zip(&dep_specs) {
+                            let row = dep.row_start + local_y as u32;
+                            let mut band = self.blocks.plane_rows(
+                                &dep.block,
+                                row..row + 1,
+                                dep.band_offset,
+                                spec,
+                            );
+                            band.bytes = &band.bytes[dep.tile_x_off as usize
+                                * usize::from(band.stride)
+                                * spec.bytes_per_sample()..];
+                            physical[dep.input_idx as usize] =
+                                band.view(spec.sample_type, spec.byte_order, spec.nodata);
+                        }
+                        let row_views = if companions {
+                            read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
+                            masked.extend(windows.iter().map(InputWindow::view));
+                            &masked
+                        } else if !mirrored.is_empty() {
+                            masked.extend_from_slice(&physical);
+                            for input in &mut mirrored {
+                                if let Some(view) = masked.get_mut(input.slot) {
+                                    *view = input.view(unit.output_rect.y0 + local_y as u32);
                                 }
                             }
-                            masked = reset_views(masked);
-                            continue;
-                        }
-                    }
-                    let mut x = 0usize;
-                    while x < w {
-                        let end = (x + LANES).min(w);
-                        while spans.first().is_some_and(|s| s.end as usize <= x) {
-                            spans = &spans[1..];
-                        }
-                        if histogram_only && spans.first().is_none_or(|s| s.start as usize >= end) {
-                            x = end;
-                            continue;
-                        }
-                        let len = end - x;
-                        if fill_reg.is_none() {
-                            evaluated_lanes += len as u64;
-                        }
-                        let reg = fill_reg.unwrap_or_else(|| {
-                            self.frame.eval_chunk(program, row_views, x, len)
-                        });
-                        let ranges =
-                            spans
-                                .iter()
-                                .take_while(|s| (s.start as usize) < end)
-                                .map(|s| {
-                                    (s.start as usize).saturating_sub(x)
-                                        ..(s.end as usize).min(end) - x
-                                });
-                        if histogram_only {
-                            for span in ranges {
-                                strip_hist.accumulate(&self.frame, reg, span.start, span.end);
+                            &masked
+                        } else {
+                            &physical
+                        };
+                        let row_out_base = local_y * w * bpp;
+                        if let Some(plan) = &fused_camera {
+                            let row = if histogram_only {
+                                &mut scratch[..]
+                            } else {
+                                &mut out[row_out_base..row_out_base + w * 4]
+                            };
+                            let writes = if histogram_only { spans } else { &full };
+                            if let Some(lanes) = write_camera_row(plan, row_views, writes, row) {
+                                evaluated_lanes += lanes;
+                                for span in spans {
+                                    let start = span.start as usize;
+                                    let end = (span.end as usize).min(w);
+                                    if start < end {
+                                        strip_hist.accumulate_r32ui_bytes(&row[start * 4..end * 4]);
+                                    }
+                                }
+                                masked = reset_views(masked);
+                                continue;
                             }
-                            x = end;
-                            continue;
                         }
-                        let dst = &mut out[row_out_base + x * bpp..row_out_base + end * bpp];
-                        match q.output.format {
-                            PixelFormat::R32ui => {
-                                strip_hist.pack_r32ui(&self.frame, reg, len, ranges, dst);
+                        let mut x = 0usize;
+                        while x < w {
+                            let end = (x + LANES).min(w);
+                            while spans.first().is_some_and(|s| s.end as usize <= x) {
+                                spans = &spans[1..];
                             }
-                            format => {
+                            if histogram_only
+                                && spans.first().is_none_or(|s| s.start as usize >= end)
+                            {
+                                x = end;
+                                continue;
+                            }
+                            let len = end - x;
+                            if fill_reg.is_none() {
+                                evaluated_lanes += len as u64;
+                            }
+                            let reg = fill_reg.unwrap_or_else(|| {
+                                self.frame.eval_chunk(program, row_views, x, len)
+                            });
+                            let ranges =
+                                spans
+                                    .iter()
+                                    .take_while(|s| (s.start as usize) < end)
+                                    .map(|s| {
+                                        (s.start as usize).saturating_sub(x)
+                                            ..(s.end as usize).min(end) - x
+                                    });
+                            if histogram_only {
                                 for span in ranges {
                                     strip_hist.accumulate(&self.frame, reg, span.start, span.end);
                                 }
-                                match format {
-                                    PixelFormat::Rgba8 => {
-                                        self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst)
+                                x = end;
+                                continue;
+                            }
+                            let dst = &mut out[row_out_base + x * bpp..row_out_base + end * bpp];
+                            match q.output.format {
+                                PixelFormat::R32ui => {
+                                    strip_hist.pack_r32ui(&self.frame, reg, len, ranges, dst);
+                                }
+                                format => {
+                                    for span in ranges {
+                                        strip_hist.accumulate(
+                                            &self.frame,
+                                            reg,
+                                            span.start,
+                                            span.end,
+                                        );
                                     }
-                                    PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
-                                    PixelFormat::R32ui => unreachable!(),
+                                    match format {
+                                        PixelFormat::Rgba8 => self.frame.pack_rgba8(
+                                            reg,
+                                            len,
+                                            ramp.as_ref().unwrap(),
+                                            dst,
+                                        ),
+                                        PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                                        PixelFormat::R32ui => unreachable!(),
+                                    }
                                 }
                             }
+                            x = end;
                         }
-                        x = end;
+                        masked = reset_views(masked);
+                        if !histogram_only && q.output.format == PixelFormat::Rgba8 {
+                            apply_row_opacity(
+                                &windows,
+                                &mut opacity,
+                                &mut out[row_out_base..row_out_base + w * 4],
+                            );
+                        }
                     }
-                    masked = reset_views(masked);
-                    if !histogram_only && q.output.format == PixelFormat::Rgba8 {
-                        apply_row_opacity(
-                            &windows, &mut opacity, &mut out[row_out_base..row_out_base + w * 4],
-                        );
-                    }
-                }
-                strip_hist.finish();
+                    strip_hist.finish();
                 }
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
@@ -766,11 +780,12 @@ impl InputWindow {
                 match dep.role {
                     DepRole::Value => {
                         win.values[i] = raw as f32;
-                        win.valid[i] = if rg_kernel::nodata_matches(spec.sample_type, spec.nodata, raw) {
-                            0
-                        } else {
-                            255
-                        };
+                        win.valid[i] =
+                            if rg_kernel::nodata_matches(spec.sample_type, spec.nodata, raw) {
+                                0
+                            } else {
+                                255
+                            };
                     }
                     DepRole::ValidityMask => {
                         if !raw.is_finite() || raw <= 0. {
