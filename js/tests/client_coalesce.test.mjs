@@ -581,3 +581,73 @@ describe("scheduleRender coalescing", () => {
     }
   });
 });
+
+// ---- Sweep #5: a native setStyle() while a debounced render waits ----
+describe("native setStyle() syncs the pending scheduled render", () => {
+  afterEach(() => mock.timers.reset());
+
+  test("the debounced render carries the latest style instead of snapping back", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    // The factory captured its style before the restyle (a host building options from stale UI state).
+    const pending = client.scheduleRender(() => ({ ...BASE, bounds: [10, 10, 110, 110] }), 100);
+    client.setStyle({ vmin: 5, vmax: 9, ramp: "magma" });
+    assert.equal(worker.count("nativeStyle"), 1, "the GPU restyle is still immediate");
+    assert.equal(client.renderPending, true, "and the pending render keeps waiting");
+    mock.timers.tick(100);
+    assert.equal((await pending).status, "submitted");
+    const m = worker.last("nativeTiles3857");
+    assert.deepEqual(m.bounds, [10, 10, 110, 110]);
+    assert.deepEqual([m.vmin, m.vmax], [5, 9], "not BASE's 0..1");
+    assert.equal(m.rampKind, client.lastStyle.rampKind);
+    assert.notEqual(m.rampKind, worker.posted.find((p) => p.type === "nativeTiles3857").rampKind);
+  });
+
+  test("the last of several restyles wins, and flushPendingRender() uses it too", async () => {
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    const pending = client.scheduleRender({ ...BASE, bounds: [10, 10, 110, 110] }, 1000);
+    client.setStyle({ vmin: 5, vmax: 9 });
+    client.setStyle({ vmax: 12 });
+    assert.equal(client.flushPendingRender(), true);
+    assert.equal((await pending).status, "submitted");
+    const m = worker.last("nativeTiles3857");
+    assert.deepEqual([m.vmin, m.vmax], [5, 12]);
+    client.cancelPendingRender();
+  });
+
+  test("options scheduled after the restyle are newer than it and keep their own style", async () => {
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    const first = client.scheduleRender({ ...BASE, bounds: [10, 10, 110, 110] }, 1000);
+    client.setStyle({ vmin: 5, vmax: 9 });
+    const second = client.scheduleRender({ ...BASE, bounds: [20, 20, 120, 120], vmin: 2, vmax: 3 }, 1000);
+    assert.equal(first, second, "one coalesced batch");
+    client.flushPendingRender();
+    await second;
+    const m = worker.last("nativeTiles3857");
+    assert.deepEqual([m.bounds[0], m.vmin, m.vmax], [20, 2, 3]);
+  });
+
+  test("with nothing pending a native setStyle() posts no render", async () => {
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    client.setStyle({ vmin: 5, vmax: 9 });
+    assert.equal(worker.renders(), 1);
+    assert.equal(client.renderPending, false);
+  });
+
+  test("a partial native setStyle() preserves unrelated style keys on the pending scheduled render", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    const pending = client.scheduleRender({ ...BASE, bounds: [10, 10, 110, 110], vmin: 100, vmax: 200 }, 100);
+    client.setStyle({ resample: 0 });
+    mock.timers.tick(100);
+    assert.equal((await pending).status, "submitted");
+    const m = worker.last("nativeTiles3857");
+    assert.deepEqual([m.vmin, m.vmax], [100, 200], "pending vmin/vmax must not be wiped by a partial setStyle");
+    assert.equal(m.resample, 0, "the explicitly changed key from setStyle still applies");
+  });
+});

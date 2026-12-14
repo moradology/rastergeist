@@ -281,7 +281,7 @@ describe("RastergeistClient lifecycle", () => {
     }
   });
 
-  test("firstPaint is delivered once per render and never after cancel() or the render's error", async () => {
+  test("firstPaint is delivered once per render and never after cancel()", async () => {
     const { client, worker } = await readyClient();
     const paints = [];
     client.on("firstPaint", (m) => paints.push(m.viewportId));
@@ -301,11 +301,11 @@ describe("RastergeistClient lifecycle", () => {
     worker.emit({ type: "cancelled", cleared: false });
     worker.emit({ type: "firstPaint", viewportId: second, firstPaintMs: 4, firstEmitMs: 1 });
     assert.deepEqual(paints, [first]);
-    // A failed render.
+    // A cleared render also drops firstPaint.
     client.render({ ...BASE, forceReplay: true });
-    const third = client.renderId;
-    worker.emit({ type: "error", viewportId: third, message: "engine failed" });
-    worker.emit({ type: "firstPaint", viewportId: third, firstPaintMs: 3, firstEmitMs: 1 });
+    const cleared = client.renderId;
+    client.cancel({ clear: true });
+    worker.emit({ type: "firstPaint", viewportId: cleared, firstPaintMs: 3, firstEmitMs: 1 });
     // A superseded render.
     client.render({ ...BASE, forceReplay: true });
     client.render({ ...BASE, forceReplay: true });
@@ -1378,4 +1378,189 @@ test("diskCache options validate, forward in init, and clearDiskCache awaits wor
 
   client.dispose();
   await assert.rejects(client.clearDiskCache(), /disposed/);
+});
+
+// ---- Sweep #5: one explicit render record, `_render = { id, phase, ... }` ----
+describe("explicit render phase", () => {
+  const RENDER_EVENTS = ["progress", "firstPaint", "done", "sketch", "provisionalStretch", "styled"];
+  const record = (client) => {
+    const seen = [];
+    for (const ev of RENDER_EVENTS) client.on(ev, () => seen.push(ev));
+    client.on("error", () => seen.push("error"));
+    client.on("cancelled", () => seen.push("cancelled"));
+    return seen;
+  };
+  const sketch = { valid: 4, invalid: 0, min: 0, max: 1, mean: 0.5, stddev: 0.1, p2: 0.1, p50: 0.5, p98: 0.9, bins: [1, 2, 1] };
+  /** Everything a worker may still report for a render it has not seen the cancel of yet. */
+  const lateBurst = (worker, viewportId) => {
+    worker.emit({ type: "progress", viewportId, fragsEmitted: 1 });
+    worker.emit({ type: "provisionalStretch", viewportId, p02: 0.1, p98: 0.9 });
+    worker.emit({ type: "firstPaint", viewportId, firstPaintMs: 3, firstEmitMs: 1 });
+    worker.emit({ type: "done", viewportId, sketch, stats: {}, elapsedMs: 5 });
+  };
+
+  test("the scattered render ids are gone: one record holds id and phase", async () => {
+    const { client } = await readyClient();
+    for (const gone of ["_renderSeq", "_paintClosedId", "_clearedId"]) assert.ok(!(gone in client), gone);
+    assert.deepEqual(Object.keys(client._render).sort(), ["id", "mode", "painted", "phase"]);
+    assert.equal(client.renderId, 0);
+  });
+
+  test("phases: queued -> live -> done, then cancelled / cleared / failed", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init(new MockOffscreen());
+    client.on("error", () => {});
+    assert.equal(client.requestRender(BASE).status, "queued");
+    assert.deepEqual([client._render.id, client._render.phase], [1, "queued"]);
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(client._render.phase, "live", "posted on ready");
+    worker.emit({ type: "progress", viewportId: 1, fragsEmitted: 1 });
+    assert.equal(client._render.phase, "live");
+    worker.emit({ type: "done", viewportId: 1, stats: {} });
+    assert.equal(client._render.phase, "done");
+    // A worker replay of the completed render (tab shown, context restored) streams again.
+    worker.emit({ type: "progress", viewportId: 1, fragsEmitted: 1 });
+    assert.equal(client._render.phase, "live");
+    client.cancel();
+    assert.equal(client._render.phase, "cancelled");
+    client.render({ ...BASE, forceReplay: true });
+    assert.deepEqual([client._render.id, client._render.phase], [2, "live"]);
+    client.cancel({ clear: true });
+    assert.equal(client._render.phase, "cleared");
+    client.render({ ...BASE, forceReplay: true });
+    worker.emit({ type: "error", viewportId: 3, message: "engine failed" });
+    assert.equal(client._render.phase, "failed");
+    // A worker-wide error names no render and fails none.
+    client.render({ ...BASE, forceReplay: true });
+    worker.emit({ type: "error", message: "restyle threw" });
+    assert.equal(client._render.phase, "live");
+  });
+
+  test("cancel() fences every render-scoped report, not just firstPaint", async () => {
+    const { client, worker } = await readyClient();
+    const seen = record(client);
+    client.render(BASE);
+    const id = client.renderId;
+    client.cancel();
+    // The worker posted all of this before it saw the cancel.
+    lateBurst(worker, id);
+    worker.emit({ type: "cancelled", cleared: false });
+    lateBurst(worker, id);
+    assert.deepEqual(seen, ["cancelled"]);
+    assert.equal(client.sketch, null, "a cancelled render's sketch is never adopted");
+    // Unstamped reports are attributed to the latest render: fenced too.
+    worker.emit({ type: "progress", fragsEmitted: 1 });
+    worker.emit({ type: "done", stats: {} });
+    assert.deepEqual(seen, ["cancelled"]);
+    // Its error still surfaces (and it stays cancelled).
+    worker.emit({ type: "error", viewportId: id, message: "aborted fetch" });
+    assert.deepEqual(seen, ["cancelled", "error"]);
+    assert.equal(client._render.phase, "cancelled");
+    // The next render reports normally.
+    client.render({ ...BASE, forceReplay: true });
+    seen.length = 0;
+    lateBurst(worker, client.renderId);
+    assert.deepEqual(seen, ["progress", "provisionalStretch", "firstPaint", "done", "sketch"]);
+    assert.equal(client.sketch.valid, 4);
+  });
+
+  test("cancel({ clear: true }) fences the same reports and drops the sketch, even after done", async () => {
+    const { client, worker } = await readyClient();
+    client.render(BASE);
+    const id = client.renderId;
+    worker.emit({ type: "done", viewportId: id, sketch, stats: {} });
+    assert.equal(client.sketch.valid, 4);
+    const seen = record(client);
+    client.cancel({ clear: true });
+    assert.equal(client.sketch, null);
+    lateBurst(worker, id);
+    // A late restyle ack must not resurrect the blanked render's histogram either.
+    worker.emit({ type: "nativeStyled", applied: true, viewportId: id, bins: [9, 9, 9], rows: 0, uploads: 0, gets: 0 });
+    assert.deepEqual(seen, ["styled"]);
+    assert.equal(client.sketch, null);
+  });
+
+  test("firstPaint on a failed render transitions it back to live and delivers once", async () => {
+    const { client, worker } = await readyClient();
+    const seen = record(client);
+    client.render(BASE);
+    const id = client.renderId;
+    worker.emit({ type: "error", viewportId: id, message: "Native mosaic unavailable: budget" });
+    assert.equal(client._render.phase, "failed");
+    // A replay (or warm paint) arrives: firstPaint transitions phase back to live and delivers once.
+    worker.emit({ type: "firstPaint", viewportId: id, firstPaintMs: 3, firstEmitMs: 1 });
+    assert.equal(client._render.phase, "live");
+    worker.emit({ type: "firstPaint", viewportId: id, firstPaintMs: 4, firstEmitMs: 1 });
+    worker.emit({ type: "progress", viewportId: id, fragsEmitted: 2 });
+    worker.emit({ type: "done", viewportId: id, sketch, stats: {} });
+    assert.deepEqual(seen, ["error", "firstPaint", "progress", "done", "sketch"]);
+    assert.equal(client._render.phase, "done");
+  });
+
+  test("one first paint per render, also when it follows done", async () => {
+    const { client, worker } = await readyClient();
+    const seen = record(client);
+    client.render(BASE);
+    const id = client.renderId;
+    worker.emit({ type: "done", viewportId: id, stats: {} });
+    worker.emit({ type: "firstPaint", viewportId: id, firstPaintMs: 3, firstEmitMs: 1 });
+    worker.emit({ type: "firstPaint", viewportId: id, firstPaintMs: 9, firstEmitMs: 1 });
+    assert.deepEqual(seen, ["done", "firstPaint"]);
+    assert.equal(client._render.phase, "done", "a first paint does not reopen a completed render");
+  });
+});
+
+describe("fallback scope", () => {
+  const fallback = (worker, viewportId, scope) => {
+    worker.emit({ type: "mode", mode: "patches", viewportId, ...(scope && { scope }) });
+    worker.emit({ type: "fallback", reason: "budget", viewportId, ...(scope && { scope }) });
+  };
+
+  test("a per-query GPU budget miss does not latch patches for later renders", async () => {
+    const { client, worker } = await readyClient();
+    client.render({ ...BASE, gpuBytes: 1024 });
+    fallback(worker, client.renderId, "query");
+    assert.equal(client.mode, "patches", "this render runs as patches");
+    assert.equal(client.lastRenderOpts.mode, "native", "re-renders are not pinned to patches");
+    // The next render (a roomier budget, another view) tries native again.
+    client.render({ ...BASE, bounds: [0, 0, 50, 50] });
+    assert.equal(worker.count("nativeTiles3857"), 2);
+    assert.equal(worker.count("viewport3857"), 0);
+    assert.equal(client.mode, "native");
+  });
+
+  test("a restyle of a per-query fallback re-renders instead of posting a GPU restyle", async () => {
+    const { client, worker } = await readyClient();
+    client.render(BASE);
+    fallback(worker, client.renderId, "query");
+    client.setStyle({ vmin: 5, vmax: 9 });
+    assert.equal(worker.count("nativeStyle"), 0, "patches have no GPU restyle");
+    assert.equal(worker.count("nativeTiles3857"), 2);
+    assert.deepEqual([worker.last("nativeTiles3857").vmin, worker.last("nativeTiles3857").vmax], [5, 9]);
+  });
+
+  test("a device-wide fallback latches patches; an unscoped one (older worker) does too", async () => {
+    for (const scope of ["device", undefined]) {
+      const { client, worker } = await readyClient();
+      client.render(BASE);
+      fallback(worker, client.renderId, scope);
+      assert.equal(client.mode, "patches");
+      assert.equal(client.lastRenderOpts.mode, "patches");
+      client.render({ ...BASE, bounds: [0, 0, 50, 50] });
+      assert.equal(worker.count("nativeTiles3857"), 1, String(scope));
+      assert.equal(worker.count("viewport3857"), 1, String(scope));
+      assert.equal(client.mode, "patches");
+    }
+  });
+
+  test("a fallback about a superseded render changes nothing", async () => {
+    const { client, worker } = await readyClient();
+    client.render(BASE);
+    const stale = client.renderId;
+    client.render({ ...BASE, forceReplay: true });
+    fallback(worker, stale, "device");
+    assert.equal(client.mode, "native");
+    assert.equal(client.lastRenderOpts.mode, "native");
+  });
 });

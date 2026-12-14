@@ -380,6 +380,12 @@ export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
      * other viewports cannot destabilize this one. Absent: the catalog-wide stack is used.
      */
     painterStack?: PainterStack | null;
+    /**
+     * This build is an explicit re-rank: it ignores pins (as `sticky: false`) and reports
+     * `stack.reason: "rerank"`. The owner of a per-viewport `painterStack` passes it for as long
+     * as its re-rank is pending; the catalog keeps no re-rank state for such stacks.
+     */
+    rerank?: boolean;
 }
 /** The sticky ranking a build leaves behind: painter order by scene key, and its ranking identity. */
 export interface PainterStack {
@@ -497,6 +503,7 @@ export declare class LazyStacCatalog {
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     private catalogGeneration;
     private revisionSeq;
+    /** `rerank()` was called and the catalog-wide stack has not been rebuilt since. Never read or written by builds with their own `painterStack`. */
     private rerankRequested;
     private recentDelta;
     private totalDelta;
@@ -564,7 +571,10 @@ export declare class LazyStacCatalog {
      */
     visibleItems(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): StacItem[];
     buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltVisibleMosaic;
-    /** Discard the previous stack. The next build uses the current ranking from scratch. */
+    /**
+     * Discard the catalog-wide stack. The next build on it uses the current ranking from scratch.
+     * Builds with their own `painterStack` are unaffected: their owner passes `rerank: true`.
+     */
     rerank(): void;
     /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
     private searchParams;

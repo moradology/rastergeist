@@ -144,6 +144,8 @@ export class StacViewportController {
     this._inflight = 0;
     this.packReadFailures = 0;
     this._wait = null;
+    // rerank() was called and no refresh has rendered a final mosaic since. The single owner of
+    // this viewport's re-rank intent: builds carry it as `{ sticky: false, rerank: true }`.
     this._rerankPending = false;
     // This viewport's own painter stack: only finalized renders (or explicit build()) advance it.
     this._stack = null;
@@ -200,6 +202,7 @@ export class StacViewportController {
       assets: this.getAssets?.() ?? this.assets, filter: this.getFilter(), formula: this.getFormula?.(), sticky,
       rankKey: opts.rankKey ?? this.getRankKey?.() ?? this.rankKey,
       painterStack: this._stack,
+      ...(opts.rerank === true ? { rerank: true } : {}),
     });
   }
 
@@ -216,10 +219,11 @@ export class StacViewportController {
 
   /** Apply the current sort to the whole viewport, including items found by a pending search. */
   rerank() {
-    this.catalog.rerank?.();
+    // Only this viewport's stack is discarded: the catalog-wide stack and other controllers'
+    // stacks keep their priorities.
     this._stack = null;
     this._rerankPending = true;
-    return this.refresh({ sticky: false });
+    return this.refresh();
   }
 
   /**
@@ -245,7 +249,7 @@ export class StacViewportController {
     // always aborts the superseded wait, never strands `_wait`/`_inflight`/button state, and
     // honors the never-reject contract.
     try {
-      const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false } : buildOpts;
+      const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false, rerank: true } : buildOpts;
       const bounds = this.getBounds();
       const query = this.stacQuery();
       const covered = this.catalog.isCovered(bounds, query);
@@ -293,7 +297,6 @@ export class StacViewportController {
       wait.abort();
       if (seq !== this._seq) return { fetched: result.fetched, superseded: true };
       if (this._wait === wait) this._wait = null;
-      this._rerankPending = false;
       // Re-read viewport and filter: they may have changed while the search was in flight.
       const liveBounds = this.getBounds();
       const liveQuery = this.stacQuery();
@@ -309,6 +312,7 @@ export class StacViewportController {
         this.onDiscovery({ state: "settled", seq, covered: false });
         return { fetched: result.fetched, drifted: true };
       }
+      this._rerankPending = false;
       this._commit(built);
       this.renderMosaic(built, { phase: "final", seq, searched: true, ...(partial ? { partial } : {}) });
       if (partial) this.setStatus("STAC follow-up incomplete — showing partial coverage; pan or press Query to retry.");

@@ -813,3 +813,120 @@ test("preview() builds against the current stack without committing sticky pins"
   assert.equal(finalDraw.stack.pinned, 0, "preview() must not commit sticky pins");
   assert.deepEqual(finalDraw.scenes.map((s) => s.id), ["cloudy", "clear"]);
 });
+
+// ---- Sweep #5: the controller is the single owner of its viewport's re-rank intent ----
+describe("single-owner rerank", () => {
+  /** A cache-only controller over `catalog` recording each render's stack. */
+  function viewer(catalog) {
+    const draws = [];
+    const controller = new StacViewportController({
+      catalog,
+      getBounds: () => VIEW_A,
+      getFilter: () => ({ maxCloudCover: 60, maxScenes: 8, requiredAssets: ["red", "nir"], dedupeByGridCode: false }),
+      autoFetch: () => false,
+      sticky: true,
+      render: (mosaic, info) => draws.push({ phase: info.phase, reason: mosaic.stack.reason, pinned: mosaic.stack.pinned,
+        ids: mosaic.scenes.map((s) => s.id) }),
+    });
+    return { controller, draws };
+  }
+  const BOX = [-120.6, 38.7, -119.7, 39.4];
+
+  test("rerank() is reported once, by the controller that asked, and never sticks", async () => {
+    const catalog = new LazyStacCatalog({ fetchImpl: () => { throw new Error("no network"); } });
+    let catalogReranks = 0;
+    const realRerank = catalog.rerank.bind(catalog);
+    catalog.rerank = () => { catalogReranks++; realRerank(); };
+    catalog.addItems([makeItem("old", BOX, 9)]);
+    const a = viewer(catalog), b = viewer(catalog);
+    await a.controller.refresh();
+    await b.controller.refresh();
+    catalog.addItems([makeItem("better", BOX, 1)]);
+    await a.controller.refresh();
+    await b.controller.refresh();
+    assert.deepEqual(a.draws.at(-1), { phase: "final", reason: "pan", pinned: 1, ids: ["better", "old"] });
+    // The legacy catalog-wide stack, used by a direct build elsewhere on the page.
+    const wide = { filter: { dedupeByGridCode: false }, sticky: true };
+    catalog.buildVisibleMosaic(VIEW_A, wide);
+
+    await a.controller.rerank();
+    assert.deepEqual(a.draws.at(-1), { phase: "final", reason: "rerank", pinned: 0, ids: ["old", "better"] });
+    assert.equal(catalogReranks, 0, "the controller does not reach into the catalog-wide stack");
+    assert.equal(a.controller._rerankPending, false, "settled with the final render");
+
+    // Not sticky: A's next refresh is an ordinary pan again...
+    await a.controller.refresh();
+    assert.deepEqual(a.draws.at(-1), { phase: "final", reason: "pan", pinned: 2, ids: ["old", "better"] });
+    // ...B never saw the re-rank and keeps its own pins...
+    await b.controller.refresh();
+    assert.deepEqual(b.draws.at(-1), { phase: "final", reason: "pan", pinned: 2, ids: ["better", "old"] });
+    // ...and neither did the catalog-wide stack.
+    assert.equal(catalog.buildVisibleMosaic(VIEW_A, wide).stack.reason, "pan");
+    // preview()/build() outside a pending re-rank are not labelled as one.
+    assert.equal(a.controller.preview().stack.reason, "pan");
+  });
+
+  test("a re-rank pending across a superseded search stays owned by the controller until a final render", async () => {
+    const net = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, padFraction: 0.3 });
+    catalog.addItems([makeItem("old", BOX, 9)]);
+    const built = [];
+    const real = catalog.buildVisibleMosaic.bind(catalog);
+    catalog.buildVisibleMosaic = (bounds, opts) => { built.push({ sticky: opts.sticky, rerank: opts.rerank === true }); return real(bounds, opts); };
+    const draws = [];
+    const controller = new StacViewportController({
+      catalog,
+      getBounds: () => VIEW_A,
+      getFilter: () => ({ maxCloudCover: 60, maxScenes: 8, requiredAssets: ["red", "nir"] }),
+      sticky: true,
+      render: (mosaic, info) => draws.push({ phase: info.phase, reason: mosaic.stack.reason }),
+    });
+    const first = controller.rerank(); // uncovered: starts a search
+    const second = controller.refresh(); // a pan supersedes it mid-flight
+    await flush();
+    assert.equal(controller._rerankPending, true);
+    for (const call of net.calls) call.respond([ITEM_A]);
+    await Promise.all([first, second]);
+    assert.ok(built.length >= 3);
+    assert.ok(built.every((o) => o.sticky === false && o.rerank), JSON.stringify(built));
+    assert.equal(draws.at(-1).phase, "final");
+    assert.equal(draws.at(-1).reason, "rerank");
+    assert.equal(controller._rerankPending, false);
+    await controller.refresh();
+    assert.deepEqual(built.at(-1), { sticky: true, rerank: false });
+    assert.equal(draws.at(-1).reason, "pan");
+  });
+
+  test("a drifted rerank search that only renders a preview keeps _rerankPending until a final build", async () => {
+    const net = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, padFraction: 0.3 });
+    let bounds = VIEW_A;
+    const draws = [];
+    const controller = new StacViewportController({
+      catalog,
+      getBounds: () => bounds,
+      getFilter: () => ({ maxCloudCover: 60, maxScenes: 8, requiredAssets: ["red", "nir"] }),
+      sticky: true,
+      render: (mosaic, info) => draws.push({ phase: info.phase, reason: mosaic.stack.reason }),
+    });
+
+    const p1 = controller.rerank();
+    await flush();
+    // Viewport drifts to an uncovered area before the STAC search resolves.
+    bounds = VIEW_B;
+    net.calls[0].respond([ITEM_A]);
+    const r1 = await p1;
+    assert.equal(r1.drifted, true);
+    assert.equal(draws.at(-1).phase, "preview");
+    assert.equal(controller._rerankPending, true, "preview-only drift must not consume _rerankPending");
+
+    // Follow-up refresh on the new viewport produces the final build and consumes _rerankPending.
+    const p2 = controller.refresh();
+    await flush();
+    net.calls[1].respond([ITEM_B]);
+    await p2;
+    assert.equal(draws.at(-1).phase, "final");
+    assert.equal(draws.at(-1).reason, "rerank");
+    assert.equal(controller._rerankPending, false);
+  });
+});

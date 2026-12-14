@@ -1470,6 +1470,7 @@ export class LazyStacCatalog {
     /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
     catalogGeneration = 0;
     revisionSeq = 0;
+    /** `rerank()` was called and the catalog-wide stack has not been rebuilt since. Never read or written by builds with their own `painterStack`. */
     rerankRequested = false;
     recentDelta = emptyDelta();
     totalDelta = emptyDelta();
@@ -1955,9 +1956,12 @@ export class LazyStacCatalog {
             }
             return value;
         });
-        const sticky = opts.sticky === true;
         // An explicit painter stack belongs to one viewport; the catalog-wide one is the legacy default.
         const isolated = opts.painterStack !== undefined;
+        // Re-rank intent has one owner per stack: the caller's `rerank` option, or for the
+        // catalog-wide stack `rerank()`. A catalog-wide request never leaks into isolated builds.
+        const reranking = opts.rerank === true || (!isolated && this.rerankRequested);
+        const sticky = opts.sticky === true && opts.rerank !== true;
         const prev = (isolated ? opts.painterStack : this.painterStack) ?? { key: "", pins: new Map() };
         const sameRank = prev.key === key;
         // Ignore sub-micrometre roundoff from an inverse camera movement, and fall back to the
@@ -2031,7 +2035,7 @@ export class LazyStacCatalog {
                 }
             }
         }
-        const reason = this.rerankRequested ? "rerank" : !prev.key ? "initial" :
+        const reason = reranking ? "rerank" : !prev.key ? "initial" :
             !sameRank ? "rank-change" : sticky ? "pan" : "ranked";
         const stack = { mode: sticky ? "sticky" : "ranked", reason,
             kept: 0, pinned: 0, appended: 0, dropped: 0, outranked: 0,
@@ -2091,7 +2095,10 @@ export class LazyStacCatalog {
             return { ...built, stack, painterStack };
         return { ...built, stack, painterStack, footprintCoverage };
     }
-    /** Discard the previous stack. The next build uses the current ranking from scratch. */
+    /**
+     * Discard the catalog-wide stack. The next build on it uses the current ranking from scratch.
+     * Builds with their own `painterStack` are unaffected: their owner passes `rerank: true`.
+     */
     rerank() {
         this.painterStack = null;
         this.rerankRequested = true;

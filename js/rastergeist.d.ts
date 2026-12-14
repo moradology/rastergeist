@@ -646,7 +646,7 @@ export interface DoneMessage {
   proof?: ProofCounters;
   [key: string]: unknown;
 }
-export interface FallbackMessage { type: "fallback"; reason: string; }
+export interface FallbackMessage { type: "fallback"; reason: string; scope?: "query" | "device"; viewportId?: number; }
 /** Worker-reported errors, or `{ type: "error", message, error }` for Worker `onerror`. */
 export interface ErrorMessage { type: "error"; message: string; error?: unknown; }
 /**

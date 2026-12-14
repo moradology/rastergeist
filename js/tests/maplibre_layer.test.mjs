@@ -3507,3 +3507,195 @@ test("worker relayResync updates GPU budget, tier, and effective native byte cap
   assert.ok(gpuBudgets.at(-1) < (16 << 20) && gpuBudgets.at(-1) > (15 << 20), "resynced native GPU budget recomputed from 16 MiB cap");
   assert.deepEqual(submitSizes.at(-1), [500, 400], "mobile tier plans at CSS pixels (width/dpr, height/dpr)");
 });
+
+// ---- Sweep #5: inspectSeries timeout tombstone and explicit plan status ----
+
+test("MapLibre a timed-out fetching inspectSeries leaves a tombstone: its late seriesStarted restarts the tile stream", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = setup(t);
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._plan(true);
+  const plans = () => h.worker.of("nativeTiles3857").length;
+  h.worker.emit({ type: "nativeView", viewportId: h.worker.last("nativeTiles3857").viewportId, rowStreaming: true });
+  assert.equal(plans(), 1);
+  assert.equal(h.layer.getTelemetry().state, "streaming");
+
+  // The worker is busy: the series times out before it has even started.
+  const pending = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+  const req = h.worker.last("inspectSeries");
+  t.mock.timers.tick(50);
+  await assert.rejects(pending, /did not complete/);
+  assert.equal(h.worker.last("cancelSeries").seq, req.seq);
+  assert.equal(plans(), 1, "nothing interrupted the render as far as the layer knows");
+  assert.deepEqual(h.layer._waiters.get(req.seq), { tombstone: true, viewportId: h.layer._viewportId, sourceRev: h.layer._sourceRev });
+
+  // Then the worker gets to it: the series supersedes the render, and is cancelled at once.
+  h.worker.emit({ type: "seriesStarted", seq: req.seq });
+  assert.equal(plans(), 2, "the late seriesStarted re-plans the superseded render");
+  assert.equal(h.layer._lastPlan.status, "posted");
+  assert.equal(h.layer.getTelemetry().state, "streaming");
+  assert.equal(h.layer._waiters.has(req.seq), false, "the tombstone is spent");
+  h.worker.emit({ type: "seriesSample", seq: req.seq, sample: { scene: 0 } });
+  h.worker.emit({ type: "seriesError", seq: req.seq, message: "Series cancelled" });
+  assert.equal(plans(), 2, "exactly one recovery");
+  // The recovered plan completes normally.
+  h.worker.emit({ type: "done", viewportId: h.worker.last("nativeTiles3857").viewportId, totalBytesIn: 1, httpGets: 1 });
+  assert.equal(h.layer.getTelemetry().state, "idle");
+});
+
+test("MapLibre a timed-out series' late seriesStarted defers re-plan while another fetching series is active", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = setup(t);
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._plan(true);
+  const plans = () => h.worker.of("nativeTiles3857").length;
+  h.worker.emit({ type: "nativeView", viewportId: h.worker.last("nativeTiles3857").viewportId, rowStreaming: true });
+  assert.equal(plans(), 1);
+
+  // Series A times out before starting, leaving a tombstone.
+  const seriesA = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+  const reqA = h.worker.last("inspectSeries");
+  t.mock.timers.tick(50);
+  await assert.rejects(seriesA, /did not complete/);
+  assert.equal(plans(), 1);
+
+  // Series B starts fetching while A's tombstone is still outstanding.
+  const seriesB = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 5000 });
+  const reqB = h.worker.last("inspectSeries");
+  assert.notEqual(reqB.seq, reqA.seq);
+
+  // A's late seriesStarted arrives while B is active: must NOT re-plan and supersede B.
+  h.worker.emit({ type: "seriesStarted", seq: reqA.seq });
+  assert.equal(plans(), 1, "must defer re-plan while series B is still fetching");
+  assert.equal(h.layer._waiters.has(reqA.seq), false, "A's tombstone is spent");
+
+  // When B completes, its finally block triggers the deferred re-plan once.
+  h.worker.emit({ type: "inspectedSeries", seq: reqB.seq, result: { samples: [] } });
+  await seriesB;
+  assert.equal(plans(), 2, "deferred re-plan runs once all fetching series finish");
+});
+
+for (const late of ["seriesError", "inspectedSeries"]) {
+  test(`MapLibre a tombstoned inspectSeries also recovers on a late ${late} (no seriesStarted seen)`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const plans = () => h.worker.of("nativeTiles3857").length;
+    const pending = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+    const req = h.worker.last("inspectSeries");
+    t.mock.timers.tick(50);
+    await assert.rejects(pending, /did not complete/);
+    h.worker.emit(late === "seriesError"
+      ? { type: "seriesError", seq: req.seq, message: "injected submit failure" }
+      : { type: "inspectedSeries", seq: req.seq, result: { samples: [] } });
+    assert.equal(plans(), 2);
+    assert.equal(h.layer._waiters.size, 0);
+  });
+}
+
+test("MapLibre tombstones are only for fetching series that had not started, and never outlive their plan", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = setup(t);
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._plan(true);
+  const plans = () => h.worker.of("nativeTiles3857").length;
+
+  // 1. Cache-only series: it cannot supersede the render, so no tombstone.
+  const warm = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: false, timeoutMs: 50 });
+  const warmReq = h.worker.last("inspectSeries");
+  t.mock.timers.tick(50);
+  await assert.rejects(warm, /did not complete/);
+  assert.equal(h.layer._waiters.size, 0);
+  h.worker.emit({ type: "inspectedSeries", seq: warmReq.seq, result: { samples: [] } });
+  assert.equal(plans(), 1);
+
+  // 2. seriesStarted was seen before the timeout: inspectSeries() itself re-plans, exactly once.
+  const started = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+  const startedReq = h.worker.last("inspectSeries");
+  h.worker.emit({ type: "seriesStarted", seq: startedReq.seq });
+  t.mock.timers.tick(50);
+  await assert.rejects(started, /did not complete/);
+  assert.equal(plans(), 2);
+  assert.equal(h.layer._waiters.size, 0, "no tombstone: the recovery already happened");
+  h.worker.emit({ type: "seriesError", seq: startedReq.seq, message: "Series cancelled" });
+  assert.equal(plans(), 2, "the worker's reply to the cancel must not re-plan again");
+
+  // 3. A newer plan replaced the one the series could have interrupted: the tombstone is inert.
+  const stale = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+  const staleReq = h.worker.last("inspectSeries");
+  t.mock.timers.tick(50);
+  await assert.rejects(stale, /did not complete/);
+  assert.equal(h.layer._waiters.size, 1);
+  h.layer._plan(true);
+  assert.equal(plans(), 3);
+  h.worker.emit({ type: "seriesStarted", seq: staleReq.seq });
+  assert.equal(plans(), 3, "the newer plan was posted after the series: nothing to recover");
+  assert.equal(h.layer._waiters.size, 0);
+
+  // 4. Removing the layer with a tombstone outstanding neither throws nor leaks it.
+  const last = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one"], { fetch: true, timeoutMs: 50 });
+  t.mock.timers.tick(50);
+  await assert.rejects(last, /did not complete/);
+  assert.equal(h.layer._waiters.size, 1);
+  h.layer.onRemove(h.map, h.gl);
+  assert.equal(h.layer._waiters.size, 0);
+});
+
+test("MapLibre _lastPlan carries an explicit status: posted -> viewed -> done", (t) => {
+  const h = setup(t);
+  h.layer.render(h.gl, h.cam.matrix);
+  h.layer._plan(true);
+  const id = () => h.worker.last("nativeTiles3857").viewportId;
+  assert.equal(h.layer._lastPlan.status, "posted");
+  // Reports about another plan do not move it.
+  h.worker.emit({ type: "nativeView", viewportId: id() - 1, rowStreaming: true });
+  h.worker.emit({ type: "done", viewportId: id() - 1 });
+  h.worker.emit({ type: "error", viewportId: id() - 1, message: "old" });
+  assert.equal(h.layer._lastPlan.status, "posted");
+  h.worker.emit({ type: "nativeView", viewportId: id(), rowStreaming: true });
+  assert.equal(h.layer._lastPlan.status, "viewed");
+  h.worker.emit({ type: "done", viewportId: id(), totalBytesIn: 1, httpGets: 1 });
+  assert.equal(h.layer._lastPlan.status, "done");
+  h.layer._plan(true);
+  assert.equal(h.layer._lastPlan.status, "posted", "a new plan starts over");
+});
+
+test("MapLibre a failed plan does not cover the camera: the next sub-pixel move plans again", (t) => {
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = (ms) => { now += ms; t.mock.timers.tick(ms); };
+  const h = setup(t, { layer: { planDelayMs: 50, planMaxWaitMs: 120 } });
+  h.layer.on("error", () => {});
+  const width = h.gl.drawingBufferWidth, height = h.gl.drawingBufferHeight;
+  const render = (offsetPx) => {
+    const lng = VIEW.lng + offsetPx * 360 / h.cam.worldSize;
+    h.layer.render(h.gl, maplibreMatrix({ ...VIEW, lng, width, height }).matrix);
+  };
+  const plans = () => h.worker.of("nativeTiles3857");
+  render(0);
+  tick(1);
+  assert.equal(plans().length, 1);
+  // While the plan is good, sub-pixel jitter stays inside its deadband.
+  render(0.2); tick(130);
+  assert.equal(plans().length, 1);
+  assert.equal(h.layer._lastPlan.status, "posted");
+
+  h.worker.emit({ type: "error", viewportId: plans()[0].viewportId, message: "Native mosaic unavailable: budget" });
+  assert.equal(h.layer._lastPlan.status, "failed");
+  assert.equal(h.layer.getTelemetry().state, "idle");
+  // Same jitter, but the failed plan covers nothing: it plans again.
+  render(0.3); tick(130);
+  assert.equal(plans().length, 2, "a failed plan is retried on the next camera change");
+  assert.equal(h.layer._lastPlan.status, "posted");
+  // An unchanged camera never re-plans by itself (no retry loop).
+  h.worker.emit({ type: "error", viewportId: plans()[1].viewportId, message: "still failing" });
+  for (let i = 0; i < 10; i++) { render(0.3); tick(130); }
+  assert.equal(plans().length, 2);
+  // A worker-wide error (no viewportId) fails no plan.
+  render(5); tick(130);
+  assert.equal(plans().length, 3);
+  h.worker.emit({ type: "error", message: "restyle threw" });
+  assert.equal(h.layer._lastPlan.status, "posted");
+});

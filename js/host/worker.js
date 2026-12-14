@@ -151,7 +151,8 @@ class Run {
     this.message = "";     // Failed: the engine's message
     this.steps = { credit: 0, waiters: [] }; // slowMo "step" pacing credits
     this.turn = null;      // a pending next-turn pump
-    this.onEnd = null;     // called once with the terminal state
+    this.onEnd = null;     // called once with (terminal state, kind of the run that replaced it)
+    this.endedBy = null;   // "render" | "probe" | "series": the submission retiring this run
     this.filter = null;
     this.viewportId = undefined;
     this.abort = new AbortController();
@@ -181,7 +182,7 @@ class Run {
       this.gate?.open("retire");
       this.steps.credit = 0;
       for (const wake of this.steps.waiters.splice(0)) wake();
-      this.onEnd?.(state);
+      this.onEnd?.(state, this.endedBy);
     }
     return this;
   }
@@ -331,10 +332,21 @@ function setRenderer(next) {
   rendererMode = next === null ? "none" : relay ? "relay" : "local";
 }
 // What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
-// re-submits: an immutable `{ msg, epoch, kind, planned }`. `epoch` numbers the host's submit
-// (a replay or a restyle keeps it); `planned` snapshots `{ kind, bilinear, lutOpaque }` at the
-// moment Rust plans the query so `needsReplan` compares against the planned state idempotently.
+// re-submits: an immutable `{ msg, epoch, kind, phase, planned }`. `epoch` numbers the host's
+// submit (a replay or a restyle keeps it); `planned` snapshots `{ kind, bilinear, lutOpaque }` at
+// the moment Rust plans the query so `needsReplan` compares against the planned state idempotently.
+// A submit is a two-phase commit:
+//   "prepared"  recorded, not yet accepted by the engine (also a submit deferred while hidden,
+//               lost or relay-suspended: the replay that resumes it is its first attempt);
+//   "accepted"  `abi.submit` returned its qid (`commitSubmit`), which is also the only point a
+//               submit un-blanks a cleared frame.
+// A submit that throws before its qid is rolled back to `null` (`rollbackSubmit`): a rejected
+// query is never replayed by a tab show, context restore or relay resync, and never un-blanks.
 let replayToken = null;
+// The latest completed render, `{ qid, viewportId, sketch }`: set by its `done`, cleared when the
+// next render is accepted. It outlives `current`, which a probe or a point series replaces, so a
+// restyle can still re-bin the displayed render's sketch afterwards.
+let lastRender = null;
 let submitEpoch = 0;
 let replanTimer = null;
 function clearReplanTimer() {
@@ -353,6 +365,20 @@ function amendReplay(patch) {
 // pump of the run it replaces.
 const macrotask = (fn) => setTimeout(fn, 0);
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
+// Phase two of a render submit: the engine accepted it as `qid`.
+function commitSubmit(qid, planned) {
+  submittedQid = qid;
+  lastRender = null;
+  frameCleared = false;
+  if (replayToken) replayToken = Object.freeze({ ...replayToken, phase: "accepted", planned });
+}
+// A submit of token `epoch` threw before the engine accepted it: forget it, unless the host has
+// submitted since. `frameCleared` and the display are left exactly as they were.
+function rollbackSubmit(epoch) {
+  if (replayToken?.epoch !== epoch) return;
+  clearReplanTimer();
+  replayToken = null;
+}
 let rampColors = [];
 // Surface lifecycle. `surface` is exactly one of:
 //   { name: "active" }                    visible, with a usable context: the only drawing state
@@ -1161,6 +1187,8 @@ function ensureWasm() {
 //   "supersede" the engine replaces the run, keeping its in-flight GETs for the next
 //               submission to adopt.
 //   "abort"     abort every in-flight GET and cancel the run.
+// `by` names what replaces the run ("render" | "probe" | "series"), when something does: the
+// run's `onEnd` receives it with the terminal state.
 // The run first becomes `retiring`, so its pump and slice waits exit at once. The host side
 // finishes an interrupted manifest installation so the renderer's tile set and draw list stay
 // consistent for the next query (rare: a retire mid-install), settles streaming tiles and opens
@@ -1184,9 +1212,12 @@ function finishManifestInstall(run) {
   }
 }
 
-function retire(kind) {
+function retire(kind, by = null) {
   const run = current;
-  if (run.live) run.retiring = true;
+  if (run.live) {
+    run.retiring = true;
+    run.endedBy = by;
+  }
   run.abort.abort("retire");
   const job = run.job;
   run.job = null;
@@ -1220,10 +1251,11 @@ function retire(kind) {
 
 // Replace the current run transactionally: settle the host side first so any in-progress
 // install finishes cleanly before the engine supersedes the predecessor (preserving shared
-// in-flight GETs), then run `submitFn`. If `submitFn` throws before the replacement is
-// installed, abort the predecessor through the session so no retiring run is ever stranded.
-function replaceRun(submitFn) {
-  retire("settle");
+// in-flight GETs), then run `submitFn` (`by` is the kind of run it submits). If `submitFn`
+// throws before the replacement is installed, abort the predecessor through the session so no
+// retiring run is ever stranded.
+function replaceRun(submitFn, by) {
+  retire("settle", by);
   try {
     return submitFn();
   } catch (err) {
@@ -1327,19 +1359,16 @@ function needsReplan(planned, desired) {
   return { replan: filterChanged || lutExposed, filterUpgrade };
 }
 
-// The completed query whose sketch re-binning/summary can be read (set by `done`).
-let sketchQid = 0;
-
-function sketchBins({ vmin, vmax }) {
-  return abi.sketchRebin(sketchQid, vmin, vmax, 64);
+// Re-bin the completed sketch of `query` for a style (empty once the engine dropped the query).
+function sketchBins(query, { vmin, vmax }) {
+  return abi.sketchRebin(query, vmin, vmax, 64);
 }
 
 function readSketch(style, query) {
-  sketchQid = query;
   const r = abi.sketchSummary(query);
   if (!r) return null;
   const [valid, invalid, min, max, mean, stddev, p2, p50, p98] = r;
-  return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(style) };
+  return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(query, style) };
 }
 
 // Exact engine readout from the warm block cache (never fetches, never renders).
@@ -1508,11 +1537,12 @@ async function probe(msg) {
     }
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
     const run = replaceRun(() => {
-      // The probe replaces the engine's render: no render qid is accurate until the next submit.
-      submittedQid = 0;
       const qid = series ? abi.submit("pointSeries", args, { sceneValues: args.sceneValues }) : abi.submit("probe", { sources: srcIds });
+      // The probe replaced the engine's render: no render qid is accurate until the next submit.
+      // Only now, though: a submit that throws leaves the render's counters readable.
+      submittedQid = 0;
       return current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
-    });
+    }, series ? "series" : "probe");
     run.series = series;
     if (series) {
       self.postMessage({ type: "seriesStarted", seq: msg.seq });
@@ -1629,6 +1659,8 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
     return;
   }
   const kind = queryKind(msg);
+  // Phase one: record the submit. It is accepted (`commitSubmit`) only once `abi.submit`
+  // returns its qid in runQuery(), and rolled back if anything throws before that.
   if (resubmit && replayToken) {
     // A replay of the current submit keeps its epoch (and its token, if nothing changed).
     if (replayToken.msg !== msg || replayToken.kind !== kind) {
@@ -1637,7 +1669,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   } else {
     clearReplanTimer();
     movedCamera = null;
-    replayToken = Object.freeze({ msg, epoch: ++submitEpoch, kind, planned: null });
+    replayToken = Object.freeze({ msg, epoch: ++submitEpoch, kind, phase: "prepared", planned: null });
   }
   const { epoch: submitted } = replayToken;
   const stale = (gen) => replayToken?.epoch !== submitted || gen !== generation || relay?.suspended;
@@ -1656,7 +1688,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
     if (stale(epoch)) return;
     const query = replayToken.msg;
     if (NATIVE_TYPES.includes(query.type) && (capabilities.reason || !pagedActive())) {
-      fallback(query, capabilities.reason ?? capabilities.pagedReason ?? "GPU page pool disabled", { camera });
+      fallback(query, capabilities.reason ?? capabilities.pagedReason ?? "GPU page pool disabled", { camera, scope: "device" });
     } else {
       runQuery(query, { camera, filterUpgrade });
       // Screen Patches render the submitted view; show the replay's camera.
@@ -1665,14 +1697,18 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   } catch (err) {
     if (stale(epoch)) return;
     retire("abort");
+    rollbackSubmit(submitted);
     self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
   }
 }
 
 // `qid` is the engine query the report concerns, or 0 if none was submitted. `camera` is the
-// display state a replay keeps (see replayCamera()).
-function fallback(msg, reason, { qid = 0, camera = null, claimTarget } = {}) {
-  const stamp = { qid, viewportId: msg.viewportId };
+// display state a replay keeps (see replayCamera()). `scope` says what the reason is about:
+//   "device"  this device/session cannot render natively at all (failed capability probe, page
+//             pool unavailable, renderer construction failed): later renders fall back too;
+//   "query"   this one query missed (its GPU budget cannot fit it): the next may render natively.
+function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "query" } = {}) {
+  const stamp = { qid, viewportId: msg.viewportId, scope };
   if (relay) {
     // Screen patches need a worker-owned canvas; a relayed host has none. End the run the
     // rejected submission replaced: left live it would keep streaming into a view the host
@@ -1719,7 +1755,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget } = {}) {
   if (msg.slowMo && msg.slowMo !== "off") patchQuery.suspendPrefetch = true;
   const next = { ...(replayToken?.msg ?? msg), ...patchQuery };
   amendReplay(patchQuery);
-  self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId });
+  self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId, scope });
   self.postMessage({ type: "fallback", reason, ...stamp });
   runQuery(next);
   // A replay keeps the camera moved since its submit.
@@ -1977,7 +2013,9 @@ self.onmessage = async (ev) => {
     // End the run before clearing: its pump must not upload into the emptied mirror, and
     // settling finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
     if (msg.resubmit === false) retire("abort");
-    else retire("supersede");
+    // The resync replays the render (below, or once the surface is active again): the
+    // superseded run's style is the replay's to apply.
+    else retire("supersede", "render");
     relay.suspended = false;
     relay.epoch = msg.epoch;
     // A restored context can come back on another adapter: the host re-probes its limits.
@@ -2143,7 +2181,11 @@ self.onmessage = async (ev) => {
         applyStyle(current.live && current.filter === "upgrading"
           ? { ...resolved, bilinear: false }
           : resolved);
-        const bins = current.state === "done" && current.sketch ? sketchBins(replayToken.msg) : null;
+        // The displayed render's sketch, even after a probe or a point series replaced
+        // `current`. Never the previous render's for a submit the engine has not accepted.
+        const rebinned = replayToken.phase === "accepted" && lastRender?.sketch
+          ? sketchBins(lastRender.qid, replayToken.msg) : null;
+        const bins = rebinned?.length ? rebinned : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets };
@@ -2200,6 +2242,9 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "rendererState", mode: rendererMode, bilinear: native?.bilinear ?? null,
       lutOpaque: native?.lutOpaque ?? null, lutAlphaOpaque: native?.lutAlphaOpaque ?? null,
       planned: replayToken?.planned ?? null,
+      replayPhase: replayToken?.phase ?? null,
+      submittedQid, frameCleared,
+      lastRender: lastRender && { qid: lastRender.qid, viewportId: lastRender.viewportId, sketch: Boolean(lastRender.sketch) },
       replayStyle: replayToken ? {
         rampKind: replayToken.msg.rampKind,
         paletteBytes: replayToken.msg.paletteBytes?.byteLength ?? null,
@@ -2332,12 +2377,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     retire("abort");
   } else {
     // The submission below supersedes the run (its terminal event); settle the host side now.
-    retire("settle");
+    retire("settle", "render");
     // Submit atomically so the engine can match even newly started shared GETs.
     if (abi.handle && abi.arena().used > msg.arenaBytes) abi.supersedeActive();
   }
-  submittedQid = 0;
-  frameCleared = false;
+  // Nothing is committed yet: `submittedQid`, `lastRender`, the replay token's phase and
+  // `frameCleared` change only once `abi.submit` below returns a qid (`commitSubmit`).
   // Per-query scheduler knobs (all optional): frame-slice budget, pace-gate
   // watchdog and network deadlines. Defaults live in scheduler.js.
   slice.budgetMs = msg.sliceMs > 0 ? msg.sliceMs : DEFAULT_SLICE_MS;
@@ -2392,6 +2437,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     decodePool.shrink();
     wasm.rg_engine_free(abi.handle);
     abi.handle = replacement;
+    // The replaced engine's query ids mean nothing to this one.
+    submittedQid = 0;
+    lastRender = null;
     configureDecoders();
     // The replacement engine's residency ledger and Manifest v4 sequence start empty.
     sourceMeta.clear();
@@ -2433,7 +2481,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
     } catch (error) {
       capabilities.reason = error.message;
-      return fallback(msg, error.message, { camera });
+      return fallback(msg, error.message, { camera, scope: "device" });
     }
     native.byteCap = byteCap;
     native.fitPanBeforeAllocation?.(0);
@@ -2529,7 +2577,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     curBounds = isMap ? bounds : null;
     patches.stream(curBounds);
-    presentFrame(!isMap);
+    // A cleared frame stays blank until this submit is accepted and paints.
+    if (!frameCleared) presentFrame(!isMap);
   }
 
   abi.setBudget(arenaBytes, bandRows);
@@ -2619,20 +2668,20 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
   }
 
-  submittedQid = qid;
   const upgrading = Boolean(filterUpgrade && mosaic && !msg.composite);
   const tokenEpoch = replayToken?.epoch ?? null;
-  const initialPlanned = upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned;
-  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned: initialPlanned });
+  commitSubmit(qid, upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned);
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   run.viewportId = msg.viewportId;
   if (mosaic && !msg.composite) {
     run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
-    run.onEnd = state => {
+    run.onEnd = (state, by) => {
       if (upgrading && state === "done" && replayToken?.epoch === tokenEpoch) {
         replayToken = Object.freeze({ ...replayToken, planned });
       }
-      if (upgrading && (state !== "superseded" || submittedQid === 0) && native && surface.name === "active") {
+      // A superseding render applies its own style; a probe or a point series leaves this
+      // render on screen, so the host's latest style comes back.
+      if (upgrading && !(state === "superseded" && by === "render") && native && surface.name === "active") {
         updateStyle(style());
         run.filter = state === "done" ? "exact" : "nearestPending";
       }
@@ -3011,6 +3060,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // Deliver the last batch before completion, even when both occur in one pump turn.
         relay?.flush();
         run.to("done", { sketch }); // terminal poll record
+        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch };
         self.postMessage({
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
@@ -3095,6 +3145,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           fallback(msg, message, { qid: failedQid, camera: liveCamera() });
         } catch (err) {
           retire("abort");
+          rollbackSubmit(token.epoch);
           self.postMessage({ type: "error", message: err.message, qid: failedQid, viewportId: msg.viewportId });
         }
       });
