@@ -472,16 +472,16 @@ impl DecodeWorker {
                 DecodeError::Range(RangeContract("body exceeds requested range".into()))
             })?;
         if self.staged.is_some()
-            || fetch.pending_shares().any(|s| {
-                matches!(s.sink, rg_transport::ShareSink::Decoder(generation) if s.block.offset < end && fetch.cursor < s.end() && self.slots.get(&(s.block.key, generation)).is_some_and(Slot::blocks_ingest))
+            || fetch.any_pending_until(end, |s| {
+                matches!(s.sink, rg_transport::ShareSink::Decoder(generation) if self.slots.get(&(s.block.key, generation)).is_some_and(Slot::blocks_ingest))
             })
         {
             return Err(DecodeError::WouldOverrun);
         }
-        // FetchTable delegates to the same demux used by local streaming.
+        // Descriptor generations are immutable for the lifetime of this GET.
         let slices = self
             .transport
-            .ingest(id, chunk, false, |_| None)
+            .ingest_at_generation(id, chunk, false, 0, |_| None)
             .map_err(DecodeError::Range)?
             .slices;
         self.requests.get_mut(&id).unwrap().progress = Some(end);

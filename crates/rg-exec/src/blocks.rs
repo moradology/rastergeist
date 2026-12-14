@@ -456,9 +456,13 @@ impl Engine {
         let blocks = &self.blocks;
         let ingest = self
             .fetches
-            .ingest(id, chunk, self.query.is_some(), |key| {
-                blocks.get(key).map(|cb| cb.generation)
-            })
+            .ingest_at_generation(
+                id,
+                chunk,
+                self.query.is_some(),
+                self.decoder_generation,
+                |key| blocks.get(key).map(|cb| cb.generation),
+            )
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
         if let Some(q) = self.query.as_mut() {
             q.stats.bytes_ingested_blocks += ingest.block_bytes;
