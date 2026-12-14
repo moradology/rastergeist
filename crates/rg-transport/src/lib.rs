@@ -6,7 +6,7 @@ use rg_core::{BlockKey, SourceId};
 mod coalescing;
 pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
 mod network;
-pub use network::Network;
+pub use network::{MAX_LATE_JOIN_GAP_BYTES, Network};
 mod link;
 pub use link::{ConnectionBudget, FixedLimits, LinkPolicy, Schedule};
 mod slots;
