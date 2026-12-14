@@ -715,7 +715,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(mIn);
     assert.ok(Math.abs(Number(mIn[1]) - -30) < 1e-4);
     assert.ok(Math.abs(Number(mIn[3]) - 1.6) < 1e-4);
-    assert.deepEqual(timers.delays(), [80]);
+    assert.deepEqual(timers.delays(), [0]);
 
     // Second rapid zoomIn click pushes scale to 2.56 (>= 2), triggering an immediate camera refill.
     p.$("zoomIn").dispatch("click");
