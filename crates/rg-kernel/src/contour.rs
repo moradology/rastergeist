@@ -2,7 +2,7 @@
 //! contours, nested isobands, GDAL-style discrete polygonization, and direct
 //! Mapbox Vector Tile (MVT 2.1) protobuf encoding.
 
-use std::borrow::Cow;
+use std::sync::OnceLock;
 
 pub use isoline::{
     Bbox, CellGrid, ClassPolygons, Contour, Error as IsolineError, GridError, Isoband, Limits,
@@ -28,12 +28,13 @@ pub enum GridLayout {
 /// Georeferenced `f32` raster view ready for `isoline` contours, isobands,
 /// and discrete class polygonization.
 ///
-/// Zero-copy (`Cow::Borrowed`) whenever no finite `nodata` sentinel needs to be
-/// rewritten to `f32::NAN`. Non-finite values (`NaN`, `±inf`) are treated as
-/// nodata natively by `isoline`.
+/// Extraction borrows the original samples. Only the compatibility accessor
+/// [`Self::values`] materializes a NaN-masked slice when needed.
 #[derive(Debug, Clone)]
 pub struct ScalarGrid<'a> {
     node_grid: NodeGrid<'a, f32>,
+    nodata: Option<f32>,
+    sanitized: OnceLock<Vec<f32>>,
     layout: GridLayout,
 }
 
@@ -42,7 +43,7 @@ impl<'a> ScalarGrid<'a> {
     /// north-up world `bbox = [min_x, min_y, max_x, max_y]`.
     ///
     /// If `nodata` is `Some(nd)` with a finite value, any sample equal to `nd`
-    /// is rewritten to `f32::NAN` so `isoline` masks it cleanly.
+    /// is masked during extraction without rewriting the input.
     pub fn from_bbox(
         bbox: impl Into<Bbox>,
         width: usize,
@@ -52,14 +53,21 @@ impl<'a> ScalarGrid<'a> {
         nodata: Option<f32>,
     ) -> Result<Self, GridError> {
         let bbox = bbox.into();
-        let sanitized = sanitize_nodata(values, nodata);
+        let nodata = nodata.filter(|v| !v.is_nan());
         let node_grid = match layout {
-            GridLayout::PixelCenters => {
-                NodeGrid::pixel_centers_f32(bbox, width, height, sanitized)?
-            }
-            GridLayout::Vertices => NodeGrid::vertices_f32(bbox, width, height, sanitized)?,
+            GridLayout::PixelCenters => NodeGrid::pixel_centers_f32(bbox, width, height, values)?,
+            GridLayout::Vertices => NodeGrid::vertices_f32(bbox, width, height, values)?,
         };
-        Ok(Self { node_grid, layout })
+        let node_grid = match nodata {
+            Some(nd) => node_grid.with_nodata(nd),
+            None => node_grid,
+        };
+        Ok(Self {
+            node_grid,
+            layout,
+            nodata,
+            sanitized: OnceLock::new(),
+        })
     }
 
     /// Construct from a north-up GDAL/GeoTIFF affine transform
@@ -151,7 +159,18 @@ impl<'a> ScalarGrid<'a> {
     /// replaced by `f32::NAN`).
     #[inline]
     pub fn values(&self) -> &[f32] {
-        self.node_grid.values()
+        let values = self.node_grid.values();
+        let Some(nd) = self.nodata else { return values };
+        let masked = self.sanitized.get_or_init(|| {
+            if !values.contains(&nd) {
+                return Vec::new();
+            }
+            values
+                .iter()
+                .map(|&v| if v == nd { f32::NAN } else { v })
+                .collect()
+        });
+        if masked.is_empty() { values } else { masked }
     }
 
     /// Borrow the underlying `isoline::NodeGrid<'_, f32>`.
@@ -162,13 +181,17 @@ impl<'a> ScalarGrid<'a> {
 
     /// Borrow as an `isoline::CellGrid<'_, f32>` for discrete class polygonization.
     pub fn as_cell_grid(&self) -> CellGrid<'_, f32> {
-        CellGrid::from_f32(
+        let grid = CellGrid::from_f32(
             self.node_grid.bbox(),
             self.node_grid.width(),
             self.node_grid.height(),
             self.node_grid.values(),
         )
-        .expect("validated NodeGrid is always a valid CellGrid")
+        .expect("validated NodeGrid is always a valid CellGrid");
+        match self.nodata {
+            Some(nd) => grid.with_nodata(nd),
+            None => grid,
+        }
     }
 
     /// Finite `(min, max)` across all samples, or `None` if all samples are nodata.
@@ -315,23 +338,6 @@ pub fn encode_classes_mvt(
         }
     }
     encode_tile(&[layer])
-}
-
-fn sanitize_nodata<'a>(values: &'a [f32], nodata: Option<f32>) -> Cow<'a, [f32]> {
-    let Some(nd) = nodata else {
-        return Cow::Borrowed(values);
-    };
-    if nd.is_nan() {
-        return Cow::Borrowed(values);
-    }
-    if !values.contains(&nd) {
-        return Cow::Borrowed(values);
-    }
-    let mut owned = Vec::with_capacity(values.len());
-    for &v in values {
-        owned.push(if v == nd { f32::NAN } else { v });
-    }
-    Cow::Owned(owned)
 }
 
 #[cfg(test)]
@@ -519,7 +525,11 @@ mod tests {
 
         let grid = ScalarGrid::from_bbox(bbox, w, h, &dem, GridLayout::PixelCenters, Some(-9999.0))
             .expect("valid grid with nodata");
-        assert!(!std::ptr::eq(grid.values().as_ptr(), dem.as_ptr()));
+        assert!(std::ptr::eq(grid.as_node_grid().values(), dem.as_slice()));
+        assert!(std::ptr::eq(grid.as_cell_grid().values(), dem.as_slice()));
+        assert!(grid.polygonize().unwrap().iter().all(|c| c.class != -9999));
+        assert!(grid.sanitized.get().is_none());
+        assert!(grid.values()[3 * w + 3].is_nan());
         let (min, max) = grid.finite_min_max().expect("finite range");
         assert!(
             min >= 0.0 && max <= 88.0,

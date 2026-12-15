@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::future::Future;
 use std::ops::Range;
 
+pub use parqour::WaveBudget;
 use parqour::geoparquet::{BboxCols, GeoParquetSpatialIndex};
 use parqour::{
     AdmittedRowGroup, ByteRange, DecodeOptions, DecodedColumn, DecodedRowGroup, FooterRequest,
@@ -840,6 +841,45 @@ impl StacGeoParquetCatalog {
             let decoded = admitted.decode_with(&mut fetch, opts).await?;
             self.collect_row_group(&decoded, &projected, query, &mut candidates)
                 .map_err(CatalogReadError::Catalog)?;
+        }
+        Ok(Self::finalize_candidates(
+            candidates,
+            query,
+            self.num_row_groups(),
+            rgs.len(),
+            self.geographic,
+        ))
+    }
+
+    /// Fetch surviving groups in order, coalescing adjacent ranges within each group.
+    /// The pool must admit the whole wave before I/O. A single oversized row group
+    /// travels alone and can exceed the byte or range budget.
+    pub async fn query_with_waves<B, E, F, Fut>(
+        &self,
+        query: &CatalogQuery,
+        pool: &dyn MemoryPool,
+        opts: &DecodeOptions<'_>,
+        budget: WaveBudget,
+        mut fetch: F,
+    ) -> Result<CatalogSearchResult, CatalogReadError<E>>
+    where
+        B: AsRef<[u8]>,
+        F: FnMut(Vec<Range<u64>>) -> Fut,
+        Fut: Future<Output = Result<Vec<B>, E>>,
+    {
+        let rgs = self
+            .candidate_row_groups(query)
+            .map_err(CatalogReadError::Catalog)?;
+        let projected = self.project(query).map_err(CatalogReadError::Catalog)?;
+        let mut candidates = Vec::new();
+        for wave in self
+            .file
+            .plan_waves(rgs.iter().copied(), projected.leaves(), budget)
+        {
+            for decoded in wave?.decode_with(pool, &mut fetch, opts).await? {
+                self.collect_row_group(&decoded, &projected, query, &mut candidates)
+                    .map_err(CatalogReadError::Catalog)?;
+            }
         }
         Ok(Self::finalize_candidates(
             candidates,
@@ -1920,6 +1960,32 @@ mod tests {
         assert_eq!(catalog.num_row_groups(), 4);
         assert_eq!(catalog.num_rows(), 8);
         assert_eq!(open_waves.borrow().len(), 1, "footer needed 1 range wave");
+
+        // The same four groups must survive batching, including an oversized
+        // singleton, with exactly the same results as the slice decoder.
+        let all = CatalogQuery::new().with_stac_asset("visual");
+        let opts = DecodeOptions::default();
+        let expected = catalog.query_slice(&parquet_bytes, &all, &opts).unwrap();
+        let pool = BoundedPool::new(4 << 20);
+        for (budget, expected_calls) in [
+            (WaveBudget::new(1 << 20, 64), 1),
+            (WaveBudget::new(1, 64), 4),
+        ] {
+            let mut calls = 0;
+            let actual = block_on(
+                catalog.query_with_waves(&all, &pool, &opts, budget, |ranges| {
+                    calls += 1;
+                    let buffers = ranges
+                        .into_iter()
+                        .map(|r| &parquet_bytes[r.start as usize..r.end as usize])
+                        .collect();
+                    async move { Ok::<_, &'static str>(buffers) }
+                }),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(calls, expected_calls);
+        }
 
         // Query San Francisco Bay Area with max_cloud_cover = 20% and only `visual` asset.
         let query = CatalogQuery::new()

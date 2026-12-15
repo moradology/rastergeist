@@ -36,6 +36,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.1"
+source = "git+https://github.com/moradology/blosc-decode?rev=60c8e6f#60c8e6fbdc9ec44e58503af43e032b464dc08164"
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,8 +249,8 @@ dependencies = [
 
 [[package]]
 name = "isoline"
-version = "0.1.0"
-source = "git+https://github.com/moradology/isoline?rev=61d3d52#61d3d52ea0cbd4f4060bcc500ebbcc0044a5f630"
+version = "0.1.1"
+source = "git+https://github.com/moradology/isoline?rev=df5e72d#df5e72db9586d4bf0bfce363a328e7e2a12ab6d5"
 
 [[package]]
 name = "itoa"
@@ -292,11 +297,10 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c23f5cc86c9b3e35d6035fd3144c4dd1cb0c3526f345a55a5da19e27af5ba35"
+version = "0.1.1"
+source = "git+https://github.com/moradology/parqour?rev=5bf425f#5bf425f8f20c01f1f07086e69ba39730e76d7dac"
 dependencies = [
- "blosc-decode",
+ "blosc-decode 0.1.0",
  "brotli",
  "serde_json",
  "snap",
@@ -427,7 +431,7 @@ dependencies = [
 name = "rg-format"
 version = "0.1.0"
 dependencies = [
- "blosc-decode",
+ "blosc-decode 0.1.1",
  "cog-header",
  "cogzilla-codec",
  "cogzilla-raster",
@@ -589,6 +593,9 @@ dependencies = [
 [[package]]
 name = "ruzstd"
 version = "0.9.1"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "serde"
@@ -706,9 +713,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "zarr-virtual"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c940794a5a00f08bab88192c29be6ee7ed9066d8c4ff3602a96d3792bcf50217"
+version = "0.1.1"
+source = "git+https://github.com/moradology/zarr-virtual?rev=77d0be1#77d0be11256cdd90b3d9f44953ba1b233f01fecf"
 dependencies = [
  "base64",
  "bytes",
