@@ -3,7 +3,7 @@
 use super::*;
 
 impl Engine {
-    fn complete_unit(&mut self, unit_pos: usize, deps_keys: BTreeSet<BlockKey>) {
+    pub(crate) fn complete_unit(&mut self, unit_pos: usize, deps_keys: BTreeSet<BlockKey>) {
         // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
         // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
         // `Done` consumes this unit's uses in the liveness ledger, so residency
@@ -23,6 +23,15 @@ impl Engine {
         }
     }
     pub(crate) fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
+        #[cfg(feature = "stencils")]
+        if self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(|run| run.stencil_cursor.is_some())
+        {
+            return self.step_stencil_cursor(remaining);
+        }
         let unit_pos = self.query.as_ref()?.phase.run()?.units.front_ready()?;
         let unit_id = UnitId(unit_pos as u32);
         let out_size = {
@@ -31,6 +40,10 @@ impl Engine {
             let unit = &plan.units[unit_id.0 as usize];
             unit.output_bytes(q.output.format)
         };
+        #[cfg(feature = "stencils")]
+        if self.query.as_ref()?.plan()?.units[unit_pos].is_stencil() {
+            return self.start_stencil_unit(unit_pos, remaining, out_size);
+        }
         // Held tokens can occupy the output headroom between polls. Keep the unit queued
         // while waiting for release, and reclaim only unpinned blocks and idle pooled buffers.
         if !self.evict_for(out_size, unit_id.0 as usize, &BTreeSet::new()) {
@@ -253,6 +266,8 @@ impl Engine {
                                 dst,
                             );
                         }
+                        #[cfg(feature = "stencils")]
+                        QueryProgram::Spatial(_) => unreachable!("spatial unit handled by stencil executor"),
                     }
                 }
             };

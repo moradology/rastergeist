@@ -20,6 +20,44 @@ const TAG = {
   IS_VALID: 14,
 };
 
+const SPATIAL_TAG = {
+  FOCAL_MEAN: 15,
+  FOCAL_MIN: 16,
+  FOCAL_MAX: 17,
+  FOCAL_STD: 18,
+  SLOPE: 19,
+  ASPECT: 20,
+  TRI: 21,
+  TPI: 22,
+  ROUGHNESS: 23,
+  LEE: 24,
+  GAMMA_MAP: 25,
+};
+
+const SPATIAL_WIRE_VERSION = 1;
+const MAX_STENCIL_RADIUS = 64;
+
+function windowToRadius(diameter, name) {
+  if (typeof diameter !== "number" || !Number.isFinite(diameter) || !Number.isInteger(diameter)) {
+    throw new Error(`${name} window diameter must be a finite integer`);
+  }
+  if (diameter < 3 || diameter % 2 === 0) {
+    throw new Error(`${name} window diameter must be an odd integer >= 3`);
+  }
+  const radius = (diameter - 1) / 2;
+  if (radius > MAX_STENCIL_RADIUS) {
+    throw new Error(`${name} window radius ${radius} exceeds maximum ${MAX_STENCIL_RADIUS}`);
+  }
+  return radius;
+}
+
+function validateLooks(looks, name) {
+  if (typeof looks !== "number" || !Number.isFinite(looks) || looks <= 0) {
+    throw new Error(`${name} looks must be finite and positive`);
+  }
+  return looks;
+}
+
 export class ExprRef {
   constructor(builder, id) {
     this._b = builder;
@@ -36,6 +74,17 @@ export class ExprRef {
   log10() { return this._b.log10(this); }
   clamp(lo, hi) { return this._b.clamp(this, lo, hi); }
   coalesce(other) { return this._b.coalesce(this, other); }
+  focalMean(window) { return this._b.focalMean(this, window); }
+  focalMin(window) { return this._b.focalMin(this, window); }
+  focalMax(window) { return this._b.focalMax(this, window); }
+  focalStd(window) { return this._b.focalStd(this, window); }
+  slope() { return this._b.slope(this); }
+  aspect() { return this._b.aspect(this); }
+  tri() { return this._b.tri(this); }
+  tpi(window) { return this._b.tpi(this, window); }
+  roughness() { return this._b.roughness(this); }
+  lee(window, looks) { return this._b.lee(this, window, looks); }
+  gammaMap(window, looks) { return this._b.gammaMap(this, window, looks); }
 }
 
 export class ExprBuilder {
@@ -71,6 +120,21 @@ export class ExprBuilder {
   }
   coalesce(a, b) { return this._push([TAG.COALESCE, this._asRef(a).id, this._asRef(b).id]); }
   isValid(x) { return this._push([TAG.IS_VALID, this._asRef(x).id]); }
+  focalMean(x, window) { return this._push([SPATIAL_TAG.FOCAL_MEAN, this._asRef(x).id, windowToRadius(window, "focal_mean")]); }
+  focalMin(x, window) { return this._push([SPATIAL_TAG.FOCAL_MIN, this._asRef(x).id, windowToRadius(window, "focal_min")]); }
+  focalMax(x, window) { return this._push([SPATIAL_TAG.FOCAL_MAX, this._asRef(x).id, windowToRadius(window, "focal_max")]); }
+  focalStd(x, window) { return this._push([SPATIAL_TAG.FOCAL_STD, this._asRef(x).id, windowToRadius(window, "focal_std")]); }
+  slope(x) { return this._push([SPATIAL_TAG.SLOPE, this._asRef(x).id]); }
+  aspect(x) { return this._push([SPATIAL_TAG.ASPECT, this._asRef(x).id]); }
+  tri(x) { return this._push([SPATIAL_TAG.TRI, this._asRef(x).id]); }
+  tpi(x, window) { return this._push([SPATIAL_TAG.TPI, this._asRef(x).id, windowToRadius(window, "tpi")]); }
+  roughness(x) { return this._push([SPATIAL_TAG.ROUGHNESS, this._asRef(x).id]); }
+  lee(x, window, looks) {
+    return this._push([SPATIAL_TAG.LEE, this._asRef(x).id, windowToRadius(window, "lee"), validateLooks(looks, "lee")]);
+  }
+  gammaMap(x, window, looks) {
+    return this._push([SPATIAL_TAG.GAMMA_MAP, this._asRef(x).id, windowToRadius(window, "gamma_map"), validateLooks(looks, "gamma_map")]);
+  }
 
   /** Encode all pushed nodes into Rastergeist's compact little-endian binary IR. */
   encode() {
@@ -85,6 +149,11 @@ export class ExprBuilder {
       out.push(f32u8[0], f32u8[1], f32u8[2], f32u8[3]);
     };
 
+    const isSpatial = this.nodes.some((n) => n[0] >= SPATIAL_TAG.FOCAL_MEAN);
+    if (isSpatial) {
+      pushU16(0);
+      pushU8(SPATIAL_WIRE_VERSION);
+    }
     pushU16(this.nodes.length);
     for (const n of this.nodes) {
       const tag = n[0];
@@ -96,9 +165,16 @@ export class ExprBuilder {
         case TAG.CMP_GT: case TAG.CMP_LT: case TAG.COALESCE:
           pushU16(n[1]); pushU16(n[2]); break;
         case TAG.ABS: case TAG.SQRT: case TAG.LOG10: case TAG.IS_VALID:
+        case SPATIAL_TAG.SLOPE: case SPATIAL_TAG.ASPECT:
+        case SPATIAL_TAG.TRI: case SPATIAL_TAG.ROUGHNESS:
           pushU16(n[1]); break;
         case TAG.CLAMP: pushU16(n[1]); pushF32(n[2]); pushF32(n[3]); break;
         case TAG.SELECT: pushU16(n[1]); pushU16(n[2]); pushU16(n[3]); break;
+        case SPATIAL_TAG.FOCAL_MEAN: case SPATIAL_TAG.FOCAL_MIN: case SPATIAL_TAG.FOCAL_MAX:
+        case SPATIAL_TAG.FOCAL_STD: case SPATIAL_TAG.TPI:
+          pushU16(n[1]); pushU16(n[2]); break;
+        case SPATIAL_TAG.LEE: case SPATIAL_TAG.GAMMA_MAP:
+          pushU16(n[1]); pushU16(n[2]); pushF32(n[3]); break;
         default: throw new Error(`Unknown IR tag ${tag}`);
       }
     }
@@ -215,6 +291,28 @@ export function compileFormula(src, env) {
             throw new Error("clamp(x, lo, hi) requires constant lo/hi");
           }
           return b.clamp(args[0], loNode[1], hiNode[1]);
+        }
+        const constArg = (idx, label) => {
+          const node = b.nodes[args[idx].id];
+          if (node[0] !== TAG.CONST) {
+            throw new Error(`${fn} requires constant ${label}`);
+          }
+          return node[1];
+        };
+        if (fn === "slope" && args.length === 1) return b.slope(args[0]);
+        if (fn === "aspect" && args.length === 1) return b.aspect(args[0]);
+        if (fn === "tri" && args.length === 1) return b.tri(args[0]);
+        if (fn === "roughness" && args.length === 1) return b.roughness(args[0]);
+        if (fn === "tpi" && args.length === 2) return b.tpi(args[0], constArg(1, "window"));
+        if (fn === "focal_mean" && args.length === 2) return b.focalMean(args[0], constArg(1, "window"));
+        if (fn === "focal_min" && args.length === 2) return b.focalMin(args[0], constArg(1, "window"));
+        if (fn === "focal_max" && args.length === 2) return b.focalMax(args[0], constArg(1, "window"));
+        if (fn === "focal_std" && args.length === 2) return b.focalStd(args[0], constArg(1, "window"));
+        if (fn === "lee" && args.length === 3) {
+          return b.lee(args[0], constArg(1, "window"), constArg(2, "looks"));
+        }
+        if (fn === "gamma_map" && args.length === 3) {
+          return b.gammaMap(args[0], constArg(1, "window"), constArg(2, "looks"));
         }
         throw new Error(`Unknown function ${name}(${args.length} args)`);
       }

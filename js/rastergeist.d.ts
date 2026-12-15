@@ -16,6 +16,17 @@ export declare class ExprRef {
   log10(): ExprRef;
   clamp(lo: number, hi: number): ExprRef;
   coalesce(other: ExprRef | number): ExprRef;
+  focalMean(window: number): ExprRef;
+  focalMin(window: number): ExprRef;
+  focalMax(window: number): ExprRef;
+  focalStd(window: number): ExprRef;
+  slope(): ExprRef;
+  aspect(): ExprRef;
+  tri(): ExprRef;
+  tpi(window: number): ExprRef;
+  roughness(): ExprRef;
+  lee(window: number, looks: number): ExprRef;
+  gammaMap(window: number, looks: number): ExprRef;
 }
 
 export declare class ExprBuilder {
@@ -35,6 +46,17 @@ export declare class ExprBuilder {
   where(cond: ExprRef | number, thenV: ExprRef | number, elseV: ExprRef | number): ExprRef;
   coalesce(a: ExprRef | number, b: ExprRef | number): ExprRef;
   isValid(x: ExprRef | number): ExprRef;
+  focalMean(x: ExprRef | number, window: number): ExprRef;
+  focalMin(x: ExprRef | number, window: number): ExprRef;
+  focalMax(x: ExprRef | number, window: number): ExprRef;
+  focalStd(x: ExprRef | number, window: number): ExprRef;
+  slope(x: ExprRef | number): ExprRef;
+  aspect(x: ExprRef | number): ExprRef;
+  tri(x: ExprRef | number): ExprRef;
+  tpi(x: ExprRef | number, window: number): ExprRef;
+  roughness(x: ExprRef | number): ExprRef;
+  lee(x: ExprRef | number, window: number, looks: number): ExprRef;
+  gammaMap(x: ExprRef | number, window: number, looks: number): ExprRef;
   /** Encode all nodes into Rastergeist's compact little-endian binary IR. */
   encode(): Uint8Array;
 }
@@ -1017,6 +1039,8 @@ export declare class RastergeistClient {
   polygonize(options: PolygonizeOptions & {output?: "geojson"}): Promise<ClassCollection>;
   polygonize(options: PolygonizeOptions): Promise<ClassCollection | Uint8Array>;
   readonly supportsZonalStats: boolean;
+  /** True when the loaded WASM module includes the spatial `stencils` feature. */
+  readonly supportsStencils: boolean;
   zonalStats(options: ZonalOptions): Promise<ZonalStats>;
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;

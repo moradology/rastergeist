@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
 ./scripts/build-wasm.sh "$WASM" "${RG_WASM_FEATURES:-}"
 ANALYSIS="$(dirname "$WASM")/rg_analysis.wasm"
-./scripts/build-wasm.sh "$ANALYSIS" zonal-stats,contours
+./scripts/build-wasm.sh "$ANALYSIS" zonal-stats,contours,stencils
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures

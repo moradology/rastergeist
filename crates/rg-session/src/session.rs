@@ -511,6 +511,13 @@ impl Session {
         };
         let query = match prepared {
             Prepared::Window(spec) => e.submit(*spec),
+            #[cfg(feature = "stencils")]
+            Prepared::WindowSpatial {
+                inputs,
+                window,
+                program,
+                output,
+            } => e.submit_window_spatial(inputs, window, *program, output),
             Prepared::Rgb {
                 inputs,
                 window,
@@ -530,6 +537,21 @@ impl Session {
                 display(camera),
                 program,
                 have,
+                histogram,
+            ),
+            #[cfg(feature = "stencils")]
+            Prepared::CameraSpatial {
+                inputs,
+                camera,
+                program,
+                have,
+                histogram,
+            } => e.submit_native_camera_spatial(
+                inputs,
+                display(camera),
+                *program,
+                have,
+                histogram.is_some(),
                 histogram,
             ),
             Prepared::CameraRgb {

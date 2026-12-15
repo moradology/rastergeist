@@ -74,6 +74,8 @@ pub enum QueryProgram {
         programs: [Program; 3],
         stretch: RgbStretch,
     },
+    #[cfg(feature = "stencils")]
+    Spatial(Arc<rg_expr::SpatialProgram>),
 }
 
 impl From<Program> for QueryProgram {
@@ -88,6 +90,8 @@ impl QueryProgram {
             Self::Scalar(p) | Self::Composite { value: p, .. } => std::slice::from_ref(p),
             Self::Rgb { programs, .. } => programs,
             Self::SceneRgb { programs, .. } => programs.as_flattened(),
+            #[cfg(feature = "stencils")]
+            Self::Spatial(_) => &[],
         }
     }
 
@@ -105,6 +109,8 @@ impl QueryProgram {
         match self {
             Self::Scalar(p) | Self::Composite { value: p, .. } => Some(p),
             Self::Rgb { .. } | Self::SceneRgb { .. } => None,
+            #[cfg(feature = "stencils")]
+            Self::Spatial(_) => None,
         }
     }
 
@@ -121,6 +127,8 @@ impl QueryProgram {
                         .unwrap_or(0)
                 })
             }
+            #[cfg(feature = "stencils")]
+            Self::Spatial(sp) => usize::from(sp.num_inputs()),
         }
     }
 }
@@ -320,6 +328,8 @@ pub(crate) struct RunState {
     await_page_evidence: bool,
     /// Deferred manifest / stretch actions held until packed source identity is confirmed.
     pub(crate) pack_actions: VecDeque<Action>,
+    #[cfg(feature = "stencils")]
+    pub(crate) stencil_cursor: Option<Box<crate::stencil::StencilCursor>>,
 }
 
 /// Admission gate over the coarse underlay prefix of a plan.
@@ -438,6 +448,8 @@ impl RunState {
             evidence_revision: 0,
             await_page_evidence: true,
             pack_actions: VecDeque::new(),
+            #[cfg(feature = "stencils")]
+            stencil_cursor: None,
         }
     }
 
@@ -499,6 +511,10 @@ impl RunState {
     }
 
     pub(crate) fn is_done(&self) -> bool {
+        #[cfg(feature = "stencils")]
+        if self.stencil_cursor.is_some() {
+            return false;
+        }
         self.resolved_units() == self.plan.units.len()
     }
 }
@@ -561,6 +577,8 @@ impl QueryPhase {
 pub(crate) struct ActiveQuery {
     #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     pub(crate) analysis_bytes: usize,
+    #[cfg(feature = "stencils")]
+    pub(crate) stencil_charged: usize,
     /// Issued local spans inherited at submission. Keep this plan's own
     /// admission waves independent of the order their responses arrive in.
     inherited_spans: Vec<FetchId>,
@@ -613,6 +631,8 @@ impl ActiveQuery {
         let bytes = self.accumulators.charged() + self.codec_headers.charged;
         #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let bytes = bytes + self.analysis_bytes;
+        #[cfg(feature = "stencils")]
+        let bytes = bytes + self.stencil_charged;
         bytes
     }
 
@@ -1599,6 +1619,8 @@ impl Engine {
         self.query = Some(ActiveQuery {
             #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             analysis_bytes: 0,
+            #[cfg(feature = "stencils")]
+            stencil_charged: 0,
             inherited_spans,
             rendered,
             composite_install: None,
@@ -1878,6 +1900,8 @@ impl Engine {
                     missing.push(*key);
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
+                #[cfg(feature = "stencils")]
+                let frag_bytes = frag_bytes.saturating_add(unit.stencil_scratch_bytes());
                 (
                     index,
                     unit.order_idx,
@@ -2399,6 +2423,83 @@ impl Engine {
         )
     }
 
+    /// Submit a spatial stencil query over a fixed-IFD aligned window.
+    #[cfg(feature = "stencils")]
+    pub fn submit_window_spatial(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        window: Rect,
+        program: rg_expr::SpatialProgram,
+        output: OutputSpec,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Spatial(Arc::new(program)),
+            output,
+            ResampleMode::Nearest,
+            Target::Window {
+                window,
+                reproj: None,
+            },
+        )
+    }
+
+    /// Submit a spatial stencil query over explicit native source tiles.
+    #[cfg(feature = "stencils")]
+    pub fn submit_native_spatial(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        tiles: Vec<NativeTileSpec>,
+        have: Vec<TileCoord>,
+        band_rows: u32,
+        output_format: PixelFormat,
+        program: rg_expr::SpatialProgram,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Spatial(Arc::new(program)),
+            OutputSpec {
+                format: output_format,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Native {
+                tiles,
+                have,
+                band_rows,
+            },
+        )
+    }
+
+    /// Submit a spatial stencil query for a single-scene native camera (CPU-derived pages).
+    #[cfg(feature = "stencils")]
+    pub fn submit_native_camera_spatial(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: impl Into<rg_plan::PageCamera>,
+        program: rg_expr::SpatialProgram,
+        have: Vec<TileCoord>,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Spatial(Arc::new(program)),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                display: camera.into(),
+                have,
+                analytics,
+            },
+        )
+    }
+
     /// Native mosaic over painter-ordered scenes (bottom to top). Each scene binds
     /// the expression's input slots independently; tiles of all scenes share one
     /// GPU budget, arena and fair HTTP schedule. Resident keys are per binding group.
@@ -2761,12 +2862,26 @@ impl Engine {
         if !self.ledger_residency {
             return;
         }
+        #[cfg(feature = "stencils")]
+        if let QueryProgram::Spatial(sp) = program {
+            let rgba = output.format == PixelFormat::Rgba8;
+            match target {
+                Target::Camera { .. } => {
+                    self.residency.select_spatial_layer(inputs, sp, rgba);
+                }
+                _ => return,
+            }
+            Self::read_ledger_evidence(&mut self.residency, inputs, target);
+            return;
+        }
         let (programs, stretch): (&[Program], _) = match program {
             QueryProgram::Composite { .. } => return,
             QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
             QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
                 (program.programs(), Some(stretch))
             }
+            #[cfg(feature = "stencils")]
+            QueryProgram::Spatial(_) => unreachable!(),
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {

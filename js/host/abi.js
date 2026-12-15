@@ -394,6 +394,7 @@ export class Abi {
   }
 
   get memory() { return this.x.memory; }
+  get supportsStencils() { return Boolean(this.x.rg_analysis_features?.() & 4); }
   get supportsContours() { return Boolean(this.x.rg_analysis_features?.() & 2); }
   get supportsZonalStats() { return Boolean(this.x.rg_analysis_features?.() & 1); }
   get supportsResidentLane() { return typeof this.x.rg_resident_lane === "function"; }

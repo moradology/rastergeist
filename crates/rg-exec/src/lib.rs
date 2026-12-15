@@ -26,6 +26,8 @@ use thiserror::Error;
 
 #[cfg(any(feature = "zonal-stats", feature = "contours"))]
 pub mod analysis;
+#[cfg(feature = "stencils")]
+mod stencil;
 pub mod composite;
 pub use composite::{AnalyticsScope, CompositeOp};
 mod blocks;
@@ -123,6 +125,9 @@ pub enum ExecError {
     #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     #[error("analysis: {0}")]
     Analysis(String),
+    #[cfg(feature = "stencils")]
+    #[error("stencil: {0}")]
+    Stencil(String),
     #[error("decode protocol: {0}")]
     DecodeProtocol(&'static str),
     #[error("expression input count does not match the supplied bindings")]
@@ -1896,7 +1901,13 @@ impl Engine {
             .query
             .as_ref()
             .and_then(|q| q.phase.run())
-            .is_some_and(|run| run.units.has_ready());
+            .is_some_and(|run| {
+                #[cfg(feature = "stencils")]
+                if run.stencil_cursor.is_some() {
+                    return true;
+                }
+                run.units.has_ready()
+            });
         if remaining == 0 && has_ready {
             return Action::Yield;
         }

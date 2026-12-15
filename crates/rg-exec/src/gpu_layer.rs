@@ -220,6 +220,8 @@ impl Expression {
                 Some(*stretch)
             }
             QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
+            #[cfg(feature = "stencils")]
+            QueryProgram::Spatial(_) => return None,
         };
         Some(Self {
             inputs,

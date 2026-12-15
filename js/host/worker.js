@@ -1510,12 +1510,19 @@ function inspectAt(x, y) {
 function scenePrograms(ir, scenes) {
   if (!ir || !scenes?.some(s => s.inputs?.some(i => i.scale != null || i.addOffset != null))) return [];
   // Operand lengths of the SSA tags in expr.js, excluding the one-byte tag.
-  const sizes = [9, 4, 4, 4, 4, 4, 2, 2, 2, 10, 4, 4, 6, 4, 2];
+  // Tags 0..14 are pointwise; tags 15..25 are spatial stencils inside the version-1 envelope.
+  const sizes = [9, 4, 4, 4, 4, 4, 2, 2, 2, 10, 4, 4, 6, 4, 2, 4, 4, 4, 4, 2, 2, 2, 4, 2, 8, 8];
   let changed = false;
   const programs = scenes.map(scene => {
     const bytes = Uint8Array.from(ir), view = new DataView(bytes.buffer);
-    const nodes = view.getUint16(0, true);
+    if (bytes.length < 2) throw Error("Invalid expression IR");
+    let nodes = view.getUint16(0, true);
     let at = 2;
+    if (nodes === 0) {
+      if (bytes.length < 5 || view.getUint8(2) !== 1) throw Error("Invalid expression IR");
+      nodes = view.getUint16(3, true);
+      at = 5;
+    }
     for (let i = 0; i < nodes; i++) {
       const tag = view.getUint8(at++);
       if (sizes[tag] === undefined || at + sizes[tag] > bytes.length) throw Error("Invalid expression IR");
@@ -1981,7 +1988,7 @@ function restoreContext(restoring) {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours},
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours, stencils: abi.supportsStencils},
     ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }

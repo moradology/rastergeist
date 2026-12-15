@@ -610,6 +610,7 @@ export class RastergeistClient {
     this._seriesIr = null;
     this._supportsZonalStats = false;
     this._supportsContours = false;
+    this._supportsStencils = false;
     this.lastStyle = {};
     // The latest render, as one record (replaced on every submit; see `_beginRender`):
     //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
@@ -649,6 +650,7 @@ export class RastergeistClient {
   /** Whether the initialized worker supports polygon statistics. */
   get supportsContours() { return this._supportsContours; }
   get supportsZonalStats() { return this._supportsZonalStats; }
+  get supportsStencils() { return this._supportsStencils; }
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
 
@@ -794,6 +796,7 @@ export class RastergeistClient {
     if (m.type === "ready") {
       this._supportsZonalStats = m.capabilities?.zonalStats === true;
       this._supportsContours = m.capabilities?.contours === true;
+      this._supportsStencils = m.capabilities?.stencils === true;
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
       // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()

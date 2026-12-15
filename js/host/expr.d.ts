@@ -16,6 +16,17 @@ export declare class ExprRef {
   log10(): ExprRef;
   clamp(lo: number, hi: number): ExprRef;
   coalesce(other: Operand): ExprRef;
+  focalMean(window: number): ExprRef;
+  focalMin(window: number): ExprRef;
+  focalMax(window: number): ExprRef;
+  focalStd(window: number): ExprRef;
+  slope(): ExprRef;
+  aspect(): ExprRef;
+  tri(): ExprRef;
+  tpi(window: number): ExprRef;
+  roughness(): ExprRef;
+  lee(window: number, looks: number): ExprRef;
+  gammaMap(window: number, looks: number): ExprRef;
 }
 
 export declare class ExprBuilder {
@@ -38,6 +49,17 @@ export declare class ExprBuilder {
   where(cond: Operand, thenV: Operand, elseV: Operand): ExprRef;
   coalesce(a: Operand, b: Operand): ExprRef;
   isValid(x: Operand): ExprRef;
+  focalMean(x: Operand, window: number): ExprRef;
+  focalMin(x: Operand, window: number): ExprRef;
+  focalMax(x: Operand, window: number): ExprRef;
+  focalStd(x: Operand, window: number): ExprRef;
+  slope(x: Operand): ExprRef;
+  aspect(x: Operand): ExprRef;
+  tri(x: Operand): ExprRef;
+  tpi(x: Operand, window: number): ExprRef;
+  roughness(x: Operand): ExprRef;
+  lee(x: Operand, window: number, looks: number): ExprRef;
+  gammaMap(x: Operand, window: number, looks: number): ExprRef;
   /** Encode every pushed node into the compact little-endian binary IR. */
   encode(): Uint8Array;
 }
