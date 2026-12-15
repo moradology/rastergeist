@@ -297,13 +297,14 @@ describe("stac-mosaic.html glue (real page script)", () => {
   });
 
   for (const count of [170, 256]) {
-    test(`wide Auto admits ${count} four-zone scenes and learns mapped cost on refresh`, async () => {
+    test(`wide Auto budgets ${count} four-zone scenes and learns mapped cost on refresh`, async () => {
       // The fixture extends 24 degrees east of the wide Tahoe camera.
       const p = await mount("?preset=wide", { gpuBudgetBytes: 512 << 20, size: { width: 5600, height: 2200 } });
       const { items } = wideFixture(count);
       for (const call of p.net.calls) call.respond(items);
       await flush();
-      assert.equal(p.worker.renders().at(-1).scenes.length, count);
+      const admitted = Math.min(count, 173); // 390.94 MiB available, 2.25 MiB per NDVI root
+      assert.equal(p.worker.renders().at(-1).scenes.length, admitted);
       assert.equal(p.$("crsBadge").textContent.split(" + ").length, 4);
       p.worker.emit({ type: "done", viewportId: p.client.renderId,
         proof: { gpuBytes: 511 << 20, paged: { mappedBytes: 400 << 20 }, pagedLedger: { mapped: 1600 } },
@@ -311,7 +312,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
       p.set("maxCloud", 24);
       p.frame();
       await flush();
-      const expected = Math.floor(((511 << 20) - 5600 * 2200 * 8) * 15 / 16 / ((400 << 20) / count));
+      const expected = Math.floor(((511 << 20) - 5600 * 2200 * 8) * 15 / 16 / ((400 << 20) / admitted));
       assert.equal(p.worker.renders().at(-1).scenes.length, expected);
     });
   }
@@ -380,6 +381,38 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(p.client.renderId !== viewportId || p.worker.of("cancel").length);
     p.worker.emit(sample);
     assert.equal(p.client.sketch, null);
+  });
+
+  test("paged HUD uses the submitted stack when the mesh plan has no tiles", async () => {
+    const p = await boot();
+    for (const [type, mapped] of [["progress", 134], ["done", 2322]]) {
+      p.worker.emit({ type, viewportId: p.client.renderId, stats: {},
+        proof: { visible: 0, pagedLedger: { mapped, resident: mapped + 1 } } });
+      p.frame();
+      assert.ok(p.$("mTiles").textContent.startsWith(`2 active scenes · ${mapped} mapped pages · ${mapped + 1} resident pages`));
+    }
+  });
+
+  test("Auto explains when even one root cannot fit the viewport", async () => {
+    const p = await mount("", { gpuBudgetBytes: 32 << 20, size: { width: 4096, height: 1024 } });
+    for (const call of p.net.calls) {
+      call.respond(TAHOE_ITEMS);
+      await flush();
+    }
+    assert.equal(p.worker.renders().length, 0);
+    assert.match(p.status(), /GPU budget too small/);
+  });
+
+  test("Auto retries a native IFD budget miss with fewer scenes and stops at one", async () => {
+    const p = await boot();
+    const fail = () => p.worker.emit({ type: "error", viewportId: p.client.renderId,
+      message: "Native mosaic unavailable: plan error: no common IFD fits the native GPU budget" });
+    fail();
+    assert.equal(p.worker.renders().at(-1).scenes.length, 1);
+    assert.equal(p.$("alert").hidden, true);
+    fail();
+    assert.equal(p.worker.renders().length, 2);
+    assert.match(p.$("alert").textContent, /no common IFD/);
   });
 
   test("HUD separates planned tiles, page occupancy, allocation and actual foreground traffic", async () => {

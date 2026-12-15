@@ -476,13 +476,16 @@
     const buildSha = "local";
     const costs = new Map();
     const costKey = () => [activeMode().key, overviewScale(cam.res, cam.cy), viewW, viewH].join("/");
+    // A failed stack should not constrain other locations at the same overview.
+    const retryKey = () => [costKey(), gpuMiB, ...getBounds()].join("/");
+    let budgetRetry = null;
     function autoLimit() {
       const mode = activeMode();
       return sceneLimit({
         budget: gpuMiB * 2 ** 20, width: viewW, height: viewH,
-        bands: mode.assets.length, sampleBytes: mode.key === "visual" ? 1 : 2,
+        bands: mode.assets.length,
         scale: overviewScale(cam.res, cam.cy), measured: costs.get(costKey()),
-      }, MAX_MOSAIC_SCENES);
+      }, budgetRetry?.key === retryKey() ? budgetRetry.limit : MAX_MOSAIC_SCENES);
     }
     let labels = [];
     let currentMosaic = null;
@@ -790,6 +793,10 @@
       renderSceneStack(mosaic, stale);
       if (!mosaic.mosaic.length) {
         clearFrame();
+        if (filling() && autoLimit() === 0) {
+          setStatus("GPU budget too small for this viewport — reduce the map size.");
+          return null;
+        }
         // Nothing cached yet and a search is running: that is not an empty result.
         setStatus(stale && controller.searching
           ? "Querying STAC for this viewport…"
@@ -842,6 +849,7 @@
             renderId: result.renderId ?? client.renderId,
             mosaic,
             costKey: filling() ? costKey() : null,
+            retryKey: filling() ? retryKey() : null,
             modeKey: mode?.key ?? activeMode().key,
             rgb,
             gamma: rgb ? (opts?.gamma ?? mode?.gamma ?? 1.0) : undefined,
@@ -1301,7 +1309,13 @@
       if (!p) return;
       const ledger = p.pagedLedger;
       const resident = ledger?.resident ?? p.paged?.usedPages ?? "—";
-      $("mTiles").textContent = `${p.visible ?? "—"} planned tiles · ${ledger?.mapped ?? "—"} mapped pages · ` +
+      // Mesh-only paged plans can have no tile records. Pages and tiles
+      // are different units, so report the submitted stack in that case.
+      const scenes = acceptedMosaic?.renderId === client.renderId ? acceptedMosaic.mosaic.scenes.length : null;
+      const plan = !p.visible && (ledger || p.paged)
+        ? `${scenes ?? "—"} active scene${scenes === 1 ? "" : "s"}`
+        : `${p.visible ?? "—"} planned tiles`;
+      $("mTiles").textContent = `${plan} · ${ledger?.mapped ?? "—"} mapped pages · ` +
         `${resident} resident pages (${bytes(p.paged?.residentBytes)}) · ` +
         `${bytes(p.gpuBytes)} allocated / ${bytes(p.gpuBudgetBytes)} budget`;
       showTileSavings(p);
@@ -1424,6 +1438,16 @@
     client.on("error", (m) => {
       // A blanked or superseded render's failure is not about what is on screen.
       if (m.viewportId !== undefined && isStale(m)) return;
+      // Mosaics have no screen-patch fallback. If discovered IFDs need
+      // more than estimated, retry from the catalog with a shrinking cap.
+      const accepted = acceptedMosaic;
+      if (m.viewportId === client.renderId && accepted?.renderId === m.viewportId &&
+          filling() && accepted.retryKey === retryKey() && accepted.mosaic.scenes.length > 1 &&
+          m.message?.includes("no common IFD fits the native GPU budget")) {
+        budgetRetry = { key: accepted.retryKey, limit: Math.floor(accepted.mosaic.scenes.length / 2) };
+        submitMosaic(controller.build());
+        return;
+      }
       showRenderAlert((m.error !== undefined ? "Worker error: " : "Error: ") + m.message, m.viewportId);
     });
     client.on("renderError", (m) => {
