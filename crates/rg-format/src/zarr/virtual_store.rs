@@ -16,6 +16,28 @@ use super::codec::{ChunkCodec, ChunkCompression, Crc32c};
 use super::meta::{parse_hex_fill, parse_v2_dtype, parse_v3_dtype, validate_fill_value};
 use crate::{BlockSpec, FormatError, SampleLayout};
 
+/// Reuse one manifest index and location buffer across viewport requests.
+pub struct KerchunkViewport<'a, const N: usize> {
+    index: zarr_virtual::KerchunkIndex<'a, N>,
+    locations: Vec<Option<ChunkLocation>>,
+    fill: Option<f64>,
+}
+
+impl<const N: usize> KerchunkViewport<'_, N> {
+    /// Resolve in input order, including duplicate coordinates and holes.
+    pub fn resolve_chunks(
+        &mut self,
+        coords: &[[u64; N]],
+    ) -> Result<Vec<VirtualChunkRef>, FormatError> {
+        self.index
+            .resolve_coords_batch(coords, &mut self.locations)?;
+        self.locations
+            .drain(..)
+            .map(|loc| VirtualChunkRef::from_location(loc, self.fill))
+            .collect()
+    }
+}
+
 /// Convert a `zarr-virtual` [`ByteRange`] into a standard half-open `Range<u64>`.
 #[inline]
 pub fn byte_range_to_std(range: ByteRange) -> Range<u64> {
@@ -186,10 +208,7 @@ fn parse_v3_codec_specs(specs: &[CodecSpec]) -> Result<ChunkCodec, FormatError> 
     Ok(result)
 }
 
-fn parse_v2_codec_specs(
-    specs: &[CodecSpec],
-    endian: ByteOrder,
-) -> Result<ChunkCodec, FormatError> {
+fn parse_v2_codec_specs(specs: &[CodecSpec], endian: ByteOrder) -> Result<ChunkCodec, FormatError> {
     let compression = match specs {
         [] => ChunkCompression::None,
         [comp] => ChunkCompression::from_v2_id(Some(comp.name.as_str()))
@@ -423,7 +442,40 @@ impl VirtualArrayLayout {
         VirtualChunkRef::from_location(loc, self.fill_value)
     }
 
-    /// Batch-resolve multiple chunk coordinates via [`ChunkResolver::resolve_many`].
+    /// Index this array once for repeated Kerchunk viewport lookups without formatting keys.
+    pub fn kerchunk_viewport<'a, const N: usize>(
+        &self,
+        store: &'a KerchunkStore<impl Store>,
+        hierarchy: &'a ZarrHierarchy,
+    ) -> Result<KerchunkViewport<'a, N>, FormatError> {
+        let array = hierarchy
+            .array_ref(&self.path)
+            .ok_or(FormatError::Zarr("missing virtual array"))?;
+        Ok(KerchunkViewport {
+            index: store.coordinate_index(array)?,
+            locations: Vec::new(),
+            fill: self.fill_value,
+        })
+    }
+
+    /// Resolve an Icechunk viewport by coordinates with one manifest traversal.
+    pub async fn resolve_icechunk_chunks<const N: usize>(
+        &self,
+        store: &IcechunkStore<impl Store>,
+        coords: &[[u64; N]],
+    ) -> Result<Vec<VirtualChunkRef>, FormatError> {
+        let mut locations = Vec::new();
+        store
+            .resolve_coords_batch(&self.path, coords, &mut locations)
+            .await?;
+        locations
+            .into_iter()
+            .map(|loc| VirtualChunkRef::from_location(loc, self.fill_value))
+            .collect()
+    }
+
+    /// Generic key-based fallback. For repeated viewports use [`Self::kerchunk_viewport`]
+    /// or [`Self::resolve_icechunk_chunks`] to avoid allocating chunk keys.
     pub async fn resolve_chunks<R: ChunkResolver>(
         &self,
         resolver: &R,
@@ -539,8 +591,22 @@ mod tests {
         assert_eq!(layout.codec().endian, ByteOrder::Little);
         assert_eq!(layout.fill_value(), Some(65535.0));
 
-        let refs = block_on(layout.resolve_chunks(&store, &[&[0, 0], &[0, 1], &[1, 0], &[1, 1]]))
-            .unwrap();
+        let refs =
+            block_on(layout.resolve_chunks(&store, &[&[0, 0], &[0, 1], &[1, 0], &[1, 1]])).unwrap();
+
+        let mut viewport = layout.kerchunk_viewport::<2>(&store, &hierarchy).unwrap();
+        assert_eq!(
+            viewport
+                .resolve_chunks(&[[0, 0], [0, 1], [1, 0], [1, 1]])
+                .unwrap(),
+            refs
+        );
+        assert!(viewport.resolve_chunks(&[[0, 0], [2, 0]]).is_err());
+        assert_eq!(
+            viewport.resolve_chunks(&[[1, 1], [0, 0], [1, 1]]).unwrap(),
+            [refs[3].clone(), refs[0].clone(), refs[3].clone()]
+        );
+        assert!(viewport.resolve_chunks(&[]).unwrap().is_empty());
 
         // Byte-range reference -> External with exact Range<u64>
         assert_eq!(
@@ -559,7 +625,10 @@ mod tests {
             }
         );
         // Inline base64 reference
-        assert_eq!(refs[2], VirtualChunkRef::Inline(Bytes::from_static(&[1, 2, 3, 4])));
+        assert_eq!(
+            refs[2],
+            VirtualChunkRef::Inline(Bytes::from_static(&[1, 2, 3, 4]))
+        );
         // Missing chunk -> Fill with array fill_value
         assert_eq!(refs[3].fill_value(), Some(65535.0));
 
@@ -694,7 +763,8 @@ mod tests {
             .parse(&serde_json::to_vec(&hex_manifest).unwrap())
             .unwrap();
         let hex_hier = block_on(hex_store.open_hierarchy()).unwrap();
-        let hex_layout = VirtualArrayLayout::from_array_meta("", hex_hier.array("").unwrap()).unwrap();
+        let hex_layout =
+            VirtualArrayLayout::from_array_meta("", hex_hier.array("").unwrap()).unwrap();
         assert_eq!(hex_layout.fill_value(), Some(1.5));
 
         // v2 null fill_value is preserved as None
@@ -718,7 +788,8 @@ mod tests {
             .parse(&serde_json::to_vec(&v2_null).unwrap())
             .unwrap();
         let v2_hier = block_on(v2_store.open_hierarchy()).unwrap();
-        let v2_layout = VirtualArrayLayout::from_array_meta("a", v2_hier.array("a").unwrap()).unwrap();
+        let v2_layout =
+            VirtualArrayLayout::from_array_meta("a", v2_hier.array("a").unwrap()).unwrap();
         assert_eq!(v2_layout.fill_value(), None);
     }
 }

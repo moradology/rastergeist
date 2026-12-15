@@ -50,7 +50,7 @@ cmaps = { git = "https://github.com/moradology/cmaps", rev = "98d1eba" }
 cog-header = { git = "https://github.com/moradology/cog-header", rev = "46525f1" }
 cogzilla-raster = "0.15"
 exactcover = { git = "https://github.com/moradology/exactcover", rev = "0b01f99", default-features = false }
-isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
+isoline = { git = "https://github.com/moradology/isoline", rev = "df5e72d" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 rastermath = { git = "https://github.com/moradology/rastermath", rev = "ef1fcba" }
 cogzilla-tiff = { version = "0.15", default-features = false }
@@ -58,15 +58,15 @@ cogzilla-codec = { version = "0.15", default-features = false, features = ["defl
 zune-jpeg = "0.4"
 
 # Minimal external deps
-blosc-decode = "0.1"
+blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "60c8e6f" }
 deltiff = { git = "https://github.com/moradology/deltiff", rev = "d74f5d9" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-parqour = "0.1"
+parqour = { git = "https://github.com/moradology/parqour", rev = "5bf425f" }
 thiserror = "2"
 tifflzw = { git = "https://github.com/moradology/tifflzw", rev = "7a37550" }
 ruzstd = { version = "=0.9.1", path = "vendor/ruzstd", default-features = false, features = ["std"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
-zarr-virtual = "0.1"
+zarr-virtual = { git = "https://github.com/moradology/zarr-virtual", rev = "77d0be1" }
 
 # Share the same decoder (including cogzilla-codec's whole-block path) and unify
 # transitive pure-proj / isoline deps with workspace git revisions.
@@ -75,7 +75,7 @@ ruzstd = { path = "vendor/ruzstd" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 pure-proj-core = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 pure-proj-sensor = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
+isoline = { git = "https://github.com/moradology/isoline", rev = "df5e72d" }
 
 [profile.release]
 opt-level = 3
