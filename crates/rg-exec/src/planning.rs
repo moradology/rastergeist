@@ -1873,7 +1873,7 @@ impl Engine {
                 if let Some(BlockState::Decoding { decoder, .. }) =
                     self.blocks.get_mut(key).map(|cb| &mut cb.state)
                     && !decoder.extend_stop_row(
-                        (self.cfg.early_stop && pb.spec.zarr_codec.is_none())
+                        (self.cfg.early_stop && pb.spec.caps().early_stop)
                             .then_some(pb.needed_rows),
                     )
                 {

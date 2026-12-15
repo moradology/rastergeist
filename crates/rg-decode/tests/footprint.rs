@@ -3,11 +3,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{BlockKey, ByteOrder, FetchId, SampleType, SourceId};
 use rg_decode::{
     BlockDescriptor, BlockEnd, DecodeWorker, Event, FetchDescriptor, JpegPath, STAGING_BYTES,
 };
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 use rg_format::{BlockSpec, SinkMode};
 use rg_transport::ResponseMeta;
 
@@ -35,8 +35,8 @@ unsafe impl GlobalAlloc for Meter {
     }
 }
 
-fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_rows: u32) {
-    let sink_mode = if matches!(codec, Compression::Jpeg) {
+fn measure(codec: BlockEncoding, input: &[u8], width: u32, height: u32, window_rows: u32) {
+    let sink_mode = if matches!(codec, BlockEncoding::Jpeg) {
         SinkMode::Full
     } else {
         SinkMode::Window { rows: window_rows }
@@ -56,13 +56,11 @@ fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_row
             height,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: codec,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: codec,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         },
         sink_mode,
@@ -130,14 +128,14 @@ fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_row
 
 #[test]
 fn block_reservations_cover_live_heap_with_ingest_and_control_state() {
-    measure(Compression::None, &[77], 1, 1, 1);
+    measure(BlockEncoding::Raw, &[77], 1, 1, 1);
     // Clear, literal 'A', EOI encoded using 9-bit TIFF codes.
-    measure(Compression::Lzw, &[0x80, 0x10, 0x60, 0x20], 1, 1, 1);
+    measure(BlockEncoding::Lzw, &[0x80, 0x10, 0x60, 0x20], 1, 1, 1);
     let plain = vec![12u8; 8192];
     let mut encoder = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::best());
     encoder.write_all(&plain).unwrap();
     measure(
-        Compression::Deflate,
+        BlockEncoding::Deflate,
         &encoder.finish().unwrap(),
         1,
         plain.len() as u32,
@@ -148,15 +146,15 @@ fn block_reservations_cover_live_heap_with_ingest_and_control_state() {
     let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x38];
     zstd.extend_from_slice(&(((128u32 * 1024) << 3) | 3).to_le_bytes()[..3]);
     zstd.push(73);
-    measure(Compression::Zstd, &zstd, 1, 128 * 1024, 128);
+    measure(BlockEncoding::Zstd, &zstd, 1, 128 * 1024, 128);
     // A raw eight-byte prefix followed by a compressed backreference block.
     let sequences = [
         0x28, 0xb5, 0x2f, 0xfd, 0x20, 16, 64, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 61, 0, 0, 0, 1, 0x54,
         0, 3, 5, 0x0b,
     ];
-    measure(Compression::Zstd, &sequences, 1, 16, 1);
+    measure(BlockEncoding::Zstd, &sequences, 1, 16, 1);
     measure(
-        Compression::Jpeg,
+        BlockEncoding::Jpeg,
         include_bytes!("fixtures/gray-progressive.jpg"),
         256,
         256,
@@ -195,13 +193,11 @@ fn measure_boundary_handoff() {
             height: h,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Deflate,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Deflate,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         },
         sink_mode: SinkMode::Full,

@@ -1896,7 +1896,7 @@ impl Engine {
                 let covered = covering_fetch(&self.fetches, &q.inherited_spans, pb, gap_cap);
                 let pb_spec = pb.spec;
                 let stop_row =
-                    (self.cfg.early_stop && pb_spec.zarr_codec.is_none()).then_some(pb.needed_rows);
+                    (self.cfg.early_stop && pb_spec.caps().early_stop).then_some(pb.needed_rows);
                 let fill = pb.fill;
                 let alloc_bytes = pb.storage_bytes();
                 let zstd_window = pb.zstd_window;
@@ -2866,13 +2866,11 @@ mod tests {
                 height: 1,
                 sample_type: cogzilla_raster::SampleType::Uint8,
                 layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-                zarr_codec: None,
-                samples_per_pixel: 1,
-                planar_config: cogzilla_codec::PlanarConfig::Chunky,
-                compression: cogzilla_codec::Compression::None,
-                predictor: cogzilla_codec::Predictor::None,
+                band_layout: rg_format::BandLayout::Together,
+                encoding: rg_format::BlockEncoding::Raw,
+                predictor: rg_format::SampleEncoding::None,
                 byte_order: rg_core::ByteOrder::Little,
-                photometric: 1,
+                interpretation: rg_format::SampleInterpretation::Gray,
                 nodata: None,
             },
             storage: rg_plan::BlockStorage::Whole,

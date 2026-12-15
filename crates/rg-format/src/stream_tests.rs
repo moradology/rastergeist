@@ -1,33 +1,33 @@
 use super::*;
-use cogzilla_codec::PlanarConfig;
+
 use rg_core::ByteOrder;
 use std::io::Write;
 
 const CHUNKS: [usize; 5] = [1, 7, 64, 1024, 4096];
 
-fn spec(compression: Compression, width: u32, height: u32) -> BlockSpec {
+fn spec(compression: BlockEncoding, width: u32, height: u32) -> BlockSpec {
     BlockSpec {
         width,
         height,
-        compression,
+        encoding: compression,
         sample_type: SampleType::Uint8,
         layout: crate::SampleLayout::Interleaved { spp: 1 },
-        zarr_codec: None,
-        samples_per_pixel: 1,
-        planar_config: PlanarConfig::Chunky,
-        predictor: Predictor::None,
+        band_layout: BandLayout::Together,
+        predictor: SampleEncoding::None,
         byte_order: ByteOrder::Little,
-        photometric: 1,
+        interpretation: crate::SampleInterpretation::Gray,
         nodata: None,
     }
 }
 
-fn encode(codec: Compression, bytes: &[u8]) -> Vec<u8> {
+fn encode(codec: BlockEncoding, bytes: &[u8]) -> Vec<u8> {
     match codec {
-        Compression::Lzw => weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
-            .encode(bytes)
-            .unwrap(),
-        Compression::Zstd => ::zstd::bulk::compress(bytes, 3).unwrap(),
+        BlockEncoding::Lzw => {
+            weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                .encode(bytes)
+                .unwrap()
+        }
+        BlockEncoding::Zstd => ::zstd::bulk::compress(bytes, 3).unwrap(),
         _ => unreachable!(),
     }
 }
@@ -54,15 +54,15 @@ fn samples(len: usize) -> Vec<u8> {
 fn predict(spec: BlockSpec, raw: &[u8]) -> Vec<u8> {
     let mut encoded = raw.to_vec();
     let bps = spec.bytes_per_sample();
-    let spp = usize::from(spec.samples_per_pixel);
+    let spp = usize::from(spec.samples_per_pixel());
     let stride = spec.row_stride_bytes().unwrap();
     for (source, row) in raw
         .chunks_exact(stride)
         .zip(encoded.chunks_exact_mut(stride))
     {
         match spec.predictor {
-            Predictor::None => {}
-            Predictor::HorizontalInt => {
+            SampleEncoding::None => {}
+            SampleEncoding::HorizontalInt => {
                 for i in (spp * bps..stride).step_by(bps) {
                     let mut borrow = false;
                     for significance in 0..bps {
@@ -78,7 +78,7 @@ fn predict(spec: BlockSpec, raw: &[u8]) -> Vec<u8> {
                     }
                 }
             }
-            Predictor::FloatingPoint => {
+            SampleEncoding::FloatingPoint => {
                 let count = stride / bps;
                 for (i, sample) in source.chunks_exact(bps).enumerate() {
                     for (b, &byte) in sample.iter().enumerate() {
@@ -128,14 +128,14 @@ fn check_chunks(spec: BlockSpec, bytes: &[u8], expected: &[u8], chunk: usize) ->
 
 #[test]
 fn chunk_parity_across_predictors_orders_and_channels() {
-    for codec in [Compression::Lzw, Compression::Zstd] {
+    for codec in [BlockEncoding::Lzw, BlockEncoding::Zstd] {
         for (predictor, sample_type) in [
-            (Predictor::None, SampleType::Uint8),
-            (Predictor::HorizontalInt, SampleType::Uint8),
-            (Predictor::HorizontalInt, SampleType::Uint16),
-            (Predictor::HorizontalInt, SampleType::Uint32),
-            (Predictor::FloatingPoint, SampleType::Float32),
-            (Predictor::FloatingPoint, SampleType::Float64),
+            (SampleEncoding::None, SampleType::Uint8),
+            (SampleEncoding::HorizontalInt, SampleType::Uint8),
+            (SampleEncoding::HorizontalInt, SampleType::Uint16),
+            (SampleEncoding::HorizontalInt, SampleType::Uint32),
+            (SampleEncoding::FloatingPoint, SampleType::Float32),
+            (SampleEncoding::FloatingPoint, SampleType::Float64),
         ] {
             for byte_order in [ByteOrder::Little, ByteOrder::Big] {
                 for samples_per_pixel in [1, 3] {
@@ -146,8 +146,6 @@ fn chunk_parity_across_predictors_orders_and_channels() {
                         layout: crate::SampleLayout::Interleaved {
                             spp: samples_per_pixel,
                         },
-                        zarr_codec: None,
-                        samples_per_pixel,
                         ..spec(codec, 113, 19)
                     };
                     let raw = samples(spec.total_decoded_bytes().unwrap());
@@ -155,7 +153,7 @@ fn chunk_parity_across_predictors_orders_and_channels() {
                     let bytes = encode(codec, &filtered);
                     let mut reference = vec![0; filtered.len()];
                     let n = match codec {
-                        Compression::Lzw => cogzilla_codec::lzw::LzwDecoder::new()
+                        BlockEncoding::Lzw => cogzilla_codec::lzw::LzwDecoder::new()
                             .decode(&bytes, &mut reference)
                             .unwrap(),
                         _ => cogzilla_codec::zstd_into(&bytes, &mut reference).unwrap(),
@@ -173,9 +171,9 @@ fn chunk_parity_across_predictors_orders_and_channels() {
 
 #[test]
 fn sixteen_rows_before_quarter_of_compressed_tile() {
-    for codec in [Compression::Lzw, Compression::Zstd] {
+    for codec in [BlockEncoding::Lzw, BlockEncoding::Zstd] {
         let spec = BlockSpec {
-            predictor: Predictor::FloatingPoint,
+            predictor: SampleEncoding::FloatingPoint,
             sample_type: SampleType::Float32,
             ..spec(codec, 512, 512)
         };
@@ -217,18 +215,18 @@ fn lzw_kwkwk_resets_and_trailing_padding() {
     // KwKwK can extend a phrase containing distinct bytes (AB -> ABA).
     let mixed = pack(&[256, 65, 66, 258, 260, 257].map(|c| (c, 9)));
     for chunk in CHUNKS {
-        check_chunks(spec(Compression::Lzw, 1, 7), &mixed, b"ABABABA", chunk);
+        check_chunks(spec(BlockEncoding::Lzw, 1, 7), &mixed, b"ABABABA", chunk);
     }
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 7)).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 7)).unwrap();
     dec.push_partial_chunk(&mixed, true).unwrap();
     assert_eq!(dec.finish().unwrap().buf, b"ABABABA");
     // AAA, then BBBBBB after two consecutive clear codes.
     let mut bytes = pack(&[256, 65, 258, 256, 256, 66, 258, 259, 257].map(|c| (c, 9)));
     bytes.extend_from_slice(&[0xff; 24]);
     for chunk in CHUNKS {
-        check_chunks(spec(Compression::Lzw, 1, 9), &bytes, b"AAABBBBBB", chunk);
+        check_chunks(spec(BlockEncoding::Lzw, 1, 9), &bytes, b"AAABBBBBB", chunk);
     }
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 9)).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 9)).unwrap();
     dec.push_partial_chunk(&bytes, true).unwrap();
     assert_eq!(dec.finish().unwrap().buf, b"AAABBBBBB");
 }
@@ -265,13 +263,14 @@ fn lzw_early_change_full_table_and_last_two_entries() {
     let packed = pack(&codes);
     for chunk in CHUNKS {
         check_chunks(
-            spec(Compression::Lzw, 1, expected.len() as u32),
+            spec(BlockEncoding::Lzw, 1, expected.len() as u32),
             &packed,
             &expected,
             chunk,
         );
     }
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, expected.len() as u32)).unwrap();
+    let mut dec =
+        StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, expected.len() as u32)).unwrap();
     dec.push_partial_chunk(&packed, true).unwrap();
     assert_eq!(dec.finish().unwrap().buf, expected);
 }
@@ -298,7 +297,7 @@ fn lzw_rejects_undefined_codes_and_overflow() {
         (1, vec![256, 65, 256, 258, 257]),
     ] {
         rejects(
-            spec(Compression::Lzw, width, 1),
+            spec(BlockEncoding::Lzw, width, 1),
             &pack(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>()),
         );
     }
@@ -308,11 +307,11 @@ fn lzw_rejects_undefined_codes_and_overflow() {
 fn lzw_accepts_complete_rows_without_eoi_and_rejects_truncation() {
     let block = pack(&[(256, 9), (65, 9), (66, 9)]);
     for chunk in CHUNKS {
-        check_chunks(spec(Compression::Lzw, 1, 2), &block, b"AB", chunk);
+        check_chunks(spec(BlockEncoding::Lzw, 1, 2), &block, b"AB", chunk);
     }
 
     for codes in [vec![(256, 9), (65, 9)], vec![(256, 9), (65, 9), (257, 9)]] {
-        let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+        let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 2)).unwrap();
         assert_eq!(dec.push_bytes(&pack(&codes)).unwrap(), 1);
         assert!(matches!(
             dec.finish(),
@@ -342,8 +341,8 @@ fn with_checksum(raw: &[u8]) -> Vec<u8> {
 fn zstd_multiple_frames_split_predictor_rows_and_skip_payloads() {
     let spec = BlockSpec {
         sample_type: SampleType::Float64,
-        predictor: Predictor::FloatingPoint,
-        ..spec(Compression::Zstd, 41, 23)
+        predictor: SampleEncoding::FloatingPoint,
+        ..spec(BlockEncoding::Zstd, 41, 23)
     };
     let raw = samples(spec.total_decoded_bytes().unwrap());
     let filtered = predict(spec, &raw);
@@ -376,7 +375,7 @@ fn zstd_header_fields_split_across_chunks() {
         // 2-byte zero dictionary ID and 4-byte FCS.
         [&MAGIC[..], &[0x82, 0, 0, 0, 2, 0, 0, 0, 17, 0, 0], b"yz"].concat(),
         // 2-byte FCS, compressed.
-        encode(Compression::Zstd, &long),
+        encode(BlockEncoding::Zstd, &long),
         skippable(&[7; 5]),
         with_checksum(&tail),
         skippable(&[9; 3]),
@@ -387,7 +386,7 @@ fn zstd_header_fields_split_across_chunks() {
         ::zstd::bulk::decompress(&bytes, expected.len()).unwrap(),
         expected
     );
-    let spec = spec(Compression::Zstd, 1, expected.len() as u32);
+    let spec = spec(BlockEncoding::Zstd, 1, expected.len() as u32);
     check_chunks(spec, &bytes, &expected, 1);
     // Also split once at every position, so a staged prefix meets a long remainder.
     for split in 0..=bytes.len() {
@@ -398,7 +397,7 @@ fn zstd_header_fields_split_across_chunks() {
 
 #[test]
 fn zstd_rejects_incomplete_units_even_after_all_pixels_arrive() {
-    let spec = spec(Compression::Zstd, 16, 1);
+    let spec = spec(BlockEncoding::Zstd, 16, 1);
     let valid = with_checksum(&[42; 16]);
     // The final block is ready even when its checksum is still in flight.
     let mut dec = StreamBlockDecoder::new(spec).unwrap();
@@ -419,7 +418,7 @@ fn zstd_rejects_incomplete_units_even_after_all_pixels_arrive() {
 
 #[test]
 fn zstd_rejects_bad_header_block_payload_and_output_size() {
-    let spec = spec(Compression::Zstd, 1, 1);
+    let spec = spec(BlockEncoding::Zstd, 1, 1);
     let header = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 1];
     for payload in [
         &[7, 0, 0][..],
@@ -431,14 +430,14 @@ fn zstd_rejects_bad_header_block_payload_and_output_size() {
         rejects(spec, &[&header[..], payload].concat());
     }
     rejects(spec, &[0x28, 0xb5, 0x2f, 0xfd, 8, 0]);
-    rejects(spec, &encode(Compression::Zstd, &[1, 2]));
+    rejects(spec, &encode(BlockEncoding::Zstd, &[1, 2]));
 }
 
 #[test]
 fn zstd_wraps_history_across_flushed_blocks() {
     // Force cross-block matches in a small window. After every flush the
     // resulting prefix must already be readable, including after the ring wraps.
-    let spec = spec(Compression::Zstd, 173, 40);
+    let spec = spec(BlockEncoding::Zstd, 173, 40);
     let mut encoder = ::zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
     encoder.window_log(10).unwrap();
     encoder.include_checksum(true).unwrap();
@@ -477,7 +476,7 @@ fn zstd_raw_and_rle_blocks_publish_immediately() {
     let bytes = [
         0x28, 0xb5, 0x2f, 0xfd, 0x20, 17, 16, 0, 0, 65, 66, 123, 0, 0, 67,
     ];
-    let spec = spec(Compression::Zstd, 1, 17);
+    let spec = spec(BlockEncoding::Zstd, 1, 17);
     let mut dec = StreamBlockDecoder::new(spec).unwrap();
     assert_eq!(dec.push_bytes(&bytes[..11]).unwrap(), 2);
     assert_eq!(dec.push_bytes(&bytes[11..14]).unwrap(), 2);
@@ -489,9 +488,7 @@ fn zstd_raw_and_rle_blocks_publish_immediately() {
 fn unrepresentable_block_dimensions_are_rejected_before_decoding() {
     let huge = BlockSpec {
         layout: crate::SampleLayout::Interleaved { spp: u16::MAX },
-        zarr_codec: None,
-        samples_per_pixel: u16::MAX,
-        ..spec(Compression::Lzw, u32::MAX, u32::MAX)
+        ..spec(BlockEncoding::Lzw, u32::MAX, u32::MAX)
     };
     assert!(matches!(
         huge.total_decoded_bytes(),
@@ -512,7 +509,7 @@ fn xorshift64(state: &mut u64) -> u64 {
 
 #[test]
 fn raw_block_publishes_its_first_rows_mid_payload() {
-    let spec = spec(Compression::Zstd, 512, 256);
+    let spec = spec(BlockEncoding::Zstd, 512, 256);
     let mut rng = 0x6ef9_1243_abcd_u64;
     let raw: Vec<_> = (0..128 * 1024)
         .map(|_| xorshift64(&mut rng) as u8)
@@ -541,14 +538,14 @@ fn block_maximum_size_checks_headers_and_regenerated_bytes() {
     let header = [0x28, 0xb5, 0x2f, 0xfd, 0, 0]; // 1 KiB window, no FCS
     for block_type in 0..3 {
         let oversized = (1025u32 << 3) | (block_type << 1) | 1;
-        let mut dec = StreamBlockDecoder::new(spec(Compression::Zstd, 1025, 1)).unwrap();
+        let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Zstd, 1025, 1)).unwrap();
         dec.push_bytes(&header).unwrap();
         assert!(dec.push_bytes(&oversized.to_le_bytes()[..3]).is_err());
         assert!(dec.finish().is_err());
     }
     // Compressed block with 1025 RLE literals and zero sequences.
     rejects(
-        spec(Compression::Zstd, 1025, 1),
+        spec(BlockEncoding::Zstd, 1025, 1),
         &[&header[..], &[37, 0, 0, 0x15, 0x40, 42, 0]].concat(),
     );
 }
@@ -569,8 +566,8 @@ fn zstd_match_reads_a_row_already_reversed_in_place() {
         filtered.repeat(2)
     );
     let spec = BlockSpec {
-        predictor: Predictor::HorizontalInt,
-        ..spec(Compression::Zstd, 8, 2)
+        predictor: SampleEncoding::HorizontalInt,
+        ..spec(BlockEncoding::Zstd, 8, 2)
     };
     let expected = [1, 3, 6, 10, 15, 21, 28, 36];
     let mut dec = StreamBlockDecoder::new(spec).unwrap();
@@ -587,7 +584,7 @@ fn last_row_is_visible_before_checksum_validation() {
     let raw = samples(256);
     let frame = with_checksum(&raw);
     let (body, trailer) = frame.split_at(frame.len() - 4);
-    let spec = spec(Compression::Zstd, 16, 16);
+    let spec = spec(BlockEncoding::Zstd, 16, 16);
     for corrupt in [false, true] {
         let mut dec = StreamBlockDecoder::new(spec).unwrap();
         assert_eq!(dec.push_bytes(body).unwrap(), 16);
@@ -607,23 +604,26 @@ fn lzw_zero_run_expands_long_grouped_phrases() {
     codes.push((257, 9));
     let raw = vec![0; 130 * 131 / 2];
     for chunk in CHUNKS {
-        check_chunks(spec(Compression::Lzw, 65, 131), &pack(&codes), &raw, chunk);
+        check_chunks(
+            spec(BlockEncoding::Lzw, 65, 131),
+            &pack(&codes),
+            &raw,
+            chunk,
+        );
     }
 }
 
 // The LZW oracle stops at destination capacity. One extra byte distinguishes
 // an overflowing stream from an exact tile.
-fn reference_filtered(codec: Compression, bytes: &[u8], size: usize) -> Option<Vec<u8>> {
+fn reference_filtered(codec: BlockEncoding, bytes: &[u8], size: usize) -> Option<Vec<u8>> {
     match codec {
-        Compression::Lzw => {
+        BlockEncoding::Lzw => {
             let mut dst = vec![0; size + 1];
-            let n = cogzilla_codec::lzw::LzwDecoder::new()
-                .decode(bytes, &mut dst)
-                .ok()?;
+            let n = cogzilla_codec::lzw::LzwDecoder::new().decode(bytes, &mut dst).ok()?;
             dst.truncate(n);
             Some(dst)
         }
-        Compression::Zstd => ::zstd::bulk::decompress(bytes, size + 1).ok(),
+        BlockEncoding::Zstd => ::zstd::bulk::decompress(bytes, size + 1).ok(),
         _ => unreachable!(),
     }
 }
@@ -631,11 +631,11 @@ fn reference_filtered(codec: Compression, bytes: &[u8], size: usize) -> Option<V
 #[test]
 fn seeded_chunk_splits_and_mutations_keep_watermarks_monotone() {
     let mut seed = 0xd1b5_4a32_d192_ed03;
-    for codec in [Compression::Lzw, Compression::Zstd] {
+    for codec in [BlockEncoding::Lzw, BlockEncoding::Zstd] {
         for (predictor, sample_type) in [
-            (Predictor::None, SampleType::Uint8),
-            (Predictor::HorizontalInt, SampleType::Uint16),
-            (Predictor::FloatingPoint, SampleType::Float32),
+            (SampleEncoding::None, SampleType::Uint8),
+            (SampleEncoding::HorizontalInt, SampleType::Uint16),
+            (SampleEncoding::FloatingPoint, SampleType::Float32),
         ] {
             let spec = BlockSpec {
                 predictor,
@@ -704,8 +704,8 @@ fn seeded_chunk_splits_and_mutations_keep_watermarks_monotone() {
 
 #[test]
 fn concatenated_frame_content_size_must_fit_remaining_output() {
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Zstd, 1, 2)).unwrap();
-    dec.push_bytes(&encode(Compression::Zstd, &[42])).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Zstd, 1, 2)).unwrap();
+    dec.push_bytes(&encode(BlockEncoding::Zstd, &[42])).unwrap();
     assert_eq!(dec.watermark(), 1);
     let two_byte_frame_header = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 2];
     assert!(dec.push_bytes(&two_byte_frame_header).is_err());
@@ -715,10 +715,10 @@ fn concatenated_frame_content_size_must_fit_remaining_output() {
 
 #[test]
 fn unsupported_predictor_errors_report_block_compression() {
-    for codec in [Compression::None, Compression::Lzw, Compression::Zstd] {
+    for codec in [BlockEncoding::Raw, BlockEncoding::Lzw, BlockEncoding::Zstd] {
         for (predictor, sample_type) in [
-            (Predictor::HorizontalInt, SampleType::Float64),
-            (Predictor::FloatingPoint, SampleType::Uint8),
+            (SampleEncoding::HorizontalInt, SampleType::Float64),
+            (SampleEncoding::FloatingPoint, SampleType::Uint8),
         ] {
             for height in [0, 1] {
                 let spec = BlockSpec {
@@ -746,12 +746,12 @@ fn unsupported_predictor_errors_report_block_compression() {
 
 #[test]
 fn window_push_bytes_short_consumption_poisons_decoder() {
-    for codec in [Compression::None, Compression::Deflate] {
+    for codec in [BlockEncoding::Raw, BlockEncoding::Deflate] {
         let spec = spec(codec, 16, 64);
         let raw = samples(16 * 64);
         let input = match codec {
-            Compression::None => raw.clone(),
-            Compression::Deflate => zlib(&raw),
+            BlockEncoding::Raw => raw.clone(),
+            BlockEncoding::Deflate => zlib(&raw),
             _ => unreachable!(),
         };
         let mut dec =
@@ -774,10 +774,10 @@ fn window_push_bytes_short_consumption_poisons_decoder() {
     }
     // Zstd emits on block/frame boundaries, so fill the window with a first frame and
     // deliver a second frame via push_bytes while the window is full.
-    let zspec = spec(Compression::Zstd, 16, 64);
+    let zspec = spec(BlockEncoding::Zstd, 16, 64);
     let zraw = samples(16 * 64);
-    let zfirst = encode(Compression::Zstd, &zraw[..512]);
-    let zsecond = encode(Compression::Zstd, &zraw[512..]);
+    let zfirst = encode(BlockEncoding::Zstd, &zraw[..512]);
+    let zsecond = encode(BlockEncoding::Zstd, &zraw[512..]);
     let mut zdec =
         StreamBlockDecoder::with_mode(zspec, vec![], None, SinkMode::Window { rows: 1 }).unwrap();
     let _ = zdec.push_partial(&zfirst).unwrap();
@@ -798,7 +798,7 @@ fn window_push_bytes_short_consumption_poisons_decoder() {
 
     // When input fits within the window, push_bytes succeeds normally.
     let mut dec = StreamBlockDecoder::with_mode(
-        spec(Compression::None, 4, 2),
+        spec(BlockEncoding::Raw, 4, 2),
         vec![],
         None,
         SinkMode::Window { rows: 1 },
@@ -812,12 +812,16 @@ fn window_push_bytes_short_consumption_poisons_decoder() {
 
 #[test]
 fn with_stop_row_zero_then_nonzero_resets_stopped_state() {
-    for codec in [Compression::None, Compression::Deflate, Compression::Zstd] {
+    for codec in [
+        BlockEncoding::Raw,
+        BlockEncoding::Deflate,
+        BlockEncoding::Zstd,
+    ] {
         let spec = spec(codec, 8, 8);
         let raw = samples(64);
         let input = match codec {
-            Compression::None => raw.clone(),
-            Compression::Deflate => zlib(&raw),
+            BlockEncoding::Raw => raw.clone(),
+            BlockEncoding::Deflate => zlib(&raw),
             _ => encode(codec, &raw),
         };
         let mut dec = StreamBlockDecoder::new(spec)
@@ -869,7 +873,7 @@ fn accepts(spec: BlockSpec, parts: &[&[u8]], expected: &[u8]) {
 
 #[test]
 fn raw_ignores_trailing_and_oversized_input() {
-    let spec = spec(Compression::None, 2, 2);
+    let spec = spec(BlockEncoding::Raw, 2, 2);
     accepts(spec, &[b"ABCDxyz"], b"ABCD");
     accepts(spec, &[b"ABCD", b"xyz"], b"ABCD");
     rejects(spec, b"ABC");
@@ -877,7 +881,7 @@ fn raw_ignores_trailing_and_oversized_input() {
 
 #[test]
 fn deflate_ignores_trailing_bytes_and_oversized_output() {
-    let spec = spec(Compression::Deflate, 2, 2);
+    let spec = spec(BlockEncoding::Deflate, 2, 2);
     let exact = zlib(b"ABCD");
     accepts(spec, &[&exact, b"junk"], b"ABCD");
     for chunk in CHUNKS {
@@ -890,7 +894,7 @@ fn deflate_ignores_trailing_bytes_and_oversized_output() {
 
 #[test]
 fn deflate_accepts_complete_rows_without_end_of_stream() {
-    let spec = spec(Compression::Deflate, 2, 2);
+    let spec = spec(BlockEncoding::Deflate, 2, 2);
     let exact = zlib(b"ABCD");
     let (body, adler) = exact.split_at(exact.len() - 4);
     accepts(spec, &[body], b"ABCD");
@@ -915,7 +919,7 @@ fn deflate_accepts_complete_rows_without_end_of_stream() {
 
 #[test]
 fn lzw_ignores_bytes_after_eoi_but_rejects_codes_past_a_full_block() {
-    let spec = spec(Compression::Lzw, 1, 2);
+    let spec = spec(BlockEncoding::Lzw, 1, 2);
     let ended = pack(&[256, 65, 66, 257].map(|c| (c, 9)));
     accepts(spec, &[&ended, &[0xff; 16]], b"AB");
     // Without EOI, a control code or partial code after the last row is harmless.
@@ -934,7 +938,7 @@ fn lzw_ignores_bytes_after_eoi_but_rejects_codes_past_a_full_block() {
 
 #[test]
 fn lzw_publishes_no_rows_from_a_failing_push() {
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 4)).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 4)).unwrap();
     assert!(
         dec.push_bytes(&pack(&[256, 65, 66, 300].map(|c| (c, 9))))
             .is_err()
@@ -944,14 +948,14 @@ fn lzw_publishes_no_rows_from_a_failing_push() {
 
 #[test]
 fn zstd_accepts_only_skippable_frames_after_a_complete_block() {
-    let spec = spec(Compression::Zstd, 1, 2);
-    let exact = encode(Compression::Zstd, b"AB");
+    let spec = spec(BlockEncoding::Zstd, 1, 2);
+    let exact = encode(BlockEncoding::Zstd, b"AB");
     accepts(spec, &[&exact, &skippable(&[7; 9])], b"AB");
     rejects(spec, &[&exact[..], b"junk"].concat());
     rejects(spec, &[&exact[..], b"j"].concat());
     rejects(
         spec,
-        &[&exact[..], &encode(Compression::Zstd, b"C")].concat(),
+        &[&exact[..], &encode(BlockEncoding::Zstd, b"C")].concat(),
     );
 }
 
@@ -959,25 +963,25 @@ fn zstd_accepts_only_skippable_frames_after_a_complete_block() {
 // Early stop (`stop_row`)
 // ---------------------------------------------------------------------------
 
-const EARLY_STOP_CODECS: [Compression; 4] = [
-    Compression::None,
-    Compression::Deflate,
-    Compression::Lzw,
-    Compression::Zstd,
+const EARLY_STOP_CODECS: [BlockEncoding; 4] = [
+    BlockEncoding::Raw,
+    BlockEncoding::Deflate,
+    BlockEncoding::Lzw,
+    BlockEncoding::Zstd,
 ];
 
-const EARLY_STOP_PREDICTORS: [(Predictor, SampleType); 5] = [
-    (Predictor::None, SampleType::Uint8),
-    (Predictor::HorizontalInt, SampleType::Uint8),
-    (Predictor::HorizontalInt, SampleType::Uint16),
-    (Predictor::HorizontalInt, SampleType::Uint32),
-    (Predictor::FloatingPoint, SampleType::Float32),
+const EARLY_STOP_PREDICTORS: [(SampleEncoding, SampleType); 5] = [
+    (SampleEncoding::None, SampleType::Uint8),
+    (SampleEncoding::HorizontalInt, SampleType::Uint8),
+    (SampleEncoding::HorizontalInt, SampleType::Uint16),
+    (SampleEncoding::HorizontalInt, SampleType::Uint32),
+    (SampleEncoding::FloatingPoint, SampleType::Float32),
 ];
 
-fn encode_any(codec: Compression, bytes: &[u8]) -> Vec<u8> {
+fn encode_any(codec: BlockEncoding, bytes: &[u8]) -> Vec<u8> {
     match codec {
-        Compression::None => bytes.to_vec(),
-        Compression::Deflate => zlib(bytes),
+        BlockEncoding::Raw => bytes.to_vec(),
+        BlockEncoding::Deflate => zlib(bytes),
         _ => encode(codec, bytes),
     }
 }
@@ -1059,7 +1063,7 @@ fn early_stop_is_bit_exact_for_every_codec_and_predictor() {
                     for chunk in CHUNKS {
                         let run = run_stop(spec, &bytes, &raw, chunk, Some(stop));
                         assert!(run.stopped, "{codec:?} stop {stop}");
-                        if matches!(codec, Compression::None) {
+                        if matches!(codec, BlockEncoding::Raw) {
                             let at = run.stopped_at.unwrap_or(0);
                             assert!(at <= stop as usize * stride + chunk);
                         }
@@ -1106,7 +1110,11 @@ fn stop_at_or_past_height_is_identical_to_none() {
 #[test]
 fn whole_block_horizon_keeps_nones_strictness() {
     // `Some(height)` must behave like `None`: a stream missing rows is an error.
-    for codec in [Compression::Deflate, Compression::Zstd, Compression::None] {
+    for codec in [
+        BlockEncoding::Deflate,
+        BlockEncoding::Zstd,
+        BlockEncoding::Raw,
+    ] {
         let spec = spec(codec, 32, 16);
         let raw = samples(spec.total_decoded_bytes().unwrap());
         let bytes = encode_any(codec, &raw);
@@ -1123,7 +1131,7 @@ fn stopped_decoder_ignores_trailing_input_and_finishes_without_trailer() {
     for codec in EARLY_STOP_CODECS {
         // Several Zstd blocks (128 KiB of output each), so a short horizon ends early.
         let spec = BlockSpec {
-            predictor: Predictor::HorizontalInt,
+            predictor: SampleEncoding::HorizontalInt,
             sample_type: SampleType::Uint16,
             ..spec(codec, 256, 512)
         };
@@ -1155,7 +1163,7 @@ fn stopped_decoder_ignores_trailing_input_and_finishes_without_trailer() {
 fn horizon_grows_monotonically_until_the_decoder_stops() {
     for codec in EARLY_STOP_CODECS {
         let spec = BlockSpec {
-            predictor: Predictor::HorizontalInt,
+            predictor: SampleEncoding::HorizontalInt,
             sample_type: SampleType::Uint16,
             ..spec(codec, 128, 64)
         };
@@ -1212,9 +1220,9 @@ fn horizon_grows_monotonically_until_the_decoder_stops() {
 fn deflate_top_window_inflates_a_small_fraction_of_the_stream() {
     // A 64-row horizon in a 1024-row uint16 tile stops after a small prefix.
     let spec = BlockSpec {
-        predictor: Predictor::HorizontalInt,
+        predictor: SampleEncoding::HorizontalInt,
         sample_type: SampleType::Uint16,
-        ..spec(Compression::Deflate, 256, 1024)
+        ..spec(BlockEncoding::Deflate, 256, 1024)
     };
     let mut raw = Vec::with_capacity(spec.total_decoded_bytes().unwrap());
     for y in 0..1024u32 {
@@ -1223,7 +1231,7 @@ fn deflate_top_window_inflates_a_small_fraction_of_the_stream() {
             raw.extend_from_slice(&v.to_le_bytes());
         }
     }
-    let bytes = encode_any(Compression::Deflate, &predict(spec, &raw));
+    let bytes = encode_any(BlockEncoding::Deflate, &predict(spec, &raw));
     let run = run_stop(spec, &bytes, &raw, 1024, Some(64));
     assert_eq!(run.block.rows, 64);
     let at = run.stopped_at.unwrap();
@@ -1255,9 +1263,9 @@ fn zstd_stops_inside_a_single_block_at_the_horizon() {
     // ruzstd's sequence execution (or RLE fill, or raw copy) at 16 rows, not regenerate
     // the whole block and slice it afterwards.
     let spec = BlockSpec {
-        predictor: Predictor::HorizontalInt,
+        predictor: SampleEncoding::HorizontalInt,
         sample_type: SampleType::Uint16,
-        ..spec(Compression::Zstd, 256, 256)
+        ..spec(BlockEncoding::Zstd, 256, 256)
     };
     let stride = spec.row_stride_bytes().unwrap();
     let total = spec.total_decoded_bytes().unwrap();
@@ -1282,7 +1290,7 @@ fn zstd_stops_inside_a_single_block_at_the_horizon() {
         assert_eq!(zstd_blocks(&bytes), 1, "{name}");
         let mut expected = filtered.clone();
         for row in expected.chunks_exact_mut(stride) {
-            undo_horizontal_predictor(row, spec.sample_type, 1, spec.byte_order, spec.compression)
+            undo_horizontal_predictor(row, spec.sample_type, 1, spec.byte_order, spec.encoding)
                 .unwrap();
         }
         for (stop, chunk) in [(16, bytes.len()), (16, 97), (1, bytes.len()), (255, 4096)] {
@@ -1314,15 +1322,15 @@ fn zstd_stops_inside_a_single_block_at_the_horizon() {
 fn lzw_cuts_a_phrase_that_crosses_the_horizon() {
     // Periodic, never-zero bytes grow long LZW phrases (and KwKwK codes), so most
     // horizons fall inside a phrase. Not one byte may land past the horizon.
-    for predictor in [Predictor::None, Predictor::HorizontalInt] {
+    for predictor in [SampleEncoding::None, SampleEncoding::HorizontalInt] {
         let spec = BlockSpec {
             predictor,
-            ..spec(Compression::Lzw, 61, 128)
+            ..spec(BlockEncoding::Lzw, 61, 128)
         };
         let raw: Vec<u8> = (0..spec.total_decoded_bytes().unwrap())
             .map(|i| (i % 251) as u8 + 1)
             .collect();
-        let bytes = encode(Compression::Lzw, &predict(spec, &raw));
+        let bytes = encode(BlockEncoding::Lzw, &predict(spec, &raw));
         let stride = spec.row_stride_bytes().unwrap();
         for stop in 1..128 {
             for chunk in [1, 13, bytes.len()] {
@@ -1352,7 +1360,7 @@ fn lzw_cuts_a_phrase_that_crosses_the_horizon() {
 #[test]
 fn deflate_stop_keeps_the_ignore_trailing_policy() {
     // Early stop must not change main's DEFLATE policy for full-height blocks.
-    let spec = spec(Compression::Deflate, 2, 2);
+    let spec = spec(BlockEncoding::Deflate, 2, 2);
     let exact = zlib(b"ABCD");
     let run_all = |stop| {
         let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(stop);
@@ -1367,14 +1375,14 @@ fn deflate_stop_keeps_the_ignore_trailing_policy() {
 #[test]
 fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() {
     for compression in [
-        Compression::None,
-        Compression::Deflate,
-        Compression::Lzw,
-        Compression::Zstd,
+        BlockEncoding::Raw,
+        BlockEncoding::Deflate,
+        BlockEncoding::Lzw,
+        BlockEncoding::Zstd,
     ] {
         for (sample_type, predictor) in [
-            (SampleType::Uint16, Predictor::HorizontalInt),
-            (SampleType::Float32, Predictor::FloatingPoint),
+            (SampleType::Uint16, SampleEncoding::HorizontalInt),
+            (SampleType::Float32, SampleEncoding::FloatingPoint),
         ] {
             let spec = BlockSpec {
                 predictor,
@@ -1385,9 +1393,9 @@ fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() 
             let expected: Vec<u8> = (0..stride * 73).map(|i| (i % 13) as u8).collect();
             let filtered = predict(spec, &expected);
             let input = match compression {
-                Compression::Zstd => with_checksum(&filtered),
-                Compression::Deflate => zlib(&filtered),
-                Compression::Lzw => encode(compression, &filtered),
+                BlockEncoding::Zstd => with_checksum(&filtered),
+                BlockEncoding::Deflate => zlib(&filtered),
+                BlockEncoding::Lzw => encode(compression, &filtered),
                 _ => filtered,
             };
             for window in [1u32, 3, 11] {
@@ -1436,7 +1444,7 @@ fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() 
 fn window_refuses_jpeg_and_out_of_window_reads() {
     assert!(matches!(
         StreamBlockDecoder::with_mode(
-            spec(Compression::Jpeg, 2, 3),
+            spec(BlockEncoding::Jpeg, 2, 3),
             vec![],
             None,
             SinkMode::Window { rows: 1 }
@@ -1444,7 +1452,7 @@ fn window_refuses_jpeg_and_out_of_window_reads() {
         Err(FormatError::InvalidWindow)
     ));
     let mut dec = StreamBlockDecoder::with_mode(
-        spec(Compression::None, 2, 3),
+        spec(BlockEncoding::Raw, 2, 3),
         vec![],
         None,
         SinkMode::Window { rows: 1 },
@@ -1458,11 +1466,11 @@ fn window_refuses_jpeg_and_out_of_window_reads() {
 
 #[test]
 fn window_rejects_zstd_history_above_worker_limit() {
-    let spec = spec(Compression::Zstd, 64, 64);
+    let spec = spec(BlockEncoding::Zstd, 64, 64);
     let mut dec =
         StreamBlockDecoder::with_mode(spec, vec![], None, SinkMode::Window { rows: 1 }).unwrap();
     dec.set_zstd_window_limit(512);
-    let data = encode(Compression::Zstd, &vec![0; 4096]);
+    let data = encode(BlockEncoding::Zstd, &vec![0; 4096]);
     assert!(matches!(
         dec.push_partial(&data),
         Err(FormatError::ZstdDecode(_))
@@ -1471,9 +1479,9 @@ fn window_rejects_zstd_history_above_worker_limit() {
 
 #[test]
 fn zstd_window_cannot_extend_a_block_already_cut_beyond_its_published_rows() {
-    let spec = spec(Compression::Zstd, 16, 128);
+    let spec = spec(BlockEncoding::Zstd, 16, 128);
     let expected = vec![7; 16 * 128];
-    let input = encode(Compression::Zstd, &expected);
+    let input = encode(BlockEncoding::Zstd, &expected);
     let mut dec = StreamBlockDecoder::with_mode(spec, vec![], None, SinkMode::Window { rows: 1 })
         .unwrap()
         .with_stop_row(Some(96));
@@ -1506,14 +1514,14 @@ fn internal_masks_unpack_msb_first_with_per_row_padding_in_all_lossless_codecs()
         })
         .collect();
     for codec in [
-        Compression::None,
-        Compression::Deflate,
-        Compression::Lzw,
-        Compression::Zstd,
+        BlockEncoding::Raw,
+        BlockEncoding::Deflate,
+        BlockEncoding::Lzw,
+        BlockEncoding::Zstd,
     ] {
         let input = match codec {
-            Compression::None => packed.clone(),
-            Compression::Deflate => {
+            BlockEncoding::Raw => packed.clone(),
+            BlockEncoding::Deflate => {
                 let mut writer =
                     flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
                 writer.write_all(&packed).unwrap();
@@ -1523,7 +1531,7 @@ fn internal_masks_unpack_msb_first_with_per_row_padding_in_all_lossless_codecs()
         };
         let block = BlockSpec {
             sample_type: SampleType::Uint1,
-            photometric: 4,
+            interpretation: crate::SampleInterpretation::Mask,
             ..spec(codec, w, h)
         };
         for chunk in [1, 7, 1024] {
@@ -1542,7 +1550,7 @@ fn raw_deflate(bytes: &[u8], level: flate2::Compression) -> Vec<u8> {
 fn raw_deflate_decodes_single_chunk_and_split_first_chunks() {
     let (w, h) = (32_u32, 16_u32);
     let expected = samples((w * h) as usize);
-    let block = spec(Compression::Deflate, w, h);
+    let block = spec(BlockEncoding::Deflate, w, h);
 
     for level in [
         flate2::Compression::none(),
@@ -1595,7 +1603,7 @@ fn raw_deflate_decodes_single_chunk_and_split_first_chunks() {
 fn zlib_deflate_and_corrupt_streams_behave_cleanly_with_split_chunks() {
     let (w, h) = (16_u32, 8_u32);
     let expected = samples((w * h) as usize);
-    let block = spec(Compression::Deflate, w, h);
+    let block = spec(BlockEncoding::Deflate, w, h);
     let wrapped = zlib(&expected);
 
     // Zlib-wrapped deflate still works across 1-byte and split first chunks
@@ -1654,7 +1662,11 @@ fn oversized_unpacked_block_rejected_before_allocation() {
     assert_eq!(MAX_DECODED_TILE_BYTES, 128 * 1024 * 1024);
 
     // Just over the 128 MiB cap (128 MiB + 1 byte)
-    let just_over = spec(Compression::Deflate, (MAX_DECODED_TILE_BYTES + 1) as u32, 1);
+    let just_over = spec(
+        BlockEncoding::Deflate,
+        (MAX_DECODED_TILE_BYTES + 1) as u32,
+        1,
+    );
     assert!(matches!(
         StreamBlockDecoder::new(just_over),
         Err(FormatError::BlockTooLarge)
@@ -1670,7 +1682,7 @@ fn oversized_unpacked_block_rejected_before_allocation() {
 
     // Multi-GiB block that does not overflow usize on 64-bit targets must fail
     // immediately at construction time without attempting to allocate.
-    let four_gib = spec(Compression::None, 65_536, 65_536);
+    let four_gib = spec(BlockEncoding::Raw, 65_536, 65_536);
     assert_eq!(
         four_gib.total_decoded_bytes().unwrap(),
         4 * 1024 * 1024 * 1024
@@ -1682,7 +1694,7 @@ fn oversized_unpacked_block_rejected_before_allocation() {
 
     // A tall strip whose full unpacked size exceeds 128 MiB is rejected in Full
     // mode, but allowed in Window mode when the resident ring fits the cap.
-    let tall_strip = spec(Compression::Deflate, 16_384, 16_384);
+    let tall_strip = spec(BlockEncoding::Deflate, 16_384, 16_384);
     assert_eq!(tall_strip.total_decoded_bytes().unwrap(), 256 * 1024 * 1024);
     assert!(matches!(
         StreamBlockDecoder::new(tall_strip),
@@ -1710,7 +1722,7 @@ fn ambiguous_raw_deflate_with_valid_zlib_header_falls_back_cleanly() {
     let ambiguous: [u8; 11] = [
         0x78, 0x01, 0x00, 0xfe, 0xff, 0x41, 0x01, 0x00, 0x00, 0xff, 0xff,
     ];
-    let block = spec(Compression::Deflate, 1, 1);
+    let block = spec(BlockEncoding::Deflate, 1, 1);
 
     // Whole buffer
     accepts(block, &[&ambiguous], b"A");
@@ -1754,19 +1766,19 @@ fn ambiguous_raw_deflate_with_valid_zlib_header_falls_back_cleanly() {
 fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
     let shapes = [(5u32, 7u32), (257, 16), (65, 7), (64, 64), (17, 19)];
     let cases = [
-        (Predictor::None, SampleType::Uint8),
-        (Predictor::HorizontalInt, SampleType::Uint8),
-        (Predictor::HorizontalInt, SampleType::Int8),
-        (Predictor::HorizontalInt, SampleType::Uint16),
-        (Predictor::HorizontalInt, SampleType::Int16),
-        (Predictor::HorizontalInt, SampleType::Uint32),
-        (Predictor::HorizontalInt, SampleType::Int32),
-        (Predictor::HorizontalInt, SampleType::Float32),
-        (Predictor::FloatingPoint, SampleType::Float16),
-        (Predictor::FloatingPoint, SampleType::Float32),
-        (Predictor::FloatingPoint, SampleType::Float64),
-        (Predictor::FloatingPoint, SampleType::CFloat32),
-        (Predictor::FloatingPoint, SampleType::CFloat64),
+        (SampleEncoding::None, SampleType::Uint8),
+        (SampleEncoding::HorizontalInt, SampleType::Uint8),
+        (SampleEncoding::HorizontalInt, SampleType::Int8),
+        (SampleEncoding::HorizontalInt, SampleType::Uint16),
+        (SampleEncoding::HorizontalInt, SampleType::Int16),
+        (SampleEncoding::HorizontalInt, SampleType::Uint32),
+        (SampleEncoding::HorizontalInt, SampleType::Int32),
+        (SampleEncoding::HorizontalInt, SampleType::Float32),
+        (SampleEncoding::FloatingPoint, SampleType::Float16),
+        (SampleEncoding::FloatingPoint, SampleType::Float32),
+        (SampleEncoding::FloatingPoint, SampleType::Float64),
+        (SampleEncoding::FloatingPoint, SampleType::CFloat32),
+        (SampleEncoding::FloatingPoint, SampleType::CFloat64),
     ];
     for &(width, height) in &shapes {
         for &(predictor, sample_type) in &cases {
@@ -1774,19 +1786,18 @@ fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
                 for spp in [1u16, 2, 3, 4] {
                     let block = BlockSpec {
                         sample_type,
-                        samples_per_pixel: spp,
                         layout: crate::SampleLayout::Interleaved { spp },
-                        planar_config: if spp == 1 {
-                            PlanarConfig::Planar
+                        band_layout: if spp == 1 {
+                            BandLayout::Separate
                         } else {
-                            PlanarConfig::Chunky
+                            BandLayout::Together
                         },
                         predictor,
                         byte_order,
-                        ..spec(Compression::Lzw, width, height)
+                        ..spec(BlockEncoding::Lzw, width, height)
                     };
                     let raw = samples(block.total_decoded_bytes().unwrap());
-                    let compressed = encode(Compression::Lzw, &predict(block, &raw));
+                    let compressed = encode(BlockEncoding::Lzw, &predict(block, &raw));
 
                     let mut dec = StreamBlockDecoder::new(block).unwrap();
                     let consumed = dec.push_partial_chunk(&compressed, true).unwrap();
@@ -1816,10 +1827,9 @@ fn predictor3_decodes_whole_and_split_rows_from_borrowed_input() {
                 let block = BlockSpec {
                     sample_type,
                     byte_order,
-                    samples_per_pixel: spp,
                     layout: SampleLayout::Interleaved { spp },
-                    predictor: Predictor::FloatingPoint,
-                    ..spec(Compression::None, 37, 7)
+                    predictor: SampleEncoding::FloatingPoint,
+                    ..spec(BlockEncoding::Raw, 37, 7)
                 };
                 let stride = block.row_stride_bytes().unwrap();
                 let raw = samples(block.total_decoded_bytes().unwrap());
@@ -1838,20 +1848,19 @@ fn cfloat64_predictor3_round_trips_streaming_and_direct() {
         for spp in [1u16, 3] {
             let block = BlockSpec {
                 sample_type: SampleType::CFloat64,
-                samples_per_pixel: spp,
                 layout: crate::SampleLayout::Interleaved { spp },
-                planar_config: if spp == 1 {
-                    PlanarConfig::Planar
+                band_layout: if spp == 1 {
+                    BandLayout::Separate
                 } else {
-                    PlanarConfig::Chunky
+                    BandLayout::Together
                 },
-                predictor: Predictor::FloatingPoint,
+                predictor: SampleEncoding::FloatingPoint,
                 byte_order,
-                ..spec(Compression::Lzw, 13, 5)
+                ..spec(BlockEncoding::Lzw, 13, 5)
             };
             let raw = samples(block.total_decoded_bytes().unwrap());
             let predicted = predict(block, &raw);
-            let compressed = encode(Compression::Lzw, &predicted);
+            let compressed = encode(BlockEncoding::Lzw, &predicted);
 
             // Streaming chunked decode
             check_chunks(block, &compressed, &raw, 17);
@@ -1867,7 +1876,7 @@ fn cfloat64_predictor3_round_trips_streaming_and_direct() {
                     SampleType::CFloat64,
                     usize::from(spp),
                     byte_order,
-                    Compression::Lzw,
+                    BlockEncoding::Lzw,
                 )
                 .unwrap();
             }
@@ -1883,20 +1892,20 @@ fn cfloat64_predictor3_round_trips_streaming_and_direct() {
 fn tifflzw_whole_block_early_stop_and_hostile_streams() {
     // Early-stop horizon cutting across long LZW phrases on the whole-block fast path.
     for (predictor, sample_type) in [
-        (Predictor::None, SampleType::Uint8),
-        (Predictor::HorizontalInt, SampleType::Uint16),
-        (Predictor::FloatingPoint, SampleType::Float32),
+        (SampleEncoding::None, SampleType::Uint8),
+        (SampleEncoding::HorizontalInt, SampleType::Uint16),
+        (SampleEncoding::FloatingPoint, SampleType::Float32),
     ] {
         let block = BlockSpec {
             predictor,
             sample_type,
-            ..spec(Compression::Lzw, 61, 64)
+            ..spec(BlockEncoding::Lzw, 61, 64)
         };
         let stride = block.row_stride_bytes().unwrap();
         let raw: Vec<u8> = (0..block.total_decoded_bytes().unwrap())
             .map(|i| (i % 251) as u8 + 1)
             .collect();
-        let compressed = encode(Compression::Lzw, &predict(block, &raw));
+        let compressed = encode(BlockEncoding::Lzw, &predict(block, &raw));
         for stop in [1u32, 7, 31, 63] {
             let mut dec = StreamBlockDecoder::new(block)
                 .unwrap()
@@ -1920,7 +1929,7 @@ fn tifflzw_whole_block_early_stop_and_hostile_streams() {
     // Trailing garbage after EOI is ignored.
     let mut with_trailing = pack(&[256, 65, 66, 257].map(|c| (c, 9)));
     with_trailing.extend_from_slice(&[0xff; 24]);
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 2)).unwrap();
     assert_eq!(
         dec.push_partial_chunk(&with_trailing, true).unwrap(),
         with_trailing.len()
@@ -1929,7 +1938,7 @@ fn tifflzw_whole_block_early_stop_and_hostile_streams() {
 
     // Complete block without EOI is accepted; truncated block (with or without EOI) is rejected.
     let no_eoi_complete = pack(&[(256, 9), (65, 9), (66, 9)]);
-    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+    let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 2)).unwrap();
     dec.push_partial_chunk(&no_eoi_complete, true).unwrap();
     assert_eq!(dec.finish().unwrap().buf, b"AB");
 
@@ -1937,7 +1946,7 @@ fn tifflzw_whole_block_early_stop_and_hostile_streams() {
         pack(&[(256, 9), (65, 9)]),
         pack(&[(256, 9), (65, 9), (257, 9)]),
     ] {
-        let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 2)).unwrap();
+        let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, 1, 2)).unwrap();
         dec.push_partial_chunk(&truncated, true).unwrap();
         assert!(matches!(
             dec.finish(),
@@ -1957,7 +1966,7 @@ fn tifflzw_whole_block_early_stop_and_hostile_streams() {
         (1, vec![256, 65, 256, 258, 257]),
     ] {
         let hostile = pack(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
-        let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, width, 1)).unwrap();
+        let mut dec = StreamBlockDecoder::new(spec(BlockEncoding::Lzw, width, 1)).unwrap();
         assert!(matches!(
             dec.push_partial_chunk(&hostile, true),
             Err(FormatError::Lzw(_))

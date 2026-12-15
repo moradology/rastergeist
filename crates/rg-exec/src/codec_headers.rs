@@ -33,9 +33,11 @@ impl CodecHeaders {
             && kind.algebra() == Algebra::OrderStatistic
             && stack.iter().flatten().any(|b| {
                 sources.get(&b.source).is_some_and(|cog| {
-                    cog.ifds
-                        .iter()
-                        .any(|ifd| ifd.compression == rg_format::TiffCompression::Zstd)
+                    cog.ifds.iter().any(|ifd| {
+                        rg_format::BlockSpec::from_ifd(ifd, 0, None)
+                            .caps()
+                            .frame_header
+                    })
                 })
             })
     }
@@ -54,8 +56,7 @@ impl CodecHeaders {
                 .blocks
                 .values()
                 .filter(|b| {
-                    b.spec.compression == rg_format::TiffCompression::Zstd
-                        && b.spec.zarr_codec.is_none()
+                    b.spec.caps().frame_header
                         && !cached.contains_key(&b.key)
                         && b.compressed_len != 0
                 })

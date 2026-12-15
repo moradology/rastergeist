@@ -613,17 +613,19 @@ impl ZarrIndex {
             } else {
                 a.nodata
             };
-        let mut spec = BlockSpec::from_ifd(
-            &self.geometry.ifds[usize::from(level)],
-            idx,
-            effective_nodata,
-        );
-        spec.layout = a.layout;
-        spec.samples_per_pixel = match a.layout {
-            SampleLayout::PlaneSequential { planes } => planes,
-            SampleLayout::Interleaved { spp } => spp,
+        let level = &self.geometry.ifds[usize::from(level)];
+        let spec = BlockSpec {
+            width: a.chunk[a.x],
+            height: a.chunk[a.y],
+            sample_type: level.sample_type,
+            layout: a.layout,
+            band_layout: level.band_layout(),
+            encoding: crate::BlockEncoding::Chunk(a.codec.into()),
+            predictor: crate::SampleEncoding::None,
+            byte_order: a.codec.endian,
+            interpretation: crate::SampleInterpretation::Gray,
+            nodata: effective_nodata,
         };
-        spec.zarr_codec = Some(a.codec);
         Some(spec)
     }
 }
@@ -997,13 +999,14 @@ impl Array {
         let geocode = epsg(attrs, group)?;
         let (pixel_to_crs, spatial) = transform(attrs, group, dataset, &shape, y, x)?;
         let crs_to_pixel = pixel_to_crs.invert().ok_or(Zarr("singular affine"))?;
+        // Geometry only. The physical chunk's decoder is selected by block_spec.
         let layout_meta = BlockLayout {
             tile_width: chunk[x],
             tile_height: chunk[y],
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression.tiff_compression(),
+            compression: cogzilla_codec::Compression::None,
             predictor: Predictor::None,
             byte_order,
             photometric: 1,
@@ -1026,7 +1029,7 @@ impl Array {
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression.tiff_compression(),
+            compression: layout_meta.compression,
             predictor: Predictor::None,
             photometric: 1,
             extra_samples: vec![],
@@ -1118,9 +1121,10 @@ impl Array {
         let compression = match doc.get("compressor") {
             None | Some(Value::Null) => ChunkCompression::None,
             Some(comp) => {
-                let id = comp["id"].as_str().ok_or(Zarr("unsupported v2 compressor"))?;
-                ChunkCompression::from_v2_id(Some(id))
-                    .ok_or(Zarr("unsupported v2 compressor"))?
+                let id = comp["id"]
+                    .as_str()
+                    .ok_or(Zarr("unsupported v2 compressor"))?;
+                ChunkCompression::from_v2_id(Some(id)).ok_or(Zarr("unsupported v2 compressor"))?
             }
         };
         let codec = ChunkCodec {
@@ -1181,13 +1185,14 @@ impl Array {
         let geocode = epsg(attrs, group)?;
         let (pixel_to_crs, spatial) = transform(attrs, group, dataset, &shape, y, x)?;
         let crs_to_pixel = pixel_to_crs.invert().ok_or(Zarr("singular affine"))?;
+        // Geometry only. The physical chunk's decoder is selected by block_spec.
         let layout_meta = BlockLayout {
             tile_width: chunk[x],
             tile_height: chunk[y],
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression.tiff_compression(),
+            compression: cogzilla_codec::Compression::None,
             predictor: Predictor::None,
             byte_order,
             photometric: 1,
@@ -1206,7 +1211,7 @@ impl Array {
             sample_type,
             samples_per_pixel: bands,
             planar_config,
-            compression: codec.compression.tiff_compression(),
+            compression: layout_meta.compression,
             predictor: Predictor::None,
             photometric: 1,
             extra_samples: vec![],

@@ -392,7 +392,6 @@ dependencies = [
 name = "rg-decode"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
  "flate2",
  "rg-core",
  "rg-format",
@@ -453,7 +452,6 @@ dependencies = [
 name = "rg-georef"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
  "cogzilla-raster",
  "pure-proj",
  "rg-core",

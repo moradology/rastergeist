@@ -18,12 +18,7 @@ impl Engine {
             .get(&origin)
             .copied()
             .unwrap_or(150.0);
-        let decode_us = self
-            .prefetch
-            .decode_us
-            .get(&level.compression.tiff_code())
-            .copied()
-            .unwrap_or(0.025);
+        let decode_us = self.prefetch.decode_us[level.encoding().cost_class()].unwrap_or(0.025);
         (net, horizon, decode_us)
     }
 
@@ -201,14 +196,14 @@ impl Engine {
                     .index(s.block.key.source)?
                     .ifds
                     .get(s.block.key.ifd as usize)
-                    .map(|l| l.compression.tiff_code())
+                    .map(|l| l.encoding().cost_class())
             });
         let Some(codec) = samples.next() else { return };
         if samples.any(|c| c != codec) {
             return;
         }
         let sample = micros / f64::from(bytes);
-        let avg = self.prefetch.decode_us.entry(codec).or_insert(sample);
+        let avg = self.prefetch.decode_us[codec].get_or_insert(sample);
         *avg += 0.125 * (sample - *avg);
     }
 }

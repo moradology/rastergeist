@@ -218,13 +218,11 @@ impl<'a> EntryView<'a> {
             height: 1,
             sample_type: rg_core::SampleType::Uint8,
             layout: crate::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: cogzilla_codec::PlanarConfig::Chunky,
-            compression: cogzilla_codec::Compression::Zstd,
-            predictor: cogzilla_codec::Predictor::None,
+            band_layout: crate::BandLayout::Together,
+            encoding: crate::BlockEncoding::Zstd,
+            predictor: crate::SampleEncoding::None,
             byte_order: rg_core::ByteOrder::Little,
-            photometric: 1,
+            interpretation: crate::SampleInterpretation::Gray,
             nodata: None,
         };
         require(self.raw_len > 0, "empty zstd payload")?;

@@ -151,8 +151,8 @@ pub extern "C" fn rg_dec_next(d: *mut DecHandle, room: usize, out: *mut u8) -> i
             words[9..13].copy_from_slice(&[
                 spec.width,
                 spec.height,
-                spec.samples_per_pixel.into(),
-                spec.photometric.into(),
+                spec.samples_per_pixel().into(),
+                spec.interpretation.legacy_code().into(),
             ]);
             d.jpeg = spliced;
             d.view = (d.jpeg.as_ptr(), d.jpeg.len());

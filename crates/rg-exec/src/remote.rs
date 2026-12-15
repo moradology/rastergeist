@@ -57,10 +57,10 @@ pub(super) fn bitmap_layer(
     let Some(ifd) = cog.ifds.get(usize::from(level)) else {
         return false;
     };
-    ifd.compression == cogzilla_codec::Compression::Jpeg
+    ifd.encoding().is_jpeg()
         && ifd.samples_per_pixel == 3
         && ifd.sample_type == cogzilla_raster::SampleType::Uint8
-        && ifd.planar_config == cogzilla_codec::PlanarConfig::Chunky
+        && ifd.band_layout() == rg_format::BandLayout::Together
         && ifd.mask_ifd.is_none()
         && cog.nodata.is_none()
         && cog.nodata_f64.is_none()
@@ -198,9 +198,9 @@ impl Engine {
             .get(usize::from(key.ifd))?;
         if spec.nodata.is_some()
             || ifd.mask_ifd.is_some()
-            || spec.samples_per_pixel != 3
+            || spec.samples_per_pixel() != 3
             || spec.sample_type != cogzilla_raster::SampleType::Uint8
-            || spec.compression != cogzilla_codec::Compression::Jpeg
+            || !spec.encoding.is_jpeg()
         {
             return None;
         }
@@ -512,7 +512,7 @@ impl Engine {
         let replay = stopped && horizon > dest.rows;
         let mut cb = self.blocks.remove(&key).unwrap();
         let before = cb.state.allocated_bytes();
-        if cb.state.spec().compression == cogzilla_codec::Compression::Jpeg
+        if cb.state.spec().encoding.is_jpeg()
             && let Some(q) = self.query.as_mut()
         {
             if matches!(
@@ -664,12 +664,10 @@ impl Engine {
                 continue;
             };
             let spec = cb.state.spec();
-            if !matches!(
-                (spec.samples_per_pixel, spec.photometric),
-                (1, 0 | 1) | (3, 2 | 6)
-            ) || cb.bytes_seen != 0
+            if !spec.host_jpeg_samples()
+                || cb.bytes_seen != 0
                 || !self.external_jpeg_enabled(key)
-                || spec.compression != cogzilla_codec::Compression::Jpeg
+                || !spec.encoding.is_jpeg()
                 || !matches!(
                     cb.state,
                     BlockState::Decoding {

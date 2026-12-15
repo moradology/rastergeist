@@ -1,4 +1,4 @@
-use cogzilla_codec::{Compression, Predictor};
+use crate::{BlockEncoding, SampleEncoding};
 use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
 
@@ -12,10 +12,10 @@ fn deltiff_byte_order(order: ByteOrder) -> deltiff::ByteOrder {
     }
 }
 
-pub(crate) fn supports_predictor(predictor: Predictor, sample_type: SampleType) -> bool {
+pub(crate) fn supports_predictor(predictor: SampleEncoding, sample_type: SampleType) -> bool {
     match predictor {
-        Predictor::None => true,
-        Predictor::HorizontalInt => matches!(
+        SampleEncoding::None => true,
+        SampleEncoding::HorizontalInt => matches!(
             sample_type,
             SampleType::Uint8
                 | SampleType::Int8
@@ -25,7 +25,7 @@ pub(crate) fn supports_predictor(predictor: Predictor, sample_type: SampleType) 
                 | SampleType::Int32
                 | SampleType::Float32
         ),
-        Predictor::FloatingPoint => {
+        SampleEncoding::FloatingPoint => {
             deltiff::FloatWidth::from_bytes(sample_type.bytes_per_sample()).is_some()
         }
     }
@@ -41,20 +41,20 @@ pub fn undo_float_predictor(
     sample_type: SampleType,
     spp: usize,
     byte_order: ByteOrder,
-    compression: Compression,
+    compression: BlockEncoding,
 ) -> Result<(), FormatError> {
     let bps = sample_type.bytes_per_sample();
     let Some(float_width) = deltiff::FloatWidth::from_bytes(bps) else {
         return Err(FormatError::UnsupportedCodec {
             compression,
-            predictor: Predictor::FloatingPoint,
+            predictor: SampleEncoding::FloatingPoint,
             sample_type,
         });
     };
     if row.len() % bps != 0 {
         return Err(FormatError::UnsupportedCodec {
             compression,
-            predictor: Predictor::FloatingPoint,
+            predictor: SampleEncoding::FloatingPoint,
             sample_type,
         });
     }
@@ -66,7 +66,7 @@ pub fn undo_float_predictor(
     if samples % spp != 0 {
         return Err(FormatError::UnsupportedCodec {
             compression,
-            predictor: Predictor::FloatingPoint,
+            predictor: SampleEncoding::FloatingPoint,
             sample_type,
         });
     }
@@ -102,12 +102,12 @@ pub fn undo_horizontal_predictor(
     sample_type: SampleType,
     spp: usize,
     byte_order: ByteOrder,
-    compression: Compression,
+    compression: BlockEncoding,
 ) -> Result<(), FormatError> {
-    if !supports_predictor(Predictor::HorizontalInt, sample_type) {
+    if !supports_predictor(SampleEncoding::HorizontalInt, sample_type) {
         return Err(FormatError::UnsupportedCodec {
             compression,
-            predictor: Predictor::HorizontalInt,
+            predictor: SampleEncoding::HorizontalInt,
             sample_type,
         });
     }
@@ -115,7 +115,7 @@ pub fn undo_horizontal_predictor(
     let Some(sample_width) = deltiff::SampleWidth::from_bytes(bps) else {
         return Err(FormatError::UnsupportedCodec {
             compression,
-            predictor: Predictor::HorizontalInt,
+            predictor: SampleEncoding::HorizontalInt,
             sample_type,
         });
     };
@@ -141,7 +141,7 @@ pub enum SinkMode {
     Window { rows: u32 },
 }
 
-/// Predictor reversal applied to each row as it completes.
+/// SampleEncoding reversal applied to each row as it completes.
 pub(crate) enum PredictorState {
     None,
     Horizontal(deltiff::predictor2::RowCodec),
@@ -219,10 +219,7 @@ impl RowSink {
         mut buf: Vec<u8>,
         mode: SinkMode,
     ) -> Result<Self, FormatError> {
-        let trailer = if spec
-            .zarr_codec
-            .is_some_and(|c| c.crc32c == crate::zarr::Crc32c::Inner)
-        {
+        let trailer = if spec.encoding.checksum() == crate::Crc32c::Inner {
             4
         } else {
             0
@@ -254,14 +251,14 @@ impl RowSink {
                 // An empty block never completes a row, whatever its stride.
                 PredictorState::None
             } else {
-                let spp = spec.samples_per_pixel as usize;
+                let spp = spec.samples_per_pixel() as usize;
                 let order = deltiff_byte_order(spec.byte_order);
                 match spec.predictor {
-                    Predictor::None => PredictorState::None,
-                    Predictor::HorizontalInt => {
+                    SampleEncoding::None => PredictorState::None,
+                    SampleEncoding::HorizontalInt => {
                         let width = deltiff::SampleWidth::from_bytes(spec.bytes_per_sample())
                             .ok_or(FormatError::UnsupportedCodec {
-                                compression: spec.compression,
+                                compression: spec.encoding,
                                 predictor: spec.predictor,
                                 sample_type: spec.sample_type,
                             })?;
@@ -271,10 +268,10 @@ impl RowSink {
                             layout, width, order,
                         ))
                     }
-                    Predictor::FloatingPoint => {
+                    SampleEncoding::FloatingPoint => {
                         let width = deltiff::FloatWidth::from_bytes(spec.bytes_per_sample())
                             .ok_or(FormatError::UnsupportedCodec {
-                                compression: spec.compression,
+                                compression: spec.encoding,
                                 predictor: spec.predictor,
                                 sample_type: spec.sample_type,
                             })?;
@@ -439,7 +436,7 @@ impl RowSink {
     }
 
     /// Consume a contiguous prefix from a codec with separate input storage.
-    /// Only split rows need staging in the output before Predictor 3 reversal.
+    /// Only split rows need staging in the output before SampleEncoding 3 reversal.
     pub(crate) fn write_bytes(&mut self, input: &[u8]) -> Result<usize, FormatError> {
         let float = matches!(self.predictor, PredictorState::Float { .. });
         let stride = self.stride;

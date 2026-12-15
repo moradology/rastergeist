@@ -1,10 +1,10 @@
 //! Registration and physical block address of one pixel.
 use crate::{InputBinding, source_point_to_pixel};
-use cogzilla_codec::PlanarConfig;
-use rg_format::{CogIndex, TileLocation};
 use pure_proj::CrsModel;
 use rg_core::BlockKey;
+use rg_format::BandLayout;
 use rg_format::source::geometry_tile_block_index;
+use rg_format::{CogIndex, TileLocation};
 
 #[derive(Clone, Copy, Debug)]
 pub struct PointRead {
@@ -52,7 +52,7 @@ pub fn point_block(
                     },
                     row: py % th,
                     col: px % tw,
-                    band_offset: if dir.planar_config == PlanarConfig::Chunky {
+                    band_offset: if dir.band_layout() == BandLayout::Together {
                         binding.band
                     } else {
                         0

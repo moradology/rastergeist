@@ -123,11 +123,7 @@ impl DecodePool {
                     .get(&(b.key.source, b.key.ifd))
                     .map_or(0, |t| t.len()),
             )?;
-            let weight = match b.spec.compression {
-                cogzilla_codec::Compression::None => 1,
-                cogzilla_codec::Compression::Jpeg => 5,
-                _ => 3,
-            };
+            let weight = b.spec.encoding.work_weight();
             let work = (b.spec.total_decoded_bytes().ok()? as u64).checked_mul(weight)?;
             cost = cost.checked_add(work)?;
             blocks.insert((b.key, b.generation), (b.offset, b.len, charge, work));
@@ -142,7 +138,7 @@ impl DecodePool {
         // fit even an idle lane must use the planner's local codec.
         let candidates = self.workers.iter().enumerate().filter_map(|(i, w)| {
             if desc.blocks.iter().any(|b| {
-                b.spec.compression == cogzilla_codec::Compression::Jpeg
+                b.spec.encoding.is_jpeg()
                     && matches!(
                         w.tables.get(&(b.key.source, b.key.ifd)),
                         Some(TableRevision::Replaced)
@@ -473,7 +469,7 @@ impl Engine {
                 return None;
             }
             let spec = decoder.spec();
-            if spec.zarr_codec.is_some() {
+            if !spec.caps().worker {
                 return None;
             }
             let stride = spec.row_stride_bytes().ok()?;
@@ -481,15 +477,7 @@ impl Engine {
                 return None;
             }
             let rows = self.decode_pool.window_rows;
-            let sink_mode = if rows != 0
-                && !spec.packed_mask()
-                && matches!(
-                    spec.compression,
-                    cogzilla_codec::Compression::None
-                        | cogzilla_codec::Compression::Lzw
-                        | cogzilla_codec::Compression::Deflate
-                        | cogzilla_codec::Compression::Zstd
-                ) {
+            let sink_mode = if rows != 0 && spec.caps().row_window {
                 rg_format::SinkMode::Window { rows: rows.into() }
             } else {
                 rg_format::SinkMode::Full
@@ -509,7 +497,7 @@ impl Engine {
                 // The local renderer owns the GL context. Keep this span on its planner.
                 return None;
             }
-            if spec.compression == cogzilla_codec::Compression::Jpeg
+            if spec.encoding.is_jpeg()
                 && let Some(table) = self
                     .sources
                     .index(key.source)?
@@ -529,9 +517,7 @@ impl Engine {
                 spec,
                 sink_mode,
                 tee: false,
-                jpeg_path: if self.external_jpeg_enabled(key)
-                    && spec.compression == cogzilla_codec::Compression::Jpeg
-                {
+                jpeg_path: if self.external_jpeg_enabled(key) && spec.encoding.is_jpeg() {
                     rg_decode::JpegPath::Native
                 } else {
                     rg_decode::JpegPath::Zune
@@ -603,9 +589,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::{Compression, PlanarConfig, Predictor};
     use rg_core::{ByteOrder, SampleType};
     use rg_decode::JpegPath;
+    use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
     use rg_format::{BlockSpec, SinkMode};
 
     fn descriptor(id: u64) -> FetchDescriptor {
@@ -615,13 +601,11 @@ mod tests {
             height: 8,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Raw,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         };
         FetchDescriptor {
@@ -687,7 +671,7 @@ mod tests {
             e.decode_pool = DecodePool::new(1, 2 << 20, 256, 1, 0).unwrap();
             let base = e.decode_pool.workers()[0].used();
             let mut d = descriptor(1);
-            d.blocks[0].spec.compression = Compression::Jpeg;
+            d.blocks[0].spec.encoding = BlockEncoding::Jpeg;
             d.blocks[0].sink_mode = SinkMode::Full;
             let id = d.fetch;
             let tables = BTreeMap::from([((d.source, 0), &[1, 2, 3][..])]);
@@ -749,7 +733,7 @@ mod tests {
     fn withdrawn_or_replaced_table_does_not_suppress_installation() {
         let mut p = DecodePool::new(1, 2 << 20, 256, 1, 0).unwrap();
         let mut d = descriptor(1);
-        d.blocks[0].spec.compression = Compression::Jpeg;
+        d.blocks[0].spec.encoding = BlockEncoding::Jpeg;
         d.blocks[0].sink_mode = SinkMode::Full;
         let tables = BTreeMap::from([((d.source, 0), &[1, 2, 3][..])]);
         let base = p.workers()[0].used();
@@ -785,13 +769,11 @@ mod tests {
             height: 512,
             sample_type: SampleType::Uint16,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Deflate,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Deflate,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         };
         let blocks: Vec<_> = (0..N)

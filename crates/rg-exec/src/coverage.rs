@@ -760,8 +760,8 @@ mod tests {
     }
 
     fn planned_block(key: BlockKey, use_positions: Vec<usize>) -> rg_plan::PlannedBlock {
-        use cogzilla_codec::{Compression, PlanarConfig, Predictor};
         use rg_core::ByteOrder;
+        use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
         rg_plan::PlannedBlock {
             storage: rg_plan::BlockStorage::Whole,
             zstd_window: None,
@@ -775,13 +775,11 @@ mod tests {
                 height: 1,
                 sample_type: cogzilla_raster::SampleType::Uint8,
                 layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-                zarr_codec: None,
-                samples_per_pixel: 1,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
+                band_layout: BandLayout::Together,
+                encoding: BlockEncoding::Raw,
+                predictor: SampleEncoding::None,
                 byte_order: ByteOrder::Little,
-                photometric: 1,
+                interpretation: rg_format::SampleInterpretation::Gray,
                 nodata: None,
             },
             total_uses: use_positions.len() as u32,

@@ -39,7 +39,7 @@ impl StatsInputs<'_> {
             u16::try_from(plane).ok()?,
         )?;
         let level = view.level(usize::from(key.ifd))?;
-        let planes = if ifd.planar_config == cogzilla_codec::PlanarConfig::Chunky {
+        let planes = if ifd.band_layout() == rg_format::BandLayout::Together {
             ifd.samples_per_pixel
         } else {
             1
@@ -77,7 +77,7 @@ impl BlockStats for StatsInputs<'_> {
             .index(key.source)?
             .ifds
             .get(usize::from(key.ifd))?;
-        let jpeg = ifd.compression == rg_format::TiffCompression::Jpeg;
+        let jpeg = ifd.encoding().is_lossy();
         if (jpeg || view.lossy)
             && (view.fingerprint != decoder_fingerprint() || (jpeg && self.external_jpeg))
         {
@@ -133,13 +133,11 @@ impl BlockStats for StatsInputs<'_> {
                 return None;
             }
             self.record(block, plane.into(), true)?;
-            bands.push(
-                if ifd.planar_config == cogzilla_codec::PlanarConfig::Planar {
-                    u16::try_from(u64::from(block.block_idx) / tiles).ok()?
-                } else {
-                    plane
-                },
-            );
+            bands.push(if ifd.band_layout() == rg_format::BandLayout::Separate {
+                u16::try_from(u64::from(block.block_idx) / tiles).ok()?
+            } else {
+                plane
+            });
         }
         CoarseSketch::decode(
             view.sketch_bits,

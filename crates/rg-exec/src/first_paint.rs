@@ -1,6 +1,5 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
 use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport};
-use rg_format::Compression;
 use std::collections::VecDeque;
 
 impl Engine {
@@ -123,7 +122,6 @@ impl Engine {
         let whole_block = !self.cfg.early_stop || plan.blocks[&key].needed_rows >= spec.height;
         let available = self.arena.free().saturating_sub(q.largest_admitted_output);
         if spare > 0
-            && spec.zarr_codec.is_none()
             && whole_block
             && let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available)
         {
@@ -218,15 +216,7 @@ fn first_band_split(
     rows: u32,
     available: usize,
 ) -> Option<u64> {
-    if rows == 0 || rows >= spec.height {
-        return None;
-    }
-    let band = (u64::from(len) * u64::from(rows)).div_ceil(u64::from(spec.height));
-    let band = match spec.compression {
-        Compression::None => band,
-        Compression::Deflate => band + band.div_ceil(4),
-        _ => return None,
-    };
+    let band = spec.prefix_bytes(len, rows)?;
     let prefix = band.div_ceil(2);
     let tail = u64::from(len).saturating_sub(prefix);
     (prefix > 0 && prefix < tail && tail <= available as u64).then_some(prefix)

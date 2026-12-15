@@ -186,8 +186,7 @@ impl BlockState {
             // JPEG decodes as a whole tile. Transferring it in several slabs
             // must preserve the local 0 -> height publication boundary.
             Self::Remote { dest, .. } | Self::External { dest, .. }
-                if dest.spec.compression == cogzilla_codec::Compression::Jpeg
-                    && dest.rows < dest.height =>
+                if dest.spec.encoding.is_jpeg() && dest.rows < dest.height =>
             {
                 0
             }
@@ -545,7 +544,7 @@ impl Engine {
                         .and_then(|i| i.ifds.get(key.ifd as usize))
                         .and_then(|i| i.jpeg_tables.as_deref());
                     let bytes =
-                        rg_format::splice_jpeg_tables(tables, compressed, dest.spec.photometric)
+                        rg_format::splice_jpeg_tables(tables, compressed, dest.spec.interpretation)
                             .into_owned();
                     self.pending_actions.push_back(Action::ExternalDecode {
                         epoch: self.epoch,
@@ -596,7 +595,7 @@ impl Engine {
                 self.arena.release(allocated_bytes);
             })?;
             if let BlockState::Settled { block, extent, .. } = &cb.state {
-                if block.spec.compression == cogzilla_codec::Compression::Jpeg
+                if block.spec.encoding.is_jpeg()
                     && let Some(q) = self.query.as_mut()
                 {
                     q.stats.decode_paths.zune_jpeg += 1;

@@ -408,7 +408,10 @@ fn zarr_v3_and_v2_blosc_codecs_stream_blocks_with_monotone_watermarks() {
     });
     let v3_spec = parse(&v3_doc).block_spec(0, 0, None).unwrap();
     assert_eq!(
-        v3_spec.zarr_codec.unwrap().compression,
+        match v3_spec.encoding {
+            crate::BlockEncoding::Chunk(params) => params.compression,
+            _ => panic!(),
+        },
         ChunkCompression::Blosc
     );
 
@@ -424,7 +427,10 @@ fn zarr_v3_and_v2_blosc_codecs_stream_blocks_with_monotone_watermarks() {
     });
     let v2_spec = parse(&v2_doc).block_spec(0, 0, None).unwrap();
     assert_eq!(
-        v2_spec.zarr_codec.unwrap().compression,
+        match v2_spec.encoding {
+            crate::BlockEncoding::Chunk(params) => params.compression,
+            _ => panic!(),
+        },
         ChunkCompression::Blosc
     );
 
