@@ -121,7 +121,9 @@ test("a deferred native filter upgrade cannot supersede a later analysis", async
     irBytes:compileFormula("b0",{b0:0}), bounds:[1004,1976,1056,1992], width:128, height:128,
     arenaBytes:1<<24, bandRows:16, vmin:0, vmax:256, rampKind:0, resample:0, slowMo:"off", sliceMs:5000,
   });
-  for (let i=0; i<500 && !events.some(e=>e.type==="done"); i++) await flush();
+  for (const until = Date.now() + 5000; Date.now() < until && !events.some(e=>e.type==="done"); ) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
   assert.ok(events.some(e=>e.type==="done"));
   await send({type:"nativeStyle", seq:301, style:{resample:1}});
   const finish = await heldAnalysis(client, requests);
