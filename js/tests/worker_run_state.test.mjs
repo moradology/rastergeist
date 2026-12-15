@@ -1363,3 +1363,13 @@ test("fallback messages carry their scope: a disabled page pool is device-wide",
   assert.equal(fb.scope, "device");
   assert.deepEqual([mode.mode, mode.scope], ["patches", "device"]);
 });
+
+test("disabled zonal-stats rejects before replacing a live render", async t => {
+  const h = await setup(t, {hold:true});
+  await h.view();
+  await flush();
+  const first = (await h.log()).current;
+  await h.send({type:"analysis",operation:"zonal",seq:12});
+  assert.match(h.events.find(e=>e.type==="analysisError").message,/WASM lacks zonal-stats/);
+  assert.deepEqual((await h.log()).current,first);
+});

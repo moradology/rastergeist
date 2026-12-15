@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
 ./scripts/build-wasm.sh "$WASM"
+ANALYSIS="$(dirname "$WASM")/rg_analysis.wasm"
+./scripts/build-wasm.sh "$ANALYSIS" zonal-stats
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
@@ -11,6 +13,7 @@ mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
 cp js/stac/admission.js dist/stac/
 cp js/demo/map.html dist/index.html
 cp js/demo/map.html dist/map.html
+cp js/demo/analysis.html dist/analysis.html
 cp js/demo/index.html dist/stream.html
 cp js/demo/stac-mosaic.html dist/stac-mosaic.html
 cp js/demo/maplibre.html dist/maplibre.html
@@ -22,7 +25,7 @@ cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/
 cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js js/host/gl/pass_context.js js/host/gl/gl_scope.js dist/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
-cp "$WASM" dist/wasm/rg_wasm.wasm
+cp "$WASM" "$ANALYSIS" dist/wasm/
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
@@ -30,7 +33,7 @@ python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path
 v = sys.argv[1]
-for p in [Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html"), Path("dist/maplibre.html")]:
+for p in [Path("dist/analysis.html"), Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html"), Path("dist/maplibre.html")]:
     s = p.read_text()
     s = s.replace('const buildSha = "local"', f'const buildSha = "{v}"')
     for a in ["./stac/admission.js", "./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js", "./stac/mosaic.js",
@@ -56,6 +59,7 @@ for module in ["gl_native.js", "gl/viewport_stats.js", "gl/coverage.js", "fetch_
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
+ws = ws.replace('"../wasm/rg_analysis.wasm"', f'"../wasm/rg_analysis.wasm?v={v}"')
 w.write_text(ws)
 # Nested modules: every relative import of the shared Mercator math and the host/gl
 # submodules is cache-busted, and must exist (a renamed import fails the build here).

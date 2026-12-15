@@ -96,6 +96,17 @@ impl StripData {
         Self(words, byte_len)
     }
 
+    #[cfg(feature = "zonal-stats")]
+    pub(crate) fn f32_values(&mut self) -> &[f32] {
+        debug_assert_eq!(self.1 % 4, 0);
+        #[cfg(target_endian = "big")]
+        for word in &mut self.0 {
+            *word = u32::from_le(*word);
+        }
+        // Aligned u32 storage, initialized by pack_f32. Every bit pattern
+        // is a valid f32 and the slice cannot outlive this exclusive borrow.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1 / 4) }
+    }
     pub(crate) fn into_words(self) -> Vec<u32> {
         self.0
     }

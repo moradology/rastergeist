@@ -124,7 +124,7 @@ let ctx2d = null;
 // session's terminal events: Done / Failed from `PollRecord`s, Superseded / Cancelled from the
 // `Event::Terminal` a command returns (`abi.onTerminal`). Nothing else decides a run has ended.
 //   Idle | Planning | Installing { job } | Streaming | Done { sketch } | Failed
-//   | Superseded | Cancelled, with kind "render" | "probe" and the engine's qid.
+//   | Superseded | Cancelled, with kind "render" | "probe" | "analysis" and the engine's qid.
 // Upload backpressure is the run's pace gate (`gated` reads it: there is no copy to drift).
 // `retiring` is the host side of ending a run: set by `retire()` before the engine's terminal
 // event arrives, it makes the run's pump and slice waits exit at once.
@@ -153,7 +153,7 @@ class Run {
     this.steps = { credit: 0, waiters: [] }; // slowMo "step" pacing credits
     this.turn = null;      // a pending next-turn pump
     this.onEnd = null;     // called once with (terminal state, kind of the run that replaced it)
-    this.endedBy = null;   // "render" | "probe" | "series": the submission retiring this run
+    this.endedBy = null;   // the submission retiring this run
     this.filter = null;
     this.viewportId = undefined;
     this.abort = new AbortController();
@@ -1222,7 +1222,7 @@ let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
-      const wasmUrl = new URL("../wasm/rg_wasm.wasm", import.meta.url);
+      const wasmUrl = new URL(decodeOptions?.analysis ? "../wasm/rg_analysis.wasm" : "../wasm/rg_wasm.wasm", import.meta.url);
       const resp = await fetch(wasmUrl);
       const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
       compiledModule = module;
@@ -1253,7 +1253,7 @@ function ensureWasm() {
 //   "supersede" the engine replaces the run, keeping its in-flight GETs for the next
 //               submission to adopt.
 //   "abort"     abort every in-flight GET and cancel the run.
-// `by` names what replaces the run ("render" | "probe" | "series"), when something does: the
+// `by` names what replaces the run ("render" | "probe" | "series" | "analysis"), when something does: the
 // run's `onEnd` receives it with the terminal state.
 // The run first becomes `retiring`, so its pump and slice waits exit at once. The host side
 // finishes an interrupted manifest installation so the renderer's tile set and draw list stay
@@ -1628,111 +1628,152 @@ async function probe(msg) {
       }
     }
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
-    const run = replaceRun(() => {
-      const qid = series ? abi.submit("pointSeries", args, { sceneValues: args.sceneValues }) : abi.submit("probe", { sources: srcIds });
-      // The probe replaced the engine's render: no render qid is accurate until the next submit.
-      // Only now, though: a submit that throws leaves the render's counters readable.
-      submittedQid = 0;
-      return current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
-    }, series ? "series" : "probe");
-    run.series = series;
-    if (series) {
-      self.postMessage({ type: "seriesStarted", seq: msg.seq });
-      warmReady.forEach(publish);
-    }
-    let completed = [], httpGets = 0, bytesMeta = 0;
-    run.onEnd = (state) => {
-      if (series) {
-        if (state === "done") done(completed,bytesMeta,httpGets);
-        else fail(run.error ?? (run.message || `Series ${state}`));
-        return;
-      }
-      if (state === "done") {
-        // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
-        const bounds = srcIds.map((id) => abi.sourceBounds(id));
-        self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets });
-      } else if (state === "failed" || run.error) {
-        fail(run.error ?? run.message);
-      } else if (state === "cancelled") {
-        const message = "Probe cancelled";
-        self.postMessage({ type: "probeError", seq: msg.seq, superseded: false, cancelled: true, message, error: message });
-      } else {
-        const message = "Probe superseded by a newer request";
-        self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
-      }
-    };
-    const pump = () => {
-      if (!run.active) return;
-      try {
-        while (true) {
-          const rec = abi.poll(1_000_000);
-          const code = rec.code;
-          if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
-          if (code === 0) break;
-          if (code === 1) {
-            const onHttpGet = rec.class !== "speculative" ? () => { httpGets++; totals.httpGets++; } : null;
-            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, {
-              bypassL2: cacheOffSources.has(sourceOwner(rec.source)),
-              onHttpGet,
-            });
-          } else if (code === POLL.seriesSample && series) {
-            publish(rec.sample);
-          } else if (code === 3) {
-            if (series) completed = rec.series;
-            run.to("done");
-            break;
-          } else if (code === 4) {
-            setTimeout(pump, 0);
-            break;
-          } else if (code === POLL.extendDecode) {
-            decodePool.extend(rec);
-          } else if (code === POLL.externalDecode) {
-            void externalDecode(rec);
-          } else if (code === POLL.decodeFetch) {
-            const onHttpGet = () => { httpGets++; totals.httpGets++; };
-            const owner = sourceOwner(rec.source);
-            decodePool.dispatch(rec, {
-              validator: abi.fetchValidator(rec.fetchId),
-              url: abi.sourceUrl(rec.source),
-              revision: sourceMeta.get(owner)?.revision ?? null,
-              bypassL2: cacheOffSources.has(owner),
-              onHttpGet,
-              measure: true,
-              ...fetchTimeouts,
-            });
-          } else if (code === 5) {
-            decodePool.cancel(rec.fetchId);
-            activeControllers.get(rec.fetchId)?.abort();
-            activeControllers.delete(rec.fetchId);
-          } else if (code < 0) {
-            run.to("failed", { message: rec.message || "Engine returned failure state" });
-            retire("abort");
-            break;
-          } else {
-            throw Error(`unexpected probe poll code ${code}`);
-          }
+    runOneShot(msg, {
+      kind: series ? "series" : "probe", cacheOffSources, fail,
+      submit: () => series ? abi.submit("pointSeries", args, { sceneValues: args.sceneValues }) : abi.submit("probe", { sources: srcIds }),
+      started() {
+        if (series) {
+          self.postMessage({ type: "seriesStarted", seq: msg.seq });
+          warmReady.forEach(publish);
         }
-      } catch (err) {
-        if (run.live) {
-          run.error = err.message; // reported by the Cancelled terminal
-          retire("abort");
-        } else fail(err.message);
-      }
-    };
-    attach(run, {
-      pump,
-      seq: msg.seq,
-      error: null,
-      async waitForSlice() {},
-      measureNetwork: true,
-      onBytes(n) { bytesMeta += n; },
-      bytesPerMs: 0,
-      maxSlice: INGEST_SLAB_BYTES,
+      },
+      sample: series ? publish : null,
+      end(run, state, record, bytesMeta, httpGets) {
+        if (series) {
+          if (state === "done") done(record.series,bytesMeta,httpGets);
+          else fail(run.error ?? (run.message || `Series ${state}`));
+          return;
+        }
+        if (state === "done") {
+          // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
+          const bounds = srcIds.map((id) => abi.sourceBounds(id));
+          self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets });
+        } else if (state === "failed" || run.error) {
+          fail(run.error ?? run.message);
+        } else if (state === "cancelled") {
+          const message = "Probe cancelled";
+          self.postMessage({ type: "probeError", seq: msg.seq, superseded: false, cancelled: true, message, error: message });
+        } else {
+          const message = "Probe superseded by a newer request";
+          self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
+        }
+      },
     });
-    pump();
   } catch (err) {
     fail(err.message);
   }
+}
+
+function analyze(msg) {
+  clearReplanTimer();
+  const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message});
+  try {
+    if (!abi?.supportsZonalStats || msg.operation !== "zonal") throw Error("Unsupported analysis: WASM lacks zonal-stats");
+    if (contextOf().name !== "active") throw Error("WebGL context lost");
+    const {inputs, irBytes} = msg;
+    const sources = inputs.map(i => i.url);
+    const {srcIds, cacheOffSources} = resolveSources(sources, inputs, msg.sourceRevision);
+    const ir = scenePrograms(irBytes, [{inputs}])[0] ?? irBytes;
+    const bindings = srcIds.flatMap((id,i) => [id, inputs[i].band ?? 0]);
+    sources.forEach((url,i) => configureTransport(url, srcIds[i]));
+    runOneShot(msg, {
+      kind:"analysis", cacheOffSources, fail,
+      submit: () => abi.submit("analysis", {...msg, bindings, ir}),
+      end(run, state, record, bytesFetched, httpGets) {
+        if (state === "done") self.postMessage({type:"analysisResult", seq:msg.seq, result:record.result, bytesFetched, httpGets});
+        else fail(run.error ?? (run.message || `Analysis ${state}`));
+      },
+    });
+  } catch (err) {
+    fail(err.message);
+  }
+}
+
+// All non-display jobs share the session terminal hook, network pump and read credits.
+function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, fail}) {
+  const run = replaceRun(() => {
+    const qid = submit();
+    submittedQid = 0;
+    return current = new Run(kind === "series" ? "render" : kind, qid, "planning", { manifests: false });
+  }, kind);
+  run.oneShot = kind;
+  let completed, httpGets = 0, bytesMeta = 0;
+  run.onEnd = state => {
+    // A settled run can remain current until the next submission. Release
+    // closures holding the request geometry and terminal buffer immediately.
+    run.onEnd = run.pump = run.onBytes = null;
+    end(run, state, completed, bytesMeta, httpGets);
+  };
+  started?.();
+  const pump = () => {
+    if (!run.active) return;
+    try {
+      while (true) {
+        const rec = abi.poll(1_000_000);
+        const code = rec.code;
+        if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
+        if (code === 0) break;
+        if (code === 1) {
+          const onHttpGet = rec.class !== "speculative" ? () => { httpGets++; totals.httpGets++; } : null;
+          void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, {
+            bypassL2: cacheOffSources.has(sourceOwner(rec.source)),
+            onHttpGet,
+          });
+        } else if (code === POLL.seriesSample && sample) {
+          sample(rec.sample);
+        } else if (code === (kind === "analysis" ? POLL.analysisDone : POLL.done)) {
+          completed = rec;
+          run.to("done");
+          break;
+        } else if (code === 4) {
+          setTimeout(pump, 0);
+          break;
+        } else if (code === POLL.extendDecode) {
+          decodePool.extend(rec);
+        } else if (code === POLL.externalDecode) {
+          void externalDecode(rec);
+        } else if (code === POLL.decodeFetch) {
+          const onHttpGet = () => { httpGets++; totals.httpGets++; };
+          const owner = sourceOwner(rec.source);
+          decodePool.dispatch(rec, {
+            validator: abi.fetchValidator(rec.fetchId),
+            url: abi.sourceUrl(rec.source),
+            revision: sourceMeta.get(owner)?.revision ?? null,
+            bypassL2: cacheOffSources.has(owner),
+            onHttpGet,
+            measure: true,
+            ...fetchTimeouts,
+          });
+        } else if (code === 5) {
+          decodePool.cancel(rec.fetchId);
+          activeControllers.get(rec.fetchId)?.abort();
+          activeControllers.delete(rec.fetchId);
+        } else if (code < 0) {
+          run.to("failed", { message: rec.message || "Engine returned failure state" });
+          retire("abort");
+          break;
+        } else {
+          throw Error(`unexpected ${kind} poll code ${code}`);
+        }
+      }
+    } catch (err) {
+      if (run.live) {
+        run.error = err.message; // reported by the Cancelled terminal
+        retire("abort");
+      } else fail(err.message);
+    }
+  };
+  attach(run, {
+    pump,
+    seq: msg.seq,
+    error: null,
+    async waitForSlice() {},
+    measureNetwork: true,
+    onBytes(n) { bytesMeta += n; },
+    bytesPerMs: 0,
+    maxSlice: INGEST_SLAB_BYTES,
+  });
+  pump();
 }
 
 // `camera`: the display state a replay keeps (see replayCamera()).
@@ -1922,7 +1963,7 @@ function restoreContext(restoring) {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities,
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats},
     ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
@@ -2233,13 +2274,9 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "cancelled", cleared: Boolean(msg.clear) });
     return;
   }
-  if (msg.type === "cancelSeries") {
-    if (current.live && current.series && current.seq === msg.seq) retire("abort");
-    return;
-  }
-  if (msg.type === "cancelProbe") {
-    // A timed-out probe may already have been superseded; never abort anything else.
-    if (current.live && current.kind === "probe" && current.seq === msg.seq) retire("abort");
+  if (["cancelAnalysis", "cancelSeries", "cancelProbe"].includes(msg.type)) {
+    // A timed-out request may already have been superseded.
+    if (current.live && current.oneShot === msg.type.slice(6).toLowerCase() && current.seq === msg.seq) retire("abort");
     return;
   }
   if (msg.type === "camera") {
@@ -2346,6 +2383,10 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "inspect") {
     self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
+    return;
+  }
+  if (msg.type === "analysis") {
+    analyze(msg);
     return;
   }
   if (msg.type === "probe" || msg.type === "inspectSeries") {

@@ -25,6 +25,8 @@ pub(crate) struct Ctx {
 
 /// A validated submission, ready for exactly one `Engine::submit_*` call.
 pub(crate) enum Prepared {
+    #[cfg(feature = "zonal-stats")]
+    Analysis(Box<rg_exec::analysis::AnalysisSpec>),
     Window(Box<QuerySpec>),
     Rgb {
         inputs: Vec<InputBinding>,
@@ -697,6 +699,30 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 force_viewport: grid == 1,
                 histogram: ctx.native_histogram,
             })
+        }
+        #[cfg(feature = "zonal-stats")]
+        Submit::Analysis {
+            bindings: pairs,
+            ir,
+            grid,
+            operation,
+        } => {
+            let program = compile_prefixed(&ir)?;
+            if pairs.is_empty()
+                || pairs.len() > MAX_BINDINGS as usize
+                || pairs.len() < program.num_inputs() as usize
+            {
+                return Err("invalid analysis input count".into());
+            }
+            operation.validate()?;
+            Ok(Prepared::Analysis(Box::new(
+                rg_exec::analysis::AnalysisSpec {
+                    inputs: bindings(&pairs)?,
+                    program,
+                    grid,
+                    operation,
+                },
+            )))
         }
         Submit::Probe { sources } => {
             if sources.is_empty() || sources.len() > MAX_PROBE_SOURCES as usize {

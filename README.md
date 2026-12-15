@@ -46,6 +46,61 @@ Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 
 
 Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCamera(...)`, and debounce refetches with `scheduleRender(() => opts)`.
 
+## Polygon statistics
+
+Run `./scripts/build-pages.sh` and serve `dist/` on a server that supports
+HTTP ranges. Open `analysis.html` to select a polygon on the bundled raster.
+For a custom deployment, serve `wasm/rg_analysis.wasm` beside the default
+module. Select the module once when initializing the client.
+
+```js
+const client = new RastergeistClient();
+await client.init(canvas, { analysis: true });
+const stats = await client.zonalStats({
+  inputs: [{ url: redUrl }, { url: nirUrl }],
+  formula: "(b1 - b0) / (b1 + b0)",
+  geometry: drawnPolygon.geometry,
+  quantiles: [0.1, 0.5, 0.9],
+  signal: controller.signal,
+});
+console.log(stats.mean, stats.areaM2);
+```
+
+Check `client.supportsZonalStats` after initialization. The default display
+module rejects analysis before interrupting the active render. An accepted
+request supersedes the current query, keeps the display and its inspection
+state, and shares the worker's block cache. A newer query supersedes it.
+The default timeout is 20 seconds. Set `timeoutMs: 0` to disable it.
+
+- Supply a Polygon or MultiPolygon with closed XY rings. Coordinates default
+  to longitude and latitude in degrees. Set `geometryCrs` to `"EPSG:3857"`
+  or `"source"` for projected inputs. Vertices are transformed once and
+  connected by straight segments in the source grid.
+- Inputs must share the same pixel-edge grid at the selected `ifd` (default
+  0). Bands are zero-based. The default formula is `b0`. Additional inputs
+  bind to `b1`, `b2`, and so on. Per-input scale and offset apply to raw values.
+- `sum` and `count` weight valid samples by fractional pixel coverage.
+  `mean` and population `std` default to area weighting. Set
+  `weighting: "coverage"` for pixel fractions. `areaM2` measures valid covered
+  area using WGS84 authalic areas on geographic grids and squared map units
+  converted to square metres on projected grids. Web Mercator distorts ground area.
+- `validPixels`, `maskedPixels` and `validPercent` use the touched pixel set.
+  Quantiles are approximate DDSketch estimates over valid pixel samples in
+  request order. Empty results have zero count and sum, with null extrema,
+  mean, standard deviation and quantile estimates.
+
+See [WASM size measurements](docs/wasm-size.md#optional-zonal-statistics-82)
+for the download cost. To measure the strip fold and engine arena locally, run
+
+```sh
+cargo test --release -p rg-exec --features zonal-stats --test zonal_bench -- --ignored --nocapture
+```
+
+The benchmark times warm coverage and accumulation over a 4096 × 4096 grid.
+It checks that the moments-only fold allocates nothing after warmup and
+reports sketch allocations separately. The arena peak comes from a separate
+engine run with uncompressed tiles and the same polygon.
+
 ## MapLibre GL JS Custom Layer
 
 `rastergeist/maplibre` (`js/maplibre/rastergeist-layer.js`, types in `rastergeist-layer.d.ts`) is a MapLibre GL JS

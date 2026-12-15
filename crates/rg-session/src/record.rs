@@ -21,6 +21,7 @@
 //!   OverviewBatchReady : seq:u32 last:u32 gpu_bytes:u64
 //!   ResidentAnalytics : tile,first_row,rows,width:u32
 //!   SeriesSample: 1:u32 flags:u32 fields:[f64;8]
+//!   AnalysisDone: counters:[u64;8] operation:u32 byte_len:u32 data:[u8;byte_len]
 //!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
 //!                 | decode_paths:[u32;3] | optional series | optional key_first:[u64;2] | pad
 //!   series      : count:u32 flags:u32 records:[[f64;8];count]
@@ -36,6 +37,8 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    #[cfg(feature = "zonal-stats")]
+    AnalysisDone,
     OverviewBegin,
     OverviewBatchReady,
     ReadCredit,
@@ -65,6 +68,8 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            #[cfg(feature = "zonal-stats")]
+            Self::AnalysisDone => 24,
             Self::OverviewBegin => 23,
             Self::OverviewBatchReady => 22,
             Self::ReadCredit => 21,
@@ -91,6 +96,8 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            #[cfg(feature = "zonal-stats")]
+            24 => Self::AnalysisDone,
             23 => Self::OverviewBegin,
             22 => Self::OverviewBatchReady,
             21 => Self::ReadCredit,
@@ -134,6 +141,12 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
+    #[cfg(feature = "zonal-stats")]
+    AnalysisDone {
+        counters: [u64; 8],
+        kind: u32,
+        data: Vec<u8>,
+    },
     ReadCredit {
         id: u64,
         bytes: u32,
@@ -317,6 +330,8 @@ impl PollRecord {
     /// If this record terminates a run, the terminal it represents.
     pub fn terminal(&self, kind: RunKind) -> Option<Terminal> {
         let outcome = match (&self.tag, &self.payload) {
+            #[cfg(feature = "zonal-stats")]
+            (PollTag::AnalysisDone, _) => Outcome::Done,
             (PollTag::Done, _) => Outcome::Done,
             (PollTag::Failed | PollTag::GridMismatch, Payload::Failed { message }) => {
                 Outcome::Failed {
@@ -347,6 +362,8 @@ impl PollRecord {
             Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
+            #[cfg(feature = "zonal-stats")]
+            Payload::AnalysisDone { data, .. } => 72 + data.len(),
             Payload::Done(d) => {
                 let extension = d.key_first != [0; 2];
                 let series = d
@@ -496,6 +513,19 @@ impl PollRecord {
                 w.u32(*group);
                 w.u64(*token);
                 w.u64(*len);
+            }
+            #[cfg(feature = "zonal-stats")]
+            Payload::AnalysisDone {
+                counters,
+                kind,
+                data,
+            } => {
+                for c in counters {
+                    w.u64(*c);
+                }
+                w.u32(*kind);
+                w.u32(data.len() as u32);
+                w.bytes(data);
             }
             Payload::Done(d) => {
                 for c in d.counters {
@@ -699,6 +729,28 @@ impl PollRecord {
                     decode_paths,
                 })
             }
+            #[cfg(feature = "zonal-stats")]
+            PollTag::AnalysisDone => {
+                let mut counters = [0; 8];
+                for c in &mut counters {
+                    *c = r.u64()?;
+                }
+                let kind = r.u32()?;
+                let n = r.u32()? as usize;
+                let max_bytes = 80 + 8 * rg_exec::analysis::MAX_QUANTILES;
+                if kind != 0 || !(80..=max_bytes).contains(&n) || !n.is_multiple_of(8) {
+                    return Err(WireError::BadPayload);
+                }
+                let data = r.take(n)?.to_vec();
+                if r.at != body.len() {
+                    return Err(WireError::BadPayload);
+                }
+                Payload::AnalysisDone {
+                    counters,
+                    kind,
+                    data,
+                }
+            }
             PollTag::Failed | PollTag::GridMismatch => {
                 let n = r.u32()? as usize;
                 let message =
@@ -714,5 +766,43 @@ impl PollRecord {
             },
             end,
         ))
+    }
+}
+
+#[cfg(feature = "zonal-stats")]
+impl PollRecord {
+    pub(crate) fn analysis(
+        query: QueryId,
+        counters: [u64; 8],
+        result: rg_exec::analysis::AnalysisResult,
+    ) -> Self {
+        let rg_exec::analysis::AnalysisResult::Zonal(s) = result;
+        let mut data = Vec::with_capacity(80 + s.quantiles.len() * 8);
+        for value in [
+            s.min,
+            s.max,
+            s.mean,
+            s.std,
+            Some(s.sum),
+            Some(s.count),
+            s.area_m2,
+            Some(s.valid_pixels),
+            Some(s.masked_pixels),
+            Some(s.valid_percent),
+        ]
+        .into_iter()
+        .chain(s.quantiles)
+        {
+            data.extend_from_slice(&value.unwrap_or(f64::NAN).to_le_bytes());
+        }
+        Self {
+            query: query.0,
+            tag: PollTag::AnalysisDone,
+            payload: Payload::AnalysisDone {
+                counters,
+                kind: 0,
+                data,
+            },
+        }
     }
 }

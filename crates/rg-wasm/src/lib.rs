@@ -212,7 +212,17 @@ pub extern "C" fn rg_poll(
     if len > out.len() || len > i32::MAX as usize {
         return ERR_OUT_TOO_SMALL;
     }
-    write_out(out, &h.session.poll(WorkBudget(0)).encode())
+    #[cfg(feature = "zonal-stats")]
+    {
+        h.session
+            .poll(WorkBudget(0))
+            .encode_into(out)
+            .map_or(ERR_OUT_TOO_SMALL, |n| n as i32)
+    }
+    #[cfg(not(feature = "zonal-stats"))]
+    {
+        write_out(out, &h.session.poll(WorkBudget(0)).encode())
+    }
 }
 
 /// Byte length of the record the next `rg_poll` returns (advancing the engine by up to
@@ -1012,4 +1022,11 @@ mod tests {
         assert!(command(h, &Cmd::SetClockMs(2.0)).unwrap().is_empty());
         rg_engine_free(h);
     }
+}
+
+/// Optional ABI 6 extensions. Bit zero enables polygon zonal statistics.
+#[cfg(feature = "zonal-stats")]
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_analysis_features() -> u32 {
+    1
 }

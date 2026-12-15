@@ -191,8 +191,7 @@ impl Engine {
         {
             self.readout_cache.trim(&mut self.arena, 0);
         }
-        self.arena
-            .release(q.accumulators.charged() + q.codec_headers.charged);
+        self.arena.release(q.charged());
         self.sources.refresh_charges(&q.inputs);
         let action = match exit {
             QueryExit::Completed => {
@@ -209,6 +208,8 @@ impl Engine {
                 };
                 let cache_valid = q.residency_gen == self.residency.generation();
                 match run.analytics {
+                    #[cfg(feature = "zonal-stats")]
+                    Analytics::Analysis(port) => q.stats.analysis = Some(Box::new(port.finish())),
                     Analytics::Native(native) => {
                         let mut merged = TileAnalytics {
                             histogram,

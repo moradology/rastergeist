@@ -123,9 +123,15 @@ impl Engine {
             } => Some((pool, sample_type)),
             _ => None,
         };
+        #[cfg(feature = "zonal-stats")]
+        let analyzing = matches!(run.analytics, Analytics::Analysis(_));
         let mut strip = tile
             .filter(|_| !histogram_only)
             .map(|_| self.take_strip_buf(out_size));
+        #[cfg(feature = "zonal-stats")]
+        if analyzing {
+            strip = Some(self.take_strip_buf(out_size));
+        }
         let mut fragment = Vec::new();
         let out = match strip.as_mut() {
             Some(data) => data.bytes_mut(),
@@ -555,6 +561,16 @@ impl Engine {
                         if q.output.format == PixelFormat::Rgba8 {
                             apply_row_opacity(&windows, &mut opacity, dst);
                         }
+                        #[cfg(feature = "zonal-stats")]
+                        if analyzing {
+                            for alpha in windows.iter().filter_map(|w| w.alpha.as_deref()) {
+                                for (px, &a) in dst.chunks_exact_mut(4).zip(alpha) {
+                                    if inspect::transparent(a) {
+                                        px.copy_from_slice(&f32::NAN.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     for dep in &unit.deps {
@@ -600,6 +616,18 @@ impl Engine {
         };
 
         self.complete_unit(unit_pos, deps_keys);
+        #[cfg(feature = "zonal-stats")]
+        if let Analytics::Analysis(port) = &mut self.query.as_mut()?.phase.run_mut()?.analytics {
+            let mut data = strip.expect("aligned analysis output");
+            let result = port.push(out_rect, data.f32_values());
+            self.arena.release(out_size);
+            self.recycle_strip(data);
+            *remaining = remaining.saturating_sub(out_rect.area());
+            return Some(match result {
+                Ok(()) => Action::Yield,
+                Err(err) => self.fail_query(err),
+            });
+        }
 
         if let Some(q) = self.query.as_mut() {
             let none_live = q.phase.run().is_some_and(|run| run.units.none_live());

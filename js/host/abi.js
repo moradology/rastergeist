@@ -16,6 +16,7 @@
 
 export const ABI_VERSION = 6;
 export const POLL = {
+  analysisDone: 24,
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   overviewBegin: 23, overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
@@ -102,6 +103,10 @@ export const SUBMIT = {
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
   nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
   nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
+  analysis: (w, a) => w.u32(13).pairs(a.bindings).bytes(a.ir)
+    .u32(0).u32(a.ifd).u32(0).u32(a.crs).u32(a.weighting)
+    .words(a.polygonEnds).words(a.ringEnds).u32(a.coordinates.length).f64s(a.coordinates)
+    .u32(a.quantiles.length).f64s(a.quantiles),
   pointSeries: (w,a) => w.u32(11).pairs(a.bindings).optWords(a.counts).u32(a.nScenes)
     .f64(a.x).f64(a.y).u32(a.level).bytes(a.ir),
   composite: (w,a) => {
@@ -144,10 +149,10 @@ const EV = {
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
 
-/** `Event::Terminal` body: query, kind (0 render, 1 probe), outcome, `by`, error code. */
+/** `Event::Terminal` body: query, kind (0 render, 1 probe, 2 analysis), outcome, `by`, error code. */
 export function decodeTerminal(view) {
   const u32 = (i) => view.getUint32(4 * i, true);
-  return { query: u32(0), kind: u32(1) ? "probe" : "render", outcome: OUTCOMES[u32(2)], by: u32(3) || null, code: u32(4) };
+  return { query: u32(0), kind: ["render", "probe", "analysis"][u32(1)], outcome: OUTCOMES[u32(2)], by: u32(3) || null, code: u32(4) };
 }
 
 /** rg_inspect_timeseries payload, also embedded in the terminal poll record. */
@@ -171,7 +176,29 @@ export function decodePoll(u8) {
   const rec = { code, query: dv.getUint32(4, true) };
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
+  const counters = () => ({
+    bytesMeta: Number(u64(0)), bytesBlocks: Number(u64(8)), totalPlannedBytes: Number(u64(16)),
+    firstEmitBlockBytes: Number(u64(24)), unitsEmitted: Number(u64(32)),
+    blocksFetched: Number(u64(40)), httpBlockFetches: Number(u64(48)),
+    peakArenaBytes: Number(u64(56)),
+  });
   switch (code) {
+    case POLL.analysisDone: {
+      const bytes = u32(68);
+      if (u32(64) !== 0 || bytes < 80 || bytes > 80 + 8 * 65536 || bytes % 8 || dv.getUint32(8, true) !== bytes + 72 ||
+          dv.byteLength !== bytes + 88) throw new RangeError("Invalid zonal statistics record");
+      rec.stats = counters();
+      const field = i => {
+        const v = dv.getFloat64(88 + 8*i, true);
+        return Number.isNaN(v) ? null : v;
+      };
+      rec.result = {
+        min: field(0), max: field(1), mean: field(2), std: field(3), sum: field(4), count: field(5),
+        areaM2: field(6), validPixels: field(7), maskedPixels: field(8), validPercent: field(9),
+        quantiles: Array.from({length: bytes/8 - 10}, (_, i) => field(i + 10)),
+      };
+      break;
+    }
     case POLL.overviewBatchReady:
       Object.assign(rec, {seq:u32(0), last:Boolean(u32(4)), gpuBytes:Number(u64(8))});
       break;
@@ -230,12 +257,7 @@ export function decodePoll(u8) {
       const n = u32(68);
       const tail = 84 + n * 4;
       if (end < tail) throw new RangeError("Truncated Done record");
-      rec.stats = {
-        bytesMeta: Number(u64(0)), bytesBlocks: Number(u64(8)), totalPlannedBytes: Number(u64(16)),
-        firstEmitBlockBytes: Number(u64(24)), unitsEmitted: Number(u64(32)),
-        blocksFetched: Number(u64(40)), httpBlockFetches: Number(u64(48)),
-        peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
-      };
+      rec.stats = { ...counters(), resolvedIfd: u32(64) };
       rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
       rec.stats.keyFirstValueBlocksSkipped = 0;
       rec.stats.keyFirstBytesSaved = 0;
@@ -283,6 +305,7 @@ export class Abi {
   }
 
   get memory() { return this.x.memory; }
+  get supportsZonalStats() { return Boolean(this.x.rg_analysis_features?.() & 1); }
   get supportsResidentLane() { return typeof this.x.rg_resident_lane === "function"; }
 
   /** Run one command; returns the parsed event records or throws `AbiError`. */

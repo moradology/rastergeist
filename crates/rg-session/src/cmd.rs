@@ -8,6 +8,8 @@ use rg_format::CogIndex;
 pub enum RunKind {
     Render,
     Probe,
+    #[cfg(feature = "zonal-stats")]
+    Analysis,
 }
 
 /// The single terminal outcome of a run.
@@ -172,6 +174,13 @@ pub enum Event {
 /// only marshals bytes.
 #[derive(Debug, Clone)]
 pub enum Submit {
+    #[cfg(feature = "zonal-stats")]
+    Analysis {
+        bindings: Vec<(u32, u32)>,
+        ir: Vec<u8>,
+        grid: rg_exec::analysis::AnalysisGrid,
+        operation: rg_exec::analysis::AnalysisOp,
+    },
     /// Single-band streaming window query (`b0` through a ramp).
     SingleBand {
         source: u32,
@@ -318,6 +327,8 @@ impl Submit {
     pub fn kind(&self) -> RunKind {
         match self {
             Self::Probe { .. } => RunKind::Probe,
+            #[cfg(feature = "zonal-stats")]
+            Self::Analysis { .. } => RunKind::Analysis,
             _ => RunKind::Render,
         }
     }

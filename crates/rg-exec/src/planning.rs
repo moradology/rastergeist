@@ -283,6 +283,8 @@ impl Engine {
         {
             return StepOutcome::Failed(PlanError::NativeRendererDisabled);
         }
+        #[cfg(feature = "zonal-stats")]
+        let mut analysis = None;
         let mut native_hist: Option<NativeHistogram> = None;
         let mut series_slots = Vec::new();
         let mut frontier: Option<MosaicFrontier> = None;
@@ -1649,6 +1651,18 @@ impl Engine {
                     Some(p)
                 })
             }
+            #[cfg(feature = "zonal-stats")]
+            Target::Analysis(request) => request
+                .plan(
+                    &self.sources,
+                    &q.inputs,
+                    self.cfg.streaming_band_rows,
+                    self.arena.budget(),
+                )
+                .map(|(plan, port, bytes)| {
+                    analysis = Some((port, bytes));
+                    Some(plan)
+                }),
             Target::Probe => Ok(Some(Plan::empty())),
             Target::Window {
                 window,
@@ -1690,7 +1704,10 @@ impl Engine {
                     q.output.format,
                     self.arena.budget(),
                 )?;
-                let mut sim = plan.simulate_min(self.arena.budget())?;
+                let budget = self.arena.budget();
+                #[cfg(feature = "zonal-stats")]
+                let budget = budget - analysis.as_ref().map_or(0, |(_, bytes)| *bytes);
+                let mut sim = plan.simulate_min(budget)?;
                 sim.pruned = report;
                 Ok((plan, sim, stretch))
             })
@@ -1731,6 +1748,8 @@ impl Engine {
                 return StepOutcome::Failed(e);
             }
         };
+        #[cfg(feature = "zonal-stats")]
+        let stretch = stretch.filter(|_| analysis.is_none());
         if let Some(stretch) = stretch {
             let action = Action::ProvisionalStretch {
                 query: q.id,
@@ -1830,6 +1849,11 @@ impl Engine {
             _ => Default::default(),
         };
         let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
+        #[cfg(feature = "zonal-stats")]
+        let (analytics, analysis_bytes) = match analysis {
+            Some((port, bytes)) => (Analytics::Analysis(port), bytes),
+            None => (analytics, 0),
+        };
         self.native_stats.frontier_installed = frontier.is_some();
         let mut run = RunState::new(
             plan,
@@ -1893,6 +1917,17 @@ impl Engine {
         if let Some((ifd, blob)) = manifest {
             q.stats.resolved_ifd = ifd;
             published = blob;
+        }
+        #[cfg(feature = "zonal-stats")]
+        if analysis_bytes > 0 {
+            if !self.evict_for(analysis_bytes, 0, &BTreeSet::new()) {
+                return StepOutcome::Failed(PlanError::BudgetInfeasible {
+                    needed: analysis_bytes,
+                    budget: self.arena.free(),
+                });
+            }
+            self.arena.charge(analysis_bytes);
+            self.query.as_mut().unwrap().analysis_bytes = analysis_bytes;
         }
         // Resident upper textures can already prove tiles hidden.
         if !preloaded.is_empty() {
