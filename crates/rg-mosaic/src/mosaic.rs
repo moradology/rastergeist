@@ -1,7 +1,7 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 use rg_core::{CompositeKind, PixelFormat, SourceId, TileCoord};
-use rg_format::CogIndex;
+use rg_format::SourceIndex;
 use rg_mesh::*;
 use rg_plan::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,32 +99,8 @@ impl MosaicView {
     }
 }
 
-fn opaque(cog: &CogIndex) -> bool {
-    use cogzilla_raster::SampleType::*;
-    cog.nodata.is_none()
-        && cog.nodata_f64.is_none()
-        && cog.nodata_i64.is_none()
-        && cog.nodata_u64.is_none()
-        && cog.nodata_raw.is_none()
-        && cog.ifds.iter().all(|i| {
-            matches!(
-                i.sample_type,
-                Bool | Uint1
-                    | Uint4
-                    | Uint8
-                    | Int8
-                    | Uint12
-                    | Uint16
-                    | Int16
-                    | Uint32
-                    | Int32
-                    | Uint64
-                    | Int64
-            ) && i.extra_samples.is_empty()
-                && i.mask_ifd.is_none()
-                && !i.tile_byte_counts.contains(&0)
-                && !i.tile_offsets.contains(&0)
-        })
+fn opaque(cog: &SourceIndex) -> bool {
+    cog.opaque()
 }
 
 type Point = [f64; 2];
@@ -370,12 +346,12 @@ impl SceneView {
 }
 
 /// Same CRS, full-resolution grid and tiling: every IFD and tile coincides.
-pub fn same_grid(a: &CogIndex, b: &CogIndex) -> bool {
+pub fn same_grid(a: &SourceIndex, b: &SourceIndex) -> bool {
     a.epsg().is_some()
         && a.epsg() == b.epsg()
-        && a.geo_keys.raster_type == b.geo_keys.raster_type
-        && a.ifds.len() == b.ifds.len()
-        && a.ifds.iter().zip(b.ifds.iter()).all(|(x, y)| {
+        && a.geo_keys().raster_type == b.geo_keys().raster_type
+        && a.levels() == b.levels()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
             (x.width, x.height, x.tile_width, x.tile_height)
                 == (y.width, y.height, y.tile_width, y.tile_height)
                 && x.pixel_to_crs == y.pixel_to_crs
@@ -444,7 +420,7 @@ impl UpperViews<'_> {
         // work from closed-rectangle unions or sampled curved envelopes. Both
         // display proofs below pad by planned camera pixels.
         let mut proof = (!self.analytics)
-            .then(|| RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera));
+            .then(|| RectangleProof::new(tile, self.lower_grids.source, grid, self.camera));
         let lower_step = std::cell::OnceCell::new();
         for (i, scene) in self.upper.iter().enumerate() {
             let Some(footprint) = &scene.resident else {
@@ -568,7 +544,7 @@ fn priority(view: &NativeView, camera: Camera3857) -> (Bounds, f64) {
 /// Build one scene's view against the already fitted upper scenes.
 #[allow(clippy::too_many_arguments)]
 fn build_scene(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     scenes: &[MosaicScene],
     camera: Camera3857,
     gpu: u64,
@@ -793,7 +769,7 @@ impl MosaicFit {
     /// no visible scene). Must not be called again after `Done`.
     pub fn advance(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
     ) -> Result<Step, PlanError> {
@@ -804,7 +780,7 @@ impl MosaicFit {
     /// valid upper textures can then hide lower tiles (incremental pan).
     pub fn advance_with_resident_pixels(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         pixels: &ResidentPixels,
@@ -1032,7 +1008,7 @@ fn recompute_paged_flags(layout: &mut MosaicLayout) {
 type ExcludeOccluded = fn(
     ClipMask,
     &TileMesh,
-    &CogIndex,
+    &SourceIndex,
     u16,
     Camera3857,
     &[&crate::occlusion::Occluder],
@@ -1098,7 +1074,7 @@ impl MosaicLayout {
     pub fn clip_masks(
         &mut self,
         camera: Camera3857,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
     ) -> Result<Vec<ClipMask>, PlanError> {
         self.clip_masks_with(camera, sources, scenes, crate::occlusion::exclude_occluded)
@@ -1107,7 +1083,7 @@ impl MosaicLayout {
     fn clip_masks_with(
         &mut self,
         camera: Camera3857,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         exclude: ExcludeOccluded,
     ) -> Result<Vec<ClipMask>, PlanError> {
@@ -1119,7 +1095,7 @@ impl MosaicLayout {
     }
 
     pub fn build(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         camera: Camera3857,
         gpu: u64,
@@ -1139,7 +1115,7 @@ impl MosaicLayout {
     /// number of coarse units.
     pub fn schedule(
         &self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         arena: usize,
         rows: u32,
@@ -1152,7 +1128,7 @@ impl MosaicLayout {
     /// Schedule a single reduction sink with the contributor stack in submitted order.
     pub fn schedule_composite(
         &self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         grid: CompositeGrid,
         arena: usize,
@@ -1165,7 +1141,7 @@ impl MosaicLayout {
     pub fn schedule_with_extra(
         &self,
         extra: &[(usize, bool, NativeTileSpec)],
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         arena: usize,
         rows: u32,
@@ -1264,7 +1240,7 @@ impl MosaicMasks {
     pub fn new(
         layout: &MosaicLayout,
         camera: Camera3857,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
     ) -> Result<Self, PlanError> {
         Self::with(
@@ -1279,7 +1255,7 @@ impl MosaicMasks {
     fn with(
         layout: &MosaicLayout,
         camera: Camera3857,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         exclude: ExcludeOccluded,
     ) -> Result<Self, PlanError> {
@@ -1334,7 +1310,7 @@ impl MosaicMasks {
     pub fn advance(
         &mut self,
         layout: &MosaicLayout,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
     ) -> Result<bool, PlanError> {
         self.advance_with_cache(layout, sources, scenes, None)
@@ -1343,7 +1319,7 @@ impl MosaicMasks {
     fn advance_with_cache(
         &mut self,
         layout: &MosaicLayout,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         cache: Option<&mut MaskCache>,
     ) -> Result<bool, PlanError> {
@@ -1586,7 +1562,7 @@ impl MosaicPlanner {
     /// an error or `ready` the planner is finished and must not be stepped.
     pub fn step(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         budget: u64,
@@ -1597,7 +1573,7 @@ impl MosaicPlanner {
     /// Budgeted step for a [`Self::paged`] planner (never touches legacy per-tile fit or overlap DAG).
     pub fn step_paged(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         budget: u64,
     ) -> Result<StepOutcome, PlanError> {
@@ -1610,7 +1586,7 @@ impl MosaicPlanner {
     /// scene. Tile IDs, painter order and masks are always resolved here.
     pub fn step_paged_with(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         budget: u64,
         fit: impl FnMut(
@@ -1626,7 +1602,7 @@ impl MosaicPlanner {
     // Keep the paged path separate so WASM can discard legacy fit and overlap.
     pub fn step_paged_cached(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         budget: u64,
         mut cache: Option<&mut MaskCache>,
@@ -1680,7 +1656,7 @@ impl MosaicPlanner {
     /// [`MosaicFit::advance_with_resident_pixels`]).
     pub fn step_with_resident_pixels(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         pixels: &ResidentPixels,
@@ -1692,7 +1668,7 @@ impl MosaicPlanner {
     /// As [`Self::step_with_resident_pixels`], with a session-local analytics cache.
     pub fn step_cached(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         pixels: &ResidentPixels,
@@ -1729,7 +1705,7 @@ impl MosaicPlanner {
         &mut self,
         mut remaining: Vec<usize>,
         mut layout: MosaicLayout,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         fit: &mut impl FnMut(
             &[InputBinding],
@@ -1771,7 +1747,7 @@ impl MosaicPlanner {
 
     fn unit(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
         pixels: &ResidentPixels,
@@ -1877,7 +1853,7 @@ impl MosaicPlanner {
 impl MosaicPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         camera: Camera3857,
         gpu: u64,
@@ -1921,7 +1897,7 @@ mod tests {
     const RES: f64 = 10.;
 
     /// Pixel-is-area two-band raster whose north-west corner is `corner`.
-    fn scene(epsg: u16, corner: [f64; 2], size: u32, tile: u32, res: [f64; 2]) -> CogIndex {
+    fn scene(epsg: u16, corner: [f64; 2], size: u32, tile: u32, res: [f64; 2]) -> SourceIndex {
         let ifd = IfdMetaBuilder::new(size, size)
             .tile_size(tile, tile)
             .bands(2)
@@ -1935,12 +1911,12 @@ mod tests {
                 f: corner[1],
             })
             .build();
-        CogIndexBuilder::from_ifd(ifd).epsg(epsg).build()
+        CogIndexBuilder::from_ifd(ifd).epsg(epsg).build().into()
     }
 
     /// Opaque single-band 3857 raster with one 2x overview, north-west corner
     /// `corner`, `size` px at `res` units/px, square `tile` px tiles.
-    fn pyramid(corner: [f64; 2], size: u32, tile: u32, res: f64) -> CogIndex {
+    fn pyramid(corner: [f64; 2], size: u32, tile: u32, res: f64) -> SourceIndex {
         raster(3857, corner, size, tile, res, 2)
     }
 
@@ -1952,7 +1928,7 @@ mod tests {
         tile: u32,
         res: f64,
         levels: u32,
-    ) -> CogIndex {
+    ) -> SourceIndex {
         let level = |size: u32, res: f64| {
             // Every tile present: no sparse (zero offset or length) tile.
             let n = size.div_ceil(tile).pow(2) as usize;
@@ -1973,17 +1949,17 @@ mod tests {
         let ifds = (0..levels)
             .map(|l| level(size >> l, res * f64::from(1u32 << l)))
             .collect();
-        CogIndexBuilder::from_ifds(ifds).epsg(epsg).build()
+        CogIndexBuilder::from_ifds(ifds).epsg(epsg).build().into()
     }
 
     /// Plan opaque, identity-band scenes (bottom to top) without analytics, so
     /// the planner may hide lower tiles statically.
-    fn opaque_layout(cogs: Vec<CogIndex>, camera: Camera3857) -> MosaicLayout {
+    fn opaque_layout(cogs: Vec<SourceIndex>, camera: Camera3857) -> MosaicLayout {
         fit_layout(cogs, camera, false)
     }
 
     /// As [`opaque_layout`], driving a [`MosaicFit`] with viewport `analytics`.
-    fn fit_layout(cogs: Vec<CogIndex>, camera: Camera3857, analytics: bool) -> MosaicLayout {
+    fn fit_layout(cogs: Vec<SourceIndex>, camera: Camera3857, analytics: bool) -> MosaicLayout {
         let sources: BTreeMap<_, _> = cogs
             .into_iter()
             .enumerate()
@@ -2304,7 +2280,7 @@ mod tests {
     }
 
     fn resident_layout(
-        sources: [CogIndex; 2],
+        sources: [SourceIndex; 2],
         camera: Camera3857,
         keys: BTreeSet<TileCoord>,
     ) -> MosaicLayout {
@@ -2435,7 +2411,7 @@ mod tests {
                     f: corner[1],
                 })
                 .build();
-            CogIndexBuilder::from_ifd(ifd).epsg(3857).build()
+            CogIndexBuilder::from_ifd(ifd).epsg(3857).build().into()
         };
         let lower = rect_scene([2.5, 6.5], 3, 5, [1., 1.]);
         let left_upper = rect_scene([0., 8.], 4, 8, [1., 1.]);
@@ -2547,11 +2523,15 @@ mod tests {
     fn resident_overview_never_occludes_zoomed_fine_tiles() {
         let primary = || scene(3857, [0., 64.], 64, 16, [1., 1.]);
         let pyramid = CogIndexBuilder::from_ifds(vec![
-            primary().ifds[0].clone(),
-            scene(3857, [0., 64.], 16, 16, [4., 4.]).ifds[0].clone(),
+            primary().tiff_level(0).unwrap().clone(),
+            scene(3857, [0., 64.], 16, 16, [4., 4.])
+                .tiff_level(0)
+                .unwrap()
+                .clone(),
         ])
         .epsg(3857)
-        .build();
+        .build()
+        .into();
         let keys = BTreeSet::from([key(1, 0, 0)]);
         let camera = Camera3857 {
             bounds: [0., 0., 64., 64.],
@@ -2617,7 +2597,7 @@ mod tests {
         cache: &mut MaskCache,
         layout: &MosaicLayout,
         camera: Camera3857,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
     ) -> (Vec<ClipMask>, u64) {
         let mut job = MosaicMasks::new(layout, camera, sources, scenes).unwrap();
@@ -2629,7 +2609,7 @@ mod tests {
     }
 
     fn paged_layout(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         camera: Camera3857,
     ) -> MosaicLayout {
@@ -2656,7 +2636,10 @@ mod tests {
             .map(|id| {
                 let x = if id == 66 { 90. } else { f64::from(id % 20) };
                 let mut cog = scene(3857, [x, 40.], 32, 32, [1., 1.]);
-                cog.nodata = Some(0.);
+                let SourceIndex::Tiff(index) = &mut cog else {
+                    unreachable!()
+                };
+                index.nodata = Some(0.);
                 (SourceId(id), cog)
             })
             .collect();
@@ -2781,7 +2764,7 @@ mod tests {
 
     /// Plan a mosaic and compare its masks with the per-center reference.
     /// Returns the number of lower centers removed by occlusion.
-    fn differential(cogs: Vec<CogIndex>, center: [f64; 2], half: f64, px: u32) -> u64 {
+    fn differential(cogs: Vec<SourceIndex>, center: [f64; 2], half: f64, px: u32) -> u64 {
         let sources: BTreeMap<_, _> = cogs
             .into_iter()
             .enumerate()

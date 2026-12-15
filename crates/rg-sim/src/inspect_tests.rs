@@ -3,7 +3,6 @@
 use super::*;
 use cogzilla_raster::{BandIndex, SampleValue};
 use cogzilla_tiff::geotiff::*;
-use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{
@@ -11,6 +10,7 @@ use rg_exec::{
 };
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
+use rg_format::{CogIndex, parse_cog};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding};
 
@@ -278,7 +278,7 @@ fn source_bounds_3857_polar_and_utm_footprints_match_dense_perimeter() {
 fn source_bounds_3857_pole_containing_grid_spans_world_and_clamps_latitude() {
     for (epsg, north) in [(3413, true), (3031, false)] {
         let bytes = cog_bytes(epsg, [-1.5e6, -1.5e6, 1.5e6, 1.5e6], 0, false);
-        let b = footprint_3857(&parse_cog(&bytes).unwrap()).expect("bounds");
+        let b = footprint_3857(&parse_cog(&bytes).unwrap().into()).expect("bounds");
         assert_eq!((b.min_x, b.max_x), (-MERCATOR_CAP, MERCATOR_CAP));
         let (_, y75) = to_3857(0.0, 75.0);
         if north {
@@ -297,7 +297,7 @@ fn source_bounds_3857_is_none_without_metadata_or_crs() {
     assert!(engine.source_bounds_3857(SourceId(9)).is_none());
     let mut cog = parse_cog(&cog_bytes(3413, case_bbox(&CASES[0]), 0, false)).unwrap();
     cog.geo_keys = Default::default();
-    assert!(footprint_3857(&cog).is_none());
+    assert!(footprint_3857(&cog.into()).is_none());
 }
 
 fn pixel_center_3857(cog: &CogIndex, ifd: usize, px: u32, py: u32) -> (f64, f64) {
@@ -530,7 +530,7 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
 
     let c = &CASES[0];
     let bytes = cog_bytes(c.epsg, case_bbox(c), 0, false);
-    let expected: SourceBounds3857 = footprint_3857(&parse_cog(&bytes).unwrap()).unwrap();
+    let expected: SourceBounds3857 = footprint_3857(&parse_cog(&bytes).unwrap().into()).unwrap();
 
     let h = rg_engine_new(16 << 20, 16);
     assert!(bounds_of(h, 7).is_empty(), "metadata not loaded yet");

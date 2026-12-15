@@ -25,7 +25,7 @@ pub(crate) struct CodecHeaders {
 impl CodecHeaders {
     pub(crate) fn needed(
         &self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         kind: CompositeKind,
     ) -> bool {
@@ -33,18 +33,15 @@ impl CodecHeaders {
             && kind.algebra() == Algebra::OrderStatistic
             && stack.iter().flatten().any(|b| {
                 sources.get(&b.source).is_some_and(|cog| {
-                    cog.ifds.iter().any(|ifd| {
-                        rg_format::BlockSpec::from_ifd(ifd, 0, None)
-                            .caps()
-                            .frame_header
-                    })
+                    (0..cog.levels())
+                        .any(|l| cog.spec(l as u16, 0).is_some_and(|s| s.caps().frame_header))
                 })
             })
     }
 
     pub(crate) fn prepare(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: CompositeGrid,
         kind: CompositeKind,

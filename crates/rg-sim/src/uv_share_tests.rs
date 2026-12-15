@@ -5,11 +5,11 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
 };
-use rg_format::parse_cog;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, OutputSpec};
 use rg_expr::{Expr, Program};
+use rg_format::parse_cog;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, Plan, PlanKind, ReprojTarget, UnitKind};
 
@@ -182,7 +182,7 @@ fn plan(
 ) -> (Plan, Vec<usize>) {
     let sources: BTreeMap<_, _> = files
         .iter()
-        .map(|(id, bytes)| (*id, parse_cog(bytes).unwrap()))
+        .map(|(id, bytes)| (*id, parse_cog(bytes).unwrap().into()))
         .collect();
     let plan = Plan::build_reprojected(&sources, inputs, target, 32 << 20).unwrap();
     let PlanKind::Reprojected(meta) = &plan.kind else {
@@ -298,7 +298,7 @@ fn shifted_control_band_never_shares_coordinates() {
                 .collect();
             files.push((SourceId(3), band_cog(s.epsg, bbox, 3)));
             let cogs: Vec<_> = files.iter().map(|(_, f)| parse_cog(f).unwrap()).collect();
-            let grid = |i: usize| rg_georef::GeoGrid::new(&cogs[i], 0).unwrap();
+            let grid = |i: usize| rg_georef::GeoGrid::new(&cogs[i].clone().into(), 0).unwrap();
             assert!(
                 !grid(0).bit_identical_unprojection(&grid(3)),
                 "{label}: the shift must survive encoding"

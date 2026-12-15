@@ -2,11 +2,11 @@
 use super::*;
 use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
 use cogzilla_tiff::geotiff::*;
-use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
+use rg_format::{CogIndex, parse_cog};
 use rg_plan::NativeTileMode;
 use rg_plan::{InputBinding, PlanError, resolve_common_grid};
 
@@ -751,7 +751,7 @@ fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
     use rg_plan::Camera3857;
     let file = single(32, 32, 11, Compression::Deflate);
     let source = SourceId(0);
-    let sources = BTreeMap::from([(source, parse_cog(&file).unwrap())]);
+    let sources = BTreeMap::from([(source, parse_cog(&file).unwrap().into())]);
     let a = MosaicScene {
         inputs: vec![binding(0, 0)],
         bounds: None,
@@ -946,8 +946,12 @@ fn lzw_streams_first_strip_then_matches_whole_block() {
     let files = [lzw_fixture()];
     let cog = parse_cog(&files[0]).unwrap();
     let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
-    let level =
-        resolve_common_grid(&BTreeMap::from([(SourceId(0), cog)]), &spec.inputs, 0).unwrap();
+    let level = resolve_common_grid(
+        &BTreeMap::from([(SourceId(0), cog.into())]),
+        &spec.inputs,
+        0,
+    )
+    .unwrap();
     assert!(level.row_streaming);
     let mut engine = register(&files, Config::default());
     engine.submit_native(spec.clone());
@@ -972,7 +976,12 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
     let primary = parse_cog(&file).unwrap();
     let inputs = vec![binding(0, 0), binding(1, 0)];
     let spec = query(&primary, &[(0, 0)], inputs.clone(), Expr::band(1));
-    let grid = |other| BTreeMap::from([(SourceId(0), primary.clone()), (SourceId(1), other)]);
+    let grid = |other: rg_format::CogIndex| {
+        BTreeMap::from([
+            (SourceId(0), rg_format::SourceIndex::Tiff(primary.clone())),
+            (SourceId(1), other.into()),
+        ])
+    };
     for mismatch in [
         "half pixel",
         "scale drift",
@@ -1008,7 +1017,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
         let mut engine = Engine::new(Config::default());
         for (id, index) in grid(other) {
-            engine.register_source_index(id, index);
+            engine.register_index(id, index);
         }
         engine.submit_native(q);
         assert!(
@@ -1063,7 +1072,7 @@ fn failed_native_row_push_leaves_finish_uncorrupted() {
     let primary = parse_cog(&file).unwrap();
     let inputs = vec![binding(0, 0)];
     let spec = query(&primary, &[(0, 0), (1, 0)], inputs.clone(), Expr::band(1));
-    let sources = BTreeMap::from([(SourceId(0), primary)]);
+    let sources = BTreeMap::from([(SourceId(0), primary.into())]);
     // A budget no strip can fit in: every push must fail atomically.
     let mut planner = rg_plan::NativeRowPlanner::new(&sources, 16, PixelFormat::R32ui, 1);
     for &tile in &spec.tiles {
@@ -2446,7 +2455,7 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
     assert!(cog.full_res().jpeg_tables.is_some());
 
     let mut sources = BTreeMap::new();
-    sources.insert(SourceId(0), cog);
+    sources.insert(SourceId(0), cog.into());
     let inputs = vec![binding(0, 0), binding(0, 1), binding(0, 2)];
     let level = resolve_common_grid(&sources, &inputs, 0).unwrap();
     assert!(!level.row_streaming, "JPEG must set row_streaming = false");
@@ -2496,7 +2505,7 @@ fn mosaic_planner_step_count_and_budget_parity() {
             d.pixel_to_crs.c += f64::from(id) * 24.;
             d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
         }
-        sources.insert(SourceId(id), cog);
+        sources.insert(SourceId(id), cog.into());
         scenes.push(MosaicScene {
             inputs: vec![binding(id, 0)],
             bounds: None,

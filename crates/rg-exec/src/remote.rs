@@ -54,16 +54,15 @@ pub(super) fn bitmap_layer(
     let Some(cog) = sources.index(first.source) else {
         return false;
     };
-    let Some(ifd) = cog.ifds.get(usize::from(level)) else {
+    let Some(ifd) = cog.spec(level, 0) else {
         return false;
     };
-    ifd.encoding().is_jpeg()
-        && ifd.samples_per_pixel == 3
+    ifd.encoding.is_jpeg()
+        && ifd.samples_per_pixel() == 3
         && ifd.sample_type == cogzilla_raster::SampleType::Uint8
-        && ifd.band_layout() == rg_format::BandLayout::Together
-        && ifd.mask_ifd.is_none()
-        && cog.nodata.is_none()
-        && cog.nodata_f64.is_none()
+        && ifd.band_layout == rg_format::BandLayout::Together
+        && cog.mask(level).is_none()
+        && ifd.nodata.is_none()
         && slots.iter().enumerate().all(|(channel, &slot)| {
             inputs
                 .get(usize::from(slot))
@@ -191,13 +190,9 @@ impl Engine {
         let slots = self.bitmap_query_slots(q)?;
         let run = q.phase.run()?;
         let spec = self.blocks.get(&key)?.state.spec();
-        let ifd = self
-            .sources
-            .index(key.source)?
-            .ifds
-            .get(usize::from(key.ifd))?;
+        let cog = self.sources.index(key.source)?;
         if spec.nodata.is_some()
-            || ifd.mask_ifd.is_some()
+            || cog.mask(key.ifd).is_some()
             || spec.samples_per_pixel() != 3
             || spec.sample_type != cogzilla_raster::SampleType::Uint8
             || !spec.encoding.is_jpeg()
@@ -627,8 +622,7 @@ impl Engine {
         let tables = self
             .sources
             .index(key.source)
-            .and_then(|i| i.ifds.get(key.ifd as usize))
-            .and_then(|i| i.jpeg_tables.as_deref());
+            .and_then(|i| i.jpeg_tables(key.ifd));
         let decoder = StreamBlockDecoder::with_buffer_and_jpeg_tables(dest.spec, dest.buf, tables)
             .inspect_err(|_| self.arena.release(bytes))?
             .with_stop_row(stop);
@@ -682,8 +676,7 @@ impl Engine {
             let table = self
                 .sources
                 .index(key.source)
-                .and_then(|i| i.ifds.get(key.ifd as usize))
-                .and_then(|i| i.jpeg_tables.as_ref())
+                .and_then(|i| i.jpeg_tables(key.ifd))
                 .map_or(0, |t| t.len());
             // Charge the retained stream, spliced transfer and zune fallback
             // up front, using the same codec envelope as a worker.
@@ -769,8 +762,7 @@ impl Engine {
         let tables = self
             .sources
             .index(key.source)
-            .and_then(|i| i.ifds.get(key.ifd as usize))
-            .and_then(|i| i.jpeg_tables.as_deref());
+            .and_then(|i| i.jpeg_tables(key.ifd));
         let result = (|| {
             let mut decoder =
                 StreamBlockDecoder::with_buffer_and_jpeg_tables(dest.spec, dest.buf, tables)?;

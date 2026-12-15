@@ -1,12 +1,11 @@
 //! Overview (IFD) selection helpers over canonical pixel-edge grids.
 use crate::SourceGrids;
-use rg_format::CogIndex;
+use rg_format::SourceIndex;
 
 /// Select the coarsest overview IFD in `cog` whose pixel scale is still `<= target_scale * 1.15`.
-pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {
+pub fn select_overview(cog: &SourceIndex, target_scale: f64) -> u16 {
     let grids = SourceGrids::new(cog);
-    cog.ifds
-        .iter()
+    cog.iter()
         .enumerate()
         .filter_map(|(idx, _)| {
             let grid = grids.get(idx as u16).ok()?;
@@ -20,12 +19,11 @@ pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {
 
 /// IFDs of the primary sample layout as `(decimation, ifd)`, finest first, without duplicates.
 pub fn overview_levels(grids: &SourceGrids) -> Vec<(f64, u16)> {
-    let cog = grids.cog;
+    let cog = grids.source;
     let mut levels: Vec<_> = cog
-        .ifds
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.samples_per_pixel == cog.ifds[0].samples_per_pixel)
+        .filter(|(_, d)| d.samples_per_pixel == cog.level_at(0).unwrap().samples_per_pixel)
         .filter_map(|(idx, _)| {
             grids
                 .get(idx as u16)

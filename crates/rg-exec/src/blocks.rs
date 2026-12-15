@@ -538,8 +538,7 @@ impl Engine {
                     let tables = self
                         .sources
                         .index(key.source)
-                        .and_then(|i| i.ifds.get(key.ifd as usize))
-                        .and_then(|i| i.jpeg_tables.as_deref());
+                        .and_then(|i| i.jpeg_tables(key.ifd));
                     let bytes =
                         rg_format::splice_jpeg_tables(tables, compressed, dest.spec.interpretation)
                             .into_owned();
@@ -1211,4 +1210,39 @@ mod strip_pool_tests {
         assert_eq!(engine.pool_bytes, 0);
         assert_eq!(engine.arena.used(), 0);
     }
+}
+
+pub(super) fn filled_block(
+    spec: rg_format::BlockSpec,
+    mut buf: Vec<u8>,
+    value: f64,
+) -> Result<DecodedBlock, FormatError> {
+    use rg_core::{ByteOrder, SampleType};
+    let bits = match spec.sample_type {
+        SampleType::Uint8 => u64::from(value as u8),
+        SampleType::Int8 => u64::from(value as i8 as u8),
+        SampleType::Uint16 => u64::from(value as u16),
+        SampleType::Int16 => u64::from(value as i16 as u16),
+        SampleType::Uint32 => u64::from(value as u32),
+        SampleType::Int32 => u64::from(value as i32 as u32),
+        SampleType::Float32 => u64::from((value as f32).to_bits()),
+        SampleType::Float64 => value.to_bits(),
+        _ => return Err(FormatError::FailedBlock),
+    };
+    let n = spec.bytes_per_sample();
+    let mut sample = bits.to_le_bytes();
+    if spec.byte_order == ByteOrder::Big {
+        sample[..n].reverse();
+    }
+    buf.resize(spec.total_decoded_bytes()?, 0);
+    for dest in buf.chunks_exact_mut(n) {
+        dest.copy_from_slice(&sample[..n]);
+    }
+    Ok(DecodedBlock {
+        spec,
+        buf,
+        stride: spec.row_stride_bytes()?,
+        height: spec.height,
+        rows: spec.height,
+    })
 }

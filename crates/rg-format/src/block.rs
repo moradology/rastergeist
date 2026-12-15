@@ -184,7 +184,7 @@ impl SampleLayout {
 }
 
 /// Descriptor for a TIFF tile, strip, or Zarr inner chunk.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockSpec {
     pub width: u32,
     pub height: u32,
@@ -226,13 +226,16 @@ impl BlockSpec {
 
     #[inline]
     pub fn caps(&self) -> DecodeCaps {
-        let whole_chunk = matches!(self.encoding, BlockEncoding::Chunk(_));
+        let chunk_codec = matches!(self.encoding, BlockEncoding::Chunk(_));
+        // A row prefix of the byte stream omits samples from later planes.
+        let whole_chunk =
+            chunk_codec || matches!(self.layout, SampleLayout::PlaneSequential { .. });
         let verify = self.encoding.checksum() != Crc32c::None;
         let stream = self.encoding.streams_rows() && !self.packed_mask();
         DecodeCaps {
-            publish_rows: stream || (whole_chunk && !verify && !self.packed_mask()),
-            row_window: stream,
-            early_stop: stream,
+            publish_rows: stream || (chunk_codec && !verify && !self.packed_mask()),
+            row_window: stream && !whole_chunk,
+            early_stop: stream && !whole_chunk,
             frame_header: self.encoding == BlockEncoding::Zstd,
             worker: !whole_chunk
                 && !matches!(self.encoding, BlockEncoding::Unsupported(_))
@@ -244,7 +247,7 @@ impl BlockSpec {
 
     /// Estimated bytes to reach a row horizon, including Deflate header slack.
     pub fn prefix_bytes(&self, len: u32, rows: u32) -> Option<u64> {
-        if rows == 0 || rows >= self.height {
+        if rows == 0 || rows >= self.height || self.caps().whole_chunk {
             return None;
         }
         let band = (u64::from(len) * u64::from(rows)).div_ceil(u64::from(self.height));
@@ -257,7 +260,7 @@ impl BlockSpec {
 
     /// Planner reservation. LZW supports worker windows but not planner rings.
     pub fn ring_scratch(&self, window: Option<u32>, len: u32) -> Option<u32> {
-        if !self.caps().row_window || !matches!(self.layout, SampleLayout::Interleaved { .. }) {
+        if !self.caps().row_window {
             return None;
         }
         let state = match self.encoding {

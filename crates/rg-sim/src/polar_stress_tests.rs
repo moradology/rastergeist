@@ -7,10 +7,10 @@
 
 use super::*;
 use cogzilla_raster::Affine2D;
-use rg_format::{CogIndex, parse_cog};
 use pure_proj::CrsModel;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
+use rg_format::{CogIndex, parse_cog};
 use rg_plan::{Camera3857, InputBinding, NativeView, plan_native_view};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -143,7 +143,7 @@ fn evaluate_case(
     camera: Camera3857,
 ) -> (CaseMetrics, Option<NativeView>) {
     let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).unwrap();
-    let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
+    let sources = BTreeMap::from([(SourceId(1), cog.clone().into())]);
 
     let t0 = Instant::now();
     let plan_res = plan_native_view(&sources, &[binding()], camera);

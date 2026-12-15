@@ -1,6 +1,6 @@
 //! Independent paged mosaic fits, before stack-local tile numbering and masking.
-use rg_format::CogIndex;
 use rg_core::SourceId;
+use rg_format::SourceIndex;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, NativeView, PageCamera, PlanError, SceneMesh};
 use std::collections::{BTreeMap, VecDeque};
@@ -77,7 +77,7 @@ impl SceneFits {
 
     pub(super) fn fit(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         display: PageCamera,
         masks: bool,
@@ -136,8 +136,8 @@ impl SceneFits {
 mod tests {
     use super::*;
     use crate::{Action, Config, Engine, WorkBudget, manifest_v4};
-    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_expr::{Expr, Program};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_mosaic::MosaicScene;
     use rg_plan::{Camera3857, GroundProjection};
 
@@ -147,7 +147,7 @@ mod tests {
         height: 256,
     };
 
-    fn index() -> CogIndex {
+    fn index() -> rg_format::CogIndex {
         let level = |side| {
             IfdMetaBuilder::new(side, side)
                 .tile_size(side, side)
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn exact_view_and_overview_required() {
         let id = SourceId(1);
-        let sources = BTreeMap::from([(id, index())]);
+        let sources = BTreeMap::from([(id, index().into())]);
         let mut cache = SceneFits::default();
         let auto = InputBinding::auto(id, 0);
         let base = PageCamera::from(CAMERA);
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn byte_limit_evicts_least_recently_used_and_bypasses_oversize() {
-        let sources = BTreeMap::from([1, 2, 3].map(|id| (SourceId(id), index())));
+        let sources = BTreeMap::from([1, 2, 3].map(|id| (SourceId(id), index().into())));
         let mut cache = SceneFits::default();
         let visit = |cache: &mut SceneFits, id| {
             cache

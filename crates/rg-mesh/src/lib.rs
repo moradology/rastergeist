@@ -1,10 +1,10 @@
 //! Native image selection in the periodic Web Mercator display domain.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rg_format::{CogIndex, IfdMeta};
 use pure_proj::{CrsModel, Projection as CrsProjection};
 use rg_core::mercator::{Bounds, CAP, EMPTY, MAX_LAT, WORLD, extend, wrap_near};
 use rg_core::{PixelFormat, SourceId, TileCoord};
+use rg_format::{LevelIndex, SourceIndex};
 use rg_georef::{
     Footprint, GeoGrid, Point, SourceGrids, ViewProjection, contains, corners, coverage_scale,
     crs_from_geo_keys, mix, source_grids,
@@ -107,20 +107,24 @@ impl Camera3857 {
 /// pixel centres; fields stay private.
 pub struct Projection<'a> {
     src: Cow<'a, CrsModel>,
-    ifd: &'a IfdMeta,
+    ifd: &'a LevelIndex,
     grid: Cow<'a, GeoGrid>,
     points: &'a Cell<u64>,
 }
 
 impl<'a> Projection<'a> {
     /// A self-contained projection of one resolved IFD, for analytics clipping.
-    pub fn for_ifd(cog: &'a CogIndex, ifd: u16, points: &'a Cell<u64>) -> Result<Self, PlanError> {
-        let src = crs_from_geo_keys(&cog.geo_keys)?;
+    pub fn for_ifd(
+        cog: &'a SourceIndex,
+        ifd: u16,
+        points: &'a Cell<u64>,
+    ) -> Result<Self, PlanError> {
+        let src = crs_from_geo_keys(cog.geo_keys())?;
         let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
         let grids = SourceGrids::new(cog);
         Ok(Self {
             src: Cow::Owned(src),
-            ifd: cog.ifds.get(usize::from(ifd)).ok_or_else(missing)?,
+            ifd: cog.level(ifd).ok_or_else(missing)?,
             grid: Cow::Owned(grids.get(ifd).map_err(|_| missing())?.clone()),
             points,
         })
@@ -269,7 +273,7 @@ pub struct NativeView {
 }
 
 pub fn plan_native_view(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
 ) -> Result<NativeView, PlanError> {
@@ -277,7 +281,7 @@ pub fn plan_native_view(
 }
 
 pub fn plan_native_view_with_budget(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -287,7 +291,7 @@ pub fn plan_native_view_with_budget(
 
 /// Prefer an already rendered underlay covering this camera when the adjacent level needs I/O.
 pub fn plan_native_view_with_residency(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -388,7 +392,7 @@ impl LevelOutcome {
 }
 
 struct LevelSearch<'a> {
-    cog: &'a CogIndex,
+    cog: &'a SourceIndex,
     src: &'a CrsModel,
     cache: &'a SourceGrids<'a>,
     primary: SourceId,
@@ -404,7 +408,7 @@ impl LevelSearch<'_> {
         let grid = self.cache.require(self.primary, idx)?;
         Ok(Projection {
             src: Cow::Borrowed(self.src),
-            ifd: &self.cog.ifds[usize::from(idx)],
+            ifd: self.cog.level(idx).unwrap(),
             grid: Cow::Borrowed(grid),
             points: self.points,
         })
@@ -517,7 +521,7 @@ impl LevelSearch<'_> {
 // its physical scale. Tile IDs are left for the caller, which assembles the
 // manifest.
 pub fn plan_native_view_from_rank(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -536,7 +540,7 @@ pub fn plan_native_view_from_rank(
 }
 
 fn search_levels(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -549,7 +553,7 @@ fn search_levels(
     let cog = sources
         .get(&primary)
         .ok_or(PlanError::MissingSource(primary))?;
-    let src = crs_from_geo_keys(&cog.geo_keys)?;
+    let src = crs_from_geo_keys(cog.geo_keys())?;
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
@@ -573,7 +577,7 @@ fn search_levels(
         ..base
     };
     let mut levels = vec![];
-    for i in 0..cog.ifds.len() {
+    for i in 0..cog.levels() {
         if let Ok(level) = rg_georef::resolve_cached_grid(&grids, inputs, i as u16) {
             let dec = cache.require(primary, i as u16)?.decimation();
             levels.push((dec, i as u16, level));
@@ -847,11 +851,12 @@ mod tests {
         // geographic image. At depth eight its chord still misses by pixels.
         ifd.pixel_to_crs = Affine2D::from_gdal([0., 1e-5, 0., 60., 0., -1e-5]);
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let cog = SourceIndex::Tiff(cog);
         let grids = SourceGrids::new(&cog);
         let points = Cell::new(0);
         let proj = Projection {
             src: Cow::Borrowed(&CrsModel::WGS84),
-            ifd: &cog.ifds[0],
+            ifd: cog.level(0).unwrap(),
             grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,
         };

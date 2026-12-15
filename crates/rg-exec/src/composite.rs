@@ -886,11 +886,8 @@ fn has_internal_mask(sources: &sources::SourceTable, inputs: &[InputBinding]) ->
             return false;
         };
         match b.ifd {
-            rg_georef::IfdChoice::Fixed(ifd) => cog
-                .ifds
-                .get(usize::from(ifd))
-                .is_some_and(|d| d.mask_ifd.is_some()),
-            rg_georef::IfdChoice::Auto => cog.ifds.iter().any(|d| d.mask_ifd.is_some()),
+            rg_georef::IfdChoice::Fixed(ifd) => cog.mask(ifd).is_some(),
+            rg_georef::IfdChoice::Auto => (0..cog.levels()).any(|l| cog.mask(l as u16).is_some()),
         }
     })
 }
@@ -1033,8 +1030,8 @@ impl Engine {
                     if let Some(read) = loc.and_then(|p| p.block) {
                         let cog = self.sources.index(read.key.source)?;
                         bounds[i] = rg_plan::key_first_input_bound(
-                            cog.ifds[usize::from(read.key.ifd)].sample_type,
-                            cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+                            cog.level(read.key.ifd).unwrap().sample_type,
+                            cog.spec(read.key.ifd, read.key.block_idx)?.nodata,
                             read.key,
                             read.band_offset,
                             Some(&stats),

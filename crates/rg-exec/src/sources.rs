@@ -17,74 +17,7 @@ pub(super) fn source_blocks(source: SourceId) -> std::ops::RangeInclusive<BlockK
     }
 }
 
-pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
-    if cog.ifds.len() < 2 {
-        return Vec::new();
-    }
-    // Most COGs store each level in a disjoint region. For those, keep only
-    // one boundary per level and avoid allocating a second full tile index.
-    let mut extents: Vec<_> = cog
-        .ifds
-        .iter()
-        .filter_map(|meta| {
-            if let Some(summary) = meta.tile_summary {
-                return summary.min_data_offset.zip(summary.max_data_offset);
-            }
-            let mut offsets = meta
-                .tile_offsets
-                .iter()
-                .zip(&meta.tile_byte_counts)
-                .filter(|(_, len)| **len > 0)
-                .map(|(&offset, _)| offset);
-            let first = offsets.next()?;
-            Some(offsets.fold((first, first), |(lo, hi), off| (lo.min(off), hi.max(off))))
-        })
-        .collect();
-    extents.sort_unstable();
-    if extents.windows(2).all(|pair| pair[0].1 < pair[1].0) {
-        return extents.into_iter().skip(1).map(|(lo, _)| lo).collect();
-    }
-
-    let mut offsets: Vec<_> = cog
-        .ifds
-        .iter()
-        .enumerate()
-        .flat_map(|(ifd, meta)| {
-            meta.tile_offsets
-                .iter()
-                .zip(&meta.tile_byte_counts)
-                .filter(|(_, len)| **len > 0)
-                .map(move |(&offset, _)| (offset, ifd))
-        })
-        .collect();
-    offsets.sort_unstable();
-    offsets
-        .windows(2)
-        .filter(|pair| pair[0].1 != pair[1].1)
-        .map(|pair| pair[1].0)
-        .collect()
-}
-
-// Live objects answer incorrect offsets with 416. Check recorded indices before
-// planner range arithmetic, including indices completed by live top-up reads.
-fn index_fits(index: &CogIndex, size: u64) -> bool {
-    index.ifds.iter().all(|level| {
-        if let Some(summary) = level.tile_summary {
-            return summary.max_data_end <= size;
-        }
-        level
-            .tile_offsets
-            .iter()
-            .zip(&level.tile_byte_counts)
-            .all(|(&offset, &len)| {
-                len == 0
-                    || offset
-                        .checked_add(u64::from(len))
-                        .is_some_and(|end| end <= size)
-            })
-    })
-}
-
+use rg_format::source::tiff::index_fits;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IndexOrigin {
     #[default]
@@ -140,7 +73,7 @@ pub(crate) enum SourceEntry {
     },
     Ready {
         // The parsed index itself lives in `SourceTable::indices` so planners can
-        // borrow a plain `BTreeMap<SourceId, CogIndex>`; it is always present
+        // borrow a plain `BTreeMap<SourceId, SourceIndex>`; it is always present
         // exactly when the entry is `Ready`.
         validator: Option<String>,
         index_bytes: u64,
@@ -159,14 +92,14 @@ struct CacheRecord {
 
 #[derive(Default)]
 pub(crate) struct SourceTable {
-    // Only COGs participate. Zarr virtual geometry belongs to its live store.
+    // Only reconstructible COG metadata participates in the LRU.
     cache: BTreeMap<SourceId, CacheRecord>,
     clock: u64,
     bytes: u64,
     entries: BTreeMap<SourceId, SourceEntry>,
     identities: BTreeMap<SourceId, ObjectIdentity>,
     stats: BTreeMap<SourceId, rg_format::stats::BlockStatsTable>,
-    indices: BTreeMap<SourceId, CogIndex>,
+    indices: BTreeMap<SourceId, SourceIndex>,
 }
 
 impl SourceTable {
@@ -224,6 +157,10 @@ impl SourceTable {
     }
 
     fn admit(&mut self, id: SourceId) {
+        // A COG re-probe cannot reconstruct an externally supplied directory.
+        if matches!(self.index(id), Some(SourceIndex::Indexed(_))) {
+            return;
+        }
         self.charge(id);
         self.touch(id);
     }
@@ -244,14 +181,28 @@ impl SourceTable {
     }
 
     /// Ready indices, for planners.
-    pub(crate) fn indices(&self) -> &BTreeMap<SourceId, CogIndex> {
+    pub(crate) fn indices(&self) -> &BTreeMap<SourceId, SourceIndex> {
         &self.indices
     }
 
-    pub(crate) fn index(&self, id: SourceId) -> Option<&CogIndex> {
+    pub(crate) fn index(&self, id: SourceId) -> Option<&SourceIndex> {
         self.indices.get(&id)
     }
 
+    pub(super) fn zarr(&self, id: SourceId) -> Option<&rg_format::ZarrIndex> {
+        if let SourceIndex::Zarr(index) = self.indices.get(&id)? {
+            Some(index)
+        } else {
+            None
+        }
+    }
+    pub(super) fn zarr_mut(&mut self, id: SourceId) -> Option<&mut rg_format::ZarrIndex> {
+        if let SourceIndex::Zarr(index) = self.indices.get_mut(&id)? {
+            Some(index)
+        } else {
+            None
+        }
+    }
     pub(crate) fn is_ready(&self, id: SourceId) -> bool {
         self.indices.contains_key(&id)
     }
@@ -267,15 +218,9 @@ impl SourceTable {
             return false;
         };
         dense_levels.get_or_init(|| {
-            self.indices[&id]
-                .ifds
-                .iter()
-                .map(|level| {
-                    level.tile_summary.map_or_else(
-                        || !level.tile_byte_counts.contains(&0) && !level.tile_offsets.contains(&0),
-                        |s| s.all_present && s.min_data_offset != Some(0),
-                    )
-                })
+            let source = &self.indices[&id];
+            (0..source.levels())
+                .map(|l| source.dense(l as u16))
                 .collect()
         })[usize::from(ifd)]
     }
@@ -290,23 +235,23 @@ impl SourceTable {
             unreachable!("only a parsing source can complete");
         };
         let validator = validator.take();
-        self.set_ready(id, index, validator);
+        self.set_ready(id, index.into(), validator);
         self.admit(id);
     }
 
     /// External registration supersedes both in-flight parses and ready indices.
-    pub(super) fn install_external(&mut self, id: SourceId, index: CogIndex) -> bool {
+    pub(super) fn install_external(&mut self, id: SourceId, index: impl Into<SourceIndex>) -> bool {
         let replaced = self.entries.contains_key(&id);
         if replaced {
             self.identities.remove(&id);
             self.stats.remove(&id);
         }
         self.uncharge(id);
-        self.set_ready(id, index, None);
+        self.set_ready(id, index.into(), None);
         replaced
     }
 
-    fn set_ready(&mut self, id: SourceId, index: CogIndex, validator: Option<String>) {
+    fn set_ready(&mut self, id: SourceId, index: SourceIndex, validator: Option<String>) {
         self.entries.insert(
             id,
             SourceEntry::Ready {
@@ -760,7 +705,7 @@ impl SourceTable {
             Some(cog),
         ) = (self.entries.get(&id), self.indices.get(&id))
         {
-            level_boundaries.get_or_init(|| physical_level_boundaries(cog));
+            level_boundaries.get_or_init(|| cog.level_boundaries(rg_core::ObjectId::ROOT));
         }
     }
 
@@ -773,7 +718,7 @@ impl SourceTable {
         Some(
             crs.get_or_init(|| {
                 cog.has_geo_transform()
-                    .then(|| rg_georef::crs_from_geo_keys(&cog.geo_keys).ok())
+                    .then(|| rg_georef::crs_from_geo_keys(cog.geo_keys()).ok())
                     .flatten()
             })
             .clone(),
@@ -992,14 +937,26 @@ impl Engine {
         table: rg_format::stats::BlockStatsTable,
     ) -> bool {
         let accepted = self.sources.attach_stats(source, table);
-        if accepted && !self.zarr.contains(source) {
+        if accepted && !self.is_zarr(source) {
             self.sources.admit(source);
             self.trim_source_cache();
         }
         accepted
     }
 
+    pub fn register_index(&mut self, source: SourceId, index: SourceIndex) {
+        match index {
+            index @ (SourceIndex::Tiff(_) | SourceIndex::Indexed(_)) => {
+                self.register_external(source, index)
+            }
+            SourceIndex::Zarr(index) => self.register_zarr_source(source, index),
+        }
+    }
+
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
+        self.register_external(source, index.into());
+    }
+    fn register_external(&mut self, source: SourceId, index: SourceIndex) {
         let had_zarr = self.zarr.remove(source);
         let replaced = self.sources.install_external(source, index);
         if had_zarr || replaced {

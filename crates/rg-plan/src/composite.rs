@@ -75,30 +75,17 @@ pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
     }
 }
 
-/// Internal mask of `ifd` covering the same raster with a decodable depth and codec.
-/// Its tiling may differ from the data IFD's (see [`internal_mask_block`]).
-pub(super) fn eligible_mask(ifd: &rg_format::IfdMeta) -> Option<&rg_format::MaskIfdMeta> {
-    let mask = ifd.mask_ifd.as_deref()?;
-    if (mask.width, mask.height) != (ifd.width, ifd.height)
-        || !mask.decodable()
-        || ifd.tile_offsets.len() > MASK_INDEX as usize
-    {
-        return None;
-    }
-    Some(mask)
-}
-
 /// Eligible physical internal mask IFD entry matching a data block's grid and tiling.
 /// Tile-row consumers reuse the data dependency's rows and columns for the mask.
 pub fn internal_mask_block(
-    cog: &CogIndex,
+    cog: &SourceIndex,
     data: BlockKey,
 ) -> Option<(BlockKey, &rg_format::MaskIfdMeta)> {
     if data.block_idx & MASK_INDEX != 0 {
         return None;
     }
-    let ifd = cog.ifds.get(usize::from(data.ifd))?;
-    let mask = eligible_mask(ifd)?;
+    let ifd = cog.level(data.ifd)?;
+    let mask = cog.eligible_mask(data.ifd)?;
     if (mask.tile_width, mask.tile_height) != (ifd.tile_width, ifd.tile_height) {
         return None;
     }
@@ -115,10 +102,10 @@ pub(super) fn mask_spec(mask: &rg_format::MaskIfdMeta, idx: u32, data: BlockSpec
 
 /// Eligible physical mask entry for a Count whose expression preserves input validity.
 pub fn count_mask_block(
-    cog: &CogIndex,
+    cog: &SourceIndex,
     data: BlockKey,
 ) -> Option<(BlockKey, &rg_format::MaskIfdMeta)> {
-    let ifd = cog.ifds.get(usize::from(data.ifd))?;
+    let ifd = cog.level(data.ifd)?;
     if !matches!(
         ifd.sample_type,
         rg_core::SampleType::Uint8
@@ -127,8 +114,7 @@ pub fn count_mask_block(
             | rg_core::SampleType::Int16
             | rg_core::SampleType::Uint32
             | rg_core::SampleType::Int32
-    ) || cog.nodata.is_some()
-        || cog.nodata_f64.is_some()
+    ) || cog.spec(data.ifd, data.block_idx)?.nodata.is_some()
     {
         return None;
     }
@@ -212,7 +198,7 @@ enum Schedule<'a> {
 
 impl Plan {
     pub fn build_composite(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: CompositeGrid,
         kind: CompositeKind,
@@ -224,7 +210,7 @@ impl Plan {
 
     /// For an arbitrary expression, input validity alone need not determine output validity.
     pub fn build_composite_with_validity(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: CompositeGrid,
         kind: CompositeKind,
@@ -247,7 +233,7 @@ impl Plan {
     /// `windows` bounds Zstd frame history in bytes for the current source
     /// revision. An unknown window is conservatively costed as a whole block.
     pub fn build_composite_with_windows(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: CompositeGrid,
         kind: CompositeKind,
@@ -297,7 +283,7 @@ impl Plan {
     }
 
     fn plan_monoid(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: CompositeGrid,
         kind: CompositeKind,
@@ -393,7 +379,7 @@ impl Plan {
     }
 
     fn plan_banded_composite(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: &CompositeGrid,
         kind: CompositeKind,
@@ -475,7 +461,7 @@ impl Plan {
     }
 
     fn try_composite(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         stack: &[Vec<InputBinding>],
         grid: &CompositeGrid,
         kind: CompositeKind,
@@ -689,7 +675,7 @@ impl Plan {
                 let start = graph.deps.len();
                 for &dep in &u.deps {
                     let b = &plan.blocks[&dep.block];
-                    graph.register(dep, b.offset, b.compressed_len, b.spec, false);
+                    graph.register(dep, b.address(), b.spec, false);
                 }
                 if fused {
                     fused_reads.push((scene, read, start..graph.deps.len()));
@@ -764,7 +750,7 @@ impl Plan {
     #[allow(clippy::too_many_arguments)]
     pub fn enable_key_first(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         value: &rg_expr::Program,
         key: &rg_expr::Program,
         calibrated_values: &[rg_expr::Program],
@@ -789,7 +775,7 @@ impl Plan {
     #[allow(clippy::too_many_arguments)]
     pub fn enable_key_first_with_stats(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         value: &rg_expr::Program,
         key: &rg_expr::Program,
         calibrated_values: &[rg_expr::Program],
@@ -918,18 +904,9 @@ impl Plan {
                 }
                 let cog = &sources[&binding.source];
                 if inspected.insert(binding.source)
-                    && cog.ifds.iter().enumerate().any(|(ifd, d)| {
-                        let planes = if d.band_layout() == BandLayout::Separate {
-                            d.samples_per_pixel
-                        } else {
-                            1
-                        };
-                        let expected = u128::from(d.tiles_across)
-                            * u128::from(d.tiles_down)
-                            * u128::from(planes);
-                        d.mask_ifd.is_some()
-                            || d.tile_byte_counts.len() as u128 != expected
-                            || d.tile_offsets.len() as u128 != expected
+                    && cog.iter().enumerate().any(|(ifd, _)| {
+                        !cog.complete_directory(ifd as u16)
+                            || cog.mask(ifd as u16).is_some()
                             || !u16::try_from(ifd)
                                 .ok()
                                 .is_some_and(|i| dense(binding.source, i))
@@ -1008,7 +985,7 @@ impl Plan {
                             continue;
                         }
                         let b = &self.blocks[&d.block];
-                        graph.register(d, b.offset, b.compressed_len, b.spec, false);
+                        graph.register(d, b.address(), b.spec, false);
                     }
                     graph.close_unit(
                         spec.rect,
@@ -1095,7 +1072,7 @@ impl Plan {
         }
     }
 
-    fn use_internal_masks(&mut self, sources: &BTreeMap<SourceId, CogIndex>) {
+    fn use_internal_masks(&mut self, sources: &BTreeMap<SourceId, SourceIndex>) {
         let mut replacements = BTreeMap::new();
         for block in self.blocks.values() {
             let cog = &sources[&block.key.source];
@@ -1139,7 +1116,7 @@ impl Plan {
     /// Attach companion `DepRole::ValidityMask` dependencies for any data block whose
     /// TIFF IFD carries a matching internal mask IFD. Sparse (all-zero) mask tiles
     /// drop the corresponding `Value` dep (and orphan data block) without fetching it.
-    fn attach_internal_masks(&mut self, sources: &BTreeMap<SourceId, CogIndex>) {
+    fn attach_internal_masks(&mut self, sources: &BTreeMap<SourceId, SourceIndex>) {
         let mut masks = BTreeMap::new();
         for block in self.blocks.values() {
             let cog = &sources[&block.key.source];
@@ -1331,7 +1308,9 @@ mod tests {
         ifd.compression = cogzilla_codec::Compression::Deflate;
         ifd.sample_type = rg_core::SampleType::Uint16;
         let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
-        let sources: BTreeMap<_, _> = (0..4).map(|t| (SourceId(t), cog.clone())).collect();
+        let sources: BTreeMap<_, _> = (0..4)
+            .map(|t| (SourceId(t), SourceIndex::Tiff(cog.clone())))
+            .collect();
         let stack: Vec<_> = sources
             .keys()
             .map(|&s| vec![InputBinding::auto(s, 0)])
@@ -1368,7 +1347,9 @@ mod tests {
             .build();
         ifd.compression = cogzilla_codec::Compression::Zstd;
         let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
-        let sources: BTreeMap<_, _> = (0..12).map(|t| (SourceId(t), cog.clone())).collect();
+        let sources: BTreeMap<_, _> = (0..12)
+            .map(|t| (SourceId(t), SourceIndex::Tiff(cog.clone())))
+            .collect();
         let stack: Vec<_> = sources
             .keys()
             .map(|&s| vec![InputBinding::auto(s, 0)])
@@ -1431,13 +1412,15 @@ mod tests {
                 SourceId(9),
                 CogIndexBuilder::from_ifds(vec![level(64), level(32), level(16)])
                     .epsg(3857)
-                    .build(),
+                    .build()
+                    .into(),
             ),
             (
                 SourceId(2),
                 CogIndexBuilder::from_ifds(vec![level(64), level(16), level(32)])
                     .epsg(3857)
-                    .build(),
+                    .build()
+                    .into(),
             ),
         ]);
         let stack = [
@@ -1490,7 +1473,10 @@ mod tests {
     fn native_strip_fallback_uses_smallest_fitting_state_without_refetch() {
         let sources = BTreeMap::from([(
             SourceId(3),
-            CogIndexBuilder::from_ifd(level(16)).epsg(3857).build(),
+            CogIndexBuilder::from_ifd(level(16))
+                .epsg(3857)
+                .build()
+                .into(),
         )]);
         let stack = [vec![InputBinding::auto(SourceId(3), 0)]; 1];
         let tile = NativeTileSpec {

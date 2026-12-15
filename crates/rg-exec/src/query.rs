@@ -433,6 +433,36 @@ impl RunState {
         }
     }
 
+    /// Page discovery precedes admission. Match the graph built for a known hole.
+    pub(crate) fn remove_sparse_block(&mut self, key: BlockKey) {
+        let block = self.plan.blocks.remove(&key).expect("resolved block");
+        self.plan.block_to_units.remove(&key);
+        self.units.liveness.uses.remove(&key);
+        for pos in block.use_positions {
+            self.units.liveness.unit_keys[pos].remove(&key);
+            let unit = &mut self.plan.units[pos];
+            if let rg_plan::UnitKind::Fused { reads, .. } = &mut unit.kind {
+                let mut start = 0;
+                for (_, _, range) in reads {
+                    let kept = unit.deps[range.clone()]
+                        .iter()
+                        .filter(|d| d.block != key)
+                        .count();
+                    *range = start..start + kept;
+                    start += kept;
+                }
+            }
+            unit.deps.retain(|d| d.block != key);
+            if let Some(rg_plan::SeriesSlot::Covered(points)) = self.series_slots.get_mut(pos) {
+                for point in points.iter_mut().flatten() {
+                    if point.block.is_some_and(|read| read.key == key) {
+                        point.block = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Executed plus dynamically cancelled units.
     pub(crate) fn resolved_units(&self) -> usize {
         self.units.resolved
@@ -529,7 +559,7 @@ pub(crate) struct ActiveQuery {
     /// The view this query will publish (view queries only). Planning fills in
     /// its levels; [`Engine::prepare_plan`] swaps it into `last_rendered`.
     pub(crate) rendered: Option<Rendered>,
-    /// A composite plan that passed `bind_geometry` and `simulate_min`; its
+    /// A composite plan that passed pending page collection and `simulate_min`; its
     /// state installs when the plan publishes.
     pub(crate) composite_install: Option<CompositeInstall>,
     /// True after planning finishes when publishing `rendered` and
@@ -1413,9 +1443,9 @@ impl Engine {
             self.residency_cancellation = None;
         }
         let retry_target = (self.prefetch.policy.enabled
-            || inputs.iter().any(|input| {
-                self.sources.packed(input.source) || self.zarr.contains(input.source)
-            }))
+            || inputs
+                .iter()
+                .any(|input| self.sources.packed(input.source) || self.is_zarr(input.source)))
         .then(|| target.clone());
         let mut target = target;
         let overview = overview::Cursor::new(&mut target, None);
@@ -1441,7 +1471,7 @@ impl Engine {
         };
         if needs_sources {
             for inp in &inputs {
-                if !self.sources.is_ready(inp.source) && !self.zarr.contains(inp.source) {
+                if !self.sources.is_ready(inp.source) && !self.is_zarr(inp.source) {
                     self.sources.want_parse(inp.source);
                 }
             }
@@ -1941,7 +1971,7 @@ impl Engine {
                     ),
                 };
                 if let Some(sample) = fill {
-                    let dest = zarr::filled_block(pb_spec, buf, sample)?;
+                    let dest = crate::blocks::filled_block(pb_spec, buf, sample)?;
                     self.tick += 1;
                     self.decoder_generation += 1;
                     self.blocks.insert(
@@ -1964,8 +1994,7 @@ impl Engine {
                 let jpeg_tables = self
                     .sources
                     .index(block.key.source)
-                    .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
-                    .and_then(|ifd| ifd.jpeg_tables.as_deref());
+                    .and_then(|i| i.jpeg_tables(block.key.ifd));
                 let mut decoder = StreamBlockDecoder::with_mode(pb_spec, buf, jpeg_tables, mode)?
                     .with_stop_row(stop_row);
                 if let Some(limit) = zstd_window {
@@ -2882,6 +2911,7 @@ mod tests {
             offset: 500,
             compressed_len: 50,
             fill: None,
+            sparse: false,
             spec: rg_format::BlockSpec {
                 width: 1,
                 height: 1,

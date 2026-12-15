@@ -188,7 +188,7 @@ fn entry(url: &str) -> Result<PackEntry> {
     } else {
         1
     };
-    if let Some(b) = rg_georef::footprint_3857(&index) {
+    if let Some(b) = rg_georef::footprint_3857(&index.into()) {
         use rg_core::mercator::{CAP, EARTH_RADIUS};
         let lon = |x: f64| {
             let d = x / CAP * 180.;

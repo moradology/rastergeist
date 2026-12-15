@@ -12,7 +12,7 @@ mod sink;
 pub mod source;
 pub mod zarr;
 #[cfg(feature = "metadata")]
-pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
+pub use source::*;
 #[cfg(feature = "zarr")]
 pub use zarr::{VirtualArrayLayout, VirtualChunkRef, ZarrIndex};
 

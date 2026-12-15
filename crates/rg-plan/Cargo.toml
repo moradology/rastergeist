@@ -19,3 +19,7 @@ thiserror.workspace = true
 [dev-dependencies]
 cogzilla-codec.workspace = true
 rg-format = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "source_lookup"
+harness = false

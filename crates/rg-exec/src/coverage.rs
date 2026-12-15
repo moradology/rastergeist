@@ -767,6 +767,7 @@ mod tests {
             zstd_window: None,
             object: rg_core::ObjectId::ROOT,
             fill: None,
+            sparse: false,
             key,
             offset: u64::from(key.block_idx) * 10,
             compressed_len: 10,

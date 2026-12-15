@@ -511,7 +511,7 @@ fn forecast_ticks_bound_source_work_and_supersede_queued_ranges() {
     let mut expected = BTreeSet::new();
     for i in 1..=39 {
         let id = SourceId(i);
-        e.register_source_index(id, base.clone());
+        e.register_index(id, base.clone());
         e.set_transport(id, i, Transport::Multiplexed);
         expected.insert(id);
         groups.push(vec![InputBinding::auto(id, 0)]);
@@ -558,7 +558,7 @@ fn wide_native_group_finishes_common_grid_before_projecting_its_members() {
     let mut bindings = vec![];
     for i in 0..40 {
         let id = SourceId(i);
-        e.register_source_index(id, base.clone());
+        e.register_index(id, base.clone());
         bindings.push(InputBinding::auto(id, 0));
     }
     e.last_rendered = Some(Rendered {

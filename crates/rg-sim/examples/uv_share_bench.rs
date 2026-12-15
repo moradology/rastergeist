@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-use rg_format::parse_cog;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect, SourceId};
 use rg_exec::{Config, Engine, OutputSpec, QuerySpec};
 use rg_expr::{Expr, Program};
+use rg_format::parse_cog;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, Plan, PlanKind, ReprojTarget};
 use rg_sim::SimNet;
@@ -167,7 +167,7 @@ fn main() {
                 let sources: BTreeMap<_, _> = files
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| (SourceId(i as u32), parse_cog(f).unwrap()))
+                    .map(|(i, f)| (SourceId(i as u32), parse_cog(f).unwrap().into()))
                     .collect();
                 let mut plan_times = Vec::new();
                 let mut plan = None;

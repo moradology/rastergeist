@@ -217,24 +217,6 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                if let SeriesSlot::Covered(locs) = &mut slot {
-                    for (loc, binding) in locs.iter_mut().zip(inputs) {
-                        if let Some(index) = self.zarr.ready.get(&binding.source)
-                            && let Some(read) = loc.as_mut().and_then(|l| l.block.as_mut())
-                        {
-                            let Some(physical) =
-                                index.physical_block(read.key.ifd, read.key.block_idx)
-                            else {
-                                return SeriesSample::empty(scene, SeriesStatus::Error);
-                            };
-                            let Some(plane) = index.plane_for(read.key.ifd, binding.band) else {
-                                return SeriesSample::empty(scene, SeriesStatus::Error);
-                            };
-                            read.key.block_idx = physical;
-                            read.band_offset = plane;
-                        }
-                    }
-                }
                 sample_slot(
                     &self.blocks,
                     &mut self.frame,
@@ -370,7 +352,7 @@ impl Engine {
 }
 
 pub(super) fn at_render_level(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     ifd: Option<u16>,
 ) -> Vec<InputBinding> {

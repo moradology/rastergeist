@@ -18,7 +18,7 @@ pub(super) struct ResidentFootprint {
 impl ResidentFootprint {
     pub(super) fn new(
         view: &NativeView,
-        cog: &CogIndex,
+        cog: &SourceIndex,
         camera: Camera3857,
         indices: Vec<usize>,
     ) -> Option<Self> {
@@ -148,7 +148,7 @@ pub(super) fn mesh_steps(m: &TileMesh) -> Option<(f64, f64)> {
 /// These native axes project to lines of constant Mercator X and Y. Only
 /// ordinary, complete, unwrapped grids qualify. Use the packed corner vertices
 /// (the actual drawn edges), never an outward-rounded bounding box as coverage.
-pub(super) fn rectangle(mesh: &TileMesh, cog: &CogIndex, grid: &GeoGrid) -> Option<Bounds> {
+pub(super) fn rectangle(mesh: &TileMesh, cog: &SourceIndex, grid: &GeoGrid) -> Option<Bounds> {
     let MeshTopology::SharedGrid(n) = mesh.topology else {
         return None;
     };
@@ -217,7 +217,7 @@ pub(super) struct RectangleProof {
 }
 
 impl RectangleProof {
-    pub fn new(tile: &TileMesh, cog: &CogIndex, grid: &GeoGrid, camera: Camera3857) -> Self {
+    pub fn new(tile: &TileMesh, cog: &SourceIndex, grid: &GeoGrid, camera: Camera3857) -> Self {
         let rect = rectangle(tile, cog, grid);
         // Forward-exact analytics projects native centers, which can lie
         // outside a curved triangle's packed chord by its refinement error.
