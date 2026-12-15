@@ -226,6 +226,9 @@ impl Engine {
                     }
                     Analytics::None => q.stats.histogram = histogram,
                 }
+                if q.is_probe {
+                    self.completed_probe = q.inputs;
+                }
                 // After `finish`, which fills the leased layers.
                 self.apply_exit(exit, None);
                 q.stats.native = self.native_stats;

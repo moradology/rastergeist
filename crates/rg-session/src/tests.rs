@@ -2256,6 +2256,71 @@ fn rejected_command_retains_terminal_for_next_accepted_command() {
     assert!(s.command(Cmd::SetClockMs(2.0)).is_empty());
 }
 
+fn probe_headers(s: &mut Session, sources: &[u32], file: &[u8]) -> usize {
+    let (q, _) = submit(
+        s,
+        Submit::Probe {
+            sources: sources.to_vec(),
+        },
+    );
+    let mut requests = 0;
+    for _ in 0..10 * sources.len() {
+        let record = s.poll(WorkBudget::UNLIMITED);
+        match record.payload {
+            Payload::Fetch {
+                id,
+                source: requested,
+                offset,
+                len,
+                ..
+            } => {
+                assert!(sources.contains(&requested));
+                let fetch = FetchId(id);
+                let end = (offset + len).min(file.len() as u64);
+                s.command(Cmd::ResponseHeaders {
+                    fetch,
+                    meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
+                });
+                s.ingest_bytes(fetch, &file[offset as usize..end as usize])
+                    .unwrap();
+                s.command(Cmd::FetchEnd { fetch, ok: true });
+                requests += 1;
+            }
+            _ if s.outcome(q) == Some(Outcome::Done) => return requests,
+            _ => assert_eq!(record.tag, PollTag::Yield),
+        }
+    }
+    panic!("probe did not finish");
+}
+
+#[test]
+fn completed_probe_at_capacity_preserves_all_bounds_beside_rendered_view() {
+    let mut s = session();
+    let mut host = Host::new(cog_bytes());
+    let mut led = Ledger::default();
+    let (view, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    host.run_to_terminal(&mut s, &mut led, &mut Rng(3), 10_000);
+    assert_eq!(s.outcome(view), Some(Outcome::Done));
+
+    let cap = SessionConfig::default().source_cache_entries;
+    assert_eq!(cap, 256);
+    let sources: Vec<_> = (2..2 + cap as u32).collect();
+    assert_eq!(probe_headers(&mut s, &sources, &host.file), cap);
+    let missing: Vec<_> = sources
+        .iter()
+        .copied()
+        .filter(|&id| s.source_bounds_3857(SourceId(id)).is_none())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing bounds after Done for {missing:?}"
+    );
+    assert!(s.source_bounds_3857(SourceId(1)).is_some());
+    assert_eq!(probe_headers(&mut s, &[1], &host.file), 0);
+    assert_eq!(s.source_cache_usage().0, cap);
+}
+
 #[test]
 fn long_pan_500_sources_plateaus_and_revisits_from_cached_bytes() {
     let file = include_bytes!("../../../js/demo/fixtures/seam_3857.tif");
@@ -2271,42 +2336,7 @@ fn long_pan_500_sources_plateaus_and_revisits_from_cached_bytes() {
             Some(Event::Reply(Reply::Source(id))) => id,
             other => panic!("{other:?}"),
         };
-        let probe = |s: &mut Session, source: SourceId| {
-            let (q, _) = submit(
-                s,
-                Submit::Probe {
-                    sources: vec![source.0],
-                },
-            );
-            let mut requests = 0;
-            for _ in 0..10 {
-                let record = s.poll(WorkBudget::UNLIMITED);
-                match record.payload {
-                    Payload::Fetch {
-                        id,
-                        source: requested,
-                        offset,
-                        len,
-                        ..
-                    } => {
-                        assert_eq!(requested, source.0);
-                        let fetch = FetchId(id);
-                        let end = (offset + len).min(file.len() as u64);
-                        s.command(Cmd::ResponseHeaders {
-                            fetch,
-                            meta: rg_exec::ResponseMeta::partial(offset..end, file.len() as u64),
-                        });
-                        s.ingest_bytes(fetch, &file[offset as usize..end as usize])
-                            .unwrap();
-                        s.command(Cmd::FetchEnd { fetch, ok: true });
-                        requests += 1;
-                    }
-                    _ if s.outcome(q) == Some(Outcome::Done) => return requests,
-                    _ => assert_eq!(record.tag, PollTag::Yield),
-                }
-            }
-            panic!("probe did not finish");
-        };
+        let probe = |s: &mut Session, source: SourceId| probe_headers(s, &[source.0], file);
         let mut samples = Vec::new();
         for n in 1..=500 {
             let id = resolve(&mut s, n);

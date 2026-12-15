@@ -194,8 +194,8 @@ pub fn ramp_lut_by_name(name: &str) -> Option<[u8; 1024]> {
 }
 
 impl Session {
-    /// Cached COG source count and estimated metadata bytes outside the block arena.
-    pub fn source_cache_usage(&self) -> (usize, usize) {
+    /// Cached COG source count and logical metadata bytes, charging shared IFDs per source.
+    pub fn source_cache_usage(&self) -> (usize, u64) {
         self.engine.source_cache_usage()
     }
 

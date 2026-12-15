@@ -143,7 +143,7 @@ pub(crate) enum SourceEntry {
         // borrow a plain `BTreeMap<SourceId, CogIndex>`; it is always present
         // exactly when the entry is `Ready`.
         validator: Option<String>,
-        index_bytes: usize,
+        index_bytes: u64,
         identity_queued: bool,
         level_boundaries: OnceCell<Vec<u64>>,
         dense_levels: OnceCell<Vec<bool>>,
@@ -154,7 +154,7 @@ pub(crate) enum SourceEntry {
 #[derive(Default)]
 struct CacheRecord {
     used: u64,
-    bytes: usize,
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -162,7 +162,7 @@ pub(crate) struct SourceTable {
     // Only COGs participate. Zarr virtual geometry belongs to its live store.
     cache: BTreeMap<SourceId, CacheRecord>,
     clock: u64,
-    bytes: usize,
+    bytes: u64,
     entries: BTreeMap<SourceId, SourceEntry>,
     identities: BTreeMap<SourceId, ObjectIdentity>,
     stats: BTreeMap<SourceId, rg_format::stats::BlockStatsTable>,
@@ -171,13 +171,13 @@ pub(crate) struct SourceTable {
 
 impl SourceTable {
     fn charge(&mut self, id: SourceId) {
-        let mut bytes = 0;
+        let mut bytes = 0u64;
         if let Some(entry) = self.entries.get(&id) {
-            bytes += size_of::<SourceEntry>() + self.validator(id).map_or(0, str::len);
-            bytes += match entry {
+            bytes = size_of::<SourceEntry>() as u64 + self.validator(id).map_or(0, str::len) as u64;
+            bytes = bytes.saturating_add(match entry {
                 SourceEntry::Parsing { parser, queued, .. } => {
-                    parser.retained_meta_bytes()
-                        + queued.capacity() * size_of::<std::ops::Range<u64>>()
+                    parser.retained_meta_bytes() as u64
+                        + (queued.capacity() * size_of::<std::ops::Range<u64>>()) as u64
                 }
                 SourceEntry::Ready {
                     index_bytes,
@@ -185,27 +185,34 @@ impl SourceTable {
                     dense_levels,
                     ..
                 } => {
-                    *index_bytes
-                        + level_boundaries
-                            .get()
-                            .map_or(0, |v| v.capacity() * size_of::<u64>())
-                        + dense_levels.get().map_or(0, Vec::capacity)
+                    let boundaries = level_boundaries
+                        .get()
+                        .map_or(0, |v| v.capacity() * size_of::<u64>());
+                    index_bytes
+                        .saturating_add(boundaries as u64)
+                        .saturating_add(dense_levels.get().map_or(0, Vec::capacity) as u64)
                 }
-            };
+            });
         }
         if let Some(identity) = self.identities.get(&id) {
-            bytes += size_of::<ObjectIdentity>()
-                + identity.modified.as_ref().map_or(0, String::capacity)
-                + identity
-                    .confirmed_validator
-                    .as_ref()
-                    .map_or(0, String::capacity);
+            bytes = bytes
+                .saturating_add(size_of::<ObjectIdentity>() as u64)
+                .saturating_add(identity.modified.as_ref().map_or(0, String::capacity) as u64)
+                .saturating_add(
+                    identity
+                        .confirmed_validator
+                        .as_ref()
+                        .map_or(0, String::capacity) as u64,
+                );
         }
         if let Some(stats) = self.stats.get(&id) {
-            bytes += stats.retained_meta_bytes();
+            bytes = bytes.saturating_add(stats.retained_meta_bytes() as u64);
         }
         let record = self.cache.entry(id).or_default();
-        self.bytes = self.bytes - record.bytes + bytes;
+        self.bytes = self
+            .bytes
+            .saturating_sub(record.bytes)
+            .saturating_add(bytes);
         record.bytes = bytes;
     }
 
@@ -232,7 +239,7 @@ impl SourceTable {
 
     fn uncharge(&mut self, id: SourceId) {
         if let Some(record) = self.cache.remove(&id) {
-            self.bytes -= record.bytes;
+            self.bytes = self.bytes.saturating_sub(record.bytes);
         }
     }
 
@@ -729,7 +736,7 @@ impl SourceTable {
             self.identities.remove(id);
             self.stats.remove(id);
             if let Some(record) = self.cache.remove(id) {
-                self.bytes -= record.bytes;
+                self.bytes = self.bytes.saturating_sub(record.bytes);
             }
             false
         });
@@ -775,15 +782,15 @@ impl SourceTable {
 }
 
 impl Engine {
-    /// COG entries and estimated retained payload bytes, excluding map nodes,
+    /// COG entries and logical payload bytes (shared IFDs charged per source), excluding map nodes,
     /// allocator overhead, and the separate decoded and compressed block pools.
-    pub fn source_cache_usage(&self) -> (usize, usize) {
+    pub fn source_cache_usage(&self) -> (usize, u64) {
         (self.sources.cache.len(), self.sources.bytes)
     }
 
     fn source_cache_over_budget(&self) -> bool {
         self.sources.cache.len() > self.cfg.source_cache_entries
-            || self.sources.bytes > self.cfg.source_cache_bytes
+            || self.sources.bytes > self.cfg.source_cache_bytes as u64
     }
 
     pub(super) fn trim_source_cache(&mut self) {
@@ -793,6 +800,14 @@ impl Engine {
         let mut pins: BTreeSet<_> = self.fetches.values().map(Fetch::source).collect();
         if let Some(q) = &self.query {
             pins.extend(q.inputs.iter().map(|b| b.source));
+        }
+        pins.extend(self.completed_probe.iter().map(|b| b.source));
+        // The download can outlive its fetch and query. The ready block owns
+        // the decode both while queued and after dispatch to the host.
+        for (key, block) in &self.blocks {
+            if block.residency(0, 0) == Residency::AwaitingHost {
+                pins.insert(key.source);
+            }
         }
         // Readout and composite pages may still refer to the published view
         // while a replacement is planning or an unrelated probe is running.

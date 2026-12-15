@@ -497,6 +497,8 @@ pub struct Engine {
 
     /// Active query.
     query: Option<ActiveQuery>,
+    // The host reads bounds and metadata after receiving Done.
+    completed_probe: Vec<InputBinding>,
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
     scene_fits: scene_fits::SceneFits,
@@ -617,6 +619,7 @@ impl Engine {
             draining_enabled: true,
             pending_actions: VecDeque::new(),
             query: None,
+            completed_probe: Vec::new(),
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             scene_fits: scene_fits::SceneFits::default(),

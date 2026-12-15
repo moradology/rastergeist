@@ -169,6 +169,9 @@ fn lru_refreshes_warm_hits_and_drops_revision_state() {
     e.register_source_index(SourceId(9), index.clone());
     assert!(!e.has_source_metadata(SourceId(8)));
     assert!(e.sources.stats(ID).is_some());
+    // A new query releases the completed probe's result pins.
+    e.submit_probe(&[SourceId(9)]);
+    assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Done { .. }));
     e.register_source_index(SourceId(10), index);
     assert!(!e.has_source_metadata(ID));
     assert!(!e.sources.identities.contains_key(&ID));
@@ -185,7 +188,7 @@ fn byte_pressure_protects_active_and_inflight_sources() {
     let mut e = Engine::new(Config::default());
     let index = rg_format::parse_cog(TIFF).unwrap();
     e.register_source_index(ID, index.clone());
-    let bytes = e.source_cache_usage().1;
+    let bytes = usize::try_from(e.source_cache_usage().1).unwrap();
     e.cfg.source_cache_bytes = bytes;
     let other = SourceId(8);
     e.submit_probe(&[ID]);
@@ -218,4 +221,21 @@ fn byte_pressure_protects_active_and_inflight_sources() {
     );
     assert!(e.has_source_metadata(other));
     assert!(!e.sources.is_parsing(ID));
+}
+
+#[test]
+fn shared_ifds_charge_more_than_four_gib_without_wrapping() {
+    let mut index = rg_format::parse_cog(TIFF).unwrap();
+    std::sync::Arc::make_mut(&mut index.ifds)[0].tile_offsets = vec![0; 1 << 19].into_boxed_slice();
+    let mut table = SourceTable::default();
+    for id in 0..1024 {
+        table.install_external(SourceId(id), index.clone());
+        table.admit(SourceId(id));
+    }
+    let one = table.cache[&SourceId(0)].bytes;
+    assert!(table.bytes > u64::from(u32::MAX));
+    assert_eq!(table.bytes, 1024 * one);
+    table.charge(SourceId(0));
+    table.remove(SourceId(1));
+    assert_eq!(table.bytes, 1023 * one);
 }
