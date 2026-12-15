@@ -11,7 +11,9 @@ RAW_BEFORE=$(wc -c < "$WASM")
 GZ_BEFORE=$(gzip -9nc "$WASM" | wc -c)
 
 if command -v wasm-opt >/dev/null 2>&1; then
+  # Finish with a size pass after folding and deduplication. Keep wasm-size.sh in sync.
   wasm-opt -O3 --one-caller-inline-max-function-size=256 --merge-similar-functions --code-folding --duplicate-function-elimination \
+    -Os --strip-producers \
     --enable-simd \
     --enable-bulk-memory \
     --enable-nontrapping-float-to-int \

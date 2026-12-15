@@ -14,7 +14,8 @@ CARGO_PROFILE_WASM_RELEASE_STRIP=none \
 
 SRC="${RG_SIZE_TARGET_DIR:-target/wasm-size}/wasm32-unknown-unknown/wasm-release/rg_wasm.wasm"
 OUT="${SRC%.wasm}.opt.wasm"
-wasm-opt -O3 --one-caller-inline-max-function-size=256 --merge-similar-functions --code-folding --duplicate-function-elimination --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
+wasm-opt -O3 --one-caller-inline-max-function-size=256 --merge-similar-functions --code-folding --duplicate-function-elimination \
+    -Os --strip-producers --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
   --enable-sign-ext --enable-mutable-globals -g "$SRC" -o "$OUT"
 
 echo "rg_wasm.wasm (opt, with names): raw $(wc -c < "$OUT") bytes | gzip-9 $(gzip -9nc "$OUT" | wc -c) bytes"
