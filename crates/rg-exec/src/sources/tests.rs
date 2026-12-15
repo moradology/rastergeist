@@ -124,8 +124,8 @@ fn external_registration_retires_live_parse() {
         e.ingest_bytes(id, TIFF).unwrap();
         e.fetch_end(id, Ok(()));
         assert_fresh(&e);
-        assert_eq!(e.zarr.contains(ID), zarr);
-        assert_eq!(e.sources.index(ID).unwrap().ifds[0].width, 8);
+        assert_eq!(e.is_zarr(ID), zarr);
+        assert_eq!(e.sources.index(ID).unwrap().level(0).unwrap().width, 8);
     }
 }
 

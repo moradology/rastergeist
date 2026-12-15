@@ -993,7 +993,10 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::ExternalFailed { key, generation } => {
             w.u32(57).key(*key).u32(*generation);
         }
-        Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } | Cmd::IngestRows { .. } => {
+        Cmd::RegisterIndex { .. }
+        | Cmd::RegisterSource { .. }
+        | Cmd::IngestBytes { .. }
+        | Cmd::IngestRows { .. } => {
             panic!("command has no wire encoding")
         }
     }

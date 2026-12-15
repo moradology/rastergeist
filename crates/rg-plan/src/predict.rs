@@ -5,9 +5,9 @@ use super::{
     TargetProjection, overview_scale, resolve_tile_blocks,
 };
 use cogzilla_raster::Affine2D;
-use rg_format::CogIndex;
 use pure_proj::CrsModel;
-use rg_core::{BlockKey, ObjectId, SourceId};
+use rg_core::{BlockKey, SourceId};
+use rg_format::SourceIndex;
 use rg_georef::{Footprint, SourceGrids, ViewProjection, corners, overview_levels};
 use std::collections::BTreeMap;
 
@@ -174,7 +174,7 @@ fn level_weights(
 /// per logical input group. A caller sharing a link across groups also caps
 /// their combined range bytes against that origin's horizon.
 pub fn predict_future_blocks(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     forecast: &CameraForecast,
     horizon_ms: impl Fn(SourceId) -> f64,
@@ -196,7 +196,7 @@ pub fn predict_future_blocks(
 /// physical grid. A fixed secondary binding may constrain an automatic
 /// primary, and the matching sibling IFD need not have the same number.
 pub fn predict_native_blocks(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     forecast: &CameraForecast,
     horizon_ms: impl Fn(SourceId) -> f64,
@@ -236,7 +236,7 @@ impl NativePredictionGrid {
     /// metadata is retried on a future tick without opening a source.
     pub fn advance(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         work: &mut usize,
     ) -> bool {
@@ -250,7 +250,7 @@ impl NativePredictionGrid {
             return false;
         };
         let mut grids = BTreeMap::from([(primary.source, SourceGrids::new(index))]);
-        while self.level < index.ifds.len().min(1 + u16::MAX as usize) {
+        while self.level < index.levels().min(1 + u16::MAX as usize) {
             if *work == 0 {
                 return false;
             }
@@ -287,7 +287,7 @@ impl NativePredictionGrid {
 
     pub fn predict(
         &self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         slots: std::ops::Range<usize>,
         forecast: &CameraForecast,
@@ -336,7 +336,7 @@ struct NativeLevels<'a> {
 }
 
 fn predict(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     forecast: &CameraForecast,
     horizon_ms: impl Fn(SourceId) -> f64,
@@ -356,10 +356,10 @@ fn predict(
         let Some(cog) = sources.get(&input.source) else {
             continue;
         };
-        if cog.ifds.is_empty() || !cog.has_geo_transform() || budget_bytes(input.source) == 0 {
+        if cog.levels() == 0 || !cog.has_geo_transform() || budget_bytes(input.source) == 0 {
             continue;
         }
-        let Ok(crs) = rg_georef::crs_from_geo_keys(&cog.geo_keys) else {
+        let Ok(crs) = rg_georef::crs_from_geo_keys(cog.geo_keys()) else {
             continue;
         };
         let grids = SourceGrids::new(cog);
@@ -411,12 +411,10 @@ fn predict(
                 level_weights(&levels, scale * 1.15, spread).collect()
             };
             for (ifd, weight) in selected {
-                let Some(meta) = cog.ifds.get(usize::from(ifd)) else {
+                let Some(meta) = cog.level(ifd) else {
                     continue;
                 };
-                // Geometry-only Zarr placeholders require an object/shard
-                // lookup in the executor; predicting them would issue offset 0.
-                if meta.tile_byte_counts.is_empty() || input.band >= meta.samples_per_pixel {
+                if input.band >= meta.samples_per_pixel {
                     continue;
                 }
                 let Ok(grid) = grids.get(ifd) else { continue };
@@ -493,8 +491,19 @@ fn predict(
                         if p < 0.01 {
                             continue;
                         }
-                        let Some((key, offset, len, spec)) =
-                            resolve_tile_blocks(cog, binding, tx, ty)
+                        let Some((
+                            key,
+                            rg_format::LocatedBlock {
+                                address:
+                                    rg_format::BlockAddress::Range {
+                                        object,
+                                        offset,
+                                        len,
+                                    },
+                                spec,
+                                ..
+                            },
+                        )) = resolve_tile_blocks(cog, binding, tx, ty)
                         else {
                             continue;
                         };
@@ -505,8 +514,9 @@ fn predict(
                             block: PlannedBlock {
                                 storage: BlockStorage::Whole,
                                 zstd_window: None,
-                                object: ObjectId::ROOT,
+                                object,
                                 fill: None,
+                                sparse: false,
                                 key,
                                 offset,
                                 compressed_len: len,
@@ -627,7 +637,8 @@ mod tests {
             SourceId(5),
             CogIndexBuilder::from_ifds(vec![level(256, 4096), level(128, 900000)])
                 .epsg(3857)
-                .build(),
+                .build()
+                .into(),
         )]);
         let inputs = [InputBinding::auto(SourceId(5), 0)];
         let mut f = forecast();
@@ -684,7 +695,8 @@ mod tests {
                 base,
                 CogIndexBuilder::from_ifds(vec![level(128, 4096), level(64, 100000)])
                     .epsg(3857)
-                    .build(),
+                    .build()
+                    .into(),
             ),
             (
                 other,
@@ -694,7 +706,8 @@ mod tests {
                     level(64, 700000),
                 ])
                 .epsg(3857)
-                .build(),
+                .build()
+                .into(),
             ),
         ]);
         let f = CameraForecast {

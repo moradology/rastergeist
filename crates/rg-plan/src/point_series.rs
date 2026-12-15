@@ -43,7 +43,7 @@ impl SeriesSlot {
     /// a mask IFD tiled differently from its data IFD is still readable here.
     pub fn companions(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
     ) -> Vec<PointCompanion> {
         let Self::Covered(locs) = self else {
@@ -60,20 +60,18 @@ impl SeriesSlot {
             let Some(cog) = sources.get(&read.key.source) else {
                 continue;
             };
-            let Some(dir) = cog.ifds.get(usize::from(point.ifd)) else {
+            let Some(dir) = cog.level(point.ifd) else {
                 *self = Self::Error;
                 return Vec::new();
             };
-            if dir.mask_ifd.is_none() && dir.extra_samples.is_empty() {
+            if cog.mask(point.ifd).is_none() && cog.extras(point.ifd).is_empty() {
                 continue;
             }
-            let spec = BlockSpec::from_ifd(
-                dir,
-                read.key.block_idx,
-                cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-            );
-            let mask = if dir.mask_ifd.is_some() {
-                let Some(m) = point_mask(dir, point.px, point.py) else {
+            let spec = cog
+                .spec(point.ifd, read.key.block_idx)
+                .expect("located block");
+            let mask = if cog.mask(point.ifd).is_some() {
+                let Some(m) = point_mask(cog, point.ifd, point.px, point.py) else {
                     *self = Self::Error;
                     return Vec::new();
                 };
@@ -112,8 +110,11 @@ impl SeriesSlot {
                         row,
                         col,
                         band_offset: c.band_offset,
-                        offset: c.offset,
-                        len: c.len,
+                        address: BlockAddress::Range {
+                            object: rg_core::ObjectId::ROOT,
+                            offset: c.offset,
+                            len: c.len,
+                        },
                     },
                     spec: c.spec,
                 });
@@ -123,7 +124,7 @@ impl SeriesSlot {
     }
 
     pub fn locate(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         x: f64,
         y: f64,
@@ -148,16 +149,16 @@ impl SeriesSlot {
                 (SeriesLevel::Finest, _) => 0,
                 (SeriesLevel::Render, IfdChoice::Fixed(k)) => k,
                 (SeriesLevel::Render, IfdChoice::Auto) => dimensions
-                    .and_then(|dims| cog.ifds.iter().position(|d| (d.width, d.height) == dims))
+                    .and_then(|dims| cog.iter().position(|d| (d.width, d.height) == dims))
                     .map_or(primary_ifd, |i| i as u16),
             };
-            let Some(dir) = cog.ifds.get(idx as usize) else {
+            let Some(dir) = cog.level(idx) else {
                 return Self::Error;
             };
             if !cog.has_geo_transform() || b.band >= dir.samples_per_pixel {
                 return Self::Error;
             }
-            let Ok(crs) = rg_georef::crs_from_geo_keys(&cog.geo_keys) else {
+            let Ok(crs) = rg_georef::crs_from_geo_keys(cog.geo_keys()) else {
                 return Self::Error;
             };
             let loc = CrsModel::WEB_MERCATOR
@@ -190,8 +191,8 @@ struct PointMask<'a> {
     col: u32,
 }
 
-fn point_mask(dir: &rg_format::IfdMeta, px: u32, py: u32) -> Option<PointMask<'_>> {
-    let mask = composite::eligible_mask(dir)?;
+fn point_mask(source: &SourceIndex, level: u16, px: u32, py: u32) -> Option<PointMask<'_>> {
+    let mask = source.eligible_mask(level)?;
     let (tw, th) = (mask.tile_width, mask.tile_height);
     if tw == 0 || th == 0 || px / tw >= mask.tiles_across || py / th >= mask.tiles_down {
         return None;
@@ -210,7 +211,7 @@ fn point_mask(dir: &rg_format::IfdMeta, px: u32, py: u32) -> Option<PointMask<'_
 
 impl Plan {
     pub fn build_point_series(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[Vec<InputBinding>],
         x: f64,
         y: f64,
@@ -220,7 +221,7 @@ impl Plan {
     }
 
     pub fn build_point_series_with_budget(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[Vec<InputBinding>],
         x: f64,
         y: f64,
@@ -245,12 +246,10 @@ impl Plan {
                         continue;
                     };
                     let cog = &sources[&read.key.source];
-                    let dir = &cog.ifds[point.ifd as usize];
-                    let spec = BlockSpec::from_ifd(
-                        dir,
-                        read.key.block_idx,
-                        cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-                    );
+
+                    let spec = cog
+                        .spec(point.ifd, read.key.block_idx)
+                        .expect("located block");
                     builder.register(
                         BlockDep {
                             input_idx: i as u8,
@@ -263,8 +262,7 @@ impl Plan {
                             block_origin_x: point.px - read.col,
                             block_origin_y: point.py - read.row,
                         },
-                        read.offset,
-                        read.len,
+                        read.address,
                         spec,
                         false,
                     );
@@ -281,8 +279,7 @@ impl Plan {
                                 block_origin_x: point.px - c.read.col,
                                 block_origin_y: point.py - c.read.row,
                             },
-                            c.read.offset,
-                            c.read.len,
+                            c.read.address,
                             c.spec,
                             false,
                         );
@@ -309,9 +306,9 @@ impl Plan {
 mod tests {
     use super::*;
     use cogzilla_codec::{Compression, Predictor};
+    use rg_core::SampleType;
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_format::{MaskBlockLayout, MaskIfdMeta};
-    use rg_core::SampleType;
 
     const SIDE: u32 = 8;
     const TILE: u32 = 4;
@@ -372,16 +369,16 @@ mod tests {
         })
     }
 
-    fn masked(mask: Box<MaskIfdMeta>) -> CogIndex {
+    fn masked(mask: Box<MaskIfdMeta>) -> rg_format::CogIndex {
         let mut ifd = data(1, false, vec![]).build();
         ifd.mask_ifd = Some(mask);
         CogIndexBuilder::from_ifd(ifd).epsg(3857).build()
     }
 
-    fn sources(cogs: Vec<CogIndex>) -> BTreeMap<SourceId, CogIndex> {
+    fn sources(cogs: Vec<rg_format::CogIndex>) -> BTreeMap<SourceId, SourceIndex> {
         cogs.into_iter()
             .enumerate()
-            .map(|(i, c)| (SourceId(i as u32), c))
+            .map(|(i, c)| (SourceId(i as u32), c.into()))
             .collect()
     }
 
@@ -415,7 +412,7 @@ mod tests {
     }
 
     fn series(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: Vec<InputBinding>,
         px: u32,
         py: u32,
@@ -427,7 +424,7 @@ mod tests {
     }
 
     fn series_deps(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: Vec<InputBinding>,
         px: u32,
         py: u32,
@@ -438,7 +435,7 @@ mod tests {
 
     /// Dependencies the aligned render planner registers for the same single pixel.
     fn render_deps(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[ResolvedBinding],
         px: u32,
         py: u32,

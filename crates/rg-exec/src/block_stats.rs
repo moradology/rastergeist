@@ -28,24 +28,17 @@ impl StatsInputs<'_> {
             self.sources.stats(key.source)?
         };
         let view = table.view();
-        let ifd = self
-            .sources
-            .index(key.source)?
-            .ifds
-            .get(usize::from(key.ifd))?;
+        let source = self.sources.index(key.source)?;
+        let ifd = source.level(key.ifd)?;
         let record = view.record(
             usize::from(key.ifd),
             key.block_idx,
             u16::try_from(plane).ok()?,
         )?;
         let level = view.level(usize::from(key.ifd))?;
-        let planes = if ifd.band_layout() == rg_format::BandLayout::Together {
-            ifd.samples_per_pixel
-        } else {
-            1
-        };
+        let planes = source.spec(key.ifd, key.block_idx)?.samples_per_pixel();
         // RGBS describes decoded sample planes. A separate validity IFD has no record here.
-        if ifd.mask_ifd.is_some()
+        if source.mask(key.ifd).is_some()
             || view.planes_per_block != planes
             || (
                 level.width,
@@ -53,7 +46,8 @@ impl StatsInputs<'_> {
                 level.blocks_across,
                 level.blocks_down,
             ) != (ifd.width, ifd.height, ifd.tiles_across, ifd.tiles_down)
-            || u64::from(level.n_records) != ifd.tile_offsets.len() as u64 * u64::from(planes)
+            || u64::from(level.n_records)
+                != source.stats_block_count(key.ifd)? as u64 * u64::from(planes)
             || view.sample_type != ifd.sample_type
             || u64::from(record.total_count) != self.in_image_pixels(key)?
             || record.valid_count.checked_add(record.sentinel_count)? != record.total_count
@@ -72,12 +66,8 @@ impl BlockStats for StatsInputs<'_> {
             return None;
         }
         let (view, r) = self.record(key, plane, false)?;
-        let ifd = self
-            .sources
-            .index(key.source)?
-            .ifds
-            .get(usize::from(key.ifd))?;
-        let jpeg = ifd.encoding().is_lossy();
+        let source = self.sources.index(key.source)?;
+        let jpeg = source.spec(key.ifd, key.block_idx)?.encoding.is_lossy();
         if (jpeg || view.lossy)
             && (view.fingerprint != decoder_fingerprint() || (jpeg && self.external_jpeg))
         {
@@ -113,12 +103,9 @@ impl BlockStats for StatsInputs<'_> {
     ) -> Option<CoarseSketch> {
         let &(_, key, _) = bindings.first()?;
         let cog = self.sources.index(key.source)?;
-        let ifd = cog.ifds.get(usize::from(key.ifd))?;
+        let ifd = cog.level(key.ifd)?;
         let view = self.sources.provisional_stats(key.source)?.view();
-        if !same_nodata(
-            view.nodata,
-            cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-        ) {
+        if !same_nodata(view.nodata, cog.spec(key.ifd, key.block_idx)?.nodata) {
             return None;
         }
         let tiles = u64::from(ifd.tiles_across) * u64::from(ifd.tiles_down);
@@ -133,11 +120,14 @@ impl BlockStats for StatsInputs<'_> {
                 return None;
             }
             self.record(block, plane.into(), true)?;
-            bands.push(if ifd.band_layout() == rg_format::BandLayout::Separate {
-                u16::try_from(u64::from(block.block_idx) / tiles).ok()?
-            } else {
-                plane
-            });
+            bands.push(
+                if cog.spec(key.ifd, key.block_idx)?.band_layout == rg_format::BandLayout::Separate
+                {
+                    u16::try_from(u64::from(block.block_idx) / tiles).ok()?
+                } else {
+                    plane
+                },
+            );
         }
         CoarseSketch::decode(
             view.sketch_bits,
@@ -146,11 +136,8 @@ impl BlockStats for StatsInputs<'_> {
     }
 
     fn in_image_pixels(&self, key: BlockKey) -> Option<u64> {
-        let ifd = self
-            .sources
-            .index(key.source)?
-            .ifds
-            .get(usize::from(key.ifd))?;
+        let source = self.sources.index(key.source)?;
+        let ifd = source.level(key.ifd)?;
         let across = u64::from(ifd.tiles_across);
         let tiles = across * u64::from(ifd.tiles_down);
         let idx = u64::from(key.block_idx).checked_rem(tiles)?;

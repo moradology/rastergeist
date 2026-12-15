@@ -48,14 +48,19 @@ fn checked_index_geometry_and_plane_groups() {
         let spec = z.block_spec(0, 0, None).unwrap();
         assert_eq!(spec.layout, SampleLayout::PlaneSequential { planes: 2 });
         assert_eq!(spec.nodata, Some(65535.));
-        assert_eq!(
-            z.geometry().ifds[0].pixel_to_crs.forward(0., 0.),
-            (10., 28.)
-        );
+        assert_eq!(z.levels()[0].pixel_to_crs.forward(0., 0.), (10., 28.));
         assert_eq!(z.object_key(object).as_deref(), Some(key));
         assert_eq!(z.object_for_key(key), Some(object));
         assert_eq!(z.plane_for(0, 2), Some(0));
-        assert_eq!(z.physical_block(0, 8), Some(0));
+        // Eight spatial chunks per band. Band one shares the first physical chunk.
+        assert_eq!(
+            z.locate(0, 0, 0, 1).map(|b| (b.block_idx, b.band_offset)),
+            Some((0, 1))
+        );
+        assert_eq!(
+            z.locate(0, 0, 0, 2).map(|b| (b.block_idx, b.band_offset)),
+            Some((8, 0))
+        );
         let idx = z.block(0, 2, 0, 2).unwrap();
         assert_eq!(
             idx,
@@ -123,8 +128,8 @@ fn multiscales_group_scopes_keys_and_inherits_crs() {
     v["shape"] = json!([3, 4, 8]);
     levels.insert("s1".into(), v.to_string().into_bytes());
     let z = ZarrIndex::multiscale(group.to_string().as_bytes(), &levels).unwrap();
-    assert_eq!(z.geometry().epsg(), Some(3857));
-    assert_eq!(z.geometry().ifds[1].pixel_to_crs.forward(8., 4.), (16., 0.));
+    assert_eq!(z.epsg(), Some(3857));
+    assert_eq!(z.levels()[1].pixel_to_crs.forward(8., 4.), (16., 0.));
     assert_eq!(z.object_key(ObjectId(3)).as_deref(), Some("s1/0.0.0"));
     assert_eq!(z.object_for_key("s1/0.0.0"), Some(ObjectId(3)));
 }
@@ -182,10 +187,10 @@ fn geozarr_layout_and_ngff_coordinate_transforms_compose_in_index_order() {
     v["attributes"] = json!({});
     let levels = BTreeMap::from([("overview".into(), v.to_string().into_bytes())]);
     let z = ZarrIndex::multiscale(group.to_string().as_bytes(), &levels).unwrap();
-    let a = z.geometry().ifds[0].pixel_to_crs;
+    let a = z.levels()[0].pixel_to_crs;
     assert_eq!(a.forward(0.5, 0.5), (40., -20.));
     assert_eq!(a.forward(1.5, 1.5), (46., -24.));
-    assert_eq!(z.geometry().epsg(), Some(4326));
+    assert_eq!(z.epsg(), Some(4326));
 }
 
 #[test]
@@ -193,11 +198,8 @@ fn billion_chunk_geometry_resolves_the_last_key_without_dense_tile_tables() {
     let mut doc = array();
     doc["shape"] = json!([2, 131072, 131072]);
     let z = parse(&doc);
-    let geometry = z.geometry().full_res();
-    assert!(geometry.retained_meta_bytes() <= 8);
-    let (logical, _) = crate::source::geometry_tile_block_index(geometry, 32767, 32767, 1).unwrap();
+    let logical = z.locate(0, 32767, 32767, 1).unwrap().block_idx;
     assert_eq!(logical, (1 << 30) - 1);
-    assert_eq!(z.physical_block(0, logical), Some(logical));
     let (_, BlockLocation::Unresolved { shard_key, object }) = z.block(0, 32767, 32767, 1).unwrap()
     else {
         panic!("unresolved")

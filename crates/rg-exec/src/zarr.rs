@@ -1,9 +1,10 @@
 //! Resolve the visible part of a Zarr chunk directory before data admission.
-//! The geometry plan uses the same tile footprints as TIFF. No shard offset
-//! escapes this module until its index and object extent have been checked.
+//! Physical dependencies are final before directory pages are requested.
 use super::*;
 use rg_core::ObjectId;
-use rg_format::{BlockLocation, BlockSpec, ZarrIndex};
+#[cfg(test)]
+use rg_format::BlockLocation;
+use rg_format::ZarrIndex;
 use std::ops::Range;
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
@@ -76,14 +77,11 @@ pub(super) struct ZarrSources {
     bases: BTreeMap<SourceId, String>,
     documents: BTreeMap<(SourceId, String), PackedObject>,
     snapshots: BTreeMap<String, PackedObject>,
-    pub(super) ready: BTreeMap<SourceId, ZarrIndex>,
+
     objects: BTreeMap<(SourceId, ObjectId), ObjectMeta>,
 }
 
 impl ZarrSources {
-    pub(super) fn contains(&self, source: SourceId) -> bool {
-        self.loading.contains_key(&source) || self.ready.contains_key(&source)
-    }
     pub(super) fn discovering(&self, source: SourceId) -> bool {
         self.loading.contains_key(&source)
     }
@@ -91,178 +89,16 @@ impl ZarrSources {
         self.bases.remove(&source);
         self.documents.retain(|(s, _), _| *s != source);
         let had_loading = self.loading.remove(&source).is_some();
-        let had_ready = self.ready.remove(&source).is_some();
+
         self.objects.retain(|(s, _), _| *s != source);
-        had_loading || had_ready
+        had_loading
     }
-    pub(super) fn bind_geometry(
-        &self,
-        plan: &mut Plan,
-        pages: &mut ShardPages,
-        format: PixelFormat,
-        budget: usize,
-    ) -> Result<(), PlanError> {
-        if self.ready.is_empty()
-            || !plan
-                .blocks
-                .keys()
-                .any(|k| self.ready.contains_key(&k.source))
-        {
-            return Ok(());
-        }
-        let geometry_blocks = std::mem::take(&mut plan.blocks);
-        plan.block_to_units.clear();
-        for unit in &mut plan.units {
-            for dep in &mut unit.deps {
-                let k = dep.block;
-                if let Some(index) = self.ready.get(&k.source) {
-                    let level = &index.geometry().ifds[k.ifd as usize];
-                    let band = match level.band_layout() {
-                        rg_format::BandLayout::Separate => {
-                            (k.block_idx / (level.tiles_across * level.tiles_down)) as u16
-                        }
-                        rg_format::BandLayout::Together => dep.band_offset,
-                    };
-                    dep.band_offset = index
-                        .plane_for(k.ifd, band)
-                        .ok_or(PlanError::InvalidBand(k.source, k.ifd, band))?;
-                    dep.block.block_idx = index
-                        .physical_block(k.ifd, k.block_idx)
-                        .ok_or(PlanError::InvalidNativeTile("invalid Zarr chunk"))?;
-                }
-                let pb = plan.blocks.entry(dep.block).or_insert_with(|| {
-                    let block = &geometry_blocks[&k];
-                    rg_plan::PlannedBlock {
-                        storage: block.storage,
-                        zstd_window: block.zstd_window,
-                        key: dep.block,
-                        object: block.object,
-                        offset: block.offset,
-                        compressed_len: block.compressed_len,
-                        spec: block.spec,
-                        needed_rows: block.needed_rows,
-                        fill: block.fill,
-                        total_uses: 0,
-                        use_positions: Vec::new(),
-                    }
-                });
-                if pb.use_positions.last() != Some(&unit.order_idx) {
-                    pb.use_positions.push(unit.order_idx);
-                    pb.total_uses += 1;
-                    plan.block_to_units
-                        .entry(dep.block)
-                        .or_default()
-                        .push(unit.id);
-                }
-            }
-        }
-        for (key, pb) in &mut plan.blocks {
-            let Some(index) = self.ready.get(&key.source) else {
-                continue;
-            };
-            let physical = key.block_idx;
-            pb.storage = rg_plan::BlockStorage::Whole;
-            pb.zstd_window = None;
-            pb.spec = index
-                .block_spec(key.ifd, physical, None)
-                .ok_or(PlanError::InvalidNativeTile("invalid Zarr chunk spec"))?;
-            // All Zarr codecs publish complete chunks. This is especially important
-            // for checksummed chunks and for planes which appear late in file order.
-            pb.needed_rows = pb.spec.height;
-            let loc = index
-                .block_by_index(key.ifd, physical)
-                .ok_or(PlanError::InvalidNativeTile("invalid Zarr location"))?;
-            if let BlockLocation::Unresolved { object, .. } = loc {
-                pb.object = object;
-                pb.compressed_len = 0;
-                pages.entry((key.source, object)).or_default().push(*key);
-            } else {
-                bind_location(pb, loc)?;
-            }
-        }
-        // A physical chunk can hold several logical bands. Recheck the true
-        // admission footprint after replacing the geometry-only descriptors.
-        for unit in &plan.units {
-            let needed = unit
-                .block_keys()
-                .iter()
-                .try_fold(unit.output_bytes(format), |n, k| {
-                    n.checked_add(plan.blocks[k].storage_bytes())
-                });
-            if needed.is_none_or(|size| size > budget) {
-                return Err(PlanError::BudgetInfeasible {
-                    needed: needed.unwrap_or(usize::MAX),
-                    budget,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-fn bind_location(pb: &mut rg_plan::PlannedBlock, loc: BlockLocation) -> Result<(), PlanError> {
-    match loc {
-        BlockLocation::Data {
-            object,
-            offset,
-            len,
-        } => {
-            pb.object = object;
-            pb.offset = offset;
-            pb.compressed_len = len;
-        }
-        BlockLocation::Fill { value } => {
-            pb.fill = Some(value.ok_or(PlanError::InvalidNativeTile(
-                "Zarr chunk lacks its fill sample",
-            ))?);
-            pb.offset = 0;
-            pb.compressed_len = 0;
-        }
-        BlockLocation::Unresolved { .. } => {
-            return Err(PlanError::InvalidNativeTile(
-                "Zarr index did not resolve chunk",
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn filled_block(
-    spec: BlockSpec,
-    mut buf: Vec<u8>,
-    value: f64,
-) -> Result<DecodedBlock, FormatError> {
-    use rg_core::{ByteOrder, SampleType};
-    let bits = match spec.sample_type {
-        SampleType::Uint8 => u64::from(value as u8),
-        SampleType::Int8 => u64::from(value as i8 as u8),
-        SampleType::Uint16 => u64::from(value as u16),
-        SampleType::Int16 => u64::from(value as i16 as u16),
-        SampleType::Uint32 => u64::from(value as u32),
-        SampleType::Int32 => u64::from(value as i32 as u32),
-        SampleType::Float32 => u64::from((value as f32).to_bits()),
-        SampleType::Float64 => value.to_bits(),
-        _ => return Err(FormatError::FailedBlock),
-    };
-    let n = spec.bytes_per_sample();
-    let mut sample = bits.to_le_bytes();
-    if spec.byte_order == ByteOrder::Big {
-        sample[..n].reverse();
-    }
-    buf.resize(spec.total_decoded_bytes()?, 0);
-    for dest in buf.chunks_exact_mut(n) {
-        dest.copy_from_slice(&sample[..n]);
-    }
-    Ok(DecodedBlock {
-        spec,
-        buf,
-        stride: spec.row_stride_bytes()?,
-        height: spec.height,
-        rows: spec.height,
-    })
 }
 
 impl Engine {
+    pub(super) fn is_zarr(&self, id: SourceId) -> bool {
+        self.zarr.discovering(id) || self.sources.zarr(id).is_some()
+    }
     /// Declare a live array or multiscales group before submitting its first query.
     pub fn declare_zarr(&mut self, source: SourceId) {
         if !self.sources.is_ready(source) {
@@ -334,33 +170,25 @@ impl Engine {
         );
         true
     }
-    pub fn register_index(&mut self, source: SourceId, index: rg_format::SourceIndex) {
-        match index {
-            rg_format::SourceIndex::Tiff(index) => self.register_source_index(source, index),
-            rg_format::SourceIndex::Zarr(index) => self.register_zarr_source(source, index),
-        }
-    }
-
     pub fn register_zarr_source(&mut self, source: SourceId, index: ZarrIndex) {
         let had_loading = self.zarr.loading.remove(&source).is_some();
-        let had_ready = self.zarr.ready.remove(&source).is_some();
+        let had_ready = self.sources.zarr(source).is_some();
         if had_ready {
             self.zarr.objects.retain(|(id, _), _| *id != source);
         }
         self.zarr.documents.retain(|(id, _), _| *id != source);
         let replaced = self
             .sources
-            .install_external(source, index.geometry().clone());
+            .install_external(source, SourceIndex::Zarr(index));
         if had_loading || had_ready || replaced {
             self.source_replaced(source);
         }
-        self.zarr.ready.insert(source, index);
     }
     pub fn object_key(&self, source: SourceId, object: ObjectId) -> Option<String> {
         if let Some(state) = self.zarr.loading.get(&source) {
             return state.key(object);
         }
-        self.zarr.ready.get(&source)?.object_key(object)
+        self.sources.zarr(source)?.object_key(object)
     }
     pub fn set_object_size(&mut self, source: SourceId, object: ObjectId, size: u64) {
         self.zarr.objects.entry((source, object)).or_default().size = Some(size);
@@ -385,7 +213,7 @@ impl Engine {
         object: ObjectId,
         snap: PackedObject,
     ) -> Option<bool> {
-        let index = self.zarr.ready.get_mut(&source)?;
+        let index = self.sources.zarr_mut(source)?;
         let expected = index.index_range(object, snap.size).ok()?;
         if snap.offset != expected.start || snap.bytes.len() as u64 != expected.end - expected.start
         {
@@ -508,7 +336,7 @@ impl Engine {
                     && budget.foreground_fits(self.network.origin(source))
             });
         if let Some((source, object)) = pending {
-            let index = &self.zarr.ready[&source];
+            let index = self.sources.zarr(source).expect("pending shard source");
             if let Some(base) = self.zarr.bases.get(&source)
                 && let Some(key) = index.object_key(object)
                 && let Some(snap) = self.zarr.snapshots.remove(&format!("{base}/{key}"))
@@ -534,8 +362,21 @@ impl Engine {
                 .and_then(|m| m.size);
             let range = match size {
                 None if waiting_size => 0..0,
-                None => 0..u64::from(self.zarr.ready[&source].index_prefix(object).unwrap_or(0)), // HEAD for an unknown end index.
-                Some(size) => match self.zarr.ready[&source].index_range(object, size) {
+                None => {
+                    0..u64::from(
+                        self.sources
+                            .zarr(source)
+                            .expect("pending shard source")
+                            .index_prefix(object)
+                            .unwrap_or(0),
+                    )
+                } // HEAD for an unknown end index.
+                Some(size) => match self
+                    .sources
+                    .zarr(source)
+                    .expect("pending shard source")
+                    .index_range(object, size)
+                {
                     Ok(r) if r.is_empty() => {
                         if let Err(e) = self.install_visible_index(source, object, size, &[]) {
                             return Some(self.fail_query(e));
@@ -561,17 +402,21 @@ impl Engine {
         let Some(run) = q.phase.run_mut() else {
             return Ok(());
         };
-        let index = &self.zarr.ready[&source];
+        let index = self.sources.zarr(source).expect("pending shard source");
         for key in keys {
             let loc = index
-                .block_by_index(key.ifd, key.block_idx)
+                .address(key.ifd, key.block_idx)
                 .ok_or(FormatError::FailedBlock)?;
             let pb = run
                 .plan
                 .blocks
                 .get_mut(&key)
                 .ok_or(FormatError::FailedBlock)?;
-            bind_location(pb, loc)?;
+            pb.resolve_address(object, loc)?;
+            if pb.sparse {
+                run.remove_sparse_block(key);
+                continue;
+            }
             q.stats.total_planned_block_bytes += u64::from(pb.compressed_len);
             if let Some(sim) = &mut q.stats.min_sim {
                 sim.total_compressed_bytes += u64::from(pb.compressed_len);
@@ -586,9 +431,8 @@ impl Engine {
         size: u64,
         bytes: &[u8],
     ) -> Result<(), ExecError> {
-        self.zarr
-            .ready
-            .get_mut(&source)
+        self.sources
+            .zarr_mut(source)
             .ok_or(FormatError::FailedBlock)?
             .install_shard(object, size, bytes)?;
         self.resolve_page(source, object)
@@ -627,9 +471,8 @@ impl Engine {
             if let Some(q) = &mut self.query {
                 q.staged_shards.remove(&(source, object));
             }
-            self.zarr
-                .ready
-                .get_mut(&source)
+            self.sources
+                .zarr_mut(source)
                 .ok_or(FormatError::FailedBlock)?
                 .mark_missing(object)?;
             if was_data {
@@ -677,9 +520,8 @@ impl Engine {
                 || (obj.require_validator || obj.validator.is_some()) && meta.validator.is_none()
             {
                 let packed = obj.packed;
-                self.zarr
-                    .ready
-                    .get_mut(&source)
+                self.sources
+                    .zarr_mut(source)
                     .ok_or(FormatError::FailedBlock)?
                     .forget_shard(object);
                 self.zarr.objects.remove(&(source, object));
@@ -906,6 +748,56 @@ mod tests {
         })
     }
 
+    #[test]
+    fn missing_v2_null_fill_is_sparse_on_cold_and_warm_queries() {
+        let index = ZarrIndex::parse(
+            br#"{
+            "zarr_format":2, "shape":[1,1], "chunks":[1,1], "dtype":"|u1",
+            "order":"C", "filters":null, "compressor":null, "fill_value":null
+        }"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new(Config::default());
+        engine.register_zarr_source(SourceId(1), index);
+        for expected_heads in [1, 0] {
+            submit(&mut engine);
+            let mut heads = 0;
+            let mut result = None;
+            for _ in 0..30 {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::Fetch { id, len, .. } => {
+                        assert_eq!(len, 0, "sparse chunks must never issue a data GET");
+                        heads += 1;
+                        let meta = ResponseMeta {
+                            status: 404,
+                            content_range_start: None,
+                            content_range_end_inclusive: None,
+                            content_length: Some(0),
+                            complete_length: None,
+                            validator: None,
+                        };
+                        engine.response_begin(id, &meta).unwrap();
+                        engine.fetch_end(id, Ok(()));
+                    }
+                    Action::Emit { token, data, .. } => {
+                        let plan = engine.query.as_ref().unwrap().plan().unwrap();
+                        assert!(plan.blocks.is_empty());
+                        assert!(plan.block_to_units.is_empty());
+                        assert!(plan.units.iter().all(|u| u.deps.is_empty()));
+                        result = Some(f32::from_le_bytes(data[..4].try_into().unwrap()));
+                        engine.release(token);
+                    }
+                    Action::Done { .. } => break,
+                    Action::Yield => (),
+                    other => panic!("unexpected action {other:?}"),
+                }
+            }
+            assert!(engine.query.is_none());
+            assert!(result.unwrap().is_nan());
+            assert_eq!(heads, expected_heads);
+        }
+    }
+
     fn next_fetch(engine: &mut Engine, expected: (u64, u64)) -> FetchId {
         for _ in 0..30 {
             match engine.poll(WorkBudget::UNLIMITED) {
@@ -990,7 +882,13 @@ mod tests {
         let mut engine = packed_shard(vec![0xff; 16]);
         let head = next_fetch(&mut engine, (0, 0));
         engine.response_begin(head, &head_meta(18, "v1")).unwrap();
-        let location = |e: &Engine| e.zarr.ready[&SourceId(1)].block_by_index(0, 0).unwrap();
+        let location = |e: &Engine| {
+            e.sources
+                .zarr(SourceId(1))
+                .unwrap()
+                .block_by_index(0, 0)
+                .unwrap()
+        };
         assert!(matches!(
             location(&engine),
             BlockLocation::Unresolved { .. }
@@ -1106,20 +1004,14 @@ mod tests {
             ifd: 0,
             band,
         });
-        let mut plan = Plan::build(
-            &BTreeMap::from([(source, index.geometry().clone())]),
+        let plan = Plan::build(
+            &BTreeMap::from([(source, SourceIndex::Zarr(index))]),
             &inputs,
             Rect::new(0, 0, 3, 2),
             1,
             256,
         )
         .unwrap();
-        let mut metadata = ZarrSources::default();
-        metadata.ready.insert(source, index);
-        let mut pages = ShardPages::new();
-        metadata
-            .bind_geometry(&mut plan, &mut pages, PixelFormat::Rgba8, 256)
-            .unwrap();
         assert_eq!(plan.blocks.len(), 1);
         let block = plan.blocks.values().next().unwrap();
         assert_eq!(block.key.block_idx, 1);
@@ -1195,7 +1087,10 @@ mod tests {
             } => {
                 assert_eq!(s, source);
                 assert_eq!(object, ObjectId::ROOT);
-                assert_eq!(engine.object_key(source, object).as_deref(), Some("zarr.json"));
+                assert_eq!(
+                    engine.object_key(source, object).as_deref(),
+                    Some("zarr.json")
+                );
                 id
             }
             other => panic!("expected root Fetch, got {other:?}"),
@@ -1223,8 +1118,16 @@ mod tests {
         }
         assert_eq!(inflight.len(), MAX_CONCURRENT_CHILD_METADATA);
         assert_eq!(
-            inflight.iter().map(|(_, _, k)| k.as_str()).collect::<Vec<_>>(),
-            vec!["s0/zarr.json", "s1/zarr.json", "s2/zarr.json", "s3/zarr.json"]
+            inflight
+                .iter()
+                .map(|(_, _, k)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "s0/zarr.json",
+                "s1/zarr.json",
+                "s2/zarr.json",
+                "s3/zarr.json"
+            ]
         );
 
         // 3. Complete children out of order (s3 and s1 first), triggering s4 and s5 while s0 and s2 remain in flight.
@@ -1255,8 +1158,16 @@ mod tests {
         }
         assert_eq!(inflight.len(), MAX_CONCURRENT_CHILD_METADATA);
         assert_eq!(
-            inflight.iter().map(|(_, _, k)| k.as_str()).collect::<Vec<_>>(),
-            vec!["s0/zarr.json", "s2/zarr.json", "s4/zarr.json", "s5/zarr.json"]
+            inflight
+                .iter()
+                .map(|(_, _, k)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "s0/zarr.json",
+                "s2/zarr.json",
+                "s4/zarr.json",
+                "s5/zarr.json"
+            ]
         );
 
         // 4. Complete remaining children in reverse order (s5, s4, s2, s0).
@@ -1267,14 +1178,9 @@ mod tests {
 
         // 5. Discovery completes deterministically with the exact same multiscale geometry.
         assert!(!engine.zarr.discovering(source));
-        let ready = engine.zarr.ready.get(&source).expect("zarr index ready");
-        assert_eq!(ready.geometry().ifds.len(), expected.geometry().ifds.len());
-        for (actual_ifd, expected_ifd) in ready
-            .geometry()
-            .ifds
-            .iter()
-            .zip(expected.geometry().ifds.iter())
-        {
+        let ready = engine.sources.zarr(source).expect("zarr index ready");
+        assert_eq!(ready.levels().len(), expected.levels().len());
+        for (actual_ifd, expected_ifd) in ready.levels().iter().zip(expected.levels().iter()) {
             assert_eq!(
                 (actual_ifd.width, actual_ifd.height),
                 (expected_ifd.width, expected_ifd.height)
@@ -1325,7 +1231,7 @@ mod tests {
         engine.register_zarr_source(source, ready_index);
         assert!(engine.fetches.is_empty());
         assert!(!engine.zarr.discovering(source));
-        assert!(engine.zarr.ready.contains_key(&source));
+        assert!(engine.sources.zarr(source).is_some());
     }
 
     #[test]
@@ -1413,14 +1319,22 @@ mod tests {
                     }
                 }
                 Action::Yield => continue,
-                other @ Action::Failed { .. } => panic!("query should recover, not fail: {other:?}"),
+                other @ Action::Failed { .. } => {
+                    panic!("query should recover, not fail: {other:?}")
+                }
                 other => panic!("unexpected action during live recovery: {other:?}"),
             }
         }
-        assert_eq!(live_fetches, vec!["zarr.json", "s0/zarr.json", "s1/zarr.json"]);
+        assert_eq!(
+            live_fetches,
+            vec!["zarr.json", "s0/zarr.json", "s1/zarr.json"]
+        );
         assert!(!engine.zarr.discovering(source));
-        let ready = engine.zarr.ready.get(&source).expect("zarr index ready after live recovery");
-        assert_eq!(ready.geometry().ifds.len(), expected.geometry().ifds.len());
+        let ready = engine
+            .sources
+            .zarr(source)
+            .expect("zarr index ready after live recovery");
+        assert_eq!(ready.levels().len(), expected.levels().len());
     }
 
     #[test]
@@ -1567,7 +1481,11 @@ mod tests {
             group,
             &[crate::page_residency::PagedTile {
                 id: 0,
-                coord: rg_core::TileCoord { ifd: 0, tx: 0, ty: 0 },
+                coord: rg_core::TileCoord {
+                    ifd: 0,
+                    tx: 0,
+                    ty: 0,
+                },
                 rect: Rect::new(0, 0, 1, 1),
                 root: false,
             }],

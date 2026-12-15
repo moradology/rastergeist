@@ -15,6 +15,8 @@ pub mod trajectory;
 
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod source_index_tests;
 
 use std::collections::BTreeMap;
 
@@ -277,11 +279,11 @@ mod tests {
     use super::*;
     use cogzilla_raster::{Affine2D, BandIndex, SampleValue, TileCoord, tile_bounds_3857};
     use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
-    use rg_format::parse_cog;
     use pure_proj::CrsModel;
     use rg_core::{PixelFormat, Rect, r32ui};
     use rg_exec::{Config, OutputSpec};
     use rg_expr::{Expr, Program};
+    use rg_format::parse_cog;
     use rg_kernel::{ColorRamp, ResampleMode};
     use rg_plan::{InputBinding, ReprojTarget};
     use std::path::PathBuf;

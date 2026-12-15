@@ -93,7 +93,7 @@ fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     sources: &crate::sources::SourceTable,
-    zarr: &crate::zarr::ZarrSources,
+
     blocks: &impl BlockRows,
     frame: &mut Frame,
     inputs: &[InputBinding],
@@ -125,14 +125,14 @@ fn inspect(
 
     let levels: Vec<u16> = match inputs[0].ifd {
         IfdChoice::Fixed(i) => vec![i],
-        IfdChoice::Auto => (0..primary_cog.ifds.len() as u16).collect(),
+        IfdChoice::Auto => (0..primary_cog.levels() as u16).collect(),
     };
     'level: for k in levels {
         let Some(primary) = point_block(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
             continue;
         };
         *covered = true;
-        let pd = &primary_cog.ifds[usize::from(k)];
+        let pd = primary_cog.level(k).unwrap();
         let mut locs = Vec::with_capacity(inputs.len());
         locs.push(Some(primary));
         for (i, b) in inputs.iter().enumerate().skip(1) {
@@ -141,7 +141,6 @@ fn inspect(
             let idx = match b.ifd {
                 IfdChoice::Fixed(f) => f,
                 IfdChoice::Auto => cog
-                    .ifds
                     .iter()
                     .position(|d| (d.width, d.height) == (pd.width, pd.height))
                     .map_or(k, |p| p as u16),
@@ -155,7 +154,7 @@ fn inspect(
         // The internal-mask and alpha reads the render pairs with each value,
         // resolved on the logical block grid as point-series drills do. A
         // composite's accumulators apply masks themselves and ignore alpha.
-        let (companions, mut locs) = if matches!(program, QueryProgram::Composite { .. }) {
+        let (companions, locs) = if matches!(program, QueryProgram::Composite { .. }) {
             (Vec::new(), locs)
         } else {
             let mut slot = rg_plan::SeriesSlot::Covered(locs);
@@ -166,14 +165,6 @@ fn inspect(
                 _ => return None,
             }
         };
-        for (binding, loc) in inputs.iter().zip(&mut locs) {
-            if let Some(index) = zarr.ready.get(&binding.source)
-                && let Some(read) = loc.as_mut().and_then(|l| l.block.as_mut())
-            {
-                read.key.block_idx = index.physical_block(read.key.ifd, read.key.block_idx)?;
-                read.band_offset = index.plane_for(read.key.ifd, binding.band)?;
-            }
-        }
         // Companion rows must be resident too, exactly as for a series drill.
         if !locs.iter().flatten().all(|l| resident(blocks, l))
             || !companions.iter().all(|c| {
@@ -476,7 +467,6 @@ impl Engine {
             let mut covered = false;
             let Some(mut hit) = inspect(
                 &self.sources,
-                &self.zarr,
                 &self.blocks,
                 &mut self.frame,
                 inputs,

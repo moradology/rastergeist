@@ -1,25 +1,25 @@
-//! GeoTIFF registration and the pixel-edge coordinate system shared by all renderers.
+//! Raster registration and the pixel-edge coordinate system shared by all renderers.
 use crate::{InputBinding, PlanError};
 use cogzilla_raster::Affine2D;
-use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::SourceId;
 use rg_core::mercator::{WORLD, wrap_near};
+use rg_format::SourceIndex;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 /// A plan's canonical pixel-edge grids for one source. Fixed-level queries
 /// never need to construct the other grids in the pyramid.
 pub struct SourceGrids<'a> {
-    pub cog: &'a CogIndex,
+    pub source: &'a SourceIndex,
     grids: Vec<OnceCell<Result<GeoGrid, &'static str>>>,
 }
 
 impl<'a> SourceGrids<'a> {
-    pub fn new(cog: &'a CogIndex) -> Self {
+    pub fn new(cog: &'a SourceIndex) -> Self {
         Self {
-            cog,
-            grids: (0..cog.ifds.len()).map(|_| OnceCell::new()).collect(),
+            source: cog,
+            grids: (0..cog.levels()).map(|_| OnceCell::new()).collect(),
         }
     }
 
@@ -27,7 +27,7 @@ impl<'a> SourceGrids<'a> {
         self.grids
             .get(usize::from(idx))
             .ok_or("IFD out of range")?
-            .get_or_init(|| GeoGrid::new(self.cog, usize::from(idx)))
+            .get_or_init(|| GeoGrid::new(self.source, usize::from(idx)))
             .as_ref()
             .map_err(|s| *s)
     }
@@ -45,7 +45,7 @@ impl<'a> SourceGrids<'a> {
 }
 
 pub fn source_grids<'a>(
-    sources: &'a BTreeMap<SourceId, CogIndex>,
+    sources: &'a BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
 ) -> Result<BTreeMap<SourceId, SourceGrids<'a>>, PlanError> {
     let mut cache = BTreeMap::new();
@@ -90,12 +90,12 @@ fn rescale(value: f64, from: u32, to: u32) -> f64 {
 }
 
 impl GeoGrid {
-    pub fn new(cog: &CogIndex, idx: usize) -> Result<Self, &'static str> {
-        if !matches!(cog.geo_keys.raster_type.unwrap_or(1), 1 | 2) {
+    pub fn new(cog: &SourceIndex, idx: usize) -> Result<Self, &'static str> {
+        if !matches!(cog.geo_keys().raster_type.unwrap_or(1), 1 | 2) {
             return Err("unknown GTRasterTypeGeoKey");
         }
-        let ifd = &cog.ifds[idx];
-        let base = &cog.ifds[0];
+        let ifd = cog.level_at(idx).ok_or("missing level")?;
+        let base = cog.level(0).ok_or("missing reference")?;
         if ifd.width == 0
             || ifd.height == 0
             || ifd.tile_width == 0
@@ -110,14 +110,9 @@ impl GeoGrid {
         // cogzilla-tiff has already moved Point tiepoints from centers to edges,
         // including both linear terms of a rotated affine. Never shift them again.
         // Larger or same-size sibling images are independent grids, not reduced images.
-        let reference = if ifd.width <= base.width
-            && ifd.height <= base.height
-            && (ifd.width < base.width || ifd.height < base.height)
-        {
-            base
-        } else {
-            ifd
-        };
+        let reference = cog
+            .level(cog.reference_level(idx as u16).ok_or("missing reference")?)
+            .ok_or("missing reference")?;
         let a = reference.pixel_to_crs;
         let sx = f64::from(reference.width) / f64::from(ifd.width);
         let sy = f64::from(reference.height) / f64::from(ifd.height);
@@ -138,7 +133,8 @@ impl GeoGrid {
             base_det: a.a * a.e - a.b * a.d,
             base_size: [reference.width, reference.height],
             tile_shape: (ifd.tile_width, ifd.tile_height),
-            short_last_strip: ifd.is_stripped && ifd.height % ifd.tile_height != 0,
+            short_last_strip: cog.edge(idx as u16) == rg_format::EdgeBlocks::ClippedRows
+                && ifd.height % ifd.tile_height != 0,
             center_x: a
                 .forward(
                     f64::from(reference.width) * 0.5,
@@ -262,13 +258,13 @@ impl GeoGrid {
 /// and periodic CRSs pick the copy nearest the raster. `None` for an unsupported grid (GCPs,
 /// unknown raster type, empty or singular affine) or an out-of-range IFD.
 pub fn source_point_to_pixel(
-    cog: &CogIndex,
+    cog: &SourceIndex,
     ifd: u16,
     crs: &CrsModel,
     x: f64,
     y: f64,
 ) -> Option<(f64, f64)> {
-    if usize::from(ifd) >= cog.ifds.len() {
+    if usize::from(ifd) >= cog.levels() {
         return None;
     }
     let grid = GeoGrid::new(cog, usize::from(ifd)).ok()?;

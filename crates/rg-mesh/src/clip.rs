@@ -176,7 +176,7 @@ impl NativeView {
     pub fn clip_masks(
         &mut self,
         camera: Camera3857,
-        cog: &CogIndex,
+        cog: &SourceIndex,
     ) -> Result<Vec<ClipMask>, PlanError> {
         let (masks, points) = clip_masks(&self.tiles, self.resolved_ifd, camera, cog)?;
         self.proj_points += points;
@@ -191,7 +191,7 @@ pub fn clip_masks(
     tiles: &[TileMesh],
     resolved_ifd: u16,
     camera: Camera3857,
-    cog: &CogIndex,
+    cog: &SourceIndex,
 ) -> Result<(Vec<ClipMask>, u64), PlanError> {
     let pieces = camera.pieces()?;
     let points = Cell::new(0);
@@ -743,6 +743,7 @@ mod tests {
         over.pixel_to_crs = Affine2D::from_gdal([0., 13. / 7., 0., 0., 0., -13. / 7.]);
         over.crs_to_pixel = over.pixel_to_crs.invert().unwrap();
         cog.ifds = vec![base, over].into();
+        let cog = SourceIndex::Tiff(cog);
         let grids = SourceGrids::new(&cog);
         let grid = grids.get(1).unwrap().clone();
         let edge = grid.project_edge(5.5, 0.).0;
@@ -754,7 +755,7 @@ mod tests {
         let points = Cell::new(0);
         let proj = Projection {
             src: Cow::Owned(CrsModel::WEB_MERCATOR),
-            ifd: &cog.ifds[1],
+            ifd: cog.level(1).unwrap(),
             grid: Cow::Owned(grid),
             points: &points,
         };
@@ -780,7 +781,7 @@ mod tests {
         assert_eq!(rows.row(0), [0..6]);
     }
 
-    fn over_forward(cog: &CogIndex, u: f64) -> f64 {
-        cog.ifds[1].pixel_to_crs.forward(u, 0.).0
+    fn over_forward(cog: &SourceIndex, u: f64) -> f64 {
+        cog.level(1).unwrap().pixel_to_crs.forward(u, 0.).0
     }
 }

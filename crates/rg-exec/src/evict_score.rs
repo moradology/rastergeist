@@ -6,7 +6,7 @@ impl Engine {
     fn origin_pricing(
         &self,
         source: SourceId,
-        level: &rg_format::IfdMeta,
+        cost_class: usize,
     ) -> (rg_transport::NetworkCost, f64, f64) {
         let origin = self.network.origin(source).unwrap_or(u32::MAX);
         let net = self.network.estimate(origin);
@@ -18,7 +18,7 @@ impl Engine {
             .get(&origin)
             .copied()
             .unwrap_or(150.0);
-        let decode_us = self.prefetch.decode_us[level.encoding().cost_class()].unwrap_or(0.025);
+        let decode_us = self.prefetch.decode_us[cost_class].unwrap_or(0.025);
         (net, horizon, decode_us)
     }
 
@@ -56,7 +56,7 @@ impl Engine {
             let Some(cog) = self.sources.index(k.source) else {
                 continue;
             };
-            let Some(level) = cog.ifds.get(usize::from(k.ifd)) else {
+            let Some(level) = cog.level(k.ifd) else {
                 continue;
             };
             let across = u64::from(level.tiles_across);
@@ -70,15 +70,15 @@ impl Engine {
                 tx: (spatial % across) as u32,
                 ty: (spatial / across) as u32,
             };
-            let Some(&len) = level.tile_byte_counts.get(k.block_idx as usize) else {
+            let Some((len, class)) = cog.compressed_cost(k.ifd, k.block_idx) else {
                 continue;
             };
-            let (net, horizon, decode) = self.origin_pricing(k.source, level);
+            let (net, horizon, decode) = self.origin_pricing(k.source, class);
             let mut p = self.prefetch.predicted.get(k).copied().unwrap_or(0.);
             if let Some(&seen) = self.prefetch.previous_view.get(k) {
                 let anchor = anchors.entry((k.source, k.ifd)).or_insert_with(|| {
                     let [x, y] = f.anchor?;
-                    let src = rg_georef::crs_from_geo_keys(&cog.geo_keys).ok()?;
+                    let src = rg_georef::crs_from_geo_keys(cog.geo_keys()).ok()?;
                     let (x, y) = pure_proj::CrsModel::WEB_MERCATOR
                         .transformer_to(&src)
                         .point(x, y)
@@ -135,17 +135,14 @@ impl Engine {
         else {
             return 0;
         };
-        let Some(level) = self
+        let Some((len, class)) = self
             .sources
             .index(key.source)
-            .and_then(|i| i.ifds.get(key.ifd as usize))
+            .and_then(|i| i.compressed_cost(key.ifd, key.block_idx))
         else {
             return 0;
         };
-        let Some(&len) = level.tile_byte_counts.get(key.block_idx as usize) else {
-            return 0;
-        };
-        let (net, horizon, decode) = self.origin_pricing(key.source, level);
+        let (net, horizon, decode) = self.origin_pricing(key.source, class);
         let p_back = self.prefetch.previous_view.get(key).map_or(0.0, |&last| {
             f.back_probability(self.clock_ms.unwrap_or(0.0) - last, horizon)
         });
@@ -194,9 +191,8 @@ impl Engine {
             .filter_map(|s| {
                 self.sources
                     .index(s.block.key.source)?
-                    .ifds
-                    .get(s.block.key.ifd as usize)
-                    .map(|l| l.encoding().cost_class())
+                    .spec(s.block.key.ifd, s.block.key.block_idx)
+                    .map(|l| l.encoding.cost_class())
             });
         let Some(codec) = samples.next() else { return };
         if samples.any(|c| c != codec) {

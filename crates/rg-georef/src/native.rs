@@ -5,7 +5,7 @@ use crate::{
 };
 
 use rg_core::{Rect, SourceId, TileCoord};
-use rg_format::{CogIndex, IfdMeta};
+use rg_format::{LevelIndex, SourceIndex};
 use std::collections::BTreeMap;
 
 /// Pixel-edge coordinates in the primary IFD. The rectangle excludes TIFF padding.
@@ -20,7 +20,7 @@ pub struct NativeTileSpec {
 
 impl NativeTileSpec {
     /// Pixel extent of tile `(tx, ty)` in `ifd`, clipped to the image.
-    pub fn physical(ifd: &IfdMeta, tx: u32, ty: u32) -> Rect {
+    pub fn physical(ifd: &LevelIndex, tx: u32, ty: u32) -> Rect {
         let (tw, th) = (ifd.tile_width.max(1), ifd.tile_height.max(1));
         let (x, y) = (tx.saturating_mul(tw), ty.saturating_mul(th));
         Rect::new(
@@ -47,7 +47,14 @@ pub struct NativeLevel {
     pub row_streaming: bool,
 }
 
-pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
+pub fn equivalent_crs(primary: &SourceIndex, other: &SourceIndex) -> bool {
+    use rg_format::GridRegistration::Pixel;
+    if primary.is_pixel_grid() || other.is_pixel_grid() {
+        return match (primary.registration(0), other.registration(0)) {
+            (Pixel { scale: a, y_up: ay }, Pixel { scale: b, y_up: by }) => a == b && ay == by,
+            _ => false,
+        };
+    }
     // Projection models may approximate two distinct datums by the same formula.
     // Preserve EPSG identity when both files supply it (3785 is the legacy Web Mercator code).
     let canonical = |code| if code == 3785 { 3857 } else { code };
@@ -56,8 +63,8 @@ pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
             return false;
         }
     }
-    let a = &primary.geo_keys;
-    let b = &other.geo_keys;
+    let a = primary.geo_keys();
+    let b = other.geo_keys();
     if a.vertical_type != b.vertical_type
         || matches!((a.geodetic_datum, b.geodetic_datum),
         (Some(x), Some(y)) if x != y)
@@ -69,7 +76,7 @@ pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
 
 /// Resolve an explicit primary image level to actual compatible IFDs in input-slot order.
 pub fn resolve_common_grid(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     primary_ifd: u16,
 ) -> Result<NativeLevel, PlanError> {
@@ -82,12 +89,12 @@ pub fn resolve_cached_grid(
     primary_ifd: u16,
 ) -> Result<NativeLevel, PlanError> {
     let first = inputs.first().ok_or(PlanError::NoInputs)?;
-    let primary = grids[&first.source].cog;
+    let primary = grids[&first.source].source;
     let grid = grids[&first.source].require(first.source, primary_ifd)?;
     let mut bindings = Vec::with_capacity(inputs.len());
     let mut row_streaming = true;
     for (slot, input) in inputs.iter().enumerate() {
-        let cog = grids[&input.source].cog;
+        let cog = grids[&input.source].source;
         let mismatch = |reason| PlanError::GridMismatch {
             source_id: input.source,
             primary_ifd,
@@ -97,8 +104,7 @@ pub fn resolve_cached_grid(
             return Err(mismatch("missing or incompatible affine CRS"));
         }
 
-        let (idx, ifd) = cog
-            .ifds
+        let (idx, _) = cog
             .iter()
             .enumerate()
             .find(|(idx, ifd)| {
@@ -120,9 +126,9 @@ pub fn resolve_cached_grid(
             band: input.band,
             ifd: idx as u16,
         });
-        row_streaming &= rg_format::BlockSpec::from_ifd(ifd, 0, None)
-            .caps()
-            .publish_rows;
+        row_streaming &= cog
+            .spec(idx as u16, 0)
+            .is_some_and(|s| s.caps().publish_rows);
     }
     Ok(NativeLevel {
         bindings,

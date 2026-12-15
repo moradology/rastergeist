@@ -12,7 +12,7 @@ use rg_core::{
     WorkBudget,
 };
 use rg_expr::{Expr, Program};
-use rg_format::{CogIndex, SparseParseResult};
+use rg_format::{CogIndex, SourceIndex, SparseParseResult};
 use rg_format::{DecodedBlock, FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
@@ -576,7 +576,7 @@ impl Rendered {
 }
 
 /// Composite inspect/prefetch state staged during composite planning and
-/// installed only after `bind_geometry()` and `simulate_min()` succeeded, so a
+/// installed only after pending page collection and `simulate_min()` succeeded, so a
 /// failed composite plan leaves the published state untouched.
 #[derive(Default)]
 pub(crate) struct CompositeInstall {
@@ -1084,7 +1084,7 @@ impl Engine {
     /// The current source pin for this GET, scoped to the engine's source lifetime.
     pub fn fetch_validator(&self, id: FetchId) -> Option<&str> {
         let f = self.fetches.get(&id)?;
-        if self.zarr.contains(f.source) {
+        if self.is_zarr(f.source) {
             self.zarr_validator(f.source, f.object)
         } else {
             self.sources.validator(f.source)
@@ -1096,7 +1096,7 @@ impl Engine {
         let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
             return Ok(());
         };
-        if self.zarr.contains(source) {
+        if self.is_zarr(source) {
             return self.zarr_response_begin(id, source, meta);
         }
         match self.sources.pin_validator(source, meta) {
@@ -1176,11 +1176,7 @@ impl Engine {
                 "packed source requires response headers before bytes".into(),
             ));
         }
-        if let Some(f) = self
-            .fetches
-            .get(&id)
-            .filter(|f| self.zarr.contains(f.source))
-        {
+        if let Some(f) = self.fetches.get(&id).filter(|f| self.is_zarr(f.source)) {
             if f.phase != rg_transport::FetchPhase::Streaming {
                 return Err(ExecError::RangeContract(
                     id,
@@ -1332,7 +1328,7 @@ impl Engine {
                     }
                     q.codec_headers.prefixes.insert(probe.key, buf);
                 }
-            } else if self.zarr.contains(source) {
+            } else if self.is_zarr(source) {
                 if let Err(e) = self.finish_zarr_metadata(source, object, range, buf)
                     && let Some(q) = &mut self.query
                 {

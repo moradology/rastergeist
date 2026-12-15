@@ -29,10 +29,10 @@
 //! smooth curves at tile scale, which cannot enclose a block's interior
 //! without crossing its stencil. Results are identical to the per-pixel
 //! reference (`exclude_occluded_reference`, used by the differential tests).
-use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::Rect;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend};
+use rg_format::SourceIndex;
 use rg_georef::{PlanError, Point};
 use rg_mesh::*;
 use rg_mesh::{ClipMask, ClipRowsBuilder, Projection};
@@ -57,7 +57,7 @@ pub(crate) struct Occluder {
 
 impl Occluder {
     pub(crate) fn new(
-        cog: &CogIndex,
+        cog: &SourceIndex,
         tiles: &[TileMesh],
         camera: Camera3857,
     ) -> Result<Option<Self>, PlanError> {
@@ -75,7 +75,7 @@ impl Occluder {
             .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
             .clone();
         Ok(Some(Self {
-            src: rg_georef::crs_from_geo_keys(&cog.geo_keys)?,
+            src: rg_georef::crs_from_geo_keys(cog.geo_keys())?,
             grid,
             bbox,
         }))
@@ -443,7 +443,7 @@ fn setup<'p>(mesh: &TileMesh, camera: Camera3857, occluders: &[&'p Occluder]) ->
 pub(crate) fn exclude_occluded(
     mask: ClipMask,
     mesh: &TileMesh,
-    cog: &CogIndex,
+    cog: &SourceIndex,
     ifd: u16,
     camera: Camera3857,
     occluders: &[&Occluder],
@@ -496,7 +496,7 @@ pub(crate) fn exclude_occluded(
 pub(crate) fn exclude_occluded_reference(
     mask: ClipMask,
     mesh: &TileMesh,
-    cog: &CogIndex,
+    cog: &SourceIndex,
     ifd: u16,
     camera: Camera3857,
     occluders: &[&Occluder],

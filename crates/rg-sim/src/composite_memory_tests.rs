@@ -1,8 +1,8 @@
 //! Exercise a full 1024² accumulator under enough pressure to evict decoded scenes.
 use super::*;
-use rg_format::parse_cog;
 use rg_exec::{Camera3857, CompositeOp, Config, MosaicScene};
 use rg_expr::{Expr, Program};
+use rg_format::parse_cog;
 use rg_plan::InputBinding;
 
 #[test]
@@ -582,8 +582,8 @@ fn fifty_scene_median_flat_across_native_export_sizes() {
 
 #[test]
 fn median_rejects_unstreamable_stack_before_fetch() {
-    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_core::{CompositeKind, Rect};
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use rg_plan::{CompositeGrid, NativeTileSpec, Plan, PlanError};
     use std::collections::BTreeMap;
     let side = 1024;
@@ -595,7 +595,7 @@ fn median_rejects_unstreamable_stack_before_fetch() {
     ifd.sample_type = rg_core::SampleType::Uint8;
     let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
     let sources: BTreeMap<_, _> = (0..MEDIAN_SCENES)
-        .map(|t| (SourceId(t), cog.clone()))
+        .map(|t| (SourceId(t), cog.clone().into()))
         .collect();
     let scenes: Vec<_> = sources
         .keys()

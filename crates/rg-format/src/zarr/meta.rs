@@ -4,16 +4,14 @@ use super::{
     shard::{Entries, IndexLayout},
 };
 use crate::{
-    BlockLocation, BlockSpec, CogIndex, FormatError, GeoKeys, Georef, IfdMeta, SampleLayout,
-    TiffByteOrder,
+    BlockAddress, BlockLocation, BlockSpec, FormatError, GeoKeys, Georef, LevelIndex, LocatedBlock,
+    SampleLayout,
 };
-use cogzilla_codec::{BlockLayout, PlanarConfig, Predictor};
 use cogzilla_raster::{Affine2D, SampleType, is_geographic_epsg};
 use rg_core::{ByteOrder, ObjectId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::Arc,
 };
 
 type Result<T> = std::result::Result<T, FormatError>;
@@ -32,7 +30,6 @@ struct Array {
     object_base: u32,
     objects: u32,
     blocks: u32,
-    geometry_blocks: u32,
     separator: char,
     key_prefix: bool,
     index: Option<IndexLayout>,
@@ -50,7 +47,9 @@ enum Shard {
 
 #[derive(Debug, Clone)]
 pub struct ZarrIndex {
-    geometry: CogIndex,
+    pub(crate) levels: Vec<LevelIndex>,
+    pub(crate) geo_keys: GeoKeys,
+    pub(crate) georef: Georef,
     arrays: Vec<Array>,
     shards: BTreeMap<ObjectId, Shard>,
 }
@@ -176,25 +175,7 @@ pub(super) fn parse_hex_fill(hex: &str, dtype: SampleType) -> Result<f64> {
 }
 
 pub(super) fn validate_fill_value(n: f64, dtype: SampleType) -> Result<f64> {
-    let valid = match dtype {
-        SampleType::Int8 => f64::from(n as i8) == n,
-        SampleType::Uint8 => f64::from(n as u8) == n,
-        SampleType::Int16 => f64::from(n as i16) == n,
-        SampleType::Uint16 => f64::from(n as u16) == n,
-        SampleType::Int32 => f64::from(n as i32) == n,
-        SampleType::Uint32 => f64::from(n as u32) == n,
-        SampleType::Float32 => !n.is_finite() || (n as f32).is_finite(),
-        SampleType::Float64 => true,
-        _ => false,
-    };
-    if !valid {
-        return Err(Zarr("fill value outside dtype range"));
-    }
-    Ok(if dtype == SampleType::Float32 {
-        f64::from(n as f32)
-    } else {
-        n
-    })
+    crate::source::typed_fill(n, dtype).ok_or(Zarr("fill value outside dtype range"))
 }
 
 /// Numeric v3 arrays require a fill value representable by their declared
@@ -318,8 +299,11 @@ impl ZarrIndex {
     }
 
     fn build(sources: Vec<(String, Value, Value)>, group_attrs: &Value) -> Result<Self> {
+        if sources.len() > u16::MAX as usize + 1 {
+            return Err(Zarr("too many raster levels"));
+        }
         let mut arrays = Vec::new();
-        let mut ifds = Vec::new();
+        let mut levels = Vec::new();
         let mut object_count = 0u32;
         let mut common_epsg = None;
         let mut georef = Georef::None;
@@ -327,7 +311,7 @@ impl ZarrIndex {
             let base = object_count
                 .checked_add(1)
                 .ok_or(Zarr("too many shard objects"))?;
-            let (array, ifd, epsg, spatial) = if doc["zarr_format"].as_u64() == Some(2) {
+            let (array, level, epsg, spatial) = if doc["zarr_format"].as_u64() == Some(2) {
                 Array::parse_v2(path, &doc, group_attrs, &dataset, base)?
             } else {
                 Array::parse(path, &doc, group_attrs, &dataset, base)?
@@ -335,15 +319,15 @@ impl ZarrIndex {
             object_count = object_count
                 .checked_add(array.objects)
                 .ok_or(Zarr("too many shard objects"))?;
-            if let Some(first) = ifds.first() {
-                let first: &IfdMeta = first;
-                if first.samples_per_pixel != ifd.samples_per_pixel
-                    || first.sample_type != ifd.sample_type
+            if let Some(first) = levels.first() {
+                let first: &LevelIndex = first;
+                if first.samples_per_pixel != level.samples_per_pixel
+                    || first.sample_type != level.sample_type
                     || common_epsg != epsg
                 {
                     return Err(Zarr("incompatible multiscale levels"));
                 }
-                if ifd.width > first.width || ifd.height > first.height {
+                if level.width > first.width || level.height > first.height {
                     return Err(Zarr("first dataset must be full resolution"));
                 }
             } else {
@@ -353,7 +337,7 @@ impl ZarrIndex {
                 }
             }
             arrays.push(array);
-            ifds.push(ifd);
+            levels.push(level);
         }
         let mut geo_keys = GeoKeys::default();
         geo_keys.raster_type = Some(1);
@@ -366,40 +350,48 @@ impl ZarrIndex {
                 geo_keys.model_type = Some(1);
             }
         }
-        let nodata = arrays[0].nodata;
-        let geometry = CogIndex {
-            byte_order: ifds[0].layout.byte_order,
-            is_bigtiff: false,
-            georef,
-            rpc: None,
-            main_ifd_offset: 0,
-            ifd_offsets: Vec::new(),
-            nodata: nodata.map(|v| v as f32),
-            nodata_f64: nodata,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: Vec::new(),
-            offsets: Vec::new(),
-            scales_f64: Vec::new(),
-            offsets_f64: Vec::new(),
-            band_metadata: Vec::new(),
-            band_descriptions: Vec::new(),
-            color_map: None,
-            geo_keys,
-            ifds: Arc::from(ifds),
-        };
         Ok(Self {
-            geometry,
+            levels,
+            geo_keys,
+            georef,
             arrays,
             shards: BTreeMap::new(),
         })
     }
 
-    pub fn geometry(&self) -> &CogIndex {
-        &self.geometry
+    pub fn levels(&self) -> &[LevelIndex] {
+        &self.levels
     }
-
+    pub fn epsg(&self) -> Option<u16> {
+        self.geo_keys
+            .projected_cs_type
+            .or(self.geo_keys.geographic_type)
+    }
+    pub(crate) fn retained_meta_bytes(&self) -> u64 {
+        let mut bytes = size_of::<Self>()
+            + self.levels.capacity() * size_of::<LevelIndex>()
+            + self.arrays.capacity() * size_of::<Array>();
+        for a in &self.arrays {
+            bytes += a.path.capacity()
+                + [
+                    &a.shape,
+                    &a.chunk,
+                    &a.chunk_grid,
+                    &a.chunks_per_shard,
+                    &a.shard_grid,
+                ]
+                .iter()
+                .map(|v| v.capacity() * 4)
+                .sum::<usize>();
+        }
+        for shard in self.shards.values() {
+            bytes += size_of::<(ObjectId, Shard)>();
+            if let Shard::Present(v) = shard {
+                bytes += v.capacity() * size_of::<Option<(u64, u32)>>();
+            }
+        }
+        bytes as u64
+    }
     fn array_for(&self, object: ObjectId) -> Option<&Array> {
         let i = self
             .arrays
@@ -532,16 +524,19 @@ impl ZarrIndex {
         Some(plane)
     }
 
-    /// Convert the geometry planner's logical band tile into a unique physical chunk index.
-    pub fn physical_block(&self, level: u16, geometry_idx: u32) -> Option<u32> {
+    pub fn locate(&self, level: u16, bx: u32, by: u32, band: u16) -> Option<LocatedBlock> {
         let a = self.arrays.get(usize::from(level))?;
-        let ifd = &self.geometry.ifds[usize::from(level)];
-        if geometry_idx >= a.geometry_blocks {
+        if bx >= a.chunk_grid[a.x] || by >= a.chunk_grid[a.y] {
             return None;
         }
-        let spatial = ifd.tiles_across * ifd.tiles_down;
-        let (group, _) = a.chunk_plane((geometry_idx / spatial) as u16)?;
-        Some(group * spatial + geometry_idx % spatial)
+        let (group, band_offset) = a.chunk_plane(band)?;
+        let block_idx = (group * a.chunk_grid[a.y] + by) * a.chunk_grid[a.x] + bx;
+        Some(LocatedBlock {
+            block_idx,
+            band_offset,
+            spec: self.block_spec(level, block_idx, None)?,
+            address: self.address(level, block_idx)?,
+        })
     }
 
     pub fn block(&self, level: u16, bx: u32, by: u32, band: u16) -> Option<(u32, BlockLocation)> {
@@ -555,6 +550,25 @@ impl ZarrIndex {
     }
 
     pub fn block_by_index(&self, level: u16, idx: u32) -> Option<BlockLocation> {
+        Some(match self.address(level, idx)? {
+            BlockAddress::Range {
+                object,
+                offset,
+                len,
+            } => BlockLocation::Data {
+                object,
+                offset,
+                len,
+            },
+            BlockAddress::Pending { page: object } => BlockLocation::Unresolved {
+                object,
+                shard_key: self.object_key(object)?,
+            },
+            BlockAddress::Fill { value } => BlockLocation::Fill { value: Some(value) },
+            BlockAddress::Sparse => BlockLocation::Fill { value: None },
+        })
+    }
+    pub fn address(&self, level: u16, idx: u32) -> Option<BlockAddress> {
         let a = self.arrays.get(usize::from(level))?;
         if idx >= a.blocks {
             return None;
@@ -586,18 +600,19 @@ impl ZarrIndex {
         }
         let object = ObjectId(a.object_base + object);
         Some(match self.shards.get(&object) {
-            None => BlockLocation::Unresolved {
-                shard_key: self.object_key(object)?,
-                object,
-            },
-            Some(Shard::Missing) => BlockLocation::Fill { value: a.fill },
+            None => BlockAddress::Pending { page: object },
+            Some(Shard::Missing) => a
+                .fill
+                .map_or(BlockAddress::Sparse, |value| BlockAddress::Fill { value }),
             Some(Shard::Present(entries)) => match entries.get(entry as usize)? {
-                Some((offset, len)) => BlockLocation::Data {
+                Some((offset, len)) => BlockAddress::Range {
                     object,
                     offset: *offset,
                     len: *len,
                 },
-                None => BlockLocation::Fill { value: a.fill },
+                None => a
+                    .fill
+                    .map_or(BlockAddress::Sparse, |value| BlockAddress::Fill { value }),
             },
         })
     }
@@ -607,19 +622,22 @@ impl ZarrIndex {
         if idx >= a.blocks {
             return None;
         }
-        let effective_nodata =
-            if nodata.is_some() && !same_opt_f64(nodata, self.geometry.nodata_f64) {
-                nodata
-            } else {
-                a.nodata
-            };
-        let level = &self.geometry.ifds[usize::from(level)];
+        let effective_nodata = if nodata.is_some() && !same_opt_f64(nodata, self.arrays[0].nodata) {
+            nodata
+        } else {
+            a.nodata
+        };
+        let level = &self.levels[usize::from(level)];
         let spec = BlockSpec {
             width: a.chunk[a.x],
             height: a.chunk[a.y],
             sample_type: level.sample_type,
             layout: a.layout,
-            band_layout: level.band_layout(),
+            band_layout: if a.blocks > level.tiles_across * level.tiles_down {
+                crate::BandLayout::Separate
+            } else {
+                crate::BandLayout::Together
+            },
             encoding: crate::BlockEncoding::Chunk(a.codec.into()),
             predictor: crate::SampleEncoding::None,
             byte_order: a.codec.endian,
@@ -873,7 +891,7 @@ impl Array {
         group: &Value,
         dataset: &Value,
         object_base: u32,
-    ) -> Result<(Self, IfdMeta, Option<u16>, bool)> {
+    ) -> Result<(Self, LevelIndex, Option<u16>, bool)> {
         if doc["node_type"] != "array" || doc["chunk_grid"]["name"] != "regular" {
             return Err(Zarr("expected regular v3 array"));
         }
@@ -968,11 +986,6 @@ impl Array {
         } else {
             SampleLayout::Interleaved { spp: planes }
         };
-        let planar_config = if (0..shape.len()).any(|i| i != x && i != y && chunk_grid[i] > 1) {
-            PlanarConfig::Planar
-        } else {
-            PlanarConfig::Chunky
-        };
         let bytes: u64 = u64::from(chunk[x]) * u64::from(chunk[y]);
         if bytes
             .checked_mul(u64::from(planes) * sample_type.bytes_per_sample() as u64)
@@ -980,46 +993,13 @@ impl Array {
         {
             return Err(Zarr("decoded chunk exceeds u32 address space"));
         }
-        let geometry_blocks = product(
-            [
-                chunk_grid[x],
-                chunk_grid[y],
-                if planar_config == PlanarConfig::Planar {
-                    u32::from(bands)
-                } else {
-                    1
-                },
-            ]
-            .into_iter(),
-        )?;
-        let byte_order = match codec.endian {
-            ByteOrder::Little => TiffByteOrder::Little,
-            ByteOrder::Big => TiffByteOrder::Big,
-        };
+        if blocks > 1 << 31 {
+            return Err(Zarr("physical chunk index overlaps mask keys"));
+        }
         let geocode = epsg(attrs, group)?;
         let (pixel_to_crs, spatial) = transform(attrs, group, dataset, &shape, y, x)?;
         let crs_to_pixel = pixel_to_crs.invert().ok_or(Zarr("singular affine"))?;
-        // Geometry only. The physical chunk's decoder is selected by block_spec.
-        let layout_meta = BlockLayout {
-            tile_width: chunk[x],
-            tile_height: chunk[y],
-            sample_type,
-            samples_per_pixel: bands,
-            planar_config,
-            compression: cogzilla_codec::Compression::None,
-            predictor: Predictor::None,
-            byte_order,
-            photometric: 1,
-            extra_samples: vec![],
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: None,
-        };
-        // The geometry pass only needs to identify visible tiles. Actual ranges
-        // are resolved on the physical chunk after the index fetch barrier.
-        // geometry_tile_block_index recognizes this directory without expanding
-        // the regular grid into one offset and byte count per tile.
-        let ifd = IfdMeta {
+        let level = LevelIndex {
             width: shape[x],
             height: shape[y],
             tile_width: chunk[x],
@@ -1028,21 +1008,9 @@ impl Array {
             tiles_down: chunk_grid[y],
             sample_type,
             samples_per_pixel: bands,
-            planar_config,
-            compression: layout_meta.compression,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: vec![],
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: layout_meta,
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
-            tile_summary: None,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([]),
         };
         let fill = Some(fill_value(&doc["fill_value"], sample_type)?);
         let nodata = scalar(
@@ -1065,7 +1033,6 @@ impl Array {
                 object_base,
                 objects,
                 blocks,
-                geometry_blocks,
                 separator,
                 key_prefix,
                 index,
@@ -1074,7 +1041,7 @@ impl Array {
                 nodata,
                 layout,
             },
-            ifd,
+            level,
             geocode,
             spatial,
         ))
@@ -1086,7 +1053,7 @@ impl Array {
         group: &Value,
         dataset: &Value,
         object_base: u32,
-    ) -> Result<(Self, IfdMeta, Option<u16>, bool)> {
+    ) -> Result<(Self, LevelIndex, Option<u16>, bool)> {
         if let Some(order) = doc.get("order").filter(|v| !v.is_null())
             && order.as_str() != Some("C")
         {
@@ -1154,11 +1121,6 @@ impl Array {
         } else {
             SampleLayout::Interleaved { spp: planes }
         };
-        let planar_config = if (0..shape.len()).any(|i| i != x && i != y && chunk_grid[i] > 1) {
-            PlanarConfig::Planar
-        } else {
-            PlanarConfig::Chunky
-        };
         let bytes: u64 = u64::from(chunk[x]) * u64::from(chunk[y]);
         if bytes
             .checked_mul(u64::from(planes) * sample_type.bytes_per_sample() as u64)
@@ -1166,42 +1128,13 @@ impl Array {
         {
             return Err(Zarr("decoded chunk exceeds u32 address space"));
         }
-        let geometry_blocks = product(
-            [
-                chunk_grid[x],
-                chunk_grid[y],
-                if planar_config == PlanarConfig::Planar {
-                    u32::from(bands)
-                } else {
-                    1
-                },
-            ]
-            .into_iter(),
-        )?;
-        let byte_order = match codec.endian {
-            ByteOrder::Little => TiffByteOrder::Little,
-            ByteOrder::Big => TiffByteOrder::Big,
-        };
+        if blocks > 1 << 31 {
+            return Err(Zarr("physical chunk index overlaps mask keys"));
+        }
         let geocode = epsg(attrs, group)?;
         let (pixel_to_crs, spatial) = transform(attrs, group, dataset, &shape, y, x)?;
         let crs_to_pixel = pixel_to_crs.invert().ok_or(Zarr("singular affine"))?;
-        // Geometry only. The physical chunk's decoder is selected by block_spec.
-        let layout_meta = BlockLayout {
-            tile_width: chunk[x],
-            tile_height: chunk[y],
-            sample_type,
-            samples_per_pixel: bands,
-            planar_config,
-            compression: cogzilla_codec::Compression::None,
-            predictor: Predictor::None,
-            byte_order,
-            photometric: 1,
-            extra_samples: vec![],
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: None,
-        };
-        let ifd = IfdMeta {
+        let level = LevelIndex {
             width: shape[x],
             height: shape[y],
             tile_width: chunk[x],
@@ -1210,21 +1143,9 @@ impl Array {
             tiles_down: chunk_grid[y],
             sample_type,
             samples_per_pixel: bands,
-            planar_config,
-            compression: layout_meta.compression,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: vec![],
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: layout_meta,
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
-            tile_summary: None,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([]),
         };
         let fill = if doc["fill_value"].is_null() {
             None
@@ -1251,7 +1172,6 @@ impl Array {
                 object_base,
                 objects: blocks,
                 blocks,
-                geometry_blocks,
                 separator,
                 key_prefix: false,
                 index: None,
@@ -1260,7 +1180,7 @@ impl Array {
                 nodata,
                 layout,
             },
-            ifd,
+            level,
             geocode,
             spatial,
         ))

@@ -277,7 +277,8 @@ impl Engine {
             if enabled
                 && !opt_out.contains(&s)
                 && !self.sources.needs_identity(s)
-                && !self.zarr.contains(s)
+                && !self.zarr.discovering(s)
+                && self.sources.zarr(s).is_none()
             {
                 u64::MAX
             } else {
@@ -587,7 +588,7 @@ impl Engine {
         if !self.cfg.demotion_tee
             || self.prefetch.forecast.is_none()
             || !self.prefetch_allowed(fetch.source)
-            || self.zarr.contains(fetch.source)
+            || self.is_zarr(fetch.source)
         {
             return;
         }

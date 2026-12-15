@@ -287,7 +287,7 @@ fn reordered_anisotropic_levels_use_both_axis_decimations() {
         [(128, 64), (64, 8), (32, 15)]
     );
     let id = SourceId(18);
-    let sources = BTreeMap::from([(id, cog.clone())]);
+    let sources = BTreeMap::from([(id, cog.clone().into())]);
     let inputs = [InputBinding::auto(id, 0)];
     for (width, expected) in [(128, 0), (64, 0), (32, 2), (16, 1)] {
         let height = width / 2;
@@ -303,7 +303,7 @@ fn reordered_anisotropic_levels_use_both_axis_decimations() {
             .reproj
             .unwrap();
         assert_eq!(
-            rg_plan::select_overview_for_target(&cog, &CrsModel::WEB_MERCATOR, &t),
+            rg_plan::select_overview_for_target(&cog.clone().into(), &CrsModel::WEB_MERCATOR, &t),
             expected
         );
         let camera = Camera3857 {
@@ -328,7 +328,7 @@ fn zoomed_out_global_geographic_pyramid_covers_both_polar_edges() {
         height: 128,
     };
     let view = plan_native_view(
-        &BTreeMap::from([(id, cog.clone())]),
+        &BTreeMap::from([(id, cog.clone().into())]),
         &[InputBinding::auto(id, 0)],
         camera,
     )

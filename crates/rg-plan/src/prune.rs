@@ -170,11 +170,14 @@ impl Plan {
                     .blocks
                     .get_mut(&dep.block)
                     .expect("dependency of a planned unit");
-                block.needed_rows = block.needed_rows.max(if whole {
-                    block.spec.height
-                } else {
-                    dep.row_end
-                });
+                block.needed_rows =
+                    block
+                        .needed_rows
+                        .max(if whole || block.spec.caps().whole_chunk {
+                            block.spec.height
+                        } else {
+                            dep.row_end
+                        });
                 if block.use_positions.last() != Some(&unit.order_idx) {
                     block.use_positions.push(unit.order_idx);
                     block.total_uses += 1;

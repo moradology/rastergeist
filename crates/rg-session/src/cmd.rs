@@ -431,6 +431,11 @@ pub enum Cmd {
     SourceUrl(SourceId),
     /// The engine's input-count limits (see [`crate::Limits`]).
     Limits,
+    /// Install a preselected raster index.
+    RegisterIndex {
+        source: SourceId,
+        index: Box<rg_format::SourceIndex>,
+    },
     /// Install an already parsed TIFF index for `source`.
     RegisterSource {
         source: SourceId,

@@ -127,10 +127,9 @@ impl Expression {
         for (slot, b) in bindings.iter().enumerate() {
             let cog = sources.get(&b.source)?;
             let levels: Vec<_> = grids.iter().map(|g| g.bindings[slot].ifd).collect();
-            let sample = cog
-                .ifds
-                .get(usize::from(levels.first().copied().unwrap_or(0)))?
-                .sample_type;
+            let first = levels.first().copied().unwrap_or(0);
+            let spec = cog.spec(first, 0)?;
+            let sample = spec.sample_type;
             let (dtype, format) = native_type(sample)?;
             // Aliases may share slots but must address the same physical pyramid.
             if inputs
@@ -142,33 +141,32 @@ impl Expression {
             // Sparse blocks have no in-band sample. The evaluated port handles these
             // sources until a separate validity plane is negotiated.
             if levels.iter().any(|&l| {
-                let ifd = &cog.ifds[l as usize];
+                let ifd = cog.level(l).unwrap();
                 ifd.sample_type != sample
-                    || ifd.mask_ifd.is_some()
-                    || rg_plan::source_alpha(ifd, b.band).is_some()
+                    || cog.mask(l).is_some()
+                    || cog.alpha(l, b.band).is_some()
                     || !source_table.dense_level(b.source, l)
             }) {
                 return None;
             }
-            let nodata = cog
-                .nodata_f64
-                .or_else(|| cog.nodata.map(f64::from))
-                .filter(|&nd| match dtype {
-                    GpuDtype::U8 => nd == f64::from(nd as u8),
-                    GpuDtype::U16 => nd == f64::from(nd as u16),
-                    GpuDtype::I16 => nd == f64::from(nd as i16),
-                    GpuDtype::U32 => nd == f64::from(nd as u32),
-                    GpuDtype::F32 => nd.is_nan() || nd == f64::from(nd as f32),
-                    _ => false,
-                });
-            let ifd = &cog.ifds[usize::from(levels.first().copied().unwrap_or(0))];
-            let extra = usize::from(ifd.samples_per_pixel).saturating_sub(ifd.extra_samples.len());
+            let nodata = spec.nodata.filter(|&nd| match dtype {
+                GpuDtype::U8 => nd == f64::from(nd as u8),
+                GpuDtype::U16 => nd == f64::from(nd as u16),
+                GpuDtype::I16 => nd == f64::from(nd as i16),
+                GpuDtype::U32 => nd == f64::from(nd as u32),
+                GpuDtype::F32 => nd.is_nan() || nd == f64::from(nd as f32),
+                _ => false,
+            });
+            let ifd = cog
+                .level_at(usize::from(levels.first().copied().unwrap_or(0)))
+                .unwrap();
+            let extra = usize::from(ifd.samples_per_pixel).saturating_sub(cog.extras(first).len());
             let alpha = usize::from(b.band)
                 .checked_sub(extra)
-                .and_then(|i| ifd.extra_samples.get(i));
+                .and_then(|i| cog.extras(first).get(i));
             let nearest = nearest
                 || matches!(
-                    ifd.interpretation(),
+                    spec.interpretation,
                     rg_format::SampleInterpretation::Palette
                         | rg_format::SampleInterpretation::Mask
                 )

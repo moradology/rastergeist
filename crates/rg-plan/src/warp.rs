@@ -240,7 +240,7 @@ mod tests {
                 .pixel_to_crs(src_affine)
                 .build();
             let cog = CogIndexBuilder::from_ifd(base).epsg(epsg).build();
-            let grid = GeoGrid::new(&cog, 0).unwrap();
+            let grid = GeoGrid::new(&cog.into(), 0).unwrap();
             let meta = ReprojPlanMeta::new(
                 dst_crs.clone(),
                 dst_affine,
@@ -343,7 +343,7 @@ mod tests {
         let cog = CogIndexBuilder::from_ifds(vec![base, over])
             .epsg(32610)
             .build();
-        let grid = GeoGrid::new(&cog, 1).unwrap();
+        let grid = GeoGrid::new(&cog.into(), 1).unwrap();
         assert!(!grid.is_unreduced());
 
         let crs = CrsModel::from_epsg(32610).unwrap();
@@ -456,7 +456,7 @@ mod tests {
                     .build();
                 (CogIndexBuilder::from_ifd(base).epsg(epsg).build(), 0)
             };
-            let grid = GeoGrid::new(&cog, ifd_idx).unwrap();
+            let grid = GeoGrid::new(&cog.into(), ifd_idx).unwrap();
             let meta = ReprojPlanMeta::new(
                 dst_crs,
                 dst_affine,

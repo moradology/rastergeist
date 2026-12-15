@@ -960,8 +960,7 @@ impl Engine {
                     let primary = q.inputs.first().map(|i| i.source);
                     let cog = primary.and_then(|id| self.sources.indices().get(&id));
                     cog.map_or_else(Vec::new, |cog| {
-                        cog.ifds
-                            .iter()
+                        cog.iter()
                             .map(|ifd| LevelGeometry {
                                 dims: [ifd.width, ifd.height],
                                 tile: [ifd.tile_width, ifd.tile_height],
@@ -1296,8 +1295,7 @@ impl Engine {
                 {
                     tiles.sort_by_key(|tile| {
                         let area = cog
-                            .ifds
-                            .get(usize::from(tile.primary_ifd))
+                            .level(tile.primary_ifd)
                             .map(|ifd| u64::from(ifd.width) * u64::from(ifd.height));
                         (area, tile.primary_ifd)
                     });
@@ -1366,7 +1364,7 @@ impl Engine {
                     }
                 };
                 // Everything a successful composite plan publishes is staged
-                // here and installed only after `bind_geometry` and
+                // here and installed only after pending page collection and
                 // `simulate_min` succeed (see `CompositeInstall`).
                 let install = composite_install.insert(CompositeInstall {
                     combined: native.is_some().then(|| combined.clone()),
@@ -1463,7 +1461,6 @@ impl Engine {
                         residency_rollback = Some((rb, saved_gen));
                         q.residency_gen = self.residency.generation();
                         let levels: Vec<_> = cog
-                            .ifds
                             .iter()
                             .map(|ifd| LevelGeometry {
                                 dims: [ifd.width, ifd.height],
@@ -1574,7 +1571,9 @@ impl Engine {
                 install.viewport = is_viewport.then_some(*camera);
                 if self.cfg.key_first
                     && !combined.iter().any(|b| {
-                        self.zarr.contains(b.source) || !self.sources.geometry_confirmed(b.source)
+                        self.zarr.discovering(b.source)
+                            || self.sources.zarr(b.source).is_some()
+                            || !self.sources.geometry_confirmed(b.source)
                     })
                     && let QueryProgram::Composite {
                         value,
@@ -1698,12 +1697,19 @@ impl Engine {
                         None,
                     )
                 });
-                self.zarr.bind_geometry(
-                    &mut plan,
-                    &mut q.shard_pages,
-                    q.output.format,
-                    self.arena.budget(),
-                )?;
+                if q.inputs
+                    .iter()
+                    .any(|b| self.sources.zarr(b.source).is_some())
+                {
+                    for (key, block) in &plan.blocks {
+                        if let rg_format::BlockAddress::Pending { page } = block.address() {
+                            q.shard_pages
+                                .entry((key.source, page))
+                                .or_default()
+                                .push(*key);
+                        }
+                    }
+                }
                 let budget = self.arena.budget();
                 #[cfg(feature = "zonal-stats")]
                 let budget = budget - analysis.as_ref().map_or(0, |(_, bytes)| *bytes);

@@ -3,10 +3,10 @@
 //! missing row shows up as a wrong pixel, never as a matching but wrong oracle.
 use super::*;
 use cogzilla_tiff::geotiff::*;
-use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, NativeQuerySpec, NativeTileSpec, OutputSpec};
 use rg_expr::{Expr, Program};
+use rg_format::{CogIndex, parse_cog};
 use rg_format::{TiffCompression as Compression, TiffPredictor as Predictor};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding, NativeTileMode, Plan, ReprojTarget, UnitKind};
@@ -250,7 +250,7 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
             resample_halo: halo,
         };
         let plan = Plan::build_reprojected(
-            &BTreeMap::from([(SRC, cog.clone())]),
+            &BTreeMap::from([(SRC, cog.clone().into())]),
             &[InputBinding::fixed(SRC, 0, 0)],
             &target,
             64 << 20,
@@ -311,7 +311,7 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
         Predictor::HorizontalInt,
     );
     let cog = parse_cog(&file).unwrap();
-    let sources = BTreeMap::from([(SRC, cog)]);
+    let sources = BTreeMap::from([(SRC, cog.into())]);
     let tiles: Vec<_> = [(0, 0), (1, 0), (0, 1), (1, 1)]
         .into_iter()
         .enumerate()

@@ -1122,11 +1122,12 @@ mod tests {
         ifd.pixel_to_crs =
             cogzilla_raster::Affine2D::from_gdal([corner[0], res, 0., corner[1], 0., -res]);
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let cog = SourceIndex::Tiff(cog);
         let grids = SourceGrids::new(&cog);
         let points = Cell::new(0);
         f(&Projection {
             src: Cow::Owned(src),
-            ifd: &cog.ifds[0],
+            ifd: cog.level(0).unwrap(),
             grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,
         })
@@ -1412,12 +1413,13 @@ mod tests {
             "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
         ))
         .unwrap();
+        let cog = SourceIndex::Tiff(cog);
         let grids = SourceGrids::new(&cog);
-        let src = crs_from_geo_keys(&cog.geo_keys).unwrap();
+        let src = crs_from_geo_keys(cog.geo_keys()).unwrap();
         let points = Cell::new(0);
         let proj = Projection {
             src: Cow::Borrowed(&src),
-            ifd: &cog.ifds[0],
+            ifd: cog.level(0).unwrap(),
             grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,
         };

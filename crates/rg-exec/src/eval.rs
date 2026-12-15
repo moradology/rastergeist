@@ -47,12 +47,10 @@ impl Engine {
         let run = q.phase.run_mut()?;
         run.units.pop_ready();
         let unit = &run.plan.units[unit_id.0 as usize];
-        if let Some(slot) = run.series_slots.get_mut(unit_pos) {
-            // Use the physical keys installed by the planner (sharded sources remap
-            // logical geometry addresses to the block and plane actually decoded).
+        if let Some(slot) = run.series_slots.get(unit_pos) {
             // Mask and alpha deps follow their value, as in render tile rows.
             let mut companions = Vec::new();
-            if let rg_plan::SeriesSlot::Covered(locs) = slot {
+            if let rg_plan::SeriesSlot::Covered(_) = slot {
                 for dep in &unit.deps {
                     if dep.role != rg_plan::DepRole::Value {
                         let block = &run.plan.blocks[&dep.block];
@@ -64,19 +62,11 @@ impl Engine {
                                 row: dep.row_start,
                                 col: dep.tile_x_off,
                                 band_offset: dep.band_offset,
-                                offset: block.offset,
-                                len: block.compressed_len,
+                                address: block.address(),
                             },
                             spec: block.spec,
                         });
-                        continue;
                     }
-                    let read = locs[dep.input_idx as usize]
-                        .as_mut()
-                        .and_then(|l| l.block.as_mut())
-                        .expect("planned point dependency");
-                    read.key = dep.block;
-                    read.band_offset = dep.band_offset;
                 }
             }
             let calibrated = q

@@ -23,9 +23,9 @@
 //! copies.
 use crate::mesh::{self, GeometryKey, MeshConfig, MeshVertex};
 use crate::{Camera3857, MeshLevel, NativeView, Projection};
-use rg_format::CogIndex;
 use pure_proj::CrsModel;
 use rg_core::{Rect, SourceId};
+use rg_format::SourceIndex;
 use rg_georef::{
     Footprint, GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, SourceGrids,
     ViewProjection, resolve_cached_grid, source_grids,
@@ -145,7 +145,7 @@ fn to_level(reference: &GeoGrid, level: &GeoGrid, src: &CrsModel, p: Point) -> P
 /// the scene `rect`, as a [`SceneLevel`]. `None` when the two registrations
 /// are not axis aligned to each other (independent sibling images).
 fn scene_level(
-    cog: &CogIndex,
+    cog: &SourceIndex,
     reference: &GeoGrid,
     level: &GeoGrid,
     src: &CrsModel,
@@ -174,7 +174,7 @@ fn scene_level(
     }
     // The fraction stays below one after rounding to f32.
     let phase = std::array::from_fn(|i| ((at[i] - whole[i]) as f32).min(1f32.next_down()));
-    let meta = &cog.ifds[usize::from(ifd)];
+    let meta = cog.level(ifd).unwrap();
     Some(SceneLevel {
         ifd,
         dims: [level.width, level.height],
@@ -195,7 +195,7 @@ fn compatible_levels(
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cache = &grids[&primary];
     let mut levels = Vec::new();
-    for i in 0..cache.cog.ifds.len() {
+    for i in 0..cache.source.levels() {
         let ifd = i as u16;
         if let Ok(level) = resolve_cached_grid(grids, inputs, ifd) {
             levels.push((
@@ -217,7 +217,7 @@ fn compatible_levels(
 /// rectangle of `view`'s fine tiles, with the registered sampling pyramid.
 /// `None` for a view without fine tiles.
 pub fn plan_scene_mesh(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     view: &NativeView,
@@ -235,7 +235,7 @@ pub fn plan_scene_mesh(
     };
     let grids = source_grids(sources, inputs)?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
-    let src = rg_georef::crs_from_geo_keys(&grids[&primary].cog.geo_keys)?;
+    let src = rg_georef::crs_from_geo_keys(&grids[&primary].source.geo_keys())?;
     let compatible = compatible_levels(&grids, inputs)?;
     let scene = SceneInputs {
         grids: &grids,
@@ -261,7 +261,7 @@ struct SceneInputs<'a> {
 /// rectangle is tile-aligned for stable geometry on small resident pans. Tiles
 /// are never tessellated or charged for gutters on this path.
 pub fn plan_paged_scene(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
 ) -> Result<(NativeView, Option<SceneMesh>), PlanError> {
@@ -270,7 +270,7 @@ pub fn plan_paged_scene(
 
 /// Build fine-level tile geometry only when the CPU needs exact viewport masks.
 pub fn plan_paged_scene_with_masks(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     analytics: bool,
@@ -280,7 +280,7 @@ pub fn plan_paged_scene_with_masks(
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
     let points = Cell::new(0);
-    let base = Projection::for_ifd(cache.cog, 0, &points)?;
+    let base = Projection::for_ifd(cache.source, 0, &points)?;
     let (footprints, scale) = camera.footprints(&base, &pieces);
     let compatible = compatible_levels(&grids, inputs)?;
     let (_, ifd, streaming) = compatible
@@ -289,8 +289,8 @@ pub fn plan_paged_scene_with_masks(
         .find(|l| l.0 <= scale)
         .unwrap_or(&compatible[0]);
     let (ifd, streaming) = (*ifd, *streaming);
-    let proj = Projection::for_ifd(cache.cog, ifd, &points)?;
-    let meta = &cache.cog.ifds[usize::from(ifd)];
+    let proj = Projection::for_ifd(cache.source, ifd, &points)?;
+    let meta = cache.source.level(ifd).unwrap();
     let mut view = NativeView {
         resolved_ifd: ifd,
         row_streaming: streaming,
@@ -367,12 +367,12 @@ fn build_scene(
     } = *scene;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cache = &grids[&primary];
-    let cog = cache.cog;
+    let cog = cache.source;
     let reference = cache.require(primary, reference_ifd)?;
     let points = Cell::new(0);
     let proj = Projection {
         src: Cow::Borrowed(src),
-        ifd: &cog.ifds[usize::from(reference_ifd)],
+        ifd: cog.level(reference_ifd).unwrap(),
         grid: Cow::Borrowed(reference),
         points: &points,
     };

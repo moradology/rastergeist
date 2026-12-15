@@ -319,7 +319,7 @@ fn stale_geometry_cannot_fail_a_valid_multi_input_plan() {
 #[test]
 fn bounds_only_probe_checks_packed_geometry_once_without_pixel_reads() {
     let old = old_geometry();
-    let live_bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
+    let live_bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap().into()).unwrap();
     let mut net = SimNet::new(6, 100, 2048);
     net.add_source(SourceId(1), TIFF.to_vec(), TAG);
     for (bytes, tag, stale) in [(&old[..], "\"old\"", true), (TIFF, TAG, false)] {
@@ -351,7 +351,7 @@ fn stale_offscreen_geometry_is_verified_before_publishing_the_manifest() {
     let x = tag_payload(TIFF, 33922) + 3 * 8;
     let live_x = f64::from_le_bytes(TIFF[x..x + 8].try_into().unwrap());
     old[x..x + 8].copy_from_slice(&(live_x - 5_000_000.).to_le_bytes());
-    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
+    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap().into()).unwrap();
     let camera = rg_plan::Camera3857 {
         bounds: [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y],
         width: 64,
@@ -402,7 +402,7 @@ fn stale_offscreen_geometry_is_verified_before_publishing_the_manifest() {
 
 #[test]
 fn stale_pack_retry_preserves_point_series_per_scene_calibration() {
-    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap()).unwrap();
+    let bounds = rg_exec::footprint_3857(&rg_format::parse_cog(TIFF).unwrap().into()).unwrap();
     let cx = (bounds.min_x + bounds.max_x) * 0.5;
     let cy = (bounds.min_y + bounds.max_y) * 0.5;
     let scenes = vec![

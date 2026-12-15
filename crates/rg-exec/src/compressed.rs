@@ -274,65 +274,55 @@ impl Engine {
         let store = &mut self.prefetch.store;
         let validator_epoch = store.epoch(source);
         let mut remaining = budget;
-        for (ifd, level) in index.ifds.iter().enumerate() {
-            for (block_idx, (&offset, &len)) in level
-                .tile_offsets
-                .iter()
-                .zip(&level.tile_byte_counts)
-                .enumerate()
-            {
-                if len == 0 || offset == 0 || offset >= prefix.len() as u64 {
-                    continue;
-                }
-                let bytes = &prefix[offset as usize..];
-                let bytes = &bytes[..bytes.len().min(len as usize)];
-                let key = BlockKey {
-                    source,
-                    ifd: ifd as u16,
-                    block_idx: block_idx as u32,
-                };
-                if bytes.len() > remaining || store.entries.contains_key(&key) {
-                    continue;
-                }
-                let limit = (self.cfg.compressed_bytes - bytes.len()) as u64;
-                while store.reserved > limit {
-                    let Some(old) = store
-                        .entries
-                        .iter()
-                        .filter(|(_, e)| e.origin == CompressedOrigin::Probe && e.replay.is_none())
-                        .min_by_key(|(_, e)| e.touched)
-                        .map(|(&k, _)| k)
-                    else {
-                        return;
-                    };
-                    store.remove(&old);
-                }
-                self.tick += 1;
-                store.entries.insert(
-                    key,
-                    Entry {
-                        block: CoalescedBlock {
-                            key,
-                            offset,
-                            len,
-                            object: rg_core::ObjectId::ROOT,
-                        },
-                        bytes: Arc::new(bytes.to_vec()),
-                        validator_epoch,
-                        origin: CompressedOrigin::Probe,
-                        p_use: 0.,
-                        resolved: true,
-                        producer: None,
-                        replay: None,
-                        touched: self.tick,
-                        issued_ms: 0.,
-                    },
-                );
-                remaining -= bytes.len();
-                store.reserved += bytes.len() as u64;
-                if remaining == 0 {
+        for (ifd, block_idx, offset, len) in index.prefix_ranges(prefix.len() as u64) {
+            let bytes = &prefix[offset as usize..];
+            let bytes = &bytes[..bytes.len().min(len as usize)];
+            let key = BlockKey {
+                source,
+                ifd,
+                block_idx,
+            };
+            if bytes.len() > remaining || store.entries.contains_key(&key) {
+                continue;
+            }
+            let limit = (self.cfg.compressed_bytes - bytes.len()) as u64;
+            while store.reserved > limit {
+                let Some(old) = store
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.origin == CompressedOrigin::Probe && e.replay.is_none())
+                    .min_by_key(|(_, e)| e.touched)
+                    .map(|(&k, _)| k)
+                else {
                     return;
-                }
+                };
+                store.remove(&old);
+            }
+            self.tick += 1;
+            store.entries.insert(
+                key,
+                Entry {
+                    block: CoalescedBlock {
+                        key,
+                        offset,
+                        len,
+                        object: rg_core::ObjectId::ROOT,
+                    },
+                    bytes: Arc::new(bytes.to_vec()),
+                    validator_epoch,
+                    origin: CompressedOrigin::Probe,
+                    p_use: 0.,
+                    resolved: true,
+                    producer: None,
+                    replay: None,
+                    touched: self.tick,
+                    issued_ms: 0.,
+                },
+            );
+            remaining -= bytes.len();
+            store.reserved += bytes.len() as u64;
+            if remaining == 0 {
+                return;
             }
         }
     }

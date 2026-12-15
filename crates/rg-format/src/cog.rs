@@ -85,14 +85,7 @@ impl MaskIfdMeta {
 /// Metadata for one image IFD (full-resolution or overview).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfdMeta {
-    pub width: u32,
-    pub height: u32,
-    pub tile_width: u32,
-    pub tile_height: u32,
-    pub tiles_across: u32,
-    pub tiles_down: u32,
-    pub sample_type: SampleType,
-    pub samples_per_pixel: u16,
+    pub level: crate::LevelIndex,
     pub planar_config: PlanarConfig,
     pub compression: Compression,
     pub predictor: Predictor,
@@ -102,14 +95,23 @@ pub struct IfdMeta {
     pub mask_ifd: Option<Box<MaskIfdMeta>>,
     pub is_stripped: bool,
     pub layout: BlockLayout,
-    pub pixel_to_crs: Affine2D,
-    pub crs_to_pixel: Affine2D,
-    pub gcp_poly: Option<GcpPoly>,
     /// Bounds validated by the TIFF parser. Clear when replacing or editing
     /// either array. Synthetic levels have no precomputed summary.
     pub tile_summary: Option<cog_header::TileTableSummary>,
     pub tile_offsets: Box<[u64]>,
     pub tile_byte_counts: Box<[u32]>,
+}
+
+impl std::ops::Deref for IfdMeta {
+    type Target = crate::LevelIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.level
+    }
+}
+impl std::ops::DerefMut for IfdMeta {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.level
+    }
 }
 
 impl IfdMeta {
@@ -174,7 +176,7 @@ impl IfdMeta {
     }
 }
 
-/// Complete parsed metadata index for a COG / GeoTIFF (or Zarr virtual geometry).
+/// Complete parsed metadata index for a COG / GeoTIFF.
 #[derive(Debug, Clone)]
 pub struct CogIndex {
     pub byte_order: TiffByteOrder,
@@ -757,14 +759,19 @@ fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
     let mask_ifd = mask.map(convert_mask).transpose()?.map(Box::new);
 
     Ok(IfdMeta {
-        width,
-        height,
-        tile_width,
-        tile_height,
-        tiles_across,
-        tiles_down,
-        sample_type,
-        samples_per_pixel,
+        level: crate::LevelIndex {
+            width,
+            height,
+            tile_width,
+            tile_height,
+            tiles_across,
+            tiles_down,
+            sample_type,
+            samples_per_pixel,
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly,
+        },
         planar_config,
         compression,
         predictor,
@@ -774,9 +781,6 @@ fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
         mask_ifd,
         is_stripped,
         layout,
-        pixel_to_crs,
-        crs_to_pixel,
-        gcp_poly,
         tile_summary,
         tile_offsets,
         tile_byte_counts,
@@ -886,12 +890,13 @@ pub fn tile_block_index(ifd: &IfdMeta, tx: u32, ty: u32, band: u16) -> Option<(u
     if tx >= ifd.tiles_across || ty >= ifd.tiles_down {
         return None;
     }
-    let idx = match ifd.planar_config {
-        PlanarConfig::Chunky => ty * ifd.tiles_across + tx,
-        PlanarConfig::Planar => {
-            (band as u32) * (ifd.tiles_across * ifd.tiles_down) + ty * ifd.tiles_across + tx
-        }
+    let row = match ifd.planar_config {
+        PlanarConfig::Chunky => ty,
+        PlanarConfig::Planar => u32::from(band)
+            .checked_mul(ifd.tiles_down)?
+            .checked_add(ty)?,
     };
+    let idx = row.checked_mul(ifd.tiles_across)?.checked_add(tx)?;
     let len = *ifd.tile_byte_counts.get(idx as usize)?;
     let offset = *ifd.tile_offsets.get(idx as usize)?;
     let loc = if len == 0 {

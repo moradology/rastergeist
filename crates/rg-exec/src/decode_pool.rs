@@ -498,13 +498,7 @@ impl Engine {
                 return None;
             }
             if spec.encoding.is_jpeg()
-                && let Some(table) = self
-                    .sources
-                    .index(key.source)?
-                    .ifds
-                    .get(key.ifd as usize)?
-                    .jpeg_tables
-                    .as_deref()
+                && let Some(table) = self.sources.index(key.source)?.jpeg_tables(key.ifd)
             {
                 tables.insert((key.source, key.ifd), table);
             }

@@ -924,6 +924,7 @@ impl Session {
                     self.engine.attach_stats(source, table);
                 }
             }
+            Cmd::RegisterIndex { source, index } => self.engine.register_index(source, *index),
             Cmd::RegisterSource { source, index } => {
                 // A replaced source fails the active query inside the engine; the
                 // `Failed` action is delivered by the next poll.

@@ -1140,7 +1140,7 @@ fn source_cache_pins_pages_across_manifest_rollback() {
         let mut t = Model::new();
         t.install(bands);
         let mut e = crate::Engine::new(crate::Config::default());
-        e.register_source_index(SOURCE, t.sources.index(SOURCE).unwrap().clone());
+        e.register_index(SOURCE, t.sources.index(SOURCE).unwrap().clone());
         e.cfg.source_cache_entries = 0;
         t.plan(!bands, CAMERA).unwrap();
         e.residency = t.l;
