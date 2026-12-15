@@ -759,6 +759,12 @@ test("Auto checks drawable space independently of source residency", () => {
   assert.equal(sceneLimit({ ...wideResources, width: 4096, height: 1024 }, STAC_MAX_MOSAIC_SCENES), 0);
 });
 
+test("Auto rejects a high-DPR Overview claim that cannot coexist with the drawable", () => {
+  const view = { width: 2304, height: 1440 };
+  assert.equal(sceneLimit({ ...view, budget: 32 << 20 }, STAC_MAX_MOSAIC_SCENES), 0);
+  assert.equal(sceneLimit({ ...view, budget: 64 << 20 }, STAC_MAX_MOSAIC_SCENES), 1024);
+});
+
 for (const count of [170, 256, 1000, 1024]) {
   test(`fillViewport covers all four UTM zones with ${count} indispensable scenes`, () => {
     const { items, bbox, options } = wideFixture(count);

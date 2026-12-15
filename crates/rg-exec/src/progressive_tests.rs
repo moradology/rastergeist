@@ -1105,3 +1105,61 @@ fn automatic_overview_holds_until_native_demand_has_headroom() {
         assert_eq!(seen, (0..17).rev().collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn automatic_overview_respects_evaluated_pool_reserve() {
+    let (camera, scenes, mut files) = build_scenes(2);
+    for scene in &scenes {
+        files.insert(
+            scene.inputs[0].source,
+            tiled_geotiff(scene.bounds.unwrap(), 42, 128, 1, 8, 3857),
+        );
+    }
+    let mut engine = paged_engine_with_limits(false, 32 << 20, 16 << 20);
+    engine.set_native_fixed_gpu_bytes(30 << 20);
+    // The native table and mesh reserve consume the entire remaining 2 MiB.
+    // Even one evaluated page would bring the request to 33,619,968 bytes.
+    let id = engine.submit_native_mosaic_with_strategy(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+        Default::default(),
+        false,
+        None,
+        MosaicStrategy::Auto,
+    );
+    let mut began = false;
+    let mut batches = 0;
+    for _ in 0..1000 {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+                ..
+            } => deliver_fetch(&mut engine, &files, id, source, offset, len),
+            Action::Yield if engine.take_overview_begin() => {
+                assert!(!began);
+                began = true;
+            }
+            Action::Yield => {
+                if let Some((seq, _, _)) = engine.overview_ready() {
+                    assert!(engine.acknowledge_overview(id, seq));
+                    batches += 1;
+                }
+            }
+            Action::NativeView(_) => assert!(began),
+            Action::NativeStrip { token, .. } => {
+                engine.release(token);
+            }
+            Action::Done { .. } => {
+                assert!(began && batches > 0);
+                return;
+            }
+            other => panic!("unexpected auto action {other:?}"),
+        }
+    }
+    panic!("evaluated overview stalled");
+}

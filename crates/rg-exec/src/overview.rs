@@ -41,6 +41,7 @@ pub(crate) fn exceeds_native_budget(
     let mut remaining = threshold(limits.cap.saturating_sub(limits.fixed), previous_overview);
     limits.band = raw.is_some();
     // The evaluated route uses one shared pool and table for all scenes.
+    let mut slots = 0;
     let shared = if raw.is_none() {
         let levels: Vec<_> = meshes
             .iter()
@@ -50,7 +51,10 @@ pub(crate) fn exceeds_native_budget(
                 tile: l.tile,
             })
             .collect();
-        let table = limits.table_geometry(&levels);
+        // Use the allocator's actual capacity after mesh reserve, pool slack
+        // and whole-layer rounding. The byte threshold alone can miss a shortfall.
+        let (pool, table) = limits.geometry(&levels, PoolFormat::R32ui);
+        slots = pool.map_or(0, |p| u64::from(p.slots()));
         remaining = remaining.saturating_sub(table.bytes());
         Some((limits.page_log2(&levels), table))
     } else {
@@ -99,7 +103,12 @@ pub(crate) fn exceeds_native_budget(
             }
             demand
         } else {
-            wanted.max(1) * u64::from(page).pow(2) * 4
+            let pages = wanted.max(1);
+            let Some(left) = slots.checked_sub(pages) else {
+                return true;
+            };
+            slots = left;
+            pages * PoolGeometry::page_bytes(log2)
         };
         let Some(left) = remaining.checked_sub(geometry + bytes) else {
             return true;
