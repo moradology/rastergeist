@@ -280,7 +280,18 @@ fn resolve_ellipsoid(geo_keys: &GeoKeys, crs: &CrsModel) -> Ellipsoid {
         }
     }
 
-    // 2. Datum / EPSG code mapping for well-known geographic CRSs.
+    // 2. Explicit GeoTIFF ellipsoid code (GeogEllipsoidGeoKey = 2056).
+    match geo_keys.ellipsoid {
+        Some(7030) => return Ellipsoid::WGS84,
+        Some(7019) => return Ellipsoid::GRS80,
+        Some(7008) => return Ellipsoid::CLARKE_1866,
+        Some(7001) => return Ellipsoid::AIRY_1830,
+        Some(7004) => return Ellipsoid::BESSEL_1841,
+        Some(7022) => return Ellipsoid::INTL_1924,
+        _ => {}
+    }
+
+    // 3. Datum / EPSG code mapping for well-known geographic CRSs.
     let epsg = crs
         .epsg()
         .or_else(|| geo_keys.geographic_type.map(u32::from));
@@ -591,5 +602,124 @@ mod tests {
             resolve_spacing(&src_no_crs, 0).unwrap_err(),
             SpacingError::MissingCrs
         );
+    }
+
+    #[test]
+    fn explicit_geotiff_ellipsoid_code_7019_selects_grs80() {
+        let step = 1.0 / 3600.0;
+        let top_lat = 40.0 + 0.5 * step;
+        let affine = Affine2D {
+            a: step,
+            b: 0.0,
+            c: -105.0,
+            d: 0.0,
+            e: -step,
+            f: top_lat,
+        };
+        let mut cog = CogIndexBuilder::from_ifd(
+            IfdMetaBuilder::new(16, 16)
+                .tile_size(16, 16)
+                .pixel_to_crs(affine)
+                .build(),
+        )
+        .epsg(4326)
+        .build();
+        // Explicit GeoKey 2056 = 7019 (GRS80) overrides default WGS84 fallback.
+        cog.geo_keys.ellipsoid = Some(7019);
+        let src = SourceIndex::from(cog);
+
+        let model = resolve_spacing(&src, 0).unwrap();
+        let s = model.spacing_for_row(0).unwrap();
+        let expected_grs80 = ellipsoidal_spacing_m(Ellipsoid::GRS80, step, step, 40.0).unwrap();
+        assert_eq!(s.dx_m.to_bits(), expected_grs80.dx_m.to_bits());
+        assert_eq!(s.dy_m.to_bits(), expected_grs80.dy_m.to_bits());
+    }
+
+    #[test]
+    fn boundary_poles_nonfinite_zero_scale_and_reversed_axes() {
+        let step = 1.0 / 3600.0;
+        // Poles (±90°), out-of-range, and NaN latitudes are rejected.
+        assert!(matches!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, step, step, 90.0),
+            Err(SpacingError::InvalidLatitude(_))
+        ));
+        assert!(matches!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, step, step, -90.0),
+            Err(SpacingError::InvalidLatitude(_))
+        ));
+        assert!(matches!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, step, step, 95.0),
+            Err(SpacingError::InvalidLatitude(_))
+        ));
+        assert!(matches!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, step, step, f64::NAN),
+            Err(SpacingError::InvalidLatitude(_))
+        ));
+
+        // Zero, negative, and non-finite scales are rejected.
+        assert_eq!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, 0.0, step, 40.0),
+            Err(SpacingError::InvalidScale)
+        );
+        assert_eq!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, step, f64::INFINITY, 40.0),
+            Err(SpacingError::InvalidScale)
+        );
+        assert_eq!(
+            ellipsoidal_spacing_m(Ellipsoid::WGS84, f64::NAN, step, 40.0),
+            Err(SpacingError::InvalidScale)
+        );
+
+        // Reversed axes (negative a, positive e: south-up / east-left) produce exact positive spacing.
+        let reversed = Affine2D {
+            a: -10.0,
+            b: 0.0,
+            c: 500_000.0,
+            d: 0.0,
+            e: 15.0,
+            f: 4_500_000.0,
+        };
+        let src_rev = SourceIndex::from(
+            CogIndexBuilder::from_ifd(
+                IfdMetaBuilder::new(32, 32)
+                    .tile_size(16, 16)
+                    .pixel_to_crs(reversed)
+                    .build(),
+            )
+            .epsg(32610)
+            .build(),
+        );
+        let s_rev = resolve_spacing(&src_rev, 0)
+            .unwrap()
+            .spacing_for_row(0)
+            .unwrap();
+        assert_eq!(s_rev.dx_m, 10.0);
+        assert_eq!(s_rev.dy_m, 15.0);
+
+        // Geographic south-up grid: row 0 center is at bottom_lat + 0.5 * step.
+        let geo_rev = Affine2D {
+            a: -step,
+            b: 0.0,
+            c: -105.0,
+            d: 0.0,
+            e: step,
+            f: 40.0 - 0.5 * step,
+        };
+        let src_geo_rev = SourceIndex::from(
+            CogIndexBuilder::from_ifd(
+                IfdMetaBuilder::new(16, 16)
+                    .tile_size(16, 16)
+                    .pixel_to_crs(geo_rev)
+                    .build(),
+            )
+            .epsg(4326)
+            .build(),
+        );
+        let m_geo_rev = resolve_spacing(&src_geo_rev, 0).unwrap();
+        assert!((m_geo_rev.row_center_lat_deg(0).unwrap() - 40.0).abs() < 1e-12);
+        let s_geo_rev = m_geo_rev.spacing_for_row(0).unwrap();
+        let expected = ellipsoidal_spacing_m(Ellipsoid::WGS84, step, step, 40.0).unwrap();
+        assert!((s_geo_rev.dx_m - expected.dx_m).abs() < 1e-12);
+        assert!((s_geo_rev.dy_m - expected.dy_m).abs() < 1e-12);
     }
 }

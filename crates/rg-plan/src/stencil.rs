@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use rg_core::{PixelFormat, Rect, SourceId};
-use rg_expr::{SpatialProgram, StageKind};
+use rg_expr::{SpatialProgram, StageInput, StageKind, Stencil};
 use rg_format::SourceIndex;
 use rg_georef::{NativeTileSpec, SourceGrids};
 
@@ -62,10 +62,11 @@ pub struct StencilUnit {
 /// Accounts for:
 /// - Per-stage output row buffers (`5` bytes/px: `f32` value + `u8` validity).
 /// - Per-stencil producer row ring (`5 × (W + 2·prod_h) × (2r + 1)` bytes).
-/// - Contiguous stripe plane scratch for kernel evaluation (`9 × (W + 2·prod_h) × (2r + 1)` bytes:
-///   `f32` values + `u8` validity + `f32` NaN-masked plane).
-/// - Separable / rolling kernel scratch (`8 × (W + 2·prod_h) × (2r + 1) + 32 × (W + 2·prod_h)` bytes,
-///   covering `PlaneScratch` intermediates and compensated `f64` rolling moments).
+/// - Contiguous stripe plane scratch (`9 × (W + 2·prod_h) × (2r + 1)` bytes: `f32` values +
+///   `u8` validity + `f32` NaN-masked plane).
+/// - Operator-specific kernel scratch (`StdAcc` `32 × (2·in_w + 5·out_w)` for `Std`,
+///   `SpeckleScratch` compensated `f64` moments for `Lee`/`GammaMap`, Van Herk / deque
+///   buffers for `Mean`/`Min`/`Max`, and `PlaneScratch` intermediates).
 ///
 /// Returns `None` on arithmetic overflow.
 pub fn estimate_stencil_scratch_bytes(program: &SpatialProgram, core_width: u32) -> Option<usize> {
@@ -81,20 +82,71 @@ pub fn estimate_stencil_scratch_bytes(program: &SpatialProgram, core_width: u32)
         if let StageKind::Stencil { op, .. } = stage.kind {
             let r = usize::from(op.radius());
             let prod_halo = out_halo.checked_add(r)?;
-            let prod_w = core_w.checked_add(prod_halo.checked_mul(2)?)?;
+            let in_w = core_w.checked_add(prod_halo.checked_mul(2)?)?;
             let ring_rows = r.checked_mul(2)?.checked_add(1)?;
-            let plane_px = prod_w.checked_mul(ring_rows)?;
+            let plane_px = in_w.checked_mul(ring_rows)?;
 
-            // Producer ring (5) + contiguous kernel stripe (9) + kernel plane scratch (8) = 22 B/px.
-            let plane_bytes = plane_px.checked_mul(22)?;
-            // Per-column rolling accumulator scratch (4 × f64 = 32 B/col).
-            let col_bytes = prod_w.checked_mul(32)?;
+            // Producer ring (5 B/px) + contiguous kernel stripe (9 B/px) = 14 B/px.
+            let ring_and_stripe = plane_px.checked_mul(14)?;
+            // General separable/plane kernel scratch (2 × f32 planes = 8 B/px).
+            let plane_scratch = plane_px.checked_mul(8)?;
 
-            total = total.checked_add(plane_bytes)?.checked_add(col_bytes)?;
+            // Operator-specific working buffers (e.g. rastermath StdAcc / SpeckleScratch).
+            let two_in_five_out = in_w.checked_mul(2)?.checked_add(out_w.checked_mul(5)?)?;
+            let op_scratch = match op {
+                // rastermath Std allocates 32 * (2 * in_w + 5 * out_w) bytes for StdAcc.
+                Stencil::Std { .. } => two_in_five_out.checked_mul(32)?,
+                // Separable Mean/Min/Max prefix/suffix & monotonic deque working buffers.
+                Stencil::Mean { .. } => two_in_five_out.checked_mul(16)?,
+                Stencil::Min { .. } | Stencil::Max { .. } => two_in_five_out.checked_mul(12)?,
+                // SpeckleScratch: compensated f64 column moments (64 B/col) + output moments (32 B/col).
+                Stencil::Lee { .. } | Stencil::GammaMap { .. } => {
+                    in_w.checked_mul(64)?.checked_add(out_w.checked_mul(32)?)?
+                }
+                // 3×3 / TPI terrain row scratch.
+                Stencil::Slope
+                | Stencil::Aspect
+                | Stencil::Tri
+                | Stencil::Tpi { .. }
+                | Stencil::Roughness => out_w.checked_mul(16)?,
+            };
+
+            total = total
+                .checked_add(ring_and_stripe)?
+                .checked_add(plane_scratch)?
+                .checked_add(op_scratch)?;
         }
     }
 
     Some(total)
+}
+
+/// Bitmask of physical input slots actually referenced by reachable stages of `program`.
+fn referenced_input_slots(program: &SpatialProgram) -> [bool; 256] {
+    let stages = program.stages();
+    let mut visited = vec![false; stages.len()];
+    let mut stack = vec![program.root().0 as usize];
+    let mut used = [false; 256];
+
+    while let Some(idx) = stack.pop() {
+        if idx >= stages.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        match &stages[idx].kind {
+            StageKind::Stencil { input, .. } => stack.push(input.0 as usize),
+            StageKind::Pointwise { inputs, .. } => {
+                for &inp in inputs {
+                    match inp {
+                        StageInput::Band(b) => used[usize::from(b)] = true,
+                        StageInput::Stage(dep) => stack.push(dep.0 as usize),
+                    }
+                }
+            }
+        }
+    }
+
+    used
 }
 
 impl PlanBuilder {
@@ -120,6 +172,7 @@ impl PlanBuilder {
                 budget: arena_budget,
             },
         )?;
+        let used_inputs = referenced_input_slots(program);
 
         let mut y = vis.y0;
         while y < vis.y1 {
@@ -147,6 +200,17 @@ impl PlanBuilder {
                         binding.ifd,
                         binding.band,
                     ));
+                }
+
+                // Skip physical block reads for bound input slots unreferenced by `program`.
+                if !used_inputs[inp_idx] {
+                    stencil_inputs.push(StencilInput {
+                        input_idx: inp_idx as u8,
+                        ifd: binding.ifd,
+                        src_rect: Rect::new(0, 0, 0, 0),
+                        halo: 0,
+                    });
+                    continue;
                 }
 
                 let halo = program.input_halo(inp_idx as u8);
@@ -1010,7 +1074,8 @@ mod tests {
         assert!(hist_plan.units[0].histogram_only());
         assert_eq!(hist_plan.units[0].output_bytes(PixelFormat::Rgba8), 0);
 
-        // simulate_min succeeds under generous budget and fails when budget < scratch_bytes.
+        // simulate_min succeeds under generous budget and fails when budget < scratch_bytes
+        // or when budget == scratch_bytes (leaving 0 bytes for the 6 required blocks).
         let sim = plan
             .simulate_min(BIG_BUDGET)
             .expect("simulate_min succeeds");
@@ -1021,5 +1086,262 @@ mod tests {
             plan.simulate_min(scratch - 1),
             Err(PlanError::BudgetInfeasible { .. })
         ));
+        assert!(matches!(
+            plan.simulate_min(scratch),
+            Err(PlanError::BudgetInfeasible { .. })
+        ));
+    }
+
+    #[test]
+    fn scratch_estimate_is_upper_bound_for_std_and_speckle() {
+        let mut dag = SpatialDag::new();
+        let b0 = dag.band(0);
+        let std_root = dag.stencil(Stencil::Std { radius: 1 }, b0);
+        let std_prog = compile_spatial(&dag, std_root);
+
+        let core_w = 16u32;
+        let in_w = (core_w + 2) as usize;
+        let out_w = core_w as usize;
+        let std_acc_bytes = 32 * (2 * in_w + 5 * out_w);
+        let est = estimate_stencil_scratch_bytes(&std_prog, core_w).unwrap();
+        assert!(
+            est > std_acc_bytes,
+            "Std(r=1) scratch estimate ({est}) must exceed StdAcc requirement ({std_acc_bytes})"
+        );
+
+        let mut dag2 = SpatialDag::new();
+        let b0 = dag2.band(0);
+        let lee_root = dag2.stencil(
+            Stencil::Lee {
+                radius: 2,
+                looks: rg_expr::F32Bits::new(4.0),
+            },
+            b0,
+        );
+        let lee_prog = compile_spatial(&dag2, lee_root);
+        let lee_est = estimate_stencil_scratch_bytes(&lee_prog, core_w).unwrap();
+        assert!(lee_est > 64 * (core_w as usize + 4));
+    }
+
+    #[test]
+    fn native_band_output_footprint_uses_exact_sample_width() {
+        let mut dag = SpatialDag::new();
+        let b0 = dag.band(0);
+        let root = dag.stencil(Stencil::Slope, b0);
+        let prog = compile_spatial(&dag, root);
+
+        let src_id = SourceId(0);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            src_id,
+            make_tiled_source(48, 48, 16, 16, 1, PlanarConfig::Chunky),
+        );
+        let inputs = [InputBinding {
+            source: src_id,
+            ifd: IfdChoice::Fixed(0),
+            band: 0,
+        }];
+        let center_tile = NativeTileSpec {
+            tile_id: 1,
+            primary_ifd: 0,
+            tx: 1,
+            ty: 1,
+            valid_rect: Rect::new(16, 16, 32, 32),
+        };
+
+        // 16×4 strip = 64 px; 6 Float32 16×16 tiles = 6 * 1024 = 6144 B.
+        let blocks_6 = 6 * 16 * 16 * 4;
+        let scratch = estimate_stencil_scratch_bytes(&prog, 16).unwrap();
+        let u8_out = 16 * 4; // 64 B
+        let f64_out = 16 * 4 * 8; // 512 B
+
+        // Exact Float64 budget for the 4-row top strip? Notice the middle strip uses 3 tiles,
+        // bottom strip uses 6 tiles, so max per-strip block footprint is 6 tiles.
+        let budget_u8_only = blocks_6 + scratch + u8_out;
+
+        let mut planner_u8 =
+            crate::NativeRowPlanner::new(&sources, 4, PixelFormat::Rgba8, budget_u8_only);
+        planner_u8
+            .push_stencil_output(
+                &inputs,
+                &prog,
+                center_tile,
+                NativeTileMode::Display,
+                NativeOutput::Band {
+                    slot: 0,
+                    pool: 0,
+                    sample_type: SampleType::Uint8,
+                },
+            )
+            .expect("Uint8 native band should fit exact u8 budget");
+        let plan_u8 = planner_u8.finish();
+        assert_eq!(plan_u8.units[0].output_bytes(PixelFormat::Rgba8), u8_out);
+
+        // Same budget must reject Float64 output (512 B > 64 B).
+        let mut planner_f64_fail =
+            crate::NativeRowPlanner::new(&sources, 4, PixelFormat::Rgba8, budget_u8_only);
+        assert!(matches!(
+            planner_f64_fail.push_stencil_output(
+                &inputs,
+                &prog,
+                center_tile,
+                NativeTileMode::Display,
+                NativeOutput::Band {
+                    slot: 0,
+                    pool: 0,
+                    sample_type: SampleType::Float64,
+                },
+            ),
+            Err(PlanError::BudgetInfeasible { .. })
+        ));
+
+        // Exact Float64 budget succeeds, and 1 byte less fails.
+        let budget_f64 = blocks_6 + scratch + f64_out;
+        let mut planner_f64_ok =
+            crate::NativeRowPlanner::new(&sources, 4, PixelFormat::Rgba8, budget_f64);
+        planner_f64_ok
+            .push_stencil_output(
+                &inputs,
+                &prog,
+                center_tile,
+                NativeTileMode::Display,
+                NativeOutput::Band {
+                    slot: 0,
+                    pool: 0,
+                    sample_type: SampleType::Float64,
+                },
+            )
+            .expect("Float64 native band should fit exact f64 budget");
+        let plan_f64 = planner_f64_ok.finish();
+        assert_eq!(plan_f64.units[0].output_bytes(PixelFormat::Rgba8), f64_out);
+    }
+
+    #[test]
+    fn unused_input_slots_produce_zero_physical_block_reads() {
+        // mean(band(2), radius=1) with 3 bound inputs (slots 0, 1, 2).
+        let mut dag = SpatialDag::new();
+        let b2 = dag.band(2);
+        let root = dag.stencil(Stencil::Mean { radius: 1 }, b2);
+        let prog = compile_spatial(&dag, root);
+        assert_eq!(prog.input_halos(), &[0, 0, 1]);
+
+        let mut sources = BTreeMap::new();
+        for id in 0..3u32 {
+            sources.insert(
+                SourceId(id),
+                make_tiled_source(48, 48, 16, 16, 1, PlanarConfig::Chunky),
+            );
+        }
+        let inputs = [
+            ResolvedBinding {
+                source: SourceId(0),
+                ifd: 0,
+                band: 0,
+            },
+            ResolvedBinding {
+                source: SourceId(1),
+                ifd: 0,
+                band: 0,
+            },
+            ResolvedBinding {
+                source: SourceId(2),
+                ifd: 0,
+                band: 0,
+            },
+        ];
+
+        let plan = Plan::build_stencil_rows(
+            &sources,
+            &inputs,
+            &prog,
+            Rect::new(16, 16, 32, 32),
+            16,
+            PixelFormat::Rgba8,
+            BIG_BUDGET,
+        )
+        .expect("plan should build");
+
+        let unit = &plan.units[0];
+        assert!(
+            unit.deps.iter().all(|d| d.input_idx == 2),
+            "unreferenced slots 0 and 1 must produce zero block reads"
+        );
+        assert_eq!(unit.deps.len(), 9);
+        assert_eq!(plan.blocks.len(), 9);
+        assert!(plan.blocks.keys().all(|k| k.source == SourceId(2)));
+        let su = unit.stencil_unit().unwrap();
+        assert!(su.inputs[0].src_rect.is_empty());
+        assert!(su.inputs[1].src_rect.is_empty());
+        assert_eq!(su.inputs[2].src_rect, Rect::new(15, 15, 33, 33));
+    }
+
+    #[test]
+    fn stripped_ifd_halo_expands_across_adjacent_strips() {
+        // 48×48 stripped raster with 48×8 strips (6 strips: y in [0,8), [8,16), [16,24), ...).
+        // Core strip [0,48) × [16,20) with radius 2 -> expanded [0,48) × [14,22),
+        // intersecting strip 1 ([8,16) -> local rows [6,8)) and strip 2 ([16,24) -> local rows [0,6)).
+        let mut dag = SpatialDag::new();
+        let b0 = dag.band(0);
+        let root = dag.stencil(Stencil::Mean { radius: 2 }, b0);
+        let prog = compile_spatial(&dag, root);
+
+        let src_id = SourceId(0);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            src_id,
+            make_tiled_source(48, 48, 48, 8, 1, PlanarConfig::Chunky),
+        );
+        let inputs = [ResolvedBinding {
+            source: src_id,
+            ifd: 0,
+            band: 0,
+        }];
+
+        let plan = Plan::build_stencil_rows(
+            &sources,
+            &inputs,
+            &prog,
+            Rect::new(0, 16, 48, 20),
+            4,
+            PixelFormat::Rgba8,
+            BIG_BUDGET,
+        )
+        .expect("stripped stencil plan should build");
+
+        assert_eq!(plan.units.len(), 1);
+        let unit = &plan.units[0];
+        let actual: Vec<_> = unit
+            .deps
+            .iter()
+            .map(|d| {
+                (
+                    d.block.block_idx,
+                    d.block_origin_x,
+                    d.block_origin_y,
+                    d.tile_x_off,
+                    d.row_start,
+                    d.row_end,
+                )
+            })
+            .collect();
+        assert_eq!(actual, vec![(1, 0, 8, 0, 6, 8), (2, 0, 16, 0, 0, 6)]);
+        assert_eq!(
+            plan.blocks[&BlockKey {
+                source: src_id,
+                ifd: 0,
+                block_idx: 1,
+            }]
+                .needed_rows,
+            8
+        );
+        assert_eq!(
+            plan.blocks[&BlockKey {
+                source: src_id,
+                ifd: 0,
+                block_idx: 2,
+            }]
+                .needed_rows,
+            6
+        );
     }
 }
