@@ -228,6 +228,85 @@ pub fn eval_slope_aspect(
     Ok(())
 }
 
+/// Evaluate Horn's 3×3 geodesic slope and aspect with per-row physical spacing.
+///
+/// `row_spacings` must have length `padded_h - 2` (one [`TerrainSpacing`] per output row),
+/// allowing geographic DEM strips to apply latitude-dependent spacing per row without allocating.
+#[cfg(feature = "stencils")]
+pub fn eval_slope_aspect_per_row(
+    dem: &[f32],
+    padded_w: usize,
+    padded_h: usize,
+    row_spacings: &[TerrainSpacing],
+    scratch: &mut PlaneScratch,
+    slope_rad_out: &mut [f32],
+    aspect_rad_out: &mut [f32],
+) -> Result<(), EvalError> {
+    let out_size = SpatialOp::Gradient(Gradient::Dx).output_size(PlaneSize::new(padded_w, padded_h))?;
+    let _out_len = out_size.len().ok_or(EvalError::DimensionOverflow)?;
+    if row_spacings.len() != out_size.height {
+        return Err(EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 1,
+                band: None,
+            },
+            needed: out_size.height,
+            got: row_spacings.len(),
+        });
+    }
+
+    SpatialOp::Gradient(Gradient::Dx).eval_with_scratch(
+        dem,
+        padded_w,
+        padded_h,
+        scratch,
+        slope_rad_out,
+    )?;
+    SpatialOp::Gradient(Gradient::Dy).eval_with_scratch(
+        dem,
+        padded_w,
+        padded_h,
+        scratch,
+        aspect_rad_out,
+    )?;
+
+    let out_w = out_size.width;
+    let tau = core::f32::consts::TAU;
+
+    for (y, &spacing) in row_spacings.iter().enumerate() {
+        let inv_dx = 1.0 / spacing.dx_m;
+        let inv_dy = 1.0 / spacing.dy_m;
+        let row_off = y * out_w;
+        for x in 0..out_w {
+            let i = row_off + x;
+            let gx = slope_rad_out[i];
+            let gy = aspect_rad_out[i];
+            if gx.is_nan() || gy.is_nan() {
+                slope_rad_out[i] = f32::NAN;
+                aspect_rad_out[i] = f32::NAN;
+                continue;
+            }
+            let dz_dx = gx * inv_dx;
+            let dz_dy = gy * inv_dy;
+            let grad_mag = dz_dx.hypot(dz_dy);
+            slope_rad_out[i] = fast_atan_f32(grad_mag);
+            if dz_dx == 0.0 && dz_dy == 0.0 {
+                aspect_rad_out[i] = f32::NAN;
+            } else {
+                let mut az = fast_atan2_f32(-dz_dx, dz_dy);
+                if az < 0.0 {
+                    az += tau;
+                }
+                if az >= tau || az == 0.0 {
+                    az = 0.0;
+                }
+                aspect_rad_out[i] = az;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +649,171 @@ mod tests {
                 &right_aspect[y * tile_w..(y + 1) * tile_w],
                 &full_aspect[y * full_w + tile_w..(y + 1) * full_w]
             );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "stencils"))]
+mod stencil_tests {
+    use super::*;
+
+    #[test]
+    fn slope_aspect_per_row_matches_constant_spacing_and_tracks_row_latitude() {
+        let pw = 6usize;
+        let ph = 6usize;
+        let ow = pw - 2;
+        let oh = ph - 2;
+
+        let mut dem = vec![0.0f32; pw * ph];
+        for y in 0..ph {
+            for x in 0..pw {
+                dem[y * pw + x] = 200.0 + x as f32 * 3.0 + y as f32 * 5.0;
+            }
+        }
+
+        // Constant spacing equivalence (bit-identical).
+        let sp = TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, 40.0).unwrap();
+        let mut s_const = vec![0.0f32; ow * oh];
+        let mut a_const = vec![0.0f32; ow * oh];
+        let mut s_rows = vec![0.0f32; ow * oh];
+        let mut a_rows = vec![0.0f32; ow * oh];
+        let mut scratch = PlaneScratch::new();
+
+        eval_slope_aspect(&dem, pw, ph, sp, &mut scratch, &mut s_const, &mut a_const).unwrap();
+        eval_slope_aspect_per_row(
+            &dem,
+            pw,
+            ph,
+            &vec![sp; oh],
+            &mut scratch,
+            &mut s_rows,
+            &mut a_rows,
+        )
+        .unwrap();
+        assert_eq!(s_const, s_rows);
+        assert_eq!(a_const, a_rows);
+
+        // Varying latitude per row must match per-row single-spacing calls bit-for-bit.
+        let lats = [10.0, 30.0, 45.0, 60.0];
+        let spacings: Vec<TerrainSpacing> = lats
+            .iter()
+            .map(|&lat| TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, lat).unwrap())
+            .collect();
+        eval_slope_aspect_per_row(
+            &dem,
+            pw,
+            ph,
+            &spacings,
+            &mut scratch,
+            &mut s_rows,
+            &mut a_rows,
+        )
+        .unwrap();
+
+        for (y, &row_sp) in spacings.iter().enumerate() {
+            let mut s_ref = vec![0.0f32; ow * oh];
+            let mut a_ref = vec![0.0f32; ow * oh];
+            eval_slope_aspect(&dem, pw, ph, row_sp, &mut scratch, &mut s_ref, &mut a_ref).unwrap();
+            assert_eq!(&s_rows[y * ow..(y + 1) * ow], &s_ref[y * ow..(y + 1) * ow]);
+            assert_eq!(&a_rows[y * ow..(y + 1) * ow], &a_ref[y * ow..(y + 1) * ow]);
+        }
+
+        // Reject mismatched row_spacings length.
+        assert!(matches!(
+            eval_slope_aspect_per_row(
+                &dem,
+                pw,
+                ph,
+                &spacings[..oh - 1],
+                &mut scratch,
+                &mut s_rows,
+                &mut a_rows,
+            ),
+            Err(EvalError::BufferLen {
+                needed: 4,
+                got: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn focal_window_stats_match_direct_window_oracles_with_nans() {
+        let pw = 11usize;
+        let ph = 10usize;
+        let mut plane = vec![0.0f32; pw * ph];
+        for y in 0..ph {
+            for x in 0..pw {
+                plane[y * pw + x] = if (x * 5 + y * 3) % 13 == 0 {
+                    f32::NAN
+                } else {
+                    ((x * 11 + y * 19) % 41) as f32 * 0.5 - 5.0
+                };
+            }
+        }
+        // Make one 3x3 region all-NaN to verify all-NaN output.
+        for y in 1..=3 {
+            for x in 1..=3 {
+                plane[y * pw + x] = f32::NAN;
+            }
+        }
+
+        let mut scratch = PlaneScratch::new();
+        for r in [1u8, 2u8] {
+            let rad = Radius::new(r).unwrap();
+            let ru = usize::from(r);
+            let ow = pw - 2 * ru;
+            let oh = ph - 2 * ru;
+            let d = 2 * ru + 1;
+
+            for stat in [
+                WindowStat::Mean,
+                WindowStat::Min,
+                WindowStat::Max,
+                WindowStat::Std,
+            ] {
+                let op = SpatialOp::Window { stat, radius: rad };
+                let mut out = vec![0.0f32; ow * oh];
+                op.eval_with_scratch(&plane, pw, ph, &mut scratch, &mut out)
+                    .unwrap();
+
+                for oy in 0..oh {
+                    for ox in 0..ow {
+                        let mut vals = Vec::new();
+                        for wy in oy..oy + d {
+                            for wx in ox..ox + d {
+                                let v = plane[wy * pw + wx];
+                                if v.is_finite() {
+                                    vals.push(f64::from(v));
+                                }
+                            }
+                        }
+                        let actual = out[oy * ow + ox];
+                        if vals.is_empty() {
+                            assert!(actual.is_nan(), "{stat:?} r={r} ({ox},{oy}) expected NaN");
+                            continue;
+                        }
+                        let expected = match stat {
+                            WindowStat::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
+                            WindowStat::Max => {
+                                vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                            }
+                            WindowStat::Mean => vals.iter().sum::<f64>() / vals.len() as f64,
+                            WindowStat::Std => {
+                                let m = vals.iter().sum::<f64>() / vals.len() as f64;
+                                let v = vals.iter().map(|&x| (x - m) * (x - m)).sum::<f64>()
+                                    / vals.len() as f64;
+                                v.sqrt()
+                            }
+                            _ => unreachable!(),
+                        } as f32;
+                        assert!(
+                            (actual - expected).abs() <= 1e-5,
+                            "{stat:?} r={r} ({ox},{oy}): actual={actual}, expected={expected}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

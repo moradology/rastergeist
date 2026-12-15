@@ -19,6 +19,10 @@ pub mod contour;
 #[cfg(feature = "contours")]
 pub use contour::{GridLayout, ScalarGrid};
 pub mod focal;
+#[cfg(feature = "stencils")]
+pub mod speckle;
+#[cfg(feature = "stencils")]
+pub mod terrain;
 mod histogram;
 pub use histogram::{Histogram, HistogramStrip};
 #[cfg(feature = "zonal-stats")]
