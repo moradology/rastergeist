@@ -1046,6 +1046,8 @@ fn overview_validator_change_before_and_after_first_ack_retires_source() {
         assert!(engine.sources.index(source).is_none());
         assert!(engine.blocks.keys().all(|k| k.source != source));
         assert!(!engine.fetches.contains_key(&stale));
+        assert!(!engine.acknowledge_overview(id, 1));
+        assert!(engine.overview_ready().is_none());
         assert!(matches!(
             engine.poll(WorkBudget::UNLIMITED),
             Action::Failed { query, err: ExecError::DecodeProtocol("source changed during overview") } if query == id
@@ -1279,10 +1281,15 @@ fn automatic_overview_fits_large_singleton_under_device_cap() {
             ),
         );
     }
-    for strategy in [MosaicStrategy::Native, MosaicStrategy::Auto] {
+    for (strategy, fixed_mib) in [
+        (MosaicStrategy::Native, 8),
+        (MosaicStrategy::Auto, 8),
+        // Releasing old pools at OverviewBegin makes the large singleton fit.
+        (MosaicStrategy::Auto, 160),
+    ] {
         let mut engine = paged_engine_with_limits(false, 192 << 20, 32 << 20);
         engine.set_native_gpu_budget(192 << 20);
-        engine.set_native_fixed_gpu_bytes(8 << 20);
+        engine.set_native_fixed_gpu_bytes(fixed_mib << 20);
         let id = engine.submit_native_mosaic_with_strategy(
             scenes.clone(),
             camera,
@@ -1315,7 +1322,10 @@ fn automatic_overview_fits_large_singleton_under_device_cap() {
                 Action::NativeStrip { token, .. } => {
                     engine.release(token);
                 }
-                Action::Yield if engine.take_overview_begin() => began = true,
+                Action::Yield if engine.take_overview_begin() => {
+                    engine.set_native_fixed_gpu_bytes(8 << 20);
+                    began = true;
+                }
                 Action::Yield => {
                     if let Some((seq, _, _)) = engine.overview_ready() {
                         assert!(engine.acknowledge_overview(id, seq));

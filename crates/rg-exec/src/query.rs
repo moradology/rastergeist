@@ -573,6 +573,9 @@ impl ActiveQuery {
 
     /// Enter the terminal failed phase, dropping any planning or run state.
     pub(crate) fn fail(&mut self, err: ExecError) {
+        if let Some(c) = &mut self.overview {
+            c.waiting = false;
+        }
         self.phase = QueryPhase::Failed(err);
     }
 

@@ -533,9 +533,9 @@ impl Engine {
                                     );
                                 *strategy = if wide {
                                     MosaicStrategy::Overview {
-                                        // The switch threshold is not a device limit. A single
-                                        // large scene may require the full remaining budget.
-                                        scratch_cap: limits.cap.saturating_sub(limits.fixed),
+                                        // Fixed bytes can change at OverviewBegin. Let the live
+                                        // device limit alone bound automatic singletons.
+                                        scratch_cap: u64::MAX,
                                         max_batch_scenes: 16,
                                     }
                                 } else {

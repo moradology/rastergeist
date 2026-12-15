@@ -223,7 +223,7 @@ impl Engine {
     }
 
     pub fn acknowledge_overview(&mut self, id: QueryId, seq: u32) -> bool {
-        let Some(q) = self.query.as_mut().filter(|q| q.id == id) else {
+        let Some(q) = self.query.as_mut().filter(|q| q.id == id && !q.is_failed()) else {
             return false;
         };
         let Some(c) = q.overview.as_mut().filter(|c| c.waiting && c.seq == seq) else {
