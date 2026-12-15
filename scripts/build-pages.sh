@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
-./scripts/build-wasm.sh "$WASM"
+./scripts/build-wasm.sh "$WASM" "${RG_WASM_FEATURES:-}"
 ANALYSIS="$(dirname "$WASM")/rg_analysis.wasm"
 ./scripts/build-wasm.sh "$ANALYSIS" zonal-stats,contours
 
@@ -29,6 +29,10 @@ cp "$WASM" "$ANALYSIS" dist/wasm/
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
+if [[ -n "${RG_WASM_FEATURES:-}" ]]; then
+  # Escape separators losslessly so distinct feature lists cannot alias.
+  VER+="-$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RG_WASM_FEATURES")"
+fi
 python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path

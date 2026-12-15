@@ -10,41 +10,26 @@ use std::ops::Range;
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CHILD_METADATA: usize = 4;
 
-pub(super) type ShardPages = BTreeMap<(SourceId, ObjectId), Vec<BlockKey>>;
-
-#[derive(Default)]
 struct Discovery {
-    group: Vec<u8>,
-    paths: Vec<String>,
-    levels: BTreeMap<String, Vec<u8>>,
+    probe: rg_format::probe::SourceProbe,
     used_packed: bool,
 }
-
-impl Discovery {
-    fn next_pending(&self, mut is_in_flight: impl FnMut(ObjectId) -> bool) -> Option<ObjectId> {
-        if self.group.is_empty() {
-            return (!is_in_flight(ObjectId::ROOT)).then_some(ObjectId::ROOT);
-        }
-        self.paths.iter().enumerate().find_map(|(i, p)| {
-            let object = ObjectId(i as u32 + 1);
-            (!self.levels.contains_key(p) && !is_in_flight(object)).then_some(object)
-        })
-    }
-    fn is_complete(&self) -> bool {
-        !self.group.is_empty() && self.paths.iter().all(|p| self.levels.contains_key(p))
-    }
-    fn key(&self, object: ObjectId) -> Option<String> {
-        if object == ObjectId::ROOT {
-            Some("zarr.json".into())
-        } else {
-            Some(format!(
-                "{}/zarr.json",
-                self.paths.get(object.0 as usize - 1)?
-            ))
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            probe: rg_format::probe::SourceProbe::Zarr(Box::default()),
+            used_packed: false,
         }
     }
 }
-
+impl Discovery {
+    fn key(&self, object: ObjectId) -> Option<String> {
+        match self.probe.object_uri(object)? {
+            rg_core::ObjectUri::Store(key) => Some(key),
+            _ => None,
+        }
+    }
+}
 struct PackedObject {
     bytes: Vec<u8>,
     offset: u64,
@@ -280,18 +265,27 @@ impl Engine {
         let mut awaiting = false;
         for input in &q.inputs {
             let source = input.source;
-            let Some(state) = self.zarr.loading.get(&source) else {
+            let Some(state) = self.zarr.loading.get_mut(&source) else {
                 continue;
             };
             awaiting = true;
             let in_flight = self.fetches.values().filter(|f| f.source == source).count();
-            let Some(object) = state.next_pending(|obj| {
-                self.fetches
+            let requests = match state.probe.poll(JSON_LIMIT) {
+                Ok(rg_format::probe::ProbeStep::Need(requests)) => requests,
+                Ok(rg_format::probe::ProbeStep::Ready(_)) => {
+                    unreachable!("ready indexes installed at metadata EOF")
+                }
+                Err(e) => return Some(self.fail_query(e.into())),
+            };
+            let Some(request) = requests.into_iter().find(|r| {
+                !self
+                    .fetches
                     .values()
-                    .any(|f| f.source == source && f.object == obj)
+                    .any(|f| f.source == source && f.object == r.object)
             }) else {
                 continue;
             };
+            let object = request.object;
             let key = (source, state.key(object)?);
             if let Some(snapshot) = self.zarr.documents.get(&key) {
                 if snapshot.trust == PackTrust::Verified {
@@ -312,30 +306,35 @@ impl Engine {
             {
                 continue;
             }
-            return Some(self.issue_zarr_metadata(source, object, 0..JSON_LIMIT));
+            return Some(self.issue_zarr_metadata(source, object, 0..request.len));
         }
         awaiting.then_some(Action::Idle)
     }
 
-    pub(super) fn poll_zarr_pages(&mut self) -> Option<Action> {
-        if self.query.as_ref()?.shard_pages.is_empty() {
+    pub(super) fn poll_directory_pages(&mut self) -> Option<Action> {
+        let directory = &self.query.as_ref()?.directory;
+        if directory.pages.is_empty() {
             return None;
         }
         let budget = self.budget();
-        let pending = self
-            .query
-            .as_ref()?
-            .shard_pages
-            .keys()
-            .copied()
-            .find(|&(source, object)| {
-                !self
-                    .fetches
-                    .values()
-                    .any(|f| f.source == source && f.object == object)
-                    && budget.foreground_fits(self.network.origin(source))
-            });
-        if let Some((source, object)) = pending {
+        let pending = directory.pages.keys().copied().find(|&(source, page)| {
+            budget.foreground_fits(self.network.origin(source))
+                && !self.fetches.iter().any(|(id, f)| {
+                    f.source == source
+                        && match directory.inflight.get(id) {
+                            Some(directory::Destination::Page(active)) => *active == page,
+                            _ => f.object.0 == page.0,
+                        }
+                })
+        });
+        if let Some((source, page)) = pending {
+            if self.sources.reader(source).is_some() {
+                return Some(
+                    self.poll_indexed_page(source, page)
+                        .unwrap_or_else(|e| self.fail_query(e)),
+                );
+            }
+            let object = ObjectId(page.0);
             let index = self.sources.zarr(source).expect("pending shard source");
             if let Some(base) = self.zarr.bases.get(&source)
                 && let Some(key) = index.object_key(object)
@@ -389,14 +388,18 @@ impl Engine {
             };
             return Some(self.issue_zarr_metadata(source, object, range));
         }
-        (!self.query.as_ref()?.shard_pages.is_empty()).then_some(Action::Idle)
+        (!self.query.as_ref()?.directory.pages.is_empty()).then_some(Action::Idle)
     }
 
     fn resolve_page(&mut self, source: SourceId, object: ObjectId) -> Result<(), ExecError> {
         let Some(q) = &mut self.query else {
             return Ok(());
         };
-        let Some(keys) = q.shard_pages.remove(&(source, object)) else {
+        let Some(keys) = q
+            .directory
+            .pages
+            .remove(&(source, rg_format::PageId(object.0)))
+        else {
             return Ok(());
         };
         let Some(run) = q.phase.run_mut() else {
@@ -412,7 +415,8 @@ impl Engine {
                 .blocks
                 .get_mut(&key)
                 .ok_or(FormatError::FailedBlock)?;
-            pb.resolve_address(object, loc)?;
+            pb.resolve_address(rg_format::PageId(object.0), loc)?;
+            q.physical_offsets.insert((source, pb.object, pb.offset));
             if pb.sparse {
                 run.remove_sparse_block(key);
                 continue;
@@ -630,43 +634,31 @@ impl Engine {
             } else {
                 buf
             };
-            if object == ObjectId::ROOT {
-                match ZarrIndex::parse(&buf) {
-                    Ok(index) => {
-                        self.finish_zarr_discovery(source, index);
-                        return Ok(());
-                    }
-                    Err(array_error) => {
-                        let Ok(paths) = ZarrIndex::dataset_paths(&buf) else {
-                            return Err(array_error.into());
+            let request = rg_core::ReadRequest {
+                object,
+                mode: rg_core::FetchMode::Range,
+                offset: range.start,
+                len: range.end - range.start,
+            };
+            match state.probe.push(request, Default::default(), buf) {
+                Ok(()) => {
+                    if let rg_format::probe::SourceProbe::Zarr(z) = &mut state.probe
+                        && let Some(index) = z.take_ready()
+                    {
+                        let SourceIndex::Zarr(index) = *index else {
+                            unreachable!()
                         };
-                        if paths.is_empty() {
-                            return Err(array_error.into());
-                        }
-                        state.group = buf;
-                        state.paths = paths;
+                        self.finish_zarr_discovery(source, index);
                     }
                 }
-            } else {
-                let key = state
-                    .paths
-                    .get(object.0 as usize - 1)
-                    .ok_or(FormatError::FailedBlock)?
-                    .clone();
-                state.levels.insert(key, buf);
-                if state.is_complete() {
-                    match ZarrIndex::multiscale(&state.group, &state.levels) {
-                        Ok(index) => self.finish_zarr_discovery(source, index),
-                        Err(e) => {
-                            let used_packed = state.used_packed;
-                            *state = Discovery::default();
-                            self.discard_zarr_fetches(source);
-                            if used_packed {
-                                self.zarr.documents.retain(|(id, _), _| *id != source);
-                                return Ok(());
-                            }
-                            return Err(e.into());
-                        }
+                Err(e) => {
+                    let used_packed = state.used_packed;
+                    *state = Discovery::default();
+                    self.discard_zarr_fetches(source);
+                    if used_packed {
+                        self.zarr.documents.retain(|(id, _), _| *id != source);
+                    } else {
+                        return Err(e.into());
                     }
                 }
             }

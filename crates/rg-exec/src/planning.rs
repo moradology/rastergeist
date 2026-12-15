@@ -1699,11 +1699,12 @@ impl Engine {
                 });
                 if q.inputs
                     .iter()
-                    .any(|b| self.sources.zarr(b.source).is_some())
+                    .any(|b| !matches!(self.sources.index(b.source), Some(SourceIndex::Tiff(_))))
                 {
                     for (key, block) in &plan.blocks {
                         if let rg_format::BlockAddress::Pending { page } = block.address() {
-                            q.shard_pages
+                            q.directory
+                                .pages
                                 .entry((key.source, page))
                                 .or_default()
                                 .push(*key);
@@ -1836,7 +1837,10 @@ impl Engine {
         }
         for (key, pb) in &plan.blocks {
             if q.prioritize_levels {
-                q.physical_offsets.insert((key.source, pb.offset));
+                if matches!(pb.address(), rg_format::BlockAddress::Range { .. }) {
+                    q.physical_offsets
+                        .insert((key.source, pb.object, pb.offset));
+                }
             }
         }
         // Planning-only inputs (`have`, camera) and attempt scratch die with

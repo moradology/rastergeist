@@ -137,3 +137,19 @@ export function rangeReader(response, initial, signal, { read, resume, changed }
     return part;
   };
 }
+
+// Whole bodies never use byte cursors, range cache entries or suffix retries.
+export function wholeReader(response, maxBytes, read) {
+  if (response.status !== 200 || response.headers.has("Content-Range"))
+    throw new Error("Expected a whole HTTP 200 response");
+  const reader = response.body?.getReader();
+  let received = 0n;
+  return async () => {
+    const part = reader ? await read(reader) : { done: true };
+    if (!part.done && (received += BigInt(part.value.byteLength)) > maxBytes) {
+      void reader.cancel().catch(() => {});
+      throw new Error("Whole object exceeds byte limit");
+    }
+    return part;
+  };
+}

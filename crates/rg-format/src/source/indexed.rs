@@ -1,10 +1,34 @@
 //! Preselected two-dimensional raster with regular or externally supplied pages.
 use super::*;
+use rg_core::{ObjectUri, ReadRequest};
+use std::sync::Arc;
+
+/// One batch per visible directory node. A result can name a dependent node.
+/// The reader owns stable object and payload IDs for the lifetime of this index.
+pub trait DirectoryReader: std::fmt::Debug + Send + Sync {
+    fn page(&self, block: u32) -> PageId;
+    fn request(&self, page: PageId) -> Result<Option<ReadRequest>, crate::FormatError>;
+    fn resolve(
+        &self,
+        page: PageId,
+        blocks: &[u32],
+        bytes: &[u8],
+    ) -> Result<Vec<BlockAddress>, crate::FormatError>;
+    fn object_uri(&self, object: ObjectId) -> Option<ObjectUri>;
+    fn payload(&self, _id: PayloadId) -> Option<Arc<[u8]>> {
+        None
+    }
+    fn retained_meta_bytes(&self) -> usize;
+}
 
 #[derive(Debug, Clone)]
 pub enum Directory {
+    Deferred(Arc<dyn DirectoryReader>),
     /// Raw blocks with fixed start-to-start byte spacing.
-    Regular { offset: u64, stride: u32 },
+    Regular {
+        offset: u64,
+        stride: u32,
+    },
     /// Complete in-memory pages in spatial order. Only the last may be short.
     Pages {
         page_size: u32,
@@ -22,6 +46,13 @@ pub struct IndexedRaster {
     count: u32,
 }
 impl IndexedRaster {
+    pub fn reader(&self) -> Option<&dyn DirectoryReader> {
+        match &self.directory {
+            Directory::Deferred(r) => Some(r.as_ref()),
+            _ => None,
+        }
+    }
+
     pub fn new(
         width: u32,
         height: u32,
@@ -73,6 +104,7 @@ impl IndexedRaster {
         };
         spec.total_decoded_bytes().ok()?;
         match &mut directory {
+            Directory::Deferred(_) => {}
             Directory::Regular { offset, stride } => {
                 if !matches!(spec.encoding, crate::BlockEncoding::Raw)
                     || spec.total_decoded_bytes().ok()? > *stride as usize
@@ -102,7 +134,12 @@ impl IndexedRaster {
                             offset.checked_add(u64::from(*len))?;
                         } else if let BlockAddress::Fill { value } = addr {
                             *value = typed_fill(*value, spec.sample_type)?;
-                        } else if matches!(addr, BlockAddress::Pending { .. }) {
+                        } else if matches!(
+                            addr,
+                            BlockAddress::Pending { .. }
+                                | BlockAddress::Inline { .. }
+                                | BlockAddress::Whole { .. }
+                        ) {
                             return None;
                         }
                     }
@@ -141,6 +178,9 @@ impl IndexedRaster {
         let block_idx = y * self.level.tiles_across + x;
         let spec = self.spec(l, block_idx)?;
         let address = match &self.directory {
+            Directory::Deferred(r) => BlockAddress::Pending {
+                page: r.page(block_idx),
+            },
             Directory::Regular { offset, stride } => BlockAddress::Range {
                 object: ObjectId::ROOT,
                 offset: offset + u64::from(block_idx) * u64::from(*stride),
@@ -160,6 +200,7 @@ impl IndexedRaster {
     pub(super) fn retained_meta_bytes(&self) -> u64 {
         (size_of::<Self>()
             + match &self.directory {
+                Directory::Deferred(r) => r.retained_meta_bytes(),
                 Directory::Regular { .. } => 0,
                 Directory::Pages { pages, .. } => {
                     std::mem::size_of_val(pages.as_slice())

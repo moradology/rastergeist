@@ -98,6 +98,8 @@ impl Pool {
 /// Observed clocks and byte counters for one real engine GET.
 #[derive(Debug)]
 pub struct Request {
+    pub object: rg_core::ObjectId,
+    pub mode: rg_core::FetchMode,
     pub id: FetchId,
     pub source: SourceId,
     pub offset: u64,
@@ -136,7 +138,7 @@ struct Body {
 pub struct TimedNet {
     now: f64,
     pools: BTreeMap<u32, Pool>,
-    files: BTreeMap<SourceId, (u32, Arc<[u8]>, String)>,
+    files: BTreeMap<(SourceId, rg_core::ObjectId), (u32, Arc<[u8]>, String)>,
     bodies: BTreeMap<FetchId, Body>,
     pub requests: Vec<Request>,
     pub cohort: usize,
@@ -183,11 +185,28 @@ impl TimedNet {
         self.pools
             .entry(origin)
             .or_insert_with(|| Pool::new(profile));
-        self.files.insert(id, (origin, bytes, etag.to_owned()));
+        self.files.insert(
+            (id, rg_core::ObjectId::ROOT),
+            (origin, bytes, etag.to_owned()),
+        );
+    }
+    pub fn add_object(
+        &mut self,
+        id: SourceId,
+        object: rg_core::ObjectId,
+        bytes: Arc<[u8]>,
+        etag: &str,
+    ) {
+        let origin = self.files[&(id, rg_core::ObjectId::ROOT)].0;
+        self.files
+            .insert((id, object), (origin, bytes, etag.to_owned()));
     }
 
     pub fn replace(&mut self, source: SourceId, bytes: Arc<[u8]>, etag: &str) {
-        let file = self.files.get_mut(&source).unwrap();
+        let file = self
+            .files
+            .get_mut(&(source, rg_core::ObjectId::ROOT))
+            .unwrap();
         file.1 = bytes;
         file.2 = etag.to_owned();
     }
@@ -196,11 +215,22 @@ impl TimedNet {
         self.now
     }
 
-    fn start(&mut self, id: FetchId, source: SourceId, offset: u64, len: u64, class: FetchClass) {
-        let (origin, file, _) = &self.files[&source];
+    fn start(
+        &mut self,
+        id: FetchId,
+        source: SourceId,
+        object: rg_core::ObjectId,
+        mode: rg_core::FetchMode,
+        offset: u64,
+        len: u64,
+        class: FetchClass,
+    ) {
+        let (origin, file, _) = &self.files[&(source, object)];
         let len = len.min((file.len() as u64).checked_sub(offset).unwrap());
         let req = self.requests.len();
         self.requests.push(Request {
+            object,
+            mode,
             id,
             source,
             offset,
@@ -265,14 +295,24 @@ impl TimedNet {
             if r.headers_ms.is_none() && b.ready.unwrap() <= self.now + 1e-8 {
                 changed = true;
                 r.headers_ms = Some(self.now);
-                let (_, file, etag) = &self.files[&r.source];
+                let (_, file, etag) = &self.files[&(r.source, r.object)];
                 let result = e.response_begin(
                     id,
                     &ResponseMeta {
-                        status: 206,
-                        content_range_start: Some(r.offset),
-                        content_range_end_inclusive: Some(r.offset + r.len - 1),
-                        content_length: Some(r.len),
+                        status: if r.mode == rg_core::FetchMode::Range {
+                            206
+                        } else {
+                            200
+                        },
+                        content_range_start: (r.mode == rg_core::FetchMode::Range)
+                            .then_some(r.offset),
+                        content_range_end_inclusive: (r.mode == rg_core::FetchMode::Range)
+                            .then(|| (r.offset + r.len).saturating_sub(1)),
+                        content_length: Some(if r.mode == rg_core::FetchMode::Range {
+                            r.len
+                        } else {
+                            file.len() as u64
+                        }),
                         complete_length: Some(file.len() as u64),
                         validator: Some(etag.clone()),
                     },
@@ -321,12 +361,12 @@ impl TimedNet {
                 continue;
             }
             let credit = e.read_credit(id, (available - b.app) as usize) as u64;
-            if credit == 0 {
+            if credit == 0 && r.len != 0 {
                 continue;
             }
             changed = true;
             let end = b.app + credit;
-            let (_, file, _) = &self.files[&r.source];
+            let (_, file, _) = &self.files[&(r.source, r.object)];
             let bytes = &file[(r.offset + b.app) as usize..(r.offset + end) as usize];
             // Account before ingest: a read may release SharedUntil or finish
             // the query mid-span, and the remaining suffix is background.
@@ -404,8 +444,16 @@ impl TimedNet {
                         offset,
                         len,
                         class,
-                        ..
-                    } => self.start(id, source, offset, len, class),
+                        object,
+                    } => self.start(
+                        id,
+                        source,
+                        object,
+                        e.fetch_mode(id).unwrap(),
+                        offset,
+                        len,
+                        class,
+                    ),
                     Action::Cancel { id } => self.close(id, true),
                     Action::Yield => continue,
                     Action::Idle => break,

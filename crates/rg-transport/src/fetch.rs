@@ -332,6 +332,7 @@ pub enum OwnerChange {
 
 #[derive(Debug, Clone)]
 pub struct Fetch {
+    pub mode: rg_core::FetchMode,
     pub object: rg_core::ObjectId,
     pub source: SourceId,
     pub range: Range<u64>,
@@ -345,8 +346,13 @@ pub struct Fetch {
 
 impl Fetch {
     pub fn metadata(source: SourceId, range: Range<u64>) -> Self {
-        let cap = (range.end - range.start) as usize;
+        // A probe may be clipped at EOF. Allocate only for bytes actually received.
         Self {
+            mode: if range.is_empty() {
+                rg_core::FetchMode::Head
+            } else {
+                rg_core::FetchMode::Range
+            },
             object: rg_core::ObjectId::ROOT,
             source,
             cursor: range.start,
@@ -354,19 +360,23 @@ impl Fetch {
             phase: FetchPhase::Prepared,
             head_start: None,
             body: FetchBody::Metadata {
-                buf: Vec::with_capacity(cap),
+                buf: Vec::new(),
                 response_end: None,
             },
         }
     }
 
     pub fn object_metadata(source: SourceId, object: rg_core::ObjectId, range: Range<u64>) -> Self {
-        let mut fetch = Self::metadata(source, range.start..range.start);
+        let mut fetch = Self::metadata(source, range);
         fetch.object = object;
-        fetch.range = range;
         fetch
     }
 
+    pub fn request(source: SourceId, r: rg_core::ReadRequest) -> Self {
+        let mut f = Self::object_metadata(source, r.object, r.offset..r.offset + r.len);
+        f.mode = r.mode;
+        f
+    }
     pub fn blocks(
         source: SourceId,
         range: Range<u64>,
@@ -376,6 +386,7 @@ impl Fetch {
     ) -> Self {
         let owner = Self::normalized(owner, range.start, range.end);
         Self {
+            mode: rg_core::FetchMode::Range,
             object: blocks.first().map_or(rg_core::ObjectId::ROOT, |b| b.object),
             source,
             cursor: range.start,
@@ -598,6 +609,20 @@ impl Fetch {
 
     /// Why a successfully ended response is still unusable, if it is.
     pub fn end_error(&self) -> Option<String> {
+        if self.mode == rg_core::FetchMode::Head && self.phase != FetchPhase::Streaming {
+            return Some("missing HEAD response headers".into());
+        }
+        if self.mode == rg_core::FetchMode::Whole {
+            if self.phase != FetchPhase::Streaming {
+                return Some("missing whole response headers".into());
+            }
+            if let FetchBody::Metadata { response_end, .. } = &self.body
+                && response_end.is_some_and(|end| end != self.cursor)
+            {
+                return Some("truncated whole body".into());
+            }
+            return None;
+        }
         let end = match &self.body {
             FetchBody::Metadata { response_end, .. } => (*response_end)?,
             FetchBody::Blocks(_) => self.range.end,
@@ -1091,6 +1116,31 @@ impl FetchTable {
         if f.cursor != f.range.start {
             return Err(RangeContract("response already has body bytes".into()));
         }
+        if f.mode != rg_core::FetchMode::Range {
+            let head = f.mode == rg_core::FetchMode::Head;
+            if f.phase == FetchPhase::Streaming
+                || meta.status != 200
+                || meta.content_range_start.is_some()
+                || meta.content_range_end_inclusive.is_some()
+                || if head {
+                    meta.content_length.or(meta.complete_length).is_none()
+                } else {
+                    meta.content_length.is_some_and(|n| n > f.range.end)
+                }
+            {
+                return Err(RangeContract(
+                    "invalid HTTP 200 response or excessive body".into(),
+                ));
+            }
+            if let Some(v) = &meta.validator {
+                pin(f.source, v).map_err(RangeContract)?;
+            }
+            if let FetchBody::Metadata { response_end, .. } = &mut f.body {
+                *response_end = if head { Some(0) } else { meta.content_length };
+            }
+            f.phase = FetchPhase::Streaming;
+            return Ok(Some(f.source));
+        }
         if meta.status != 206 {
             return Err(RangeContract(format!(
                 "expected HTTP 206 Partial Content, got {}",
@@ -1210,7 +1260,9 @@ impl FetchTable {
             .ok_or_else(|| RangeContract("body exceeds requested range".into()))?;
         match &mut f.body {
             FetchBody::Metadata { buf, response_end } => {
-                if chunk_end > response_end.unwrap_or(f.range.end) {
+                if (f.mode != rg_core::FetchMode::Range && f.phase != FetchPhase::Streaming)
+                    || chunk_end > response_end.unwrap_or(f.range.end)
+                {
                     return Err(RangeContract("body exceeds metadata range".into()));
                 }
                 f.phase = FetchPhase::Streaming;
@@ -1766,6 +1818,76 @@ mod tests {
 
     fn begin(t: &mut FetchTable, m: &ResponseMeta) -> Result<Option<SourceId>, RangeContract> {
         t.response_begin(FetchId(1), m, |_, _| Ok(()))
+    }
+
+    #[test]
+    fn head_cannot_finish_before_headers() {
+        let head = Fetch::metadata(S, 0..0).issued();
+        assert_eq!(
+            head.end_error().as_deref(),
+            Some("missing HEAD response headers")
+        );
+    }
+
+    #[test]
+    fn metadata_does_not_preallocate_the_requested_extent() {
+        let f = Fetch::metadata(S, 0..u64::MAX);
+        let FetchBody::Metadata { buf, .. } = f.body else {
+            unreachable!()
+        };
+        assert_eq!(buf.capacity(), 0);
+    }
+
+    #[test]
+    fn whole_requires_200_and_enforces_both_limits_before_buffering() {
+        use rg_core::{FetchMode, ObjectId, ReadRequest};
+        let id = FetchId(1);
+        let make = || {
+            table_with(
+                1,
+                Fetch::request(
+                    S,
+                    ReadRequest {
+                        object: ObjectId(3),
+                        mode: FetchMode::Whole,
+                        offset: 0,
+                        len: 4,
+                    },
+                ),
+            )
+        };
+        let response = |len| ResponseMeta {
+            status: 200,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: len,
+            complete_length: None,
+            validator: None,
+        };
+        let mut t = make();
+        assert!(t.ingest(id, &[1], true, |_| None).is_err());
+        assert!(begin(&mut t, &meta(206)).is_err());
+        assert!(begin(&mut t, &response(Some(5))).is_err());
+        begin(&mut t, &response(Some(3))).unwrap();
+        assert!(begin(&mut t, &response(Some(3))).is_err());
+        t.ingest(id, &[1, 2], true, |_| None).unwrap();
+        assert!(t[&id].end_error().is_some());
+        assert!(t.ingest(id, &[3, 4], true, |_| None).is_err());
+        assert_eq!(t[&id].cursor, 2);
+        t.ingest(id, &[3], true, |_| None).unwrap();
+        assert!(t[&id].end_error().is_none());
+        t.remove(&id);
+        assert!(begin(&mut t, &response(None)).unwrap().is_none());
+        let mut t = make();
+        begin(&mut t, &response(None)).unwrap();
+        t.ingest(id, &[1, 2], true, |_| None).unwrap();
+        assert!(t[&id].end_error().is_none());
+        assert!(t.ingest(id, &[3, 4, 5], true, |_| None).is_err());
+        let mut t = table_with(1, Fetch::metadata(S, 0..0));
+        assert!(begin(&mut t, &response(None)).is_err());
+        begin(&mut t, &response(Some(42))).unwrap();
+        assert!(t.ingest(id, &[1], true, |_| None).is_err());
+        assert!(t[&id].end_error().is_none());
     }
 
     #[test]

@@ -278,7 +278,7 @@ impl Engine {
                 && !opt_out.contains(&s)
                 && !self.sources.needs_identity(s)
                 && !self.zarr.discovering(s)
-                && self.sources.zarr(s).is_none()
+                && matches!(self.sources.index(s), Some(SourceIndex::Tiff(_)))
             {
                 u64::MAX
             } else {
@@ -425,7 +425,9 @@ impl Engine {
             // Keep the forecast's physical-byte cap exact. Bridging a hole could
             // also request bytes already covered by a live foreground GET.
             let mut spans =
-                optimize_block_ranges(blocks, network, count, pending, span_cap, |_, a, b| a != b);
+                optimize_block_ranges(blocks, network, count, pending, span_cap, |_, _, a, b| {
+                    a != b
+                });
             spans.sort_by(|a, b| {
                 let p = |s: &CoalescedRange| {
                     s.blocks.iter().map(|b| urgency[&b.key]).fold(0.0, f32::max)

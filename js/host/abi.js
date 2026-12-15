@@ -18,7 +18,7 @@ import {mercator3857ToLonLat} from "../geo/mercator.js";
 
 export const ABI_VERSION = 6;
 export const POLL = {
-  analysisDone: 24,
+  analysisDone: 24, fetchWhole: 25,
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   overviewBegin: 23, overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
@@ -305,6 +305,10 @@ export function decodePoll(u8) {
     case POLL.extendDecode:
       Object.assign(rec, { worker: u32(0), epoch: u32(4), key: [u32(8), u32(12), u32(16)], gen: u32(20), stopRow: u32(24) });
       break;
+    case POLL.fetchWhole:
+      rec.mode = "whole";
+      // Same payload as the legacy range/HEAD record.
+      // fall through
     case POLL.fetch:
       Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24), class: u32(28) ? "speculative" : "foreground" });
       break;
@@ -426,7 +430,14 @@ export class Abi {
 
   // ---- registry & limits ------------------------------------------------------------
   /** Stable SourceId for a URL at a revision (any JSON-able value or undefined). */
-  resolveSource(url, revision) {
+  resolveSource(url, revision, descriptor) {
+    if (descriptor?.sourceKind != null) {
+      if (descriptor.sourceKind !== "kerchunk" || (this.x.rg_source_capabilities?.() & 3) !== 3)
+        throw new AbiError("Source requires the virtual Zarr WASM flavor", -2);
+      const path = descriptor.selection ?? "";
+      if (typeof path !== "string") throw new TypeError("Expected Kerchunk array path");
+      return this.one(cmd(77).str(url).str(JSON.stringify(revision ?? null)).str(path), EV.source).view.getUint32(0, true);
+    }
     return this.one(cmd(9).str(url).str(JSON.stringify(revision ?? null)), EV.source).view.getUint32(0, true);
   }
   installHeaderPack(bytes, trust = "verified") {

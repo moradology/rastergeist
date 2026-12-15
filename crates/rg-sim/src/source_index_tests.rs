@@ -162,7 +162,12 @@ fn pending_resolution_preserves_plan_identity() {
     let (mut plan, mut z) = shared();
     let b = plan.blocks.values_mut().next().unwrap();
     let page = ObjectId(2);
-    assert_eq!(b.address(), BlockAddress::Pending { page });
+    assert_eq!(
+        b.address(),
+        BlockAddress::Pending {
+            page: rg_format::PageId(page.0)
+        }
+    );
     let before = (
         b.key,
         b.use_positions.clone(),
@@ -171,8 +176,8 @@ fn pending_resolution_preserves_plan_identity() {
     );
     z.install_shard(page, 36, &[]).unwrap();
     let addr = z.address(0, b.key.block_idx).unwrap();
-    assert!(b.resolve_address(ObjectId(1), addr).is_err());
-    b.resolve_address(page, addr).unwrap();
+    assert!(b.resolve_address(rg_format::PageId(1), addr).is_err());
+    b.resolve_address(rg_format::PageId(page.0), addr).unwrap();
     assert_eq!(
         b.address(),
         BlockAddress::Range {
@@ -190,7 +195,7 @@ fn pending_resolution_preserves_plan_identity() {
             b.needed_rows
         )
     );
-    assert!(b.resolve_address(page, addr).is_err());
+    assert!(b.resolve_address(rg_format::PageId(page.0), addr).is_err());
 }
 
 #[test]
@@ -251,4 +256,96 @@ fn indexed_directory_survives_cog_cache_pressure() {
     assert!(engine.has_source_metadata(SourceId(9)));
     assert!(engine.has_source_metadata(ID));
     assert_eq!(engine.source_cache_usage().0, 1);
+}
+
+#[derive(Debug)]
+struct Paged;
+
+impl rg_format::DirectoryReader for Paged {
+    fn page(&self, _: u32) -> rg_format::PageId {
+        rg_format::PageId(25)
+    }
+    fn request(
+        &self,
+        page: rg_format::PageId,
+    ) -> Result<Option<rg_core::ReadRequest>, rg_format::FormatError> {
+        Ok(Some(rg_core::ReadRequest {
+            object: ObjectId(9),
+            mode: rg_core::FetchMode::Range,
+            offset: u64::from(page.0 - 25),
+            len: 1,
+        }))
+    }
+    fn resolve(
+        &self,
+        page: rg_format::PageId,
+        blocks: &[u32],
+        bytes: &[u8],
+    ) -> Result<Vec<BlockAddress>, rg_format::FormatError> {
+        assert_eq!(bytes, &[page.0 as u8]);
+        Ok(blocks
+            .iter()
+            .map(|&i| match (page.0, i) {
+                (25, _) => BlockAddress::Pending {
+                    page: rg_format::PageId(26),
+                },
+                (26, 0) => BlockAddress::Range {
+                    object: ObjectId(1),
+                    offset: 0,
+                    len: 8,
+                },
+                (26, 1) => BlockAddress::Whole {
+                    object: ObjectId(2),
+                    max_bytes: 16,
+                },
+                _ => panic!(),
+            })
+            .collect())
+    }
+    fn retained_meta_bytes(&self) -> usize {
+        0
+    }
+    fn object_uri(&self, o: ObjectId) -> Option<rg_core::ObjectUri> {
+        Some(rg_core::ObjectUri::FileRelative(o.0.to_string()))
+    }
+}
+
+#[test]
+fn dependent_pages_and_independent_objects_match_tiff() {
+    let oracle = render(strips());
+    for seed in 1..=6 {
+        let mut engine = Engine::new(Config::default());
+        engine.register_index(ID, indexed(Directory::Deferred(std::sync::Arc::new(Paged))));
+        let mut net = SimNet::new(9973 * seed, 1, 4);
+        net.add_object(ID, ObjectId(9), vec![25, 26], "index");
+        let data: Vec<_> = (1u16..=6)
+            .flat_map(|i| (i * 257 + 3).to_be_bytes())
+            .collect();
+        net.add_object(ID, ObjectId(1), data[..8].to_vec(), "left");
+        net.add_object(ID, ObjectId(2), data[8..].to_vec(), "right");
+        let (result, _) = net
+            .run_query(
+                &mut engine,
+                QuerySpec {
+                    inputs: vec![InputBinding::fixed(ID, 0, 0)],
+                    window: Rect::new(0, 0, 2, 3),
+                    reproj: None,
+                    resample: ResampleMode::Nearest,
+                    program: Program::compile(&Expr::band(0)).unwrap(),
+                    output: OutputSpec {
+                        format: PixelFormat::F32,
+                        ramp: None,
+                        histogram: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            oracle
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
 }

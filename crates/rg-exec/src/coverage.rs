@@ -763,6 +763,7 @@ mod tests {
         use rg_core::ByteOrder;
         use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
         rg_plan::PlannedBlock {
+            delivery: rg_plan::Delivery::Range,
             storage: rg_plan::BlockStorage::Whole,
             zstd_window: None,
             object: rg_core::ObjectId::ROOT,

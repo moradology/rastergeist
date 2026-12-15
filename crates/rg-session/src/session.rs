@@ -931,6 +931,22 @@ impl Session {
                 self.engine.register_source_index(source, *index);
             }
 
+            #[cfg(feature = "format-virtual-zarr")]
+            Cmd::ResolveKerchunk {
+                url,
+                revision,
+                path,
+            } => {
+                let id = self
+                    .registry
+                    .source(&url, &format!("kerchunk:{}:{path}{revision}", path.len()));
+                self.engine.declare_reader(id, move || {
+                    rg_format::probe::SourceProbe::Indexed(Box::new(
+                        rg_format::zarr::kerchunk::KerchunkProbe::new(path.clone()),
+                    ))
+                });
+                return vec![Event::Reply(Reply::Source(id))];
+            }
             Cmd::ResolveSource { url, revision } => {
                 let path = url
                     .split(['?', '#'])
@@ -1549,12 +1565,26 @@ impl Session {
                 offset,
                 len,
             } => {
-                let source = match self.engine.object_key(source, object) {
-                    Some(key) => self.registry.object(source, &key).unwrap_or(source),
-                    None => source,
+                let target = match self.engine.object_uri(source, object) {
+                    Some(uri) => self.registry.resolve_object(source, uri),
+                    None if object == rg_core::ObjectId::ROOT => Some(source),
+                    None => None,
+                };
+                let Some(source) = target else {
+                    self.engine
+                        .fetch_end(id, Err("unsupported object target".into()));
+                    return PollRecord {
+                        tag: PollTag::Yield,
+                        query: self.query_hint(),
+                        payload: Payload::None,
+                    };
                 };
                 PollRecord {
-                    tag: PollTag::Fetch,
+                    tag: if self.engine.fetch_mode(id) == Some(rg_core::FetchMode::Whole) {
+                        PollTag::FetchWhole
+                    } else {
+                        PollTag::Fetch
+                    },
                     query: self.query_hint(),
                     payload: Payload::Fetch {
                         class,

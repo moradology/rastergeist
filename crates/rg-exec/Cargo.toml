@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+format-virtual-zarr = ["rg-format/format-virtual-zarr"]
 default = []
 zonal-stats = ["rg-kernel/zonal-stats"]
 contours = ["rg-kernel/contours"]

@@ -298,13 +298,22 @@ impl SimPool {
         self.stats.steps += 1;
     }
 
-    fn stream(&self, source: SourceId, offset: u64, len: u64) -> InflightStream {
+    fn stream(
+        &self,
+        source: SourceId,
+        object: rg_core::ObjectId,
+        mode: rg_core::FetchMode,
+        offset: u64,
+        len: u64,
+    ) -> InflightStream {
         InflightStream {
+            object,
+            mode,
             source,
             offset,
             cursor: offset,
             headers_sent: false,
-            end: (offset + len).min(self.net.files[&source].len() as u64),
+            end: (offset + len).min(self.net.files[&(source, object)].len() as u64),
         }
     }
 
@@ -412,6 +421,7 @@ impl SimPool {
             match steps[self.rng.range(0, steps.len())] {
                 Step::Poll => match engine.poll(WorkBudget::UNLIMITED) {
                     Action::Fetch {
+                        object,
                         id,
                         source,
                         offset,
@@ -421,9 +431,16 @@ impl SimPool {
                         #[cfg(test)]
                         self.stats.ranges.push((source, offset, offset + len));
                         self.stats.local_fetches += 1;
-                        self.net
-                            .inflight
-                            .insert(id, self.stream(source, offset, len));
+                        self.net.inflight.insert(
+                            id,
+                            self.stream(
+                                source,
+                                object,
+                                engine.fetch_mode(id).unwrap(),
+                                offset,
+                                len,
+                            ),
+                        );
                     }
                     Action::DecodeFetch {
                         id,
@@ -535,8 +552,8 @@ impl SimPool {
         if !s.headers_sent {
             let meta = response(
                 s,
-                self.net.etags.get(&s.source).cloned(),
-                self.net.files[&s.source].len() as u64,
+                self.net.etags.get(&(s.source, s.object)).cloned(),
+                self.net.files[&(s.source, s.object)].len() as u64,
             );
             engine
                 .response_begin(id, &meta)
@@ -548,7 +565,7 @@ impl SimPool {
         engine
             .ingest_bytes(
                 id,
-                &self.net.files[&s.source][s.cursor as usize..next as usize],
+                &self.net.files[&(s.source, s.object)][s.cursor as usize..next as usize],
             )
             .map_err(|e| e.to_string())?;
         s.cursor = next;
@@ -565,8 +582,8 @@ impl SimPool {
         if !s.headers_sent {
             let meta = response(
                 s,
-                self.net.etags.get(&s.source).cloned(),
-                self.net.files[&s.source].len() as u64,
+                self.net.etags.get(&(s.source, s.object)).cloned(),
+                self.net.files[&(s.source, s.object)].len() as u64,
             );
             p.actor
                 .response_begin(id, &meta)
@@ -584,7 +601,7 @@ impl SimPool {
                 .or_insert_with(|| s.end.min(s.cursor + n as u64));
             match p.actor.ingest(
                 id,
-                &self.net.files[&s.source][s.cursor as usize..next as usize],
+                &self.net.files[&(s.source, s.object)][s.cursor as usize..next as usize],
             ) {
                 Ok(()) => {
                     s.cursor = next;
@@ -623,6 +640,8 @@ impl SimPool {
                 p.net.insert(
                     id,
                     InflightStream {
+                        object: rg_core::ObjectId::ROOT,
+                        mode: rg_core::FetchMode::Range,
                         source: d.source,
                         offset: d.start,
                         cursor: d.start,
@@ -749,8 +768,8 @@ impl SimPool {
                 let s = p.net.remove(&id).unwrap();
                 let mut meta = response(
                     &s,
-                    self.net.etags.get(&s.source).cloned(),
-                    self.net.files[&s.source].len() as u64,
+                    self.net.etags.get(&(s.source, s.object)).cloned(),
+                    self.net.files[&(s.source, s.object)].len() as u64,
                 );
                 let reason = if self.fault == Fault::Http503 {
                     meta.status = 503;
@@ -767,7 +786,8 @@ impl SimPool {
                     p.actor
                         .ingest(
                             id,
-                            &self.net.files[&s.source][s.cursor as usize..half as usize],
+                            &self.net.files[&(s.source, s.object)]
+                                [s.cursor as usize..half as usize],
                         )
                         .map_err(|e| e.to_string())?;
                     p.actor
@@ -806,7 +826,17 @@ impl SimPool {
     }
 }
 
-fn response(s: &InflightStream, validator: Option<String>, total: u64) -> ResponseMeta {
+pub(super) fn response(s: &InflightStream, validator: Option<String>, total: u64) -> ResponseMeta {
+    if s.mode != rg_core::FetchMode::Range {
+        return ResponseMeta {
+            status: 200,
+            content_range_start: None,
+            content_range_end_inclusive: None,
+            content_length: Some(total),
+            complete_length: None,
+            validator,
+        };
+    }
     ResponseMeta {
         status: 206,
         content_range_start: Some(s.offset),

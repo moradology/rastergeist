@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
+format-virtual-zarr = ["rg-session/format-virtual-zarr"]
 default = []
 zonal-stats = ["rg-session/zonal-stats"]
 contours = ["rg-session/contours"]

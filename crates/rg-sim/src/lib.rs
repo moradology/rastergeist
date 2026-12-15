@@ -17,11 +17,15 @@ pub mod trajectory;
 mod pool_tests;
 #[cfg(test)]
 mod source_index_tests;
+#[cfg(all(test, feature = "format-virtual-zarr"))]
+mod virtual_store_tests;
 
 use std::collections::BTreeMap;
 
 use rg_core::{FetchId, SourceId, WorkBudget};
-use rg_exec::{Action, Engine, QuerySpec, QueryStats, ResponseMeta};
+#[cfg(test)]
+use rg_exec::ResponseMeta;
+use rg_exec::{Action, Engine, QuerySpec, QueryStats};
 
 /// Minimal deterministic xorshift64* PRNG (no external deps, bit-identical across OSes).
 pub struct Rng(u64);
@@ -49,6 +53,8 @@ impl Rng {
 }
 
 struct InflightStream {
+    object: rg_core::ObjectId,
+    mode: rg_core::FetchMode,
     source: SourceId,
     offset: u64,
     end: u64,
@@ -58,8 +64,8 @@ struct InflightStream {
 
 /// Deterministic simulated object-store network driving `Engine` with arbitrary chunking & reordering.
 pub struct SimNet {
-    files: BTreeMap<SourceId, std::sync::Arc<Vec<u8>>>,
-    etags: BTreeMap<SourceId, String>,
+    files: BTreeMap<(SourceId, rg_core::ObjectId), std::sync::Arc<Vec<u8>>>,
+    etags: BTreeMap<(SourceId, rg_core::ObjectId), String>,
     inflight: BTreeMap<FetchId, InflightStream>,
     rng: Rng,
     min_chunk: usize,
@@ -101,8 +107,17 @@ impl SimNet {
     }
 
     fn add_shared_source(&mut self, id: SourceId, bytes: std::sync::Arc<Vec<u8>>, etag: &str) {
-        self.files.insert(id, bytes);
-        self.etags.insert(id, etag.to_owned());
+        self.add_object(id, rg_core::ObjectId::ROOT, bytes, etag);
+    }
+    pub fn add_object(
+        &mut self,
+        id: SourceId,
+        object: rg_core::ObjectId,
+        bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+        etag: &str,
+    ) {
+        self.files.insert((id, object), bytes.into());
+        self.etags.insert((id, object), etag.to_owned());
     }
 
     /// Run `query` to completion on `engine`, returning `(assembled_image_bytes, stats)`.
@@ -157,17 +172,20 @@ impl SimNet {
                     Action::Fetch {
                         id,
                         source,
+                        object,
                         offset,
                         len,
                         ..
                     } => {
                         #[cfg(test)]
                         self.requests.push(offset..offset + len);
-                        let file_len = self.files[&source].len() as u64;
+                        let file_len = self.files[&(source, object)].len() as u64;
                         let end = (offset + len).min(file_len);
                         self.inflight.insert(
                             id,
                             InflightStream {
+                                object,
+                                mode: engine.fetch_mode(id).unwrap(),
                                 source,
                                 offset,
                                 end,
@@ -226,14 +244,11 @@ impl SimNet {
 
             if !stream.headers_sent {
                 stream.headers_sent = true;
-                let meta = ResponseMeta {
-                    status: 206,
-                    content_range_start: Some(stream.offset),
-                    content_range_end_inclusive: Some(stream.end.saturating_sub(1)),
-                    content_length: Some(stream.end - stream.offset),
-                    complete_length: Some(self.files[&stream.source].len() as u64),
-                    validator: self.etags.get(&stream.source).cloned(),
-                };
+                let meta = pool::response(
+                    stream,
+                    self.etags.get(&(stream.source, stream.object)).cloned(),
+                    self.files[&(stream.source, stream.object)].len() as u64,
+                );
                 engine
                     .response_begin(chosen, &meta)
                     .map_err(|e| format!("response_begin error: {e}"))?;
@@ -243,7 +258,8 @@ impl SimNet {
                 .read_credit(chosen, self.rng.range(self.min_chunk, self.max_chunk + 1))
                 as u64;
             let next_cursor = (stream.cursor + chunk_size).min(stream.end);
-            let bytes = &self.files[&stream.source][stream.cursor as usize..next_cursor as usize];
+            let bytes = &self.files[&(stream.source, stream.object)]
+                [stream.cursor as usize..next_cursor as usize];
             engine
                 .ingest_bytes(chosen, bytes)
                 .map_err(|e| format!("ingest_bytes error: {e}"))?;
@@ -433,7 +449,8 @@ mod tests {
         engine.submit_probe(&[source]);
         net.drive(&mut engine, |_, a| panic!("{a:?}")).unwrap();
         assert_eq!(engine.prefetch_stats().compressed_bytes, len / 2);
-        net.etags.insert(source, "v2".into());
+        net.etags
+            .insert((source, rg_core::ObjectId::ROOT), "v2".into());
         let err = net
             .run_query(&mut engine, probe_query(source, 256))
             .unwrap_err();

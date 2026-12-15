@@ -421,6 +421,12 @@ pub enum Cmd {
     /// timelines are NaN. Non-finite values are ignored.
     SetClockMs(f64),
     /// Stable id for `(url, revision)`; a new revision of a URL is a new source.
+    #[cfg(feature = "format-virtual-zarr")]
+    ResolveKerchunk {
+        url: String,
+        revision: String,
+        path: String,
+    },
     ResolveSource {
         url: String,
         revision: String,

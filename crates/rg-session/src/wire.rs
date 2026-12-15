@@ -232,6 +232,12 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         72 => Cmd::ForecastTick(r.f64()?),
         73 => Cmd::PrefetchStats,
         74 => Cmd::SetForecastScale(r.f64()?),
+        #[cfg(feature = "format-virtual-zarr")]
+        77 => Cmd::ResolveKerchunk {
+            url: r.str()?,
+            revision: r.str()?,
+            path: r.str()?,
+        },
         9 => Cmd::ResolveSource {
             url: r.str()?,
             revision: r.str()?,
@@ -789,6 +795,17 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SetClockMs(ms) => {
             w.u32(13).f64(*ms);
+        }
+        #[cfg(feature = "format-virtual-zarr")]
+        Cmd::ResolveKerchunk {
+            url,
+            revision,
+            path,
+        } => {
+            w.u32(77)
+                .bytes(url.as_bytes())
+                .bytes(revision.as_bytes())
+                .bytes(path.as_bytes());
         }
         Cmd::ResolveSource { url, revision } => {
             w.u32(9).bytes(url.as_bytes()).bytes(revision.as_bytes());

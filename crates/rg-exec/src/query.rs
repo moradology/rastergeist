@@ -568,7 +568,7 @@ pub(crate) struct ActiveQuery {
     /// True once this query has published its `rendered` view to `last_rendered`.
     pub(crate) published: bool,
     pub(crate) accumulators: composite::AccPool,
-    pub(crate) shard_pages: zarr::ShardPages,
+    pub(crate) directory: directory::PendingReads,
     pub(crate) staged_shards: zarr::StagedShards,
     pub(crate) codec_headers: crate::codec_headers::CodecHeaders,
     pub(crate) id: QueryId,
@@ -582,7 +582,7 @@ pub(crate) struct ActiveQuery {
     /// group drains. Tokens held by the caller are charged separately in arena_used.
     pub(crate) largest_admitted_output: usize,
     pub(crate) prioritize_levels: bool,
-    pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
+    pub(crate) physical_offsets: BTreeSet<(SourceId, rg_core::ObjectId, u64)>,
     pub(crate) stats: QueryStats,
     /// Scheduler cold-start state; the scheduler never reads `stats`.
     pub(crate) warmup: Warmup,
@@ -1096,7 +1096,10 @@ fn covering_fetch(
     pb: &rg_plan::PlannedBlock,
     max_gap_bytes: u64,
 ) -> Option<FetchId> {
-    if pb.storage != rg_plan::BlockStorage::Whole || pb.fill.is_some() {
+    if pb.delivery != rg_plan::Delivery::Range
+        || pb.storage != rg_plan::BlockStorage::Whole
+        || pb.fill.is_some()
+    {
         return None;
     }
     let block = descriptor(pb);
@@ -1586,7 +1589,7 @@ impl Engine {
             pending_publish: false,
             published: false,
             accumulators: Default::default(),
-            shard_pages: BTreeMap::new(),
+            directory: Default::default(),
             staged_shards: BTreeMap::new(),
             codec_headers: Default::default(),
             id,
@@ -1946,9 +1949,12 @@ impl Engine {
                 );
                 let covered = covering_fetch(&self.fetches, &q.inherited_spans, pb, gap_cap);
                 let pb_spec = pb.spec;
-                let stop_row =
-                    (self.cfg.early_stop && pb_spec.caps().early_stop).then_some(pb.needed_rows);
+                let stop_row = (pb.delivery == rg_plan::Delivery::Range
+                    && self.cfg.early_stop
+                    && pb_spec.caps().early_stop)
+                    .then_some(pb.needed_rows);
                 let fill = pb.fill;
+                let delivery = pb.delivery;
                 let alloc_bytes = pb.storage_bytes();
                 let zstd_window = pb.zstd_window;
                 let storage = pb.storage;
@@ -2018,6 +2024,24 @@ impl Engine {
                     },
                 );
                 self.arena.charge(alloc_bytes);
+                match delivery {
+                    rg_plan::Delivery::Inline => {
+                        let bytes = self
+                            .sources
+                            .reader(key.source)
+                            .and_then(|r| r.payload(rg_format::PayloadId(block.object.0)))
+                            .ok_or(FormatError::FailedBlock)?;
+                        self.decode_block_chunk(key, &bytes, true)?;
+                        continue;
+                    }
+                    rg_plan::Delivery::Whole => {
+                        let q = self.query.as_mut().unwrap();
+                        q.stats.blocks_fetched += 1;
+                        q.directory.whole.push_back(block);
+                        continue;
+                    }
+                    rg_plan::Delivery::Range => {}
+                }
                 if self.subscribe_compressed(block, generation)
                     || covered
                         .is_some_and(|id| self.fetches.subscribe(id, block, generation, gap_cap))
@@ -2902,6 +2926,7 @@ mod tests {
             f
         };
         let target = rg_plan::PlannedBlock {
+            delivery: rg_plan::Delivery::Range,
             object: rg_core::ObjectId::ROOT,
             key: BlockKey {
                 source: src,

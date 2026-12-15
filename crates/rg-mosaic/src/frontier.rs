@@ -109,7 +109,7 @@ pub struct MosaicFrontier {
     #[cfg(any(test, feature = "test-util"))]
     released_log: BTreeSet<usize>,
     // Each offset bucket counts aliases separately so one release cannot un-fence another block.
-    blocked: BTreeMap<(SourceId, u64), BTreeMap<BlockKey, u64>>,
+    blocked: BTreeMap<(SourceId, rg_core::ObjectId, u64), BTreeMap<BlockKey, u64>>,
     max_block_len: u64,
     /// Recorded validity of resident textures that stream nothing.
     known: Vec<Option<Option<Rect>>>,
@@ -367,7 +367,7 @@ impl MosaicFrontier {
                 let len = u64::from(p.compressed_len);
                 max_block_len = max_block_len.max(len);
                 blocked
-                    .entry((key.source, p.offset))
+                    .entry((key.source, p.object, p.offset))
                     .or_default()
                     .insert(key, p.offset.saturating_add(len));
             }
@@ -719,7 +719,11 @@ impl MosaicFrontier {
             self.released.push(pos);
             for dep in &plan.units[pos].deps {
                 let key = dep.block;
-                let start = (key.source, plan.blocks[&key].offset);
+                let start = (
+                    key.source,
+                    plan.blocks[&key].object,
+                    plan.blocks[&key].offset,
+                );
                 if let Some(aliases) = self.blocked.get_mut(&start) {
                     aliases.remove(&key);
                     if aliases.is_empty() {
@@ -764,14 +768,20 @@ impl MosaicFrontier {
         }
     }
 
-    pub fn allows_gap(&self, source: SourceId, start: u64, end: u64) -> bool {
+    pub fn allows_gap(
+        &self,
+        source: SourceId,
+        object: rg_core::ObjectId,
+        start: u64,
+        end: u64,
+    ) -> bool {
         if start >= end {
             return true;
         }
         let earliest = start.saturating_sub(self.max_block_len);
         !self
             .blocked
-            .range((source, earliest)..(source, end))
+            .range((source, object, earliest)..(source, object, end))
             .any(|(_, ends)| ends.values().any(|&e| e > start))
     }
 }

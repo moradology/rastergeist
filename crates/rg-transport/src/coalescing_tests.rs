@@ -34,7 +34,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
 }
 
 fn layout(blocks: Vec<CoalescedBlock>, net: NetworkCost, active: usize, cap: u64) -> Vec<Vec<u32>> {
-    optimize_block_ranges(blocks, net, active, 0, cap, |_, _, _| false)
+    optimize_block_ranges(blocks, net, active, 0, cap, |_, _, _, _| false)
         .into_iter()
         .map(|span| span.blocks.into_iter().map(|b| b.key.block_idx).collect())
         .collect()
@@ -123,7 +123,9 @@ fn outstanding_payload_can_hide_a_queue_wave() {
     let fiber = link(H1, 80, 200);
     let blocks = row_blocks(&[512 * KIB; 5]);
     let layout = |pending| {
-        optimize_block_ranges(blocks.clone(), fiber, 1, pending, 2 << 20, |_, _, _| false)
+        optimize_block_ranges(blocks.clone(), fiber, 1, pending, 2 << 20, |_, _, _, _| {
+            false
+        })
     };
     assert_eq!(layout(0).len(), 5);
     assert_eq!(layout(4 << 20).len(), 6);
@@ -143,10 +145,14 @@ fn oversized_ranges_serve_all_contained_blocks_without_extending_the_span() {
     blocks[3].len = 32;
     blocks[4].offset = end;
     for cap in [0, 32, 64 * KIB, 128 * KIB] {
-        let adaptive =
-            optimize_block_ranges(blocks.clone(), link(H1, 80, 200), 5, 0, cap, |_, _, _| {
-                false
-            });
+        let adaptive = optimize_block_ranges(
+            blocks.clone(),
+            link(H1, 80, 200),
+            5,
+            0,
+            cap,
+            |_, _, _, _| false,
+        );
         let fixed = coalesce_block_ranges(blocks.clone(), u64::MAX, cap);
         for spans in [adaptive, fixed] {
             assert_eq!(spans[0].start, start);
@@ -234,4 +240,22 @@ fn decode_cap_prices_one_lane_rtt_only_on_multiplexed_links() {
                 .any(|span| span.contains(&3) && span.contains(&32))
         );
     }
+}
+
+#[test]
+fn same_offsets_in_different_objects_have_independent_fences() {
+    let mut blocks = row_blocks(&[8]);
+    for mut b in blocks.clone() {
+        b.object = rg_core::ObjectId(1);
+        b.key.block_idx += 2;
+        blocks.push(b);
+    }
+    let spans = crate::coalesce_block_ranges_where(blocks, 16, 1 << 20, 16, |_, object, _, _| {
+        object.0 == 1
+    });
+    assert_eq!(spans.len(), 3);
+    assert_eq!(
+        spans.iter().find(|s| s.object.0 == 1).unwrap().blocks.len(),
+        2
+    );
 }

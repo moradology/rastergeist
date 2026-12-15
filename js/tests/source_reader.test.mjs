@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { wholeReader } from "../host/fetch_timing.mjs";
+import { Abi } from "../host/abi.js";
+
+test("whole GET never accepts partial content or exposes an over-limit chunk", async () => {
+  const read = reader => reader.read();
+  assert.throws(() => wholeReader(new Response("x", {status:206}), 1n, read), /200/);
+  const body = new ReadableStream({start(c) {
+    c.enqueue(Uint8Array.of(1,2));
+    c.enqueue(Uint8Array.of(3,4));
+    c.close();
+  }});
+  const next = wholeReader(new Response(body), 3n, read);
+  assert.deepEqual((await next()).value, Uint8Array.of(1,2));
+  await assert.rejects(next(), /byte limit/);
+});
+
+test("a stale ABI cannot silently interpret an explicit selection as a COG", () => {
+  assert.throws(() => Abi.prototype.resolveSource.call({x:{}}, "a.json", 1,
+    {sourceKind:"kerchunk",selection:"temp"}), /virtual Zarr/);
+});
+
+test("signed GeoZarr uses Range, HEAD, then exact Range on the child object",
+  {timeout: 10000}, async t => {
+  const { readFile } = await import("node:fs/promises");
+  const { compileFormula } = await import("../host/expr.js");
+  const wasm = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url));
+  const root = "https://tiles.test/data.zarr";
+  const doc = Buffer.from(JSON.stringify({
+    zarr_format:3, node_type:"array", data_type:"uint16", shape:[1,1], dimension_names:["y","x"],
+    fill_value:0, chunk_grid:{name:"regular",configuration:{chunk_shape:[1,1]}},
+    chunk_key_encoding:{name:"v2"}, codecs:[{name:"bytes",configuration:{endian:"little"}}]
+  }));
+  const observed = [], done = Promise.withResolvers();
+  const scope = {location:new URL("https://tiles.test/worker.js"), postMessage(msg) {
+    if (msg.type === "error") done.reject(Error(msg.message));
+    if (msg.type === "done") done.resolve();
+  }};
+  globalThis.self = scope;
+  globalThis.requestAnimationFrame = f => setImmediate(() => f(performance.now()));
+  t.after(() => { delete globalThis.self; delete globalThis.requestAnimationFrame; });
+  t.mock.method(globalThis, "fetch", async (href, opts) => {
+    if (href.pathname.endsWith(".wasm")) return new Response(wasm, {headers:{"Content-Type":"application/wasm"}});
+    observed.push([href.href, opts.method, new Headers(opts.headers).get("Range")]);
+    if (opts.method === "HEAD") return new Response(null, {headers:{"Content-Length":"2", ETag:'"child"'}});
+    const metadata = href.pathname.endsWith("/zarr.json");
+    const bytes = metadata ? doc : Uint8Array.of(42,0);
+    return new Response(bytes, {status:206,headers:{
+      "Content-Range":`bytes 0-${bytes.length-1}/${bytes.length}`,ETag:metadata?'"root"':'"child"'
+    }});
+  });
+  await import("../host/worker.js?head");
+  const send = data => scope.onmessage({data});
+  await send({type:"init",canvas:{getContext:()=>null}});
+  await send({type:"run",sources:[root+"?sig=abc"],irBytes:compileFormula("b0",{b0:0}),
+    width:1,height:1,arenaBytes:1<<24,vmin:0,vmax:255,rampKind:0,slowMo:"off"});
+  await done.promise;
+  assert.deepEqual(observed,[
+    [root+"/zarr.json?sig=abc","GET","bytes=0-4194303"],
+    [root+"/0.0?sig=abc","HEAD",null],
+    [root+"/0.0?sig=abc","GET","bytes=0-1"]
+  ]);
+});

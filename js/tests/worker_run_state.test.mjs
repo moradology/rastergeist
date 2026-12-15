@@ -252,6 +252,26 @@ test("Run only takes legal edges: no planning -> streaming before a manifest", (
   assert.match(source, /get gated\(\) \{ return Boolean\(this\.gate\?\.closed\); \}/);
 });
 
+test("mosaic and series pass each scene's reader and selection to source resolution", async t => {
+  const h = await setup(t, { hold: true });
+  const seen = [];
+  const resolve = Abi.prototype.resolveSource;
+  t.mock.method(Abi.prototype, "resolveSource", function(url, revision, descriptor) {
+    seen.push([url, descriptor.sourceKind, descriptor.selection]);
+    // Exercise the default WASM with the harness TIFF after checking the ABI boundary.
+    return resolve.call(this, url, revision);
+  });
+  const url = "https://t/manifest.json";
+  const scenes = [{url, sourceKind:"kerchunk", selection:"temp"},
+    {inputs:[{url, sourceKind:"kerchunk", selection:"pressure"}]}];
+  const expected = [[url, "kerchunk", "temp"], [url, "kerchunk", "pressure"]];
+  await h.send({type:"inspectSeries", seq:1, fetch:false, scenes, x:1020, y:1980, level:0,
+    irBytes:compileFormula("b0",{b0:0})});
+  assert.deepEqual(seen.splice(0), expected);
+  await h.view({type:"nativeMosaic3857", scenes});
+  assert.deepEqual(seen, expected);
+});
+
 test("series worker serves a warm-only miss, streams each fetched scene once, then reuses it", async t => {
   const h = await setup(t,{autoAll:true});
   const args = {type:"inspectSeries", x:1020.5,y:1980.5,level:0,

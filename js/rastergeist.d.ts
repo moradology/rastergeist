@@ -269,6 +269,10 @@ export interface ZonalStats {
 }
 
 export interface SourceInput {
+  /** Requires the optional format-virtual-zarr WASM build. */
+  sourceKind?: "kerchunk";
+  /** Array path inside a Kerchunk manifest, defaulting to the root. */
+  selection?: string;
   prefetch?: false;
   /** Set to `"off"` to opt this source out of persistent L2 disk caching. */
   cache?: "off";

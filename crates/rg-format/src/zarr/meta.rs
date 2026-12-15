@@ -560,9 +560,10 @@ impl ZarrIndex {
                 offset,
                 len,
             },
-            BlockAddress::Pending { page: object } => BlockLocation::Unresolved {
-                object,
-                shard_key: self.object_key(object)?,
+            BlockAddress::Whole { .. } | BlockAddress::Inline { .. } => return None,
+            BlockAddress::Pending { page } => BlockLocation::Unresolved {
+                object: ObjectId(page.0),
+                shard_key: self.object_key(ObjectId(page.0))?,
             },
             BlockAddress::Fill { value } => BlockLocation::Fill { value: Some(value) },
             BlockAddress::Sparse => BlockLocation::Fill { value: None },
@@ -600,7 +601,9 @@ impl ZarrIndex {
         }
         let object = ObjectId(a.object_base + object);
         Some(match self.shards.get(&object) {
-            None => BlockAddress::Pending { page: object },
+            None => BlockAddress::Pending {
+                page: crate::PageId(object.0),
+            },
             Some(Shard::Missing) => a
                 .fill
                 .map_or(BlockAddress::Sparse, |value| BlockAddress::Fill { value }),
