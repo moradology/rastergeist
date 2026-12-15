@@ -898,6 +898,38 @@ describe("gap-fill extent is separate from the snapped page", () => {
     assert.equal(posts.length, 2);
   });
 
+  test("an uncertain short page assesses only the covered viewport in its cell", async () => {
+    const posts = [];
+    const catalog = new LazyStacCatalog({
+      limit: 10,
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(init.body);
+        posts.push(body);
+        return ok([body.bbox ? sceneAround("one", V1) : sceneAround("two", V2)]);
+      },
+    });
+    const query = { gapCloudCover: 10 };
+    await catalog.ensureCoverage(V1, query);
+    assert.equal(catalog.isCovered(V1, query), true);
+    assert.equal(catalog.isCovered(V2, query), false);
+    await catalog.ensureCoverage(V2, query);
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].intersects.type, "MultiPoint");
+    assert.deepEqual(catalog.visibleItems(V2).map(i => i.id), ["two"]);
+  });
+
+  test("capacity exhaustion reports partial on the first reassessment and during cooldown", async () => {
+    const catalog = new LazyStacCatalog({
+      limit: 1, maxItems: 1,
+      fetchImpl: async () => ok([sceneAround("one", V1)]),
+    });
+    assert.equal((await catalog.ensureCoverage(V1)).partial, false);
+    const first = await catalog.ensureCoverage(V2);
+    const again = await catalog.ensureCoverage(V2);
+    assert.deepEqual([first.partial, again.partial], [true, true]);
+    assert.equal(catalog.stacQueries, 1);
+  });
+
   test("identical concurrent assessments share one gap POST", async () => {
     const { calls, fetchImpl } = deferredFetch();
     const catalog = new LazyStacCatalog({ fetchImpl, limit: 1 });
@@ -1578,6 +1610,16 @@ describe("footprint cover with #29 viewports and sticky pins", () => {
     assert.deepEqual(back.scenes.map((s) => s.id), ["orig"]);
   });
 
+  test("wrapped coverage weights unequal fragments by width regardless of scanline count", () => {
+    const catalog = new LazyStacCatalog();
+    catalog.addItems([shaped("covered", [177, 0, 180, 1])]);
+    const [x, y] = lonLatTo3857(177, 0);
+    const [edge, top] = lonLatTo3857(180, 1);
+    const view = [x, y, edge + (edge - x) / 3, top];
+    const { footprintCoverage } = catalog.buildVisibleMosaic(view, { filter: { fillViewport: true } });
+    assert.ok(Math.abs(footprintCoverage - 0.75) < 1e-10, String(footprintCoverage));
+  });
+
   test("a wrapped viewport across the antimeridian is covered on both sides", () => {
     const catalog = new LazyStacCatalog();
     catalog.addItems([shaped("west-of-180", [178, 0, 180, 1]), shaped("east-of-180", [-180, 0, -178, 1])]);
@@ -1985,4 +2027,88 @@ describe("single-owner rerank", () => {
     catalog.addItems([makeItem("old", undefined, { cloud: 9 })]);
     assert.equal(catalog.buildVisibleMosaic(TAHOE, opts).stack.reason, "initial");
   });
+});
+
+test("a bounded search resumes eastern holes on revisit without repeating the bbox", async () => {
+  const requests = [];
+  const middle = makeItem("middle", [-120.2, 38.7, -120, 39.4]);
+  const west = makeItem("west", [-120.6, 38.7, -120.2, 39.4]);
+  const east = makeItem("east", [-120, 38.7, -119.6, 39.4]);
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 1,
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      if (body.bbox) return ok([middle]);
+      // A western-first server always spends its one slot in the west if possible.
+      return ok([body.intersects.coordinates.some(([x]) => x < -120.2) ? west : east]);
+    },
+  });
+  assert.equal((await catalog.ensureCoverage(TAHOE)).partial, true);
+  assert.equal(requests.length, 2);
+  assert.equal(catalog.isCovered(TAHOE), false);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, true);
+  assert.equal(requests.length, 3);
+  assert.ok(requests[2].intersects.coordinates.every(([x]) => x > -120));
+  assert.equal(requests[2].datetime, undefined, "new points must see the original time window");
+  assert.equal(catalog.buildVisibleMosaic(TAHOE, { filter: { fillViewport: true } }).footprintCoverage, 1);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, false);
+});
+
+for (const outcome of ["empty", "duplicate", "complete"]) {
+  test(`an exhausted ${outcome} follow-up settles the view across six visits`, async () => {
+    const middle = makeItem("middle", [-120.2, 38.7, -120, 39.4]);
+    const west = makeItem("west", [-120.6, 38.7, -120.2, 39.4]);
+    const catalog = new LazyStacCatalog({
+      limit: 1, maxGapRequests: 1,
+      fetchImpl: async (_, init) => {
+        if (JSON.parse(init.body).bbox || outcome === "duplicate") return ok([middle]);
+        if (outcome === "empty") return ok([]);
+        return { ...ok([west]), json: async () => ({ type: "FeatureCollection", features: [west], numberMatched: 1 }) };
+      },
+    });
+    const visits = [];
+    for (let i = 0; i < 6; i++) visits.push(await catalog.ensureCoverage(TAHOE));
+    assert.equal(catalog.stacQueries, 2);
+    assert.ok(visits.every(result => !result.partial));
+    assert.equal(catalog.isCovered(TAHOE), true);
+  });
+}
+
+test("a new item leaving the identical seam request settles the view", async () => {
+  // A sub-cell strip has no sample centers to alternate, and no timestamp narrows the query.
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 1,
+    fetchImpl: async (_, init) => {
+      const id = JSON.parse(init.body).bbox ? "first" : "second";
+      return ok([makeItem(id, [-120.6, 38.7, -119.901, 39.4], { datetime: null })]);
+    },
+  });
+  const result = await catalog.ensureCoverage(TAHOE);
+  assert.equal(result.added, 2);
+  assert.equal(result.partial, false);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, false);
+  assert.equal(catalog.stacQueries, 2);
+});
+
+test("a disabled gap budget keeps the truncated page without certifying its holes", async () => {
+  const catalog = new LazyStacCatalog({
+    limit: 1, maxGapRequests: 0,
+    fetchImpl: async () => ok([makeItem("W", [-120.6, 38.7, -120.1, 39.4])]),
+  });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.size, 1);
+  assert.equal(catalog.isCovered(TAHOE), false);
+  assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, true);
+  assert.equal(catalog.stacQueries, 2);
+});
+
+test("replacing a cached band scale invalidates an otherwise unchanged coverage claim", async () => {
+  const catalog = new LazyStacCatalog({ limit: 1, fetchImpl: async () => ok([makeItem("A")]) });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.isCovered(TAHOE), true);
+  const changed = makeItem("A");
+  changed.assets.red["raster:bands"][0].scale = 0.05;
+  catalog.addItems([changed]);
+  assert.equal(catalog.isCovered(TAHOE), false);
 });

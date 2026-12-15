@@ -174,7 +174,10 @@ export class StacViewportController {
     const filter = this.getFilter();
     const cloud = Number(filter?.maxCloudCover);
     if (filter?.fillViewport && Number.isFinite(cloud)) {
+      const assets = this.getAssets?.() ?? this.assets;
+      const defaults = assets.length === 2 && assets[0] === "red" && assets[1] === "nir";
       return { maxCloudCover: Math.max(this.fillCloudFloor, cloud), gapCloudCover: cloud,
+        ...(!defaults ? { gapAssets: assets } : {}),
         ...(this.fillGapRequests !== undefined ? { maxGapRequests: this.fillGapRequests } : {}) };
     }
     return { maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0) };

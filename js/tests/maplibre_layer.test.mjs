@@ -927,7 +927,7 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
 
   test("steep pitch: world copies beyond the horizon-clamped planner bounds are still drawn", (t) => {
     const view = { lng: 0, lat: 20, zoom: 1.2, pitch: 80, bearing: 0 };
-    const h = setup(t, { view, layer: { maxPitchExtent: 0.5 } });
+    const h = setup(t, { view, layer: { maxPitchExtent: 0.5, uploadBudget: { bytes: Infinity, ms: Infinity } } });
     const cam = maplibreMatrix({ ...view, width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight });
     const globe = { id: 0, ifd: 0, tx: 0, ty: 0, w: 64, h: 64, origin: [-CAP, CAP], extent: [0, -WORLD, WORLD, 0] };
     feed(h.mirror, [globe]);

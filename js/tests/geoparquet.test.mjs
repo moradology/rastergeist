@@ -218,14 +218,14 @@ test("corrupt footer fallback routes LazyStacCatalog MultiPoint gap-fill through
       assert.ok(Array.isArray(body.bbox));
       return Response.json({
         type: "FeatureCollection",
-        features: [item("west-half", { bbox: [-2, -2, 0, 2], datetime: "2025-03-02T18:00:00Z" })],
+        features: [item("west-half", { bbox: [-2, -2, 0, 2], geometry: undefined, datetime: "2025-03-02T18:00:00Z" })],
         links: [{ rel: "next", href: "https://catalog.example/search?page=2" }],
       });
     }
     assert.equal(body.intersects?.type, "MultiPoint");
     return Response.json({
       type: "FeatureCollection",
-      features: [item("east-half", { bbox: [0, -2, 2, 2], datetime: "2025-03-01T18:00:00Z" })],
+      features: [item("east-half", { bbox: [0, -2, 2, 2], geometry: undefined, datetime: "2025-03-01T18:00:00Z" })],
     });
   });
   const backend = new GeoParquetBackend({ ...store, reader: api, fallbackBackend });
