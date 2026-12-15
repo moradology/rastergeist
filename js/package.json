@@ -95,6 +95,7 @@
     "maplibre/rastergeist-layer.d.ts",
     "maplibre/internals.js",
     "maplibre/internals.d.ts",
+    "stac/admission.js",
     "stac/geoparquet.js",
     "stac/geoparquet.d.ts",
     "stac/header-pack.js",

@@ -35,22 +35,37 @@ export class Overview {
     const gl = this.gl;
     const build = (this.overview = { query, bounds: [...bounds], width, height, seq: 1 });
     try {
-      for (const key of sampled ? ["image", "sample"] : ["image"]) {
-        const [w, h] = key === "image" ? [width, height] : sampleSize(width, height, this.byteCap - this.gpuBytes);
-        const target = (build[key] = this.createClaimTarget(w, h));
-        if (!target) throw Error("Overview exceeds GPU budget");
+      const target = (build.image = this.createClaimTarget(width, height));
+      if (!target) throw Error("Overview exceeds GPU budget");
+      withDrawTarget(gl, target.fbo, () => {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.stencilMask(0xff);
+        gl.clearStencil(0);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+      });
+    } catch (error) {
+      this.cancelOverview();
+      throw error;
+    }
+    if (sampled) {
+      optionalSample(gl, build, () => {
+        const [w, h] = sampleSize(width, height, this.byteCap - this.gpuBytes);
+        const target = (build.sample = this.createClaimTarget(w, h));
+        if (!target) throw Error("Overview sample exceeds GPU budget");
         withDrawTarget(gl, target.fbo, () => {
           gl.disable(gl.SCISSOR_TEST);
           gl.stencilMask(0xff);
           gl.clearStencil(0);
           // All ones encodes NaN outside the sample footprint.
-          gl.clearColor(...(key === "image" ? [0, 0, 0, 0] : [1, 1, 1, 1]));
+          gl.clearColor(1, 1, 1, 1);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         });
+      });
+      if (build.sampleError && build.sample) {
+        this.destroyClaimTarget(build.sample);
+        build.sample = null;
       }
-    } catch (error) {
-      this.cancelOverview();
-      throw error;
     }
   }
 
