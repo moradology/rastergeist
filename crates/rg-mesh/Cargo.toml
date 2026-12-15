@@ -14,3 +14,7 @@ pure-proj.workspace = true
 [dev-dependencies]
 cogzilla-raster.workspace = true
 rg-format = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "target_3857"
+harness = false
