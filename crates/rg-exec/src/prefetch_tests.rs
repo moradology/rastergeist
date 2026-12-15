@@ -518,6 +518,7 @@ fn forecast_ticks_bound_source_work_and_supersede_queued_ranges() {
     }
     e.prefetch.native = true;
     e.last_rendered = Some(Rendered {
+        overview: false,
         groups: groups,
         program: QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
         levels: Vec::new(),
@@ -561,6 +562,7 @@ fn wide_native_group_finishes_common_grid_before_projecting_its_members() {
         bindings.push(InputBinding::auto(id, 0));
     }
     e.last_rendered = Some(Rendered {
+        overview: false,
         groups: vec![bindings],
         program: QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap()),
         levels: Vec::new(),

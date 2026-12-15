@@ -1,7 +1,7 @@
 //! Typed commands in, typed events out.
 
-use rg_format::CogIndex;
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
+use rg_format::CogIndex;
 
 /// What a run table entry is. A probe loads TIFF headers only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub struct Inspection {
 /// Per-query settings carried by [`Cmd::SubmitWith`]. Nothing persists on the session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubmitOptions {
+    pub mosaic_strategy: rg_exec::MosaicStrategy,
     /// Viewport analytics `(min, max, num_bins)` for native camera / mosaic queries;
     /// `None` or `num_bins == 0` disables them.
     pub native_histogram: Option<(f32, f32, u32)>,
@@ -75,6 +76,7 @@ pub struct SubmitOptions {
 impl Default for SubmitOptions {
     fn default() -> Self {
         Self {
+            mosaic_strategy: Default::default(),
             native_histogram: None,
             custom_palette: None,
             scene_values: vec![],
@@ -374,6 +376,7 @@ pub enum Cmd {
     },
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     ClearNativeResidency,
+    OverviewAck(QueryId, u32),
     /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.
     SetTransport {
         source: SourceId,

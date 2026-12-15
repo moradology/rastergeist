@@ -3,8 +3,8 @@ const samples = {
   u32: [4, 1, "setUint32"], f32: [4, 3, "setFloat32"],
 };
 
-/** An uncompressed tiled 128x128 EPSG:3857 GeoTIFF (64x64 tiles, optional GDAL_NODATA). */
-export function buildRegisteredTiff128(pixelFn, sample = "u8", nodata = null) {
+/** An uncompressed tiled 128x128 georeferenced GeoTIFF (64x64 tiles, optional GDAL_NODATA). */
+export function buildRegisteredTiff128(pixelFn, sample = "u8", nodata = null, {epsg=3857, left=0, top=128, dx=1, dy=1} = {}) {
   const [bytesPerSample, sampleFormat, writeSample] = samples[sample];
   const W = 128, H = 128, TW = 64, TH = 64;
   const tilesX = W / TW, tilesY = H / TH, nTiles = tilesX * tilesY;
@@ -76,14 +76,14 @@ export function buildRegisteredTiff128(pixelFn, sample = "u8", nodata = null) {
       }
     }
   }
-  // Pixel scale: [1, 1, 0], Tiepoint: [0, 0, 0, 0, 128, 0] -> bounds [0, 0, 128, 128] in EPSG:3857
-  dv.setFloat64(offScale, 1, true);
-  dv.setFloat64(offScale + 8, 1, true);
+  // Defaults to [0, 0, 128, 128] in EPSG:3857.
+  dv.setFloat64(offScale, dx, true);
+  dv.setFloat64(offScale + 8, dy, true);
   dv.setFloat64(offScale + 16, 0, true);
-  dv.setFloat64(offTie + 24, 0, true);
-  dv.setFloat64(offTie + 32, 128, true);
-  // GeoKeyDirectory: EPSG:3857 (ProjectedCRSGeoKey 3072 = 3857, GTModelType 1024 = 1, GTRasterType 1025 = 1)
-  const keys = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857];
+  dv.setFloat64(offTie + 24, left, true);
+  dv.setFloat64(offTie + 32, top, true);
+  // Projected CRS, raster pixel is area.
+  const keys = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, epsg];
   keys.forEach((v, i) => dv.setUint16(offGeoKey + i * 2, v, true));
   return u8;
 }

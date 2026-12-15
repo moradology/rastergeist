@@ -43,10 +43,11 @@ export function summarizeGrid(bytes, width, height, style) {
   } };
 }
 
-// Draw back to front so even a nodata fragment from the first (top) scene
+// The persistent grid claims front to back, including covered nodata.
+// Single-pass grids draw back to front so even a nodata fragment from the first scene
 // overwrites lower coverage. Use the same mesh, raw expressions and page tables
 // as display, but no LUT, mesh overlay, pan cache or display telemetry.
-function drawGrid(renderer, bounds, w, h) {
+export function drawGrid(renderer, bounds, w, h, accumulate = false) {
   const { gl, passContext, pagedScenes, frame } = renderer;
   const [x0, y0, x1, y1] = bounds;
   const { draws, instances, scenesDrawn } = frame;
@@ -55,14 +56,21 @@ function drawGrid(renderer, bounds, w, h) {
   gl.disable(gl.SCISSOR_TEST);
   gl.disable(gl.BLEND);
   gl.disable(gl.DEPTH_TEST);
-  gl.disable(gl.STENCIL_TEST);
-  gl.clearBufferfv(gl.COLOR, 0, [1, 1, 1, 1]);
+  const dither = gl.isEnabled(gl.DITHER);
+  gl.disable(gl.DITHER);
+  if (accumulate) renderer.beginClaims("sample", false);
+  else {
+    gl.disable(gl.STENCIL_TEST);
+    gl.clearBufferfv(gl.COLOR, 0, [1, 1, 1, 1]);
+  }
   passContext.beginFrame({ scale: [2 / (x1 - x0), 2 / (y1 - y0)], viewport: [0, 0, w, h], sampleGrid: true });
   try {
-    for (let i = pagedScenes.length - 1; i >= 0; i--) {
-      renderer._drawSceneCopies(pagedScenes[i], pass, pass, (x0 + x1) / 2, (y0 + y1) / 2, bounds, 0);
+    for (let i = 0; i < pagedScenes.length; i++) {
+      renderer._drawSceneCopies(pagedScenes[accumulate ? i : pagedScenes.length - 1 - i], pass, pass, (x0 + x1) / 2, (y0 + y1) / 2, bounds, 0);
     }
   } finally {
+    if (dither) gl.enable(gl.DITHER);
+    gl.disable(gl.STENCIL_TEST);
     passContext.endFrame();
     gl.bindVertexArray(null);
     Object.assign(frame, { draws, instances, scenesDrawn });

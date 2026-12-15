@@ -457,3 +457,68 @@ test("a screen patch counts as painted only where the camera shows it", { skip }
   assert.equal(paintsOf(h, 2).length, 1);
   assert.ok(paintsOf(h, 2)[0].firstPaintMs <= seen.elapsedMs + 16);
 });
+
+test("standalone overview releases scratch, restyles and replays after context loss", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 7 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 3 }, sources: scenes.map(s => s.url) });
+  const done = await h.render(opts);
+  assert.equal(h.count("nativeView"), 3);
+  assert.equal(done.sketch, null);
+  const first = await h.counters();
+  assertParity(h, first, "published overview");
+  assert.equal(first.pagedLedger.resident, 0);
+  assert.equal(first.panCacheBytes, 0);
+  await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 1, vmax: 200 } });
+  await h.until(() => h.count("done") === 2);
+  assert.equal(h.count("nativeView"), 6);
+  assertParity(h, await h.counters(), "restyled overview");
+
+  // Interrupt another replacement at its first manifest. Only the replay
+  // may report Done after restoration.
+  await h.send({ ...opts, viewportId: 3 });
+  await h.until(() => h.count("nativeView") > 6);
+  const interrupted = h.events.findLast(e => e.type === "nativeView").qid;
+  assert.equal(h.count("done"), 2);
+  h.lose();
+  h.restore();
+  await h.until(() => h.count("done") === 3);
+  assert.notEqual(h.events.findLast(e => e.type === "done").qid, interrupted);
+  assertParity(h, await h.counters(), "restored overview");
+});
+
+test("failed overview sample keeps the published image and its exact inspection", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 2 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url) });
+  const inspect = async seq => {
+    await h.send({ type: "inspect", x: 1020.5, y: 1979.5, seq });
+    const hit = h.events.findLast(e => e.type === "inspected" && e.seq === seq);
+    assert.ok(hit?.exact?.valid);
+    return hit.exact.value;
+  };
+  await h.render(opts);
+  assert.equal(await inspect(1), 61);
+  const first = await h.counters();
+  assertParity(h, first, "initial overview");
+  const image = h.textures().find(tex => tex.w === opts.width && tex.h === opts.height);
+  assert.ok(image);
+  const gl = h.g.gl, readPixels = gl.readPixels;
+  gl.readPixels = () => {
+    gl.readPixels = readPixels;
+    h.g.errors = 0x0502; // GL_INVALID_OPERATION
+  };
+  await h.send({ ...opts, irBytes: compileFormula("b0+10", { b0: 0 }) });
+  await h.until(() => h.errors().length > 0, { failing: true });
+  assert.match(h.errors()[0].message, /Overview sample failed/);
+  assert.equal(h.count("done"), 1);
+  assert.ok(h.textures().includes(image), "original display texture retained");
+  assert.equal(await inspect(2), 61);
+  const retained = await h.counters();
+  assert.equal(retained.gpuBytes, first.gpuBytes);
+  assertParity(h, retained, "failed replacement");
+});

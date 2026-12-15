@@ -52,7 +52,9 @@ pub use rg_decode::BlockEnd;
 mod cache;
 mod eval;
 mod occlusion;
+mod overview;
 mod planning;
+pub use overview::MosaicStrategy;
 mod query;
 use planning::StepOutcome;
 pub use query::QueryProgram;
@@ -538,6 +540,8 @@ pub struct Engine {
 /// never pair one view's layers with another's levels.
 #[derive(Clone)]
 pub(crate) struct Rendered {
+    /// The display has no resident page lookup. Missing upper data makes ownership unknown.
+    pub(crate) overview: bool,
     pub(crate) groups: Vec<Vec<InputBinding>>,
     pub(crate) program: QueryProgram,
     /// Resolved per-group bindings; empty until planning resolves them.
@@ -1607,6 +1611,11 @@ impl Engine {
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
                 StepOutcome::CodecHeaders => return Action::Yield,
+                StepOutcome::Failed(PlanError::ResidencyOverflow { .. })
+                    if self.shrink_overview() =>
+                {
+                    return Action::Yield;
+                }
                 StepOutcome::Failed(err) => {
                     let q = self.query.as_mut().unwrap();
                     let mut queued = false;
@@ -1811,6 +1820,13 @@ impl Engine {
                 queued |= self.sources.queue_identity(input.source);
             }
             if queued {
+                return Action::Yield;
+            }
+            if let Some(c) = self.query.as_mut().and_then(|q| q.overview.as_mut()) {
+                if !self.unreleased_frags.is_empty() {
+                    return Action::Idle;
+                }
+                c.waiting = true;
                 return Action::Yield;
             }
             return self

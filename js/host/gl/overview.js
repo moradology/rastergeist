@@ -1,0 +1,155 @@
+// Standalone only. The only GL work allowed to advance the claim mask is a
+// completed Rust batch. Ordinary frames just sample the last presentable image.
+import { withDrawTarget, withReadFbo, withPackState } from "./gl_scope.js";
+import { drawGrid, sampleSize } from "./viewport_stats.js";
+import { BG, program } from "./programs.js";
+import { WORLD } from "../../geo/mercator.js";
+
+export class Overview {
+  beginOverview(query, bounds, width, height, sampled = false) {
+    if (this.disposed || this.installing || this.gl.isContextLost()) throw Error("Overview renderer unavailable");
+    this.cancelOverview();
+    this.releasePaged();
+    this.releasePan("overview");
+    this.releaseDirectClaimTarget();
+    this.releaseViewportComposite();
+    const gl = this.gl;
+    const build = (this.overview = { query, bounds: [...bounds], width, height, seq: 1 });
+    try {
+      for (const key of sampled ? ["image", "sample"] : ["image"]) {
+        const [w, h] = key === "image" ? [width, height] : sampleSize(width, height, this.byteCap - this.gpuBytes);
+        const target = (build[key] = this.createClaimTarget(w, h));
+        if (!target) throw Error("Overview exceeds GPU budget");
+        withDrawTarget(gl, target.fbo, () => {
+          gl.disable(gl.SCISSOR_TEST);
+          gl.stencilMask(0xff);
+          gl.clearStencil(0);
+          // All ones encodes NaN outside the sample footprint.
+          gl.clearColor(...(key === "image" ? [...BG.slice(0, 3), 1] : [1, 1, 1, 1]));
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        });
+      }
+    } catch (error) {
+      this.cancelOverview();
+      throw error;
+    }
+  }
+
+  compositeOverview(query, seq, last) {
+    const gl = this.gl,
+      build = this.overview;
+    if (
+      !build ||
+      build.complete ||
+      query !== build.query ||
+      seq !== build.seq ||
+      this.installing ||
+      !this.pagedView ||
+      !this.mosaicClaims ||
+      gl.isContextLost()
+    )
+      throw Error("Invalid overview batch");
+    const { image, bounds, width, height, sample } = build;
+    this.rawPass?.beginFrame();
+    withDrawTarget(gl, image.fbo, () =>
+      this.drawDirect(bounds, width, height, false, performance.now(), true, true),
+    );
+    if (sample && this.drawsPaged) {
+      withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true));
+    }
+    if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error("Overview batch draw failed");
+    this.releasePaged();
+    build.seq++;
+    build.complete = last;
+  }
+
+  // Complete all fallible sample work before replacing the image and acknowledging Rust.
+  publishOverview(query) {
+    const build = this.overview,
+      gl = this.gl;
+    if (!build || build.query !== query || !build.complete || this.pagedView || gl.isContextLost()) {
+      throw Error("Stale overview publication");
+    }
+    const { image, bounds, width, height, sample } = build;
+    let grid = null;
+    if (sample) {
+      const { width: w, height: h } = sample;
+      const bytes = new Uint8Array(w * h * 4);
+      withReadFbo(gl, sample.fbo, () =>
+        withPackState(gl, { packBuffer: null, alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 }, () =>
+          gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes),
+        ),
+      );
+      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error("Overview sample failed");
+      grid = { bounds, width: w, height: h, bytes };
+    }
+    this.releasePublishedOverview();
+    this.publishedOverview = { bounds, width, height, tex: image.tex, bytes: width * height * 4 };
+    image.tex = null;
+    image.bytes -= width * height * 4;
+    this.cancelOverview();
+    return grid;
+  }
+
+  cancelOverview() {
+    const build = this.overview;
+    if (!build) return;
+    this.overview = null;
+    this.releasePaged();
+    this.destroyClaimTarget(build.image);
+    this.destroyClaimTarget(build.sample);
+  }
+
+  releasePublishedOverview() {
+    const image = this.publishedOverview;
+    if (!image) return;
+    this.publishedOverview = null;
+    this.gl.deleteTexture(image.tex);
+    this.accountFixed(-image.bytes);
+  }
+
+  drawOverview(bounds, width, height, paint) {
+    const gl = this.gl,
+      image = this.publishedOverview ?? this.overview.image;
+    const [x0, y0, x1, y1] = this.publishedOverview?.bounds ?? this.overview.bounds;
+    const [l, b, r, t] = bounds;
+    const copy = WORLD * Math.round((l + r - (x0 + x1)) / (2 * WORLD));
+    gl.viewport(0, 0, width, height);
+    for (const cap of [gl.BLEND, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.DEPTH_TEST]) gl.disable(cap);
+    gl.clearColor(...BG.slice(0, 3), 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (paint) {
+      const p = (this.overviewPass ??= program(
+        gl,
+        `#version 300 es
+precision highp float;
+uniform sampler2D u_image;
+in vec2 uv;
+out vec4 color;
+void main(){ color = texture(u_image, uv); }`,
+        `#version 300 es
+uniform vec4 u_rect;
+out vec2 uv;
+void main(){
+  uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  gl_Position = vec4(mix(u_rect.xy,u_rect.zw,uv),0.,1.);
+}`,
+      ));
+      gl.useProgram(p.p);
+      gl.bindVertexArray(null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, image.tex);
+      gl.uniform1i(p.u_image, 0);
+      gl.uniform4f(
+        p.u_rect,
+        (2 * (x0 + copy - l)) / (r - l) - 1,
+        (2 * (y0 - b)) / (t - b) - 1,
+        (2 * (x1 + copy - l)) / (r - l) - 1,
+        (2 * (y1 - b)) / (t - b) - 1,
+      );
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 1;
+    }
+    return this.finishFrame("direct", width * height, bounds, false, false);
+  }
+}

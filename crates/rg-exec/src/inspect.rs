@@ -101,6 +101,7 @@ fn inspect(
     scene: usize,
     x: f64,
     y: f64,
+    covered: &mut bool,
 ) -> Option<PointInspection> {
     if inputs.is_empty() || inputs.len() < program.max_inputs(scene) {
         return None;
@@ -130,6 +131,7 @@ fn inspect(
         let Some(primary) = point_block(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
             continue;
         };
+        *covered = true;
         let pd = &primary_cog.ifds[usize::from(k)];
         let mut locs = Vec::with_capacity(inputs.len());
         locs.push(Some(primary));
@@ -425,14 +427,30 @@ impl Engine {
             return self.inspect_composite(x, y, op.clone());
         }
         let x = wrap_x(x);
+        // A cold, unfinished overview must not inspect the first decoded
+        // source as though it represented the entire mosaic.
+        if self.last_rendered.is_none() && self.query.as_ref().is_some_and(|q| q.overview.is_some())
+        {
+            return None;
+        }
+        let overview = self.last_rendered.as_ref().is_some_and(|r| r.overview);
         let fallback;
         let (groups, program, scene_programs) = match &self.last_rendered {
             Some(crate::Rendered {
                 groups,
+                levels,
                 program,
                 scene_programs,
                 ..
-            }) => (groups.as_slice(), program, scene_programs.as_slice()),
+            }) => (
+                if overview {
+                    levels.as_slice()
+                } else {
+                    groups.as_slice()
+                },
+                program,
+                scene_programs.as_slice(),
+            ),
             None => {
                 fallback = (
                     [vec![InputBinding::auto(self.sources.first_ready()?, 0)]],
@@ -448,6 +466,14 @@ impl Engine {
             let calibrated = scene_programs
                 .get(scene)
                 .map(|p| QueryProgram::Scalar(p.clone()));
+            if overview
+                && inputs
+                    .iter()
+                    .any(|b| self.sources.index(b.source).is_none())
+            {
+                return None;
+            }
+            let mut covered = false;
             let Some(mut hit) = inspect(
                 &self.sources,
                 &self.zarr,
@@ -458,7 +484,13 @@ impl Engine {
                 scene,
                 x,
                 y,
+                &mut covered,
             ) else {
+                // A missing upper row cannot certify nodata. Falling through
+                // would silently attribute this pixel to a lower scene.
+                if overview && covered {
+                    return None;
+                }
                 continue;
             };
             hit.scene = scene as u32;

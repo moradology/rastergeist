@@ -139,6 +139,7 @@ pub(crate) struct PagedView<'a> {
 /// Host limits a paged view is planned under.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PagedLimits {
+    pub ephemeral: bool,
     pub band: bool,
     pub mosaic: bool,
     pub deferred_scenes: Option<usize>,
@@ -1269,7 +1270,23 @@ impl PageState {
             None => wanted.is_empty(),
         };
         if !keeps {
-            let (pool, table) = limits.geometry(layer, format);
+            let (pool, table) = if limits.ephemeral {
+                let table = limits.table_geometry(layer);
+                let free = limits
+                    .cap
+                    .saturating_sub(limits.fixed + table.bytes() + mesh_bytes);
+                let pool = PoolGeometry::choose(
+                    free,
+                    wanted.len().max(1) as u64,
+                    page_log2,
+                    limits.max_texture,
+                    limits.max_layers,
+                    format.into(),
+                );
+                (pool, table)
+            } else {
+                limits.geometry(layer, format)
+            };
             let Some(pool) = pool else {
                 return Err(Overflow {
                     needed: limits.fixed
@@ -1400,6 +1417,15 @@ impl PageState {
             .count();
         wanted.retain(|(key, _)| !hidden.contains(key));
         let roots = wanted.iter().take_while(|(_, root)| *root).count();
+        if limits.ephemeral && (truncated > 0 || wanted.len() > slots) {
+            return Err(Overflow {
+                needed: needed
+                    + mesh_bytes
+                    + (truncated + wanted.len().saturating_sub(slots)) as u64
+                        * format.into().slot_bytes(page_log2),
+                cap: limits.cap,
+            });
+        }
         if roots > slots {
             return Err(Overflow {
                 needed: needed
@@ -1772,6 +1798,7 @@ mod tests {
 
     fn limits(cap: u64, page_size: u32) -> PagedLimits {
         PagedLimits {
+            ephemeral: false,
             band: false,
             mosaic: false,
             deferred_scenes: None,

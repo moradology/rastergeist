@@ -332,6 +332,7 @@ impl ResidencyLedger {
 
     pub(crate) fn paged_limits(&self, cap: u64) -> PagedLimits {
         PagedLimits {
+            ephemeral: false,
             band: false,
             mosaic: self.mode == Some(Mode::Mosaic),
             deferred_scenes: None,
@@ -523,7 +524,7 @@ impl ResidencyLedger {
         query: rg_core::QueryId,
         views: Vec<crate::band_pool::BandScene>,
         mosaic: bool,
-        cap: u64,
+        limits: PagedLimits,
         display: rg_plan::PageCamera,
         budget: u64,
         row_streaming: bool,
@@ -533,7 +534,6 @@ impl ResidencyLedger {
             self.restore_pending(s.state);
         }
         let before = self.take_view();
-        let limits = self.paged_limits(cap);
         let mut commands = Vec::new();
         if self.pages.holds_layer() {
             commands.push(crate::band_pool::free_pool(0));

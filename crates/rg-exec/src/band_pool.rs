@@ -369,7 +369,11 @@ impl BandPools {
             && versions().eq(proof.inputs.iter().copied())
         {
             let opaque = proof.opaque;
-            self.proofs.get_mut(&scene).unwrap().pages.insert(key, proof);
+            self.proofs
+                .get_mut(&scene)
+                .unwrap()
+                .pages
+                .insert(key, proof);
             return opaque;
         }
         #[cfg(test)]
@@ -496,7 +500,12 @@ impl BandPools {
                             limits.max_texture,
                             limits.max_layers,
                         );
-                        table.bytes() + bytes.saturating_mul(16).div_ceil(15)
+                        table.bytes()
+                            + if limits.ephemeral {
+                                bytes
+                            } else {
+                                bytes.saturating_mul(16).div_ceil(15)
+                            }
                     };
                     let min_bytes = cap_for(root_pages);
                     // Do not pin an existing pool that cannot hold the current root_pages,
@@ -511,7 +520,11 @@ impl BandPools {
                     let regrow_bytes = existing
                         .filter(|&(_, slots)| demand > slots)
                         .map(|(_, slots)| cap_for((slots * 3).div_ceil(2)));
-                    let target = root_pages.max(demand + SPARE_SLOTS).max(ZOOM_RESERVE_SLOTS);
+                    let target = if limits.ephemeral {
+                        demand.max(1)
+                    } else {
+                        root_pages.max(demand + SPARE_SLOTS).max(ZOOM_RESERVE_SLOTS)
+                    };
                     ActiveBand {
                         desired_bytes: cap_for(target).max(regrow_bytes.unwrap_or(0)),
                         regrow_bytes,
@@ -618,7 +631,9 @@ impl BandPools {
             .max(1);
         let band_cap = |id: &(GroupId, BandKey)| -> u64 {
             let a = &active[id];
-            if kept.contains(id) {
+            if limits.ephemeral {
+                a.desired_bytes
+            } else if kept.contains(id) {
                 a.existing_bytes.unwrap()
             } else if pin_existing && rem_cap >= new_want_bytes {
                 a.desired_bytes.min(fair_share(a)).max(a.min_bytes)
@@ -660,7 +675,11 @@ impl BandPools {
             // Every band uses the same fitted footprint. Planning budgets in #68
             // count four-byte pages, so convert total native texels to that unit.
             let mut shares = BTreeMap::new();
-            let mut common_budget = budget.saturating_mul(4) / weight / scene_count;
+            let mut common_budget = if limits.ephemeral {
+                u64::MAX
+            } else {
+                budget.saturating_mul(4) / weight / scene_count
+            };
             for (&key, &format) in &unique {
                 let bytes = format.bytes_per_texel();
                 let share = PagedLimits {
@@ -674,7 +693,9 @@ impl BandPools {
                     .map(|p| &p.pages)
                     .unwrap_or(&PageState::default())
                     .capacity(share, layer, format);
-                if let Some(cap) = cap {
+                if !limits.ephemeral
+                    && let Some(cap) = cap
+                {
                     common_budget = common_budget.min(cap * 4 / bytes);
                 }
                 shares.insert(key, share);
@@ -1112,6 +1133,7 @@ mod tests {
         })
         .collect();
         let limits = PagedLimits {
+            ephemeral: false,
             band: true,
             mosaic: false,
             deferred_scenes: None,
@@ -1202,7 +1224,10 @@ mod tests {
         assert_eq!(evicted, [slot]);
         pool.mirror.remove(&slot);
         assert_eq!(replan(&mut pools, 3, Expr::band(0), 0.), [0, 1]);
-        assert_eq!(pools.pools[&key].pages.band_slot(0, 0, 0), Some((slot, true)));
+        assert_eq!(
+            pools.pools[&key].pages.band_slot(0, 0, 0),
+            Some((slot, true))
+        );
         assert_eq!(pools.evaluations, 1);
         pools.observe(1, 0, 0, 8, &[0; 64]);
         assert_eq!(replan(&mut pools, 4, Expr::band(0), 0.), [1]);

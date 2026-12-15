@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use cogzilla_tiff::geotiff::*;
-use rg_format::parse_cog;
 use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_format::TiffCompression;
+use rg_format::parse_cog;
 
 use super::*;
 
@@ -910,7 +910,10 @@ fn config_commands_and_palette() {
     assert_eq!(ramp_lut_by_name("turbo").unwrap().len(), 1024);
     assert_eq!(ramp_lut_by_name("viridis_r").unwrap().len(), 1024);
     assert_eq!(ramp_lut_by_name("nlcd").unwrap(), ramp_lut(4).unwrap());
-    assert_eq!(ramp_lut_by_name("worldcover").unwrap(), ramp_lut(5).unwrap());
+    assert_eq!(
+        ramp_lut_by_name("worldcover").unwrap(),
+        ramp_lut(5).unwrap()
+    );
     assert!(ramp_lut_by_name("nonexistent_cmap").is_none());
 
     // Wire roundtrip for Cmd::RampLutByName (opcode 75) -> Reply::RampLut (EV_RAMP_LUT).
@@ -1132,6 +1135,10 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
     ];
     for sub in subs {
         let opts = SubmitOptions {
+            mosaic_strategy: rg_exec::MosaicStrategy::Overview {
+                scratch_cap: 4096,
+                max_batch_scenes: 3,
+            },
             native_histogram: Some((0.0, 9.0, 32)),
             custom_palette: Some(vec![9; 1024]),
             nearest_filter: true,
@@ -2199,8 +2206,11 @@ fn rejected_command_retains_terminal_for_next_accepted_command() {
         },
     });
     assert!(evs.is_empty());
-    s.ingest_bytes(FetchId(fetch_a), &file[offset_a as usize..offset_a as usize + 1])
-        .unwrap();
+    s.ingest_bytes(
+        FetchId(fetch_a),
+        &file[offset_a as usize..offset_a as usize + 1],
+    )
+    .unwrap();
 
     // Supersede q1 with a native camera view on src_b so fetch_a becomes a background tail,
     // and peek (without delivering) so src_b queues an undelivered manifest.

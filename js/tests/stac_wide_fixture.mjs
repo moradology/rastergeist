@@ -1,7 +1,7 @@
 // Four adjoining UTM zones (11N–14N). Each row has a distinct, indispensable
 // tile in every column. Uneven columns at 170 scenes exercise T junctions.
 export function wideFixture(count, { seamWidthDegrees } = {}) {
-  const rows = count === 64 ? 8 : count === 170 ? 10 : 16;
+  const rows = count === 16 ? 4 : count === 64 ? 8 : count === 170 ? 10 : 16;
   const items = [];
   for (let row = 0; row < rows; row++) {
     const south = 32 + 12 * row / rows, north = 32 + 12 * (row + 1) / rows;

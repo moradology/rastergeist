@@ -370,8 +370,8 @@ function scheduleSample(render) {
   job.timer = setTimeout(async () => {
     try {
       const { bounds, width, height } = render.grid;
-      const [w, h] = sampleSize(width, height, native.byteCap - native.gpuBytes);
-      const bytes = await readGrid(native, bounds, w, h, signal);
+      const [w, h] = render.grid.bytes ? [width, height] : sampleSize(width, height, native.byteCap - native.gpuBytes);
+      const bytes = render.grid.bytes ?? await readGrid(native, bounds, w, h, signal);
       if (signal.aborted || lastRender !== render || !replayToken) return;
       if (!bytes) throw Error("Viewport sample unavailable");
       const { values, sketch } = summarizeGrid(bytes, w, h, replayToken.msg);
@@ -1293,8 +1293,13 @@ function retire(kind, by = null) {
       // The finished tiles are drawable: they bring their plan's floor.
       finishManifestInstall(run);
     } catch {
-      dropAllTiles("retire: interrupted install failed");
+      if (!native?.publishedOverview) dropAllTiles("retire: interrupted install failed");
     }
+  }
+  if (native?.overview) {
+    native.cancelOverview();
+    display.touch();
+    requestDraw();
   }
   // Which streamed tiles count as complete is Rust's call: it reads the engine's completed set.
   if (native?.streaming) native.streaming = false;
@@ -1473,7 +1478,7 @@ function inspectAt(x, y) {
   const gpu = !replayToken?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
     display.inspectable ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
-  return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
+  return { gpu, exact: gpu?.fallback || native?.overview ? null : exactAt(x, y) };
 }
 
 // A BAND node stores its input slot and two literal f32 calibration coefficients.
@@ -2253,6 +2258,11 @@ self.onmessage = async (ev) => {
       throw error;
     }
     amendReplay(patch);
+    if (native?.overview || native?.publishedOverview) {
+      reply(true);
+      void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+      return;
+    }
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
     if (native && surface.name === "active" && nativeMode) {
       try {
@@ -2690,12 +2700,18 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     lutOpaque: native ? native.lutOpaque !== false : true,
   });
   const sampled = mosaic && !msg.composite && !isRgb && !relay && msg.viewportStats === "sampled";
+  // Exact histograms require global ownership. Keep those and relay/pitched
+  // views on their existing paths. Only this worker owns standalone surfaces.
+  const overview = nativeMode && mosaic && !msg.composite && !relay && !projection &&
+    (sampled || isRgb) && msg.overview ? msg.overview : null;
+  if (overview) filterUpgrade = false;
+  let overviewGrid = null, finalBatch = false;
   let qid = 0;
   if (isRgb) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
       bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
       bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
-    }, {projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
+    }, {overview, projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       }, { projection, nearestFilter: !native.bilinear })
@@ -2732,7 +2748,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
+      }, { overview, histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
         sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
@@ -2763,6 +2779,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   commitSubmit(qid, upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned);
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   run.viewportId = msg.viewportId;
+  if (overview) {
+    native.beginOverview(qid, bounds, width, height, sampled);
+    syncFixedGpuBytes();
+  }
   if (mosaic && !msg.composite) {
     run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = (state, by) => {
@@ -2796,6 +2816,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     keepNewest(paintRects, georeferenced ? gridRect(bounds, width, height, rect) : [x, y, x + w, y + h]);
   };
   const paintVisible = () => {
+    if (overview) return run.hasSamples && (!native.overview ||
+      (!native.publishedOverview && native.overview.seq > 1));
     const camera = curBounds;
     if (paintRects.length) {
       if (!georeferenced) return paintRects.some((rect) => rectsMeet(rect, [0, 0, canvas.width, canvas.height]));
@@ -3009,6 +3031,22 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           if (!words) throw new Error("Analytics readback failed");
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
+      } else if (code === POLL.overviewBatchReady) {
+        if (!overview || rec.query !== qid || finalBatch) throw Error("Unexpected overview batch");
+        const expected = reportedFixed + native.bytes;
+        if (expected !== rec.gpuBytes) throw Error(`Overview residency mismatch ${rec.gpuBytes} vs ${expected}`);
+        slice.measure(() => {
+          native.compositeOverview(qid, rec.seq, rec.last);
+          // The final ack makes Rust inspection visible. Read back and publish
+          // first so a GL failure leaves both sides on the previous image.
+          if (rec.last) overviewGrid = native.publishOverview(qid);
+        });
+        abi.acknowledgeOverview(qid, rec.seq);
+        if (native.bytes || abi.pagePoolStats().gpuBytes !== reportedFixed) throw Error("Overview scratch not released");
+        finalBatch = rec.last;
+        display.touch();
+        requestDraw();
+        if (!finalBatch) { queuePump(); break; }
       } else if (code === POLL.emit && msg.composite) {
         try {
           if (!run.viewed) {
@@ -3129,6 +3167,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // read) runs while the run is still live, so a failure ends it Failed through the
         // pump's handler and the host hears an error, never a Done run with no `done` message.
         if (nativeMode) {
+          if (overview && (!finalBatch || rec.query !== qid)) throw Error("Incomplete overview");
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
           display.touch();
@@ -3150,7 +3189,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // Deliver the last batch before completion, even when both occur in one pump turn.
         relay?.flush();
         run.to("done", { sketch }); // terminal poll record
-        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch, grid: sampled ? { bounds, width, height } : null };
+        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch, grid: overviewGrid ?? (sampled ? { bounds, width, height } : null) };
         self.postMessage({
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
@@ -3243,7 +3282,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       });
       return;
     }
-    if (run.viewed) { dropAllTiles("run failed"); requestDraw(); }
+    if (!overview && run.viewed) { dropAllTiles("run failed"); requestDraw(); }
     self.postMessage({ type: "error", message, qid: failedQid, viewportId: msg.viewportId });
   }
 
@@ -3273,7 +3312,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   function failAllocation(err) {
     if (run.live) run.to("failed", { message: err.message });
     retire("abort");
-    dropAllTiles("allocation failed");
+    if (!overview) dropAllTiles("allocation failed");
     requestDraw();
     self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId, gpu: true });
   }
@@ -3286,7 +3325,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       if (gl?.isContextLost?.() === true) return;
       if (err instanceof GpuAllocationError) return failAllocation(err);
       retire("abort"); // the engine's Cancelled terminal ends the run
-      if (run.viewed) {
+      if (!overview && run.viewed) {
         dropAllTiles("run error");
         requestDraw();
       }

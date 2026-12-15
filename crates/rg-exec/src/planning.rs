@@ -221,6 +221,9 @@ impl Engine {
     /// ([`CompositeInstall`]) when its plan succeeded.
     pub(crate) fn publish_rendered(&mut self) {
         let Some(rendered) = self.query.as_mut().and_then(|q| {
+            if q.overview.is_some() {
+                return None;
+            }
             let rendered = q.rendered.clone()?;
             q.published = true;
             Some(rendered)
@@ -305,7 +308,13 @@ impl Engine {
                 pixels,
                 projection,
                 admitted_from,
+                strategy,
             } => {
+                if matches!(strategy, MosaicStrategy::Overview { .. })
+                    && !(self.ledger_residency && self.residency.is_paged())
+                {
+                    return StepOutcome::Failed(PlanError::NativeRendererDisabled);
+                }
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
                 let display = rg_plan::PageCamera {
@@ -329,7 +338,11 @@ impl Engine {
                         Some(StagedView::Mosaic(planner)) => planner,
                         _ if paged => {
                             match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
-                                Ok(planner) => planner.with_min_scene(*admitted_from),
+                                Ok(planner) => planner.with_scene_range(
+                                    q.overview
+                                        .as_ref()
+                                        .map_or(*admitted_from..usize::MAX, |c| c.range.clone()),
+                                ),
                                 Err(e) => break 'step Err(e),
                             }
                         }
@@ -382,20 +395,28 @@ impl Engine {
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
                         if let Some(rendered) = q.rendered.as_mut() {
-                            rendered.levels = scenes
-                                .iter()
-                                .enumerate()
-                                .map(|(i, s)| {
-                                    series::at_render_level(
-                                        self.sources.indices(),
-                                        &s.inputs,
-                                        layout.resolved.get(&i).copied(),
-                                    )
-                                })
-                                .collect();
+                            rendered.levels.resize_with(scenes.len(), Vec::new);
+                            let range = q
+                                .overview
+                                .as_ref()
+                                .map_or(0..scenes.len(), |c| c.range.clone());
+                            for i in range {
+                                rendered.levels[i] = series::at_render_level(
+                                    self.sources.indices(),
+                                    &scenes[i].inputs,
+                                    layout.resolved.get(&i).copied(),
+                                );
+                            }
                         }
                         if paged {
-                            let cap = self.residency.cap_or(self.native_gpu_bytes);
+                            let mut limits = self
+                                .residency
+                                .paged_limits(self.residency.cap_or(self.native_gpu_bytes));
+                            if let Some(c) = &q.overview {
+                                limits.ephemeral = true;
+                                limits.cap =
+                                    limits.cap.min(limits.fixed.saturating_add(c.scratch_cap));
+                            }
                             let geometry_confirmed = self.cfg.dynamic_coverage
                                 && layout.kind == rg_core::CompositeKind::FirstValid
                                 && scenes
@@ -406,7 +427,7 @@ impl Engine {
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
                             if self.cfg.gpu_expr && !planner.meshes().is_empty() {
-                                let lut_opaque = self.residency.paged_limits(cap).lut_opaque;
+                                let lut_opaque = limits.lut_opaque;
                                 let views: Option<Vec<_>> = planner
                                     .meshes()
                                     .iter()
@@ -486,7 +507,7 @@ impl Engine {
                                         q.id,
                                         views,
                                         true,
-                                        cap,
+                                        limits,
                                         display,
                                         self.native_gpu_bytes,
                                         layout.view.row_streaming,
@@ -504,7 +525,6 @@ impl Engine {
                                 }
                             }
                             if stage.mosaic_raw_work.is_none() {
-                                let mut limits = self.residency.paged_limits(cap);
                                 limits.deferred_scenes = stage.deferred_scenes;
                                 match paged_mosaic(
                                     &mut self.residency,
@@ -965,7 +985,7 @@ impl Engine {
                                             tiles,
                                         }],
                                         false,
-                                        cap,
+                                        self.residency.paged_limits(cap),
                                         *display,
                                         self.native_gpu_bytes,
                                         view.row_streaming,
