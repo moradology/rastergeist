@@ -11,7 +11,15 @@ use thiserror::Error;
 pub mod gpu;
 pub mod gpu_ref;
 pub mod interval;
+#[cfg(feature = "stencils")]
+pub mod spatial;
 pub use interval::{AbsVal, Prune, Validity3, decide};
+#[cfg(feature = "stencils")]
+pub use spatial::{
+    CompiledExpr, MAX_EFFECTIVE_HALO, MAX_SPATIAL_INSNS, MAX_STENCIL_RADIUS, SPATIAL_WIRE_VERSION,
+    SpatialDag, SpatialNode, SpatialNodeId, SpatialProgram, Stage, StageId, StageInput, StageKind,
+    Stencil,
+};
 
 pub const MAX_REGS: usize = 16;
 
@@ -1184,6 +1192,17 @@ mod tests {
         assert!(matches!(
             Dag::decode_ir(&[1, 0, 15]),
             Err(CompileError::InvalidIr("unknown opcode tag"))
+        ));
+    }
+
+    #[cfg(not(feature = "stencils"))]
+    #[test]
+    fn spatial_envelope_cleanly_rejected_without_stencils_feature() {
+        // Spatial envelope: u16=0, version=1, count=2, band(0), slope(0).
+        let spatial_ir = unhex("0000 01 0200 00 00 0000803f 00000000 13 0000");
+        assert!(matches!(
+            Program::compile_ir(&spatial_ir),
+            Err(CompileError::EmptyDag)
         ));
     }
 }
