@@ -317,6 +317,7 @@ export function serveDecoder(port, env = globalThis) {
         read: reader => deadline(reader.read(), m.idleMs, "body", href.href, expire),
         resume(suffix) {
           m.measure = false;
+          post({ type: "resumeGet", fetchId });
           return deadline(request(suffix), m.headerMs, "headers", href.href, expire);
         },
         changed: meta => {

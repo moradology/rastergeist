@@ -176,6 +176,9 @@ test("a paged worker streams a single view into the pool, draws it once per fram
     const done = await h.render(q);
     const p = await h.counters();
     assertParity(h, p, "cold view");
+    assert.ok(done.headerGets > 0 && done.headerGets <= done.httpGets);
+    assert.equal(p.paged.mappedBytes, p.pagedLedger.mapped * 16 * 16 * 4);
+    assert.equal(p.paged.residentBytes, p.pagedLedger.resident * 16 * 16 * 4);
     assert.equal(p.resident, 0, "no per-tile texture");
     assert.deepEqual(p.paged.pool, { pageSize: 16, atlas: 1, layers: 20, slots: 20, used: 20, parked: 0, rgba: false });
     assert.deepEqual([p.pagedLedger.mapped, p.pagedLedger.complete, p.pagedLedger.streaming, p.pagedLedger.truncated], [20, 20, 0, 0]);

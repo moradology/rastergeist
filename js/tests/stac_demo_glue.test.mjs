@@ -3,6 +3,7 @@
 // real RastergeistClient / LazyStacCatalog / StacViewportController over a fake worker.
 // Run: node --test js/tests/stac_demo_glue.test.mjs
 
+import { wideFixture } from "./stac_wide_fixture.mjs";
 import { test, describe, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -43,6 +44,7 @@ let runs = 0;
 function glueModuleUrl() {
   const imports = {
     "./rastergeist.js": pathToFileURL(join(DIR, "rastergeist-double.mjs")).href,
+    "./stac/admission.js": real("../stac/admission.js"),
     "./stac/mosaic.js": real("../stac/mosaic.js"),
     "./stac/viewport-controller.js": real("../stac/viewport-controller.js"),
   };
@@ -162,7 +164,7 @@ class FakeWorker {
     if (msg.type === "init") {
       queueMicrotask(() => this.emit(this.initError
         ? { type: "error", message: this.initError }
-        : { type: "ready", renderer: "webgl2" }));
+        : { type: "ready", renderer: "webgl2", gpuBudgetBytes: this.gpuBudgetBytes }));
     }
   }
   terminate() { this.terminated = true; }
@@ -208,9 +210,11 @@ let saved = null;
 let page = null;
 
 /** Boot the real page script against fresh fakes. */
-async function mount(search = "", { initError = null } = {}) {
+async function mount(search = "", { initError = null, gpuBudgetBytes, size } = {}) {
   saved = Object.fromEntries(GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const dom = buildDom();
+  if (size) Object.assign(dom.get("mapWrap").rect, size);
+  dom.get("jumpPreset").selectedOptions = [{}];
   const frames = [];
   const resizeObservers = [];
   const net = stacFetch();
@@ -233,7 +237,7 @@ async function mount(search = "", { initError = null } = {}) {
     requestAnimationFrame: (cb) => frames.push(cb),
     cancelAnimationFrame: (id) => { frames[id - 1] = null; },
     fetch: net.fetchImpl,
-    __rgGlue: { createWorker: () => { const w = new FakeWorker(initError); workers.push(w); return w; }, client: null },
+    __rgGlue: { createWorker: () => { const w = new FakeWorker(initError); w.gpuBudgetBytes = gpuBudgetBytes; workers.push(w); return w; }, client: null },
   });
   await import(glueModuleUrl());
   await flush();
@@ -292,6 +296,46 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(!SCRIPT.includes("style.visibility"));
   });
 
+  for (const count of [170, 256]) {
+    test(`wide Auto admits ${count} four-zone scenes and learns mapped cost on refresh`, async () => {
+      // The fixture extends 24 degrees east of the wide Tahoe camera.
+      const p = await mount("?preset=wide", { gpuBudgetBytes: 512 << 20, size: { width: 5600, height: 2200 } });
+      const { items } = wideFixture(count);
+      for (const call of p.net.calls) call.respond(items);
+      await flush();
+      assert.equal(p.worker.renders().at(-1).scenes.length, count);
+      assert.equal(p.$("crsBadge").textContent.split(" + ").length, 4);
+      p.worker.emit({ type: "done", viewportId: p.client.renderId,
+        proof: { gpuBytes: 511 << 20, paged: { mappedBytes: 400 << 20 }, pagedLedger: { mapped: 1600 } },
+        stats: { bytesBlocks: 0 }, httpGets: 0, headerGets: 0 });
+      p.set("maxCloud", 24);
+      p.frame();
+      await flush();
+      const expected = Math.floor(((511 << 20) - 5600 * 2200 * 8) * 15 / 16 / ((400 << 20) / count));
+      assert.equal(p.worker.renders().at(-1).scenes.length, expected);
+    });
+  }
+
+  test("HUD separates planned tiles, page occupancy, allocation and actual foreground traffic", async () => {
+    const p = await boot();
+    const viewportId = p.client.renderId;
+    const proof = {
+      visible: 646, paged: { usedPages: 0, residentBytes: 3 << 20, mappedBytes: 2 << 20 },
+      pagedLedger: { resident: 12, mapped: 8 }, gpuBytes: 511 << 20, gpuBudgetBytes: 512 << 20,
+      l2Hits: 9, l2BytesServed: 4096,
+    };
+    p.worker.emit({ type: "progress", viewportId, proof, httpGets: 5, headerGets: 2, bytesIn: 0 });
+    p.frame();
+    assert.equal(p.$("mTiles").textContent, "646 planned tiles · 8 mapped pages · 12 resident pages (3.00 MiB) · 511.00 MiB allocated / 512.00 MiB budget");
+    assert.equal(p.$("mGets").textContent, "5 GETs · 2 header · 3 payload · session L2: 9 hits (4.0 KiB)");
+    assert.equal(p.$("buildInfo").textContent, `Build local · render ${viewportId}`);
+    p.worker.emit({ type: "done", viewportId, proof, httpGets: 2, headerGets: 2,
+      stats: { bytesMeta: 512, bytesBlocks: 0, httpBlockFetches: 0 } });
+    assert.match(p.status(), /512 B metadata · 2 foreground GETs/);
+    assert.match(p.$("mGets").textContent, /^2 GETs · 2 header · 0 payload/);
+    assert.doesNotMatch(p.status(), /warm|resident/i);
+  });
+
   test("initial refresh renders once; stale done is ignored; done updates the HUD", async () => {
     const p = await mount();
     assert.equal(p.$("queryBtn").disabled, true);
@@ -306,7 +350,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     const renders = p.worker.renders();
     assert.equal(renders.length, 1, "the ready-time refresh joined the search; one render");
     assert.deepEqual(sceneUrls(renders[0]), ["T20", "T5"]); // painter order: best on top
-    assert.equal(renders[0].mesh, true);
+    assert.equal(renders[0].mesh, false);
     assert.equal(renders[0].viewportId, p.client.renderId);
     assert.equal(p.$("queryBtn").disabled, false);
     assert.match(p.status(), /^Streaming 2-scene mosaic \(EPSG:32610\)/);
@@ -317,8 +361,8 @@ describe("stac-mosaic.html glue (real page script)", () => {
     const stats = { httpBlockFetches: 7, bytesBlocks: 4096, blocksFetched: 9, unitsEmitted: 3 };
     p.worker.emit({ type: "done", viewportId: p.client.renderId - 1, stats, firstEmitMs: 1, elapsedMs: 2 });
     assert.match(p.status(), /^Streaming/, "a superseded viewport's done is ignored");
-    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 5, firstPaintMs: 12, elapsedMs: 80 });
-    assert.equal(p.status(), "Done — 4.0 KiB (7 GETs / 9 blks)");
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, httpGets: 4, headerGets: 2, firstEmitMs: 5, firstPaintMs: 12, elapsedMs: 80 });
+    assert.equal(p.status(), "Done — 4.0 KiB block data · — metadata · 4 foreground GETs");
     assert.equal(p.$("mTime").textContent, "12 / 80 ms");
   });
 
@@ -429,6 +473,8 @@ describe("stac-mosaic.html glue (real page script)", () => {
 
   test("a zero-scene result blanks the frame via cancel({ clear: true }) and clears labels", async () => {
     const p = await boot();
+    p.$("showMesh").checked = true;
+    p.$("showMesh").dispatch("change");
     p.worker.emit({ type: "manifestLabels", labels: [{ key: "T5/0/0", x: p.client.lastRenderOpts.bounds[0] + 2000, y: p.client.lastRenderOpts.bounds[3] - 2000, rows: 4, h: 8 }] });
     p.frame();
     assert.equal(p.overlayTexts().length, 1);

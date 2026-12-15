@@ -1720,6 +1720,10 @@ impl Session {
         self.engine.fetch_validator(id)
     }
 
+    pub fn fetch_is_metadata(&self, id: FetchId) -> bool {
+        self.engine.fetch_is_metadata(id)
+    }
+
     pub fn fetch_class(&self, id: FetchId) -> Option<rg_exec::FetchClass> {
         self.engine.has_fetch(id).then(|| {
             if self.engine.fetch_is_speculative(id) {

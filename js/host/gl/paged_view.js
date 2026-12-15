@@ -62,12 +62,20 @@ export class PagedView {
   get pagedStats() {
     const pool = this.pool, g = pool?.geometry;
     const stats = {...this.v4};
+    // Sum per-format slot costs across evaluated and raw band pools. Parked
+    // pages still occupy memory but are reclaimable for the next viewport.
+    let mappedBytes = 0, residentBytes = 0;
     for (const p of this.pools.values()) {
+      if (p.geometry && p.slotCount) {
+        const slotBytes = poolBytes(p.geometry) / p.slotCount;
+        residentBytes += p.used * slotBytes;
+        mappedBytes += (p.used - p.parked) * slotBytes;
+      }
       for (const [k,n] of Object.entries(p.stats)) stats[k] = (stats[k] ?? 0) + n;
     }
     return {
       ...stats,
-      usedPages: this.usedPages,
+      usedPages: this.usedPages, mappedBytes, residentBytes,
       bandPools: Array.from(this.pools, ([id,p]) => ({id,format:p.geometry?.format,
         storageBytes:p.geometry ? poolBytes(p.geometry) : 0, cpuSampleBytes:p.sampleBytes})).filter(p=>p.id),
       pool: g ? { pageSize: 1 << g.pageLog2, atlas: 1 << g.atlasLog2, layers: g.layers, slots: pool.slotCount,
