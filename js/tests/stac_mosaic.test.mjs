@@ -754,25 +754,35 @@ test("fillViewport retains both 2.86 px seam fillers and reports missing strips 
 });
 
 const wideResources = {
-  budget: 512 << 20, width: 1440, height: 900, bands: 2, sampleBytes: 2,
+  budget: 512 << 20, width: 1440, height: 900, bands: 2,
   scale: overviewScale(2000, 4500000),
 };
-test("auto admission responds to zoom, format, memory and measured mapped cost", () => {
+for (const mib of [512, 192, 32]) {
+  for (const [mode, bands] of Object.entries({ ndvi: 2, visual: 3, rgb: 3, cir: 3 })) {
+    test(`Auto keeps ${mode} within the ${mib} MiB native budget even after sparse renders`, () => {
+      const budget = mib << 20;
+      const { width, height } = wideResources;
+      const available = (budget - width * height * 8 - (1 << 20)) * 15 / 16;
+      const minimum = bands * (mib === 32 ? 9 * 128 ** 2 * 4 + 524288 : 4 * 256 ** 2 * 4 + 131072);
+      for (const measured of [undefined, 1, 1 << 20, 4 << 20]) {
+        const limit = sceneLimit({ ...wideResources, budget, bands, measured }, STAC_MAX_MOSAIC_SCENES);
+        assert.ok(limit > 0 && limit * minimum <= available);
+        assert.equal(limit, Math.floor(available / Math.max(minimum, measured ?? 0)));
+      }
+    });
+  }
+}
+test("auto admission streams one fine scene only when its root fits", () => {
   const limit = overrides => sceneLimit({ ...wideResources, ...overrides }, STAC_MAX_MOSAIC_SCENES);
-  assert.equal(limit({}), 256);
-  const small = limit({ budget: 128 << 20 });
-  assert.ok(small > 0 && small < 170);
-  assert.ok(limit({ budget: 128 << 20, bands: 3 }) < small);
-  assert.ok(limit({ budget: 128 << 20, sampleBytes: 1 }) > small);
-  assert.ok(limit({ scale: overviewScale(120, 4500000) }) < small);
-  assert.ok(limit({ measured: 4 << 20 }) < 170);
-  assert.equal(limit({ measured: 1 << 20 }), 256);
+  assert.ok(limit({ scale: overviewScale(120, 4500000) }) < limit({}));
+  assert.equal(limit({ measured: 600 << 20 }), 1);
+  assert.equal(limit({ budget: 32 << 20, width: 4096, height: 1024 }), 0);
 });
 
 for (const count of [170, 256]) {
   test(`fillViewport covers all four UTM zones with ${count} indispensable scenes`, () => {
     const { items, bbox, options } = wideFixture(count);
-    options.filter.maxScenes = sceneLimit(wideResources, STAC_MAX_MOSAIC_SCENES);
+    options.filter.maxScenes = sceneLimit({ ...wideResources, budget: 768 << 20 }, STAC_MAX_MOSAIC_SCENES);
     const catalog = new LazyStacCatalog();
     catalog.addItems(items);
     const built = catalog.buildVisibleMosaic(bboxTo3857(bbox), options);
