@@ -781,6 +781,98 @@ impl SourceTable {
     }
 }
 
+struct EvictionQueue {
+    pins: BTreeSet<SourceId>,
+    victims: VecDeque<(u64, SourceId)>,
+}
+
+/// Exclusive access keeps the pin set stable while streaming a pack. Build the
+/// LRU only on first pressure, then append new admissions in arrival order.
+pub struct PackInstaller<'a> {
+    engine: &'a mut Engine,
+    queue: Option<EvictionQueue>,
+}
+
+impl PackInstaller<'_> {
+    pub fn retained(&self, id: SourceId) -> bool {
+        self.engine.sources.cache.contains_key(&id)
+    }
+
+    pub fn document(
+        &mut self,
+        id: SourceId,
+        base: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        validator: Option<String>,
+        trust: PackTrust,
+    ) -> bool {
+        self.engine.declare_zarr_url(id, base);
+        self.engine
+            .offer_zarr_document(id, key, bytes, validator, trust)
+    }
+
+    pub fn shard(
+        &mut self,
+        url: &str,
+        size: u64,
+        off: u64,
+        bytes: Vec<u8>,
+        validator: Option<String>,
+        trust: PackTrust,
+    ) -> bool {
+        self.engine
+            .offer_zarr_shard_snapshot(url, size, off, bytes, validator, trust)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn install(
+        &mut self,
+        id: SourceId,
+        chunks: impl IntoIterator<Item = (u64, Vec<u8>)>,
+        validator: Option<String>,
+        size: u64,
+        origin: IndexOrigin,
+        modified: Option<String>,
+        trust: PackTrust,
+        stats: Option<&[u8]>,
+    ) -> InstallStatus {
+        let e = &mut self.engine;
+        let status = e
+            .sources
+            .install_snapshot(id, chunks, validator, size, origin);
+        if status == InstallStatus::Rejected {
+            return status;
+        }
+        let identity = e
+            .sources
+            .identities
+            .get_mut(&id)
+            .expect("accepted snapshot");
+        identity.trust = trust;
+        identity.modified = modified;
+        if let Some(bytes) = stats
+            && let Ok(table) = rg_format::stats::BlockStatsTable::parse(bytes.to_vec())
+        {
+            e.sources.attach_stats(id, table);
+        }
+        e.sources.charge(id);
+        if let Some(queue) = &mut self.queue
+            && !queue.pins.contains(&id)
+        {
+            queue.victims.push_back((e.sources.cache[&id].used, id));
+        }
+        if e.source_cache_over_budget() {
+            e.trim_from(self.queue.get_or_insert_with(|| e.eviction_queue()));
+        }
+        if self.retained(id) {
+            status
+        } else {
+            InstallStatus::Rejected
+        }
+    }
+}
+
 impl Engine {
     /// COG entries and logical payload bytes (shared IFDs charged per source), excluding map nodes,
     /// allocator overhead, and the separate decoded and compressed block pools.
@@ -793,10 +885,7 @@ impl Engine {
             || self.sources.bytes > self.cfg.source_cache_bytes as u64
     }
 
-    pub(super) fn trim_source_cache(&mut self) {
-        if !self.source_cache_over_budget() {
-            return;
-        }
+    fn eviction_queue(&self) -> EvictionQueue {
         let mut pins: BTreeSet<_> = self.fetches.values().map(Fetch::source).collect();
         if let Some(q) = &self.query {
             pins.extend(q.inputs.iter().map(|b| b.source));
@@ -829,10 +918,23 @@ impl Engine {
             .map(|(&id, record)| (record.used, id))
             .collect();
         victims.sort_unstable();
-        for (_, source) in victims {
-            if !self.source_cache_over_budget() {
+        EvictionQueue {
+            pins,
+            victims: victims.into(),
+        }
+    }
+
+    pub(super) fn trim_source_cache(&mut self) {
+        if self.source_cache_over_budget() {
+            self.trim_from(&mut self.eviction_queue());
+        }
+    }
+
+    fn trim_from(&mut self, queue: &mut EvictionQueue) {
+        while self.source_cache_over_budget() {
+            let Some((_, source)) = queue.victims.pop_front() else {
                 break;
-            }
+            };
             self.sources.remove(source);
             // Do not signal replacement or roll back an unrelated manifest.
             self.evict_source_prefetch(source);
@@ -853,8 +955,19 @@ impl Engine {
             .install_snapshot(id, chunks, validator, size, origin);
         if status != InstallStatus::Rejected {
             self.trim_source_cache();
+            // Partial describes the parser result. Installed promises a usable index.
+            if status == InstallStatus::Installed && !self.sources.cache.contains_key(&id) {
+                return InstallStatus::Rejected;
+            }
         }
         status
+    }
+
+    pub fn pack_installer(&mut self) -> PackInstaller<'_> {
+        PackInstaller {
+            engine: self,
+            queue: None,
+        }
     }
 
     /// Install an entry with both validators available to browsers. A bucket may
@@ -869,18 +982,8 @@ impl Engine {
         modified: Option<String>,
         trust: PackTrust,
     ) -> InstallStatus {
-        let status = self
-            .sources
-            .install_snapshot(id, chunks, validator, size, origin);
-        if status != InstallStatus::Rejected
-            && let Some(identity) = self.sources.identities.get_mut(&id)
-        {
-            identity.trust = trust;
-            identity.modified = modified;
-            self.sources.charge(id);
-            self.trim_source_cache();
-        }
-        status
+        self.pack_installer()
+            .install(id, chunks, validator, size, origin, modified, trust, None)
     }
 
     pub fn attach_stats(

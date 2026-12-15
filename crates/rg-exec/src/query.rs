@@ -2,17 +2,18 @@
 
 use super::*;
 use crate::page_residency::PageCoverage;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) enum Target {
     Composite {
-        scenes: Vec<MosaicScene>,
+        scenes: Arc<[MosaicScene]>,
         camera: Camera3857,
         force_viewport: bool,
         analytics: bool,
     },
     PointSeries {
-        scenes: Vec<MosaicScene>,
+        scenes: Arc<[MosaicScene]>,
         x: f64,
         y: f64,
         level: SeriesLevel,
@@ -23,7 +24,7 @@ pub(crate) enum Target {
         analytics: bool,
         camera: Camera3857,
         projection: Option<rg_plan::GroundProjection>,
-        scenes: Vec<MosaicScene>,
+        scenes: Arc<[MosaicScene]>,
         have: MosaicResidency,
         /// Opacity of resident textures and the host's sampler state.
         pixels: rg_mosaic::ResidentPixels,
@@ -297,7 +298,7 @@ pub(crate) struct RunState {
     /// Partial-order mosaic admission with dynamic coverage early-cancellation.
     pub(crate) frontier: Option<MosaicFrontier>,
     /// Mosaic scenes, kept to key the validity cache from completed tiles.
-    pub(crate) scenes: Vec<MosaicScene>,
+    pub(crate) scenes: Arc<[MosaicScene]>,
     /// Which units admission may currently consider.
     pub(crate) admission: Admission,
     page_waiters: BTreeMap<u32, Vec<usize>>,
@@ -362,7 +363,7 @@ impl RunState {
         plan: Plan,
         analytics: Analytics,
         mut frontier: Option<MosaicFrontier>,
-        scenes: Vec<MosaicScene>,
+        scenes: Arc<[MosaicScene]>,
         admission: Admission,
         ordered: bool,
     ) -> Self {
@@ -581,7 +582,7 @@ impl ActiveQuery {
             plan,
             Analytics::None,
             frontier,
-            Vec::new(),
+            Arc::default(),
             Admission::Open,
             true,
         );
@@ -1087,7 +1088,7 @@ impl Engine {
                 || programs.len() == scenes.len()
                     && programs
                         .iter()
-                        .zip(scenes)
+                        .zip(scenes.iter())
                         .all(|(p, s)| usize::from(p.num_inputs()) <= s.inputs.len())
         };
         if !valid(&values)
@@ -1217,7 +1218,7 @@ impl Engine {
         // A claimed surface cannot be replayed, but the changed revision
         // must still be retired before the next query can reuse its state.
         if let Some(q) = &self.query
-            && q.overview.as_ref().is_some_and(|c| c.seq > 1)
+            && q.overview.as_ref().is_some_and(|c| c.delivered)
             && q.inputs.iter().any(|i| i.source == source)
         {
             // Roll back any undelivered manifest before invalidation can
@@ -1398,11 +1399,11 @@ impl Engine {
                 self.sources.packed(input.source) || self.zarr.contains(input.source)
             }))
         .then(|| target.clone());
-        let overview = overview::Cursor::new(&target);
+        let mut target = target;
+        let overview = overview::Cursor::new(&mut target, None);
         if overview.is_some() {
             self.residency.clear();
         }
-        let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
@@ -1449,7 +1450,17 @@ impl Engine {
                 _ => false,
             };
             let groups = match &target {
-                Target::Mosaic { scenes, .. } | Target::Composite { scenes, .. } => {
+                Target::Mosaic { scenes, camera, .. } => scenes
+                    .iter()
+                    .map(|s| {
+                        if s.intersects(*camera).unwrap_or(true) {
+                            s.inputs.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect(),
+                Target::Composite { scenes, .. } => {
                     scenes.iter().map(|s| s.inputs.clone()).collect()
                 }
                 _ => vec![inputs.clone()],
@@ -2403,7 +2414,7 @@ impl Engine {
                 analytics,
                 projection: display.projection,
                 camera,
-                scenes,
+                scenes: scenes.into(),
                 have,
                 pixels,
                 admitted_from: 0,
@@ -2694,6 +2705,16 @@ impl Engine {
             Target::Camera { have, .. } => {
                 let group = residency.group(inputs);
                 *have = residency.have_single(group);
+            }
+            Target::Mosaic {
+                strategy: MosaicStrategy::Overview { .. },
+                have,
+                pixels,
+                ..
+            } => {
+                // No native textures survive the overview barrier.
+                have.clear();
+                pixels.opaque.clear();
             }
             Target::Mosaic { scenes, have, .. } => {
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();

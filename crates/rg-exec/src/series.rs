@@ -176,7 +176,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::PointSeries {
-                scenes,
+                scenes: scenes.into(),
                 x,
                 y,
                 level,

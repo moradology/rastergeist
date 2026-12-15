@@ -1024,28 +1024,33 @@ fn overview_requires_paged_residency() {
 }
 
 #[test]
-fn overview_validator_change_after_first_batch_retires_source() {
-    let mut engine = paged_engine(false);
-    engine.set_paged_native(true, 256);
-    let id = first_overview_batch(&mut engine).unwrap();
-    assert!(engine.acknowledge_overview(id, 1));
-    let source = SourceId(101);
-    assert!(engine.sources.index(source).is_some());
-    assert!(engine.blocks.keys().any(|k| k.source == source));
-    let stale = engine.alloc_fetch_id();
-    engine.fetches.insert(stale, Fetch::metadata(source, 0..1));
-    assert!(
-        engine
-            .replay_active_query(ReplayCause::SpeculativeValidatorChanged { source })
-            .unwrap()
-    );
-    assert!(engine.sources.index(source).is_none());
-    assert!(engine.blocks.keys().all(|k| k.source != source));
-    assert!(!engine.fetches.contains_key(&stale));
-    assert!(matches!(
-        engine.poll(WorkBudget::UNLIMITED),
-        Action::Failed { query, err: ExecError::DecodeProtocol("source changed during overview") } if query == id
-    ));
+fn overview_validator_change_before_and_after_first_ack_retires_source() {
+    for ack in [false, true] {
+        let mut engine = paged_engine(false);
+        engine.set_paged_native(true, 256);
+        let id = first_overview_batch(&mut engine).unwrap();
+        assert!(engine.residency_gpu_bytes() > 0);
+        if ack {
+            assert!(engine.acknowledge_overview(id, 1));
+        }
+        let source = SourceId(101);
+        assert!(engine.sources.index(source).is_some());
+        assert!(engine.blocks.keys().any(|k| k.source == source));
+        let stale = engine.alloc_fetch_id();
+        engine.fetches.insert(stale, Fetch::metadata(source, 0..1));
+        assert!(
+            engine
+                .replay_active_query(ReplayCause::SpeculativeValidatorChanged { source })
+                .unwrap()
+        );
+        assert!(engine.sources.index(source).is_none());
+        assert!(engine.blocks.keys().all(|k| k.source != source));
+        assert!(!engine.fetches.contains_key(&stale));
+        assert!(matches!(
+            engine.poll(WorkBudget::UNLIMITED),
+            Action::Failed { query, err: ExecError::DecodeProtocol("source changed during overview") } if query == id
+        ));
+    }
 }
 
 #[test]
@@ -1162,4 +1167,166 @@ fn automatic_overview_respects_evaluated_pool_reserve() {
         }
     }
     panic!("evaluated overview stalled");
+}
+
+#[test]
+fn overview_clear_between_ack_and_planning_cancels_claims() {
+    let mut engine = paged_engine(false);
+    engine.set_paged_native(true, 256);
+    let id = first_overview_batch(&mut engine).unwrap();
+    assert!(engine.acknowledge_overview(id, 1));
+    assert_eq!(engine.residency.view_query(), None);
+    engine.clear_native_residency();
+    assert_eq!(engine.take_residency_cancellation(), Some(id));
+    assert!(engine.query.is_none());
+    assert!(!engine.acknowledge_overview(id, 2));
+}
+
+#[test]
+fn overview_sparse_stack_publishes_only_intersections_at_canonical_indices() {
+    check_sparse_overview(1024, 512, 1);
+}
+
+#[test]
+fn overview_inspection_ignores_uncached_offscreen_upper_scene() {
+    check_sparse_overview(2, 0, 16);
+}
+
+fn check_sparse_overview(count: usize, visible: usize, limit: usize) {
+    let (camera, mut scenes, files) = build_scenes(count);
+    scenes.swap(0, visible);
+    for (i, scene) in scenes.iter_mut().enumerate() {
+        if i != visible {
+            scene.bounds = Some([300., 0., 316., 256.]);
+        }
+    }
+    let mut engine = paged_engine(false);
+    engine.set_paged_native(true, 256);
+    let id = engine.submit_native_mosaic_with_strategy(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+        Default::default(),
+        false,
+        None,
+        MosaicStrategy::Overview {
+            scratch_cap: 4 << 20,
+            max_batch_scenes: limit,
+        },
+    );
+    let mut manifests = 0;
+    for _ in 0..1000 {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+                ..
+            } => {
+                assert_eq!(source, SourceId(100));
+                deliver_fetch(&mut engine, &files, id, source, offset, len);
+            }
+            Action::NativeView(bytes) => {
+                manifests += 1;
+                let view = manifest_v4::decode(&bytes).unwrap();
+                assert_eq!(view.scenes.len(), 1);
+                assert_eq!(view.scenes[0].index as usize, visible);
+            }
+            Action::NativeStrip { token, .. } => {
+                engine.release(token);
+            }
+            Action::Yield => {
+                if let Some((seq, last, _)) = engine.overview_ready() {
+                    assert_eq!((seq, last), (1, true));
+                    assert!(engine.acknowledge_overview(id, seq));
+                }
+            }
+            Action::Done { .. } => {
+                assert_eq!(manifests, 1);
+                assert_eq!(
+                    engine.inspect_point_3857(8., 128.).unwrap().scene as usize,
+                    visible
+                );
+                let published = engine.last_rendered.as_ref().unwrap();
+                assert_eq!(published.groups.iter().flatten().count(), 1);
+                assert_eq!(published.levels.iter().flatten().count(), 1);
+                return;
+            }
+            other => panic!("unexpected sparse action {other:?}"),
+        }
+    }
+    panic!("sparse overview stalled");
+}
+
+#[test]
+fn automatic_overview_fits_large_singleton_under_device_cap() {
+    let (mut camera, mut scenes, mut files) = build_scenes(2);
+    camera.width = 4096;
+    camera.height = 4096;
+    for (scene, side) in scenes.iter_mut().zip([4096, 128]) {
+        scene.bounds = Some(camera.bounds);
+        files.insert(
+            scene.inputs[0].source,
+            tiled_geotiff(
+                camera.bounds,
+                42,
+                side.min(512),
+                side.div_ceil(512),
+                8,
+                3857,
+            ),
+        );
+    }
+    for strategy in [MosaicStrategy::Native, MosaicStrategy::Auto] {
+        let mut engine = paged_engine_with_limits(false, 192 << 20, 32 << 20);
+        engine.set_native_gpu_budget(192 << 20);
+        engine.set_native_fixed_gpu_bytes(8 << 20);
+        let id = engine.submit_native_mosaic_with_strategy(
+            scenes.clone(),
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            BTreeMap::new(),
+            Default::default(),
+            false,
+            None,
+            strategy,
+        );
+        let mut began = false;
+        let mut seen = Vec::new();
+        for _ in 0..20000 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                    ..
+                } => deliver_fetch(&mut engine, &files, id, source, offset, len),
+                Action::NativeView(bytes) => {
+                    let view = manifest_v4::decode(&bytes).unwrap();
+                    if began {
+                        assert_eq!(view.scenes.len(), 1);
+                    }
+                    seen.extend(view.scenes.iter().map(|s| s.index));
+                    assert!(engine.residency_gpu_bytes() <= 192 << 20);
+                }
+                Action::NativeStrip { token, .. } => {
+                    engine.release(token);
+                }
+                Action::Yield if engine.take_overview_begin() => began = true,
+                Action::Yield => {
+                    if let Some((seq, _, _)) = engine.overview_ready() {
+                        assert!(engine.acknowledge_overview(id, seq));
+                    }
+                }
+                Action::Done { .. } => break,
+                other => panic!("{strategy:?}: {other:?}"),
+            }
+        }
+        assert!(engine.query.is_none());
+        assert_eq!(seen, [1, 0]);
+        assert_eq!(began, strategy == MosaicStrategy::Auto);
+    }
 }

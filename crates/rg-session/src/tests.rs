@@ -2379,3 +2379,51 @@ fn long_pan_500_sources_plateaus_and_revisits_from_cached_bytes() {
     assert_eq!(after[2..], [after[4]; 3]);
     assert!(after[4].1 > 0 && after[4].1 < before[4].1);
 }
+
+#[test]
+fn pack_reports_only_retained_entries_with_and_without_probe_pins() {
+    use rg_format::pack::{PackEntry, encode_pack};
+    let file = include_bytes!("../../../js/demo/fixtures/seam_3857.tif");
+    let entries: Vec<_> = (0..32)
+        .map(|i| {
+            PackEntry::tiff(
+                format!("https://example.org/pack-{i:02}.tif"),
+                file.len() as u64,
+                vec![(0, file.to_vec())],
+            )
+        })
+        .collect();
+    let bytes = encode_pack(&entries, 8, false).unwrap();
+    for pinned in [false, true] {
+        let mut s = Session::new(SessionConfig {
+            source_cache_entries: 1,
+            ..Default::default()
+        });
+        if pinned {
+            assert_eq!(probe_headers(&mut s, &[100], file), 1);
+        }
+        let events = s.command(Cmd::InstallHeaderPack {
+            bytes: bytes.clone(),
+            trust: rg_exec::PackTrust::Unverified,
+        });
+        let [Event::PackInstalled { entries }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(entries.len(), 32);
+        assert!(
+            entries[..31]
+                .iter()
+                .all(|s| *s == rg_exec::InstallStatus::Rejected)
+        );
+        assert_eq!(
+            entries[31],
+            if pinned {
+                rg_exec::InstallStatus::Rejected
+            } else {
+                rg_exec::InstallStatus::Installed
+            }
+        );
+        assert_eq!(s.source_cache_usage().0, 1);
+        assert_eq!(s.source_bounds_3857(SourceId(100)).is_some(), pinned);
+    }
+}

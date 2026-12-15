@@ -68,7 +68,7 @@ mod scene_fits;
 mod sources;
 mod zarr;
 use coverage::ValidityCache;
-pub use sources::{IndexOrigin, InstallStatus, PackTrust};
+pub use sources::{IndexOrigin, InstallStatus, PackInstaller, PackTrust};
 mod band_pool;
 mod gpu_layer;
 pub use gpu_layer::CursorExpression;
@@ -831,7 +831,12 @@ impl Engine {
         if dropped {
             self.clear_pending_manifests();
         }
-        if self.query.as_ref().is_some_and(|q| Some(q.id) == owner) {
+        // Even between batches, earlier draws still own claims on the host surface.
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|q| Some(q.id) == owner || q.overview.is_some())
+        {
             self.cancel_residency_run();
         }
     }
@@ -862,7 +867,7 @@ impl Engine {
 
     fn cancel_residency_run(&mut self) {
         if let Some(q) = &self.query
-            && q.phase.run().is_some()
+            && (q.phase.run().is_some() || q.overview.is_some())
         {
             self.residency_cancellation = Some(q.id);
             self.finish_query(QueryExit::Cancelled);
@@ -1446,6 +1451,12 @@ impl Engine {
     }
     /// Commit delivery while keeping the undo snapshot for an install failure.
     pub fn ack_manifest(&mut self) {
+        if let Some(q) = &mut self.query
+            && self.residency.queued_view(q.id)
+            && let Some(c) = &mut q.overview
+        {
+            c.delivered = true;
+        }
         self.residency.delivered();
     }
     pub fn queued_gpu_layer(&self, q: QueryId) -> bool {

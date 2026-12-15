@@ -64,7 +64,7 @@ impl BloscStreamDecoder {
                     DecodeLimits::new(header.nbytes()).with_max_working_bytes(limit),
                 );
                 decoder
-                    .push(&self.prefix, |_, _| Ok(()))
+                    .push_into(&self.prefix, sink.spare())
                     .map_err(blosc_error)?;
                 self.compressed = Some(decoder);
             }
@@ -77,6 +77,15 @@ impl BloscStreamDecoder {
         let Some(decoder) = &mut self.compressed else {
             return UncompressedDecoder.push(bytes, sink);
         };
+
+        // A single block cannot publish partial rows. Keep the entire destination
+        // available across fragments until finish proves the block is complete.
+        if header.nblocks() == 1 {
+            decoder
+                .push_into(bytes, sink.spare())
+                .map_err(blosc_error)?;
+            return Ok(());
+        }
 
         // Zarr always owns the full destination. Scatter physical blocks into
         // its unpublished suffix, publishing only the contiguous logical prefix.
@@ -252,5 +261,21 @@ impl ZarrDecoder {
             sink.strip_trailer();
         }
         sink.validate()
+    }
+}
+
+#[cfg(test)]
+impl super::StreamBlockDecoder {
+    pub(crate) fn blosc_heap_bytes(&self) -> usize {
+        let super::Codec::Zarr(codec) = &self.codec else {
+            unreachable!()
+        };
+        let Inner::Blosc(stream) = &codec.codec else {
+            unreachable!()
+        };
+        stream
+            .compressed
+            .as_ref()
+            .map_or(0, StreamingBloscDecoder::allocated_bytes)
     }
 }
