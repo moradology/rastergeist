@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = []
 stencils = []
+pixel-grid = []
 
 [dependencies]
 rg-core.workspace = true

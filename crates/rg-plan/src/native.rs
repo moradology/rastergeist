@@ -162,6 +162,19 @@ impl<'a> NativeRowPlanner<'a> {
         self.plan.units.len()
     }
 
+    /// Seed a pre-validated pixel-grid level into the planner's level cache so
+    /// subsequent `push` / `push_output` calls reuse it without invoking the
+    /// geographic `resolve_cached_grid` resolver.
+    #[cfg(feature = "pixel-grid")]
+    pub fn seed_level(
+        &mut self,
+        inputs: &'a [InputBinding],
+        primary_ifd: u16,
+        level: NativeLevel,
+    ) {
+        self.levels.insert((inputs, primary_ifd), level);
+    }
+
     pub fn finish(self) -> Plan {
         self.plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native)
     }
@@ -272,6 +285,43 @@ impl<'a> NativeRowPlanner<'a> {
 }
 
 impl Plan {
+    /// Build a row-streaming native plan for `PixelGrid2D` tiles using [`rg_georef::resolve_pixel_grid`].
+    #[cfg(feature = "pixel-grid")]
+    pub fn build_selected_pixel_rows(
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        tiles: &[NativeTileSpec],
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+        select: impl Fn(&NativeTileSpec) -> NativeTileMode,
+    ) -> Result<Self, PlanError> {
+        if inputs.is_empty() {
+            return Err(PlanError::NoInputs);
+        }
+        let mut planner = NativeRowPlanner::new(sources, band_rows, format, arena_budget);
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let mut seeded = BTreeSet::new();
+        for &tile in tiles {
+            if !ids.insert(tile.tile_id) || !keys.insert(tile.coord()) {
+                return Err(PlanError::InvalidNativeTile(
+                    "duplicate tile ID or coordinates",
+                ));
+            }
+            let mode = select(&tile);
+            if mode == NativeTileMode::Skip {
+                continue;
+            }
+            if seeded.insert(tile.primary_ifd) {
+                let level = rg_georef::resolve_pixel_grid(sources, inputs, tile.primary_ifd)?;
+                planner.seed_level(inputs, tile.primary_ifd, level);
+            }
+            planner.push(inputs, tile, mode)?;
+        }
+        Ok(planner.finish())
+    }
+
     /// Build one graph across all requested tiles and levels. Output rectangles are tile-local.
     pub fn build_native_rows(
         sources: &BTreeMap<SourceId, SourceIndex>,

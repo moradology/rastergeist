@@ -11,6 +11,7 @@ format-virtual-zarr = ["rg-exec/format-virtual-zarr"]
 default = []
 zonal-stats = ["rg-exec/zonal-stats", "rg-kernel/zonal-stats"]
 contours = ["rg-exec/contours", "rg-kernel/contours"]
+pixel-grid = ["rg-exec/pixel-grid", "rg-plan/pixel-grid"]
 
 [dependencies]
 rg-core.workspace = true

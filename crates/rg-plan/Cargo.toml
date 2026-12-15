@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = []
 stencils = ["rg-expr/stencils", "rg-georef/stencils"]
+pixel-grid = ["rg-georef/pixel-grid", "rg-mesh/pixel-grid"]
 
 [dependencies]
 rg-core.workspace = true

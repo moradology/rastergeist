@@ -136,6 +136,182 @@ pub fn resolve_cached_grid(
     })
 }
 
+/// Exact decimation factor of `ifd` relative to its reference level in pixel space.
+#[cfg(feature = "pixel-grid")]
+pub fn pixel_decimation(cog: &SourceIndex, ifd: u16) -> Option<f64> {
+    let level = cog.level(ifd)?;
+    let reference = cog.level(cog.reference_level(ifd)?)?;
+    if level.width == 0 || level.height == 0 || reference.width == 0 || reference.height == 0 {
+        return None;
+    }
+    let sx = crate::rescale_pixel(1.0, level.width, reference.width);
+    let sy = crate::rescale_pixel(1.0, level.height, reference.height);
+    Some(sx.max(sy))
+}
+
+/// Resolve an explicit primary image level for `PixelGrid2D` rendering.
+///
+/// Unlike [`resolve_cached_grid`], this does not require a geographic transform.
+/// It accepts:
+/// - Sources carrying `GridRegistration::Pixel` (Y-down, positive finite scale),
+///   including multi-source inputs when all sources share identical pixel registration.
+/// - Single-source image-coordinate views explicitly requested by the caller
+///   (including ungeoreferenced TIFFs with valid raster dimensions).
+///
+/// Mixing a pixel-registered source with a geographic or unregistered source fails.
+#[cfg(feature = "pixel-grid")]
+pub fn resolve_pixel_grid(
+    sources: &BTreeMap<SourceId, SourceIndex>,
+    inputs: &[InputBinding],
+    primary_ifd: u16,
+) -> Result<NativeLevel, PlanError> {
+    use rg_format::{EdgeBlocks, GridRegistration};
+
+    let first = inputs.first().ok_or(PlanError::NoInputs)?;
+    let primary = sources
+        .get(&first.source)
+        .ok_or(PlanError::MissingSource(first.source))?;
+    let primary_level = primary
+        .level(primary_ifd)
+        .ok_or(PlanError::InvalidIfd(first.source, primary_ifd))?;
+    let mismatch = |source_id, reason| PlanError::GridMismatch {
+        source_id,
+        primary_ifd,
+        reason,
+    };
+    let primary_ref_idx = primary
+        .reference_level(primary_ifd)
+        .ok_or_else(|| mismatch(first.source, "missing reference level"))?;
+    let primary_ref = primary
+        .level(primary_ref_idx)
+        .ok_or_else(|| mismatch(first.source, "missing reference level"))?;
+    if primary_level.width == 0
+        || primary_level.height == 0
+        || primary_level.tile_width == 0
+        || primary_level.tile_height == 0
+        || primary_ref.width == 0
+        || primary_ref.height == 0
+        || primary_level.gcp_poly.is_some()
+        || primary_ref.gcp_poly.is_some()
+    {
+        return Err(mismatch(first.source, "expected a nonempty pixel grid"));
+    }
+
+    let single_source = inputs.iter().all(|i| i.source == first.source);
+    let primary_reg = primary.registration(primary_ifd);
+    match primary_reg {
+        GridRegistration::Pixel { scale, y_up } => {
+            if !scale[0].is_finite() || !scale[1].is_finite() || scale[0] <= 0.0 || scale[1] <= 0.0
+            {
+                return Err(mismatch(first.source, "invalid pixel registration scale"));
+            }
+            if y_up {
+                return Err(mismatch(
+                    first.source,
+                    "y-up pixel registration is not supported by PixelGrid2D",
+                ));
+            }
+        }
+        _ if single_source => {
+            // Explicit single-source image-coordinate view requested by caller.
+        }
+        _ => {
+            return Err(mismatch(
+                first.source,
+                "multi-source PixelGrid2D requires GridRegistration::Pixel on all sources",
+            ));
+        }
+    }
+
+    let primary_short_last_strip = primary.edge(primary_ifd) == EdgeBlocks::ClippedRows
+        && primary_level.height % primary_level.tile_height != 0;
+
+    let mut bindings = Vec::with_capacity(inputs.len());
+    let mut row_streaming = true;
+    for (slot, input) in inputs.iter().enumerate() {
+        let cog = sources
+            .get(&input.source)
+            .ok_or(PlanError::MissingSource(input.source))?;
+        if !single_source {
+            match (primary_reg, cog.registration(0)) {
+                (
+                    GridRegistration::Pixel {
+                        scale: a,
+                        y_up: ay,
+                    },
+                    GridRegistration::Pixel {
+                        scale: b,
+                        y_up: by,
+                    },
+                ) if a == b && ay == by => {}
+                _ => {
+                    return Err(mismatch(
+                        input.source,
+                        "incompatible pixel registration across sources",
+                    ));
+                }
+            }
+        }
+        let (idx, _) = cog
+            .iter()
+            .enumerate()
+            .find(|(idx, ifd)| {
+                let idx_u16 = *idx as u16;
+                if slot == 0 && idx_u16 != primary_ifd {
+                    return false;
+                }
+                if let IfdChoice::Fixed(f) = input.ifd
+                    && idx_u16 != f
+                {
+                    return false;
+                }
+                if input.band >= ifd.samples_per_pixel || ifd.gcp_poly.is_some() {
+                    return false;
+                }
+                if (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
+                    != (
+                        primary_level.width,
+                        primary_level.height,
+                        primary_level.tile_width,
+                        primary_level.tile_height,
+                    )
+                {
+                    return false;
+                }
+                let short_last_strip = cog.edge(idx_u16) == EdgeBlocks::ClippedRows
+                    && ifd.height % ifd.tile_height != 0;
+                if short_last_strip != primary_short_last_strip {
+                    return false;
+                }
+                cog.reference_level(idx_u16)
+                    .and_then(|r| cog.level(r))
+                    .is_some_and(|r| {
+                        r.width == primary_ref.width
+                            && r.height == primary_ref.height
+                            && r.gcp_poly.is_none()
+                    })
+            })
+            .ok_or_else(|| {
+                mismatch(
+                    input.source,
+                    "no matching IFD with requested band, dimensions and tile shape",
+                )
+            })?;
+        bindings.push(ResolvedBinding {
+            source: input.source,
+            band: input.band,
+            ifd: idx as u16,
+        });
+        row_streaming &= cog
+            .spec(idx as u16, 0)
+            .is_some_and(|s| s.caps().publish_rows);
+    }
+    Ok(NativeLevel {
+        bindings,
+        row_streaming,
+    })
+}
+
 /// Work required for a tile in the native manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTileMode {

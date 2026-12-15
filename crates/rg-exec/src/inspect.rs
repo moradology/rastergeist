@@ -491,4 +491,114 @@ impl Engine {
         }
         covering
     }
+
+    /// Evaluate the most recently submitted expression (or `b0` of the lowest loaded `SourceId`
+    /// when nothing has been submitted) at a canonical reference pixel-edge coordinate `(u, v)`,
+    /// using only resident blocks. Zero CRS transforms, zero fetches, never touches pins/LRU.
+    #[cfg(feature = "pixel-grid")]
+    pub fn inspect_point_pixel(&mut self, u: f64, v: f64) -> Option<PointInspection> {
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        let fallback;
+        let (groups, program, scene_programs) = match &self.last_rendered {
+            Some(crate::Rendered {
+                groups,
+                program,
+                scene_programs,
+                ..
+            }) => (groups.as_slice(), program, scene_programs.as_slice()),
+            None => {
+                fallback = (
+                    [vec![InputBinding::auto(self.sources.first_ready()?, 0)]],
+                    QueryProgram::Scalar(self.identity_program.clone()),
+                );
+                (fallback.0.as_slice(), &fallback.1, &[][..])
+            }
+        };
+        let mut covering = None;
+        for (scene, inputs) in groups.iter().enumerate().rev() {
+            if inputs.is_empty() || inputs.len() < program.max_inputs(scene) {
+                continue;
+            }
+            let calibrated = scene_programs
+                .get(scene)
+                .map(|p| QueryProgram::Scalar(p.clone()));
+            let prog = calibrated.as_ref().unwrap_or(program);
+            let primary_cog = self.sources.index(inputs[0].source)?;
+            let base = primary_cog.level(0)?;
+            if !(u >= 0.0
+                && v >= 0.0
+                && u < f64::from(base.width)
+                && v < f64::from(base.height))
+            {
+                continue;
+            }
+            let levels: Vec<u16> = match inputs[0].ifd {
+                IfdChoice::Fixed(i) => vec![i],
+                IfdChoice::Auto => (0..primary_cog.levels() as u16).collect(),
+            };
+            'level: for k in levels {
+                let Ok(resolved) =
+                    rg_georef::resolve_pixel_grid(self.sources.indices(), inputs, k)
+                else {
+                    continue 'level;
+                };
+                let Some(pd) = primary_cog.level(k) else {
+                    continue;
+                };
+                let lu = rg_georef::rescale_pixel(u, base.width, pd.width);
+                let lv = rg_georef::rescale_pixel(v, base.height, pd.height);
+                let Some(primary) =
+                    rg_georef::point_block_at_pixel(primary_cog, &inputs[0], k, lu, lv)
+                else {
+                    continue;
+                };
+                let mut locs = Vec::with_capacity(inputs.len());
+                locs.push(Some(primary));
+                for (b, rb) in inputs.iter().zip(&resolved.bindings).skip(1) {
+                    let Some(cog) = self.sources.index(b.source) else {
+                        continue 'level;
+                    };
+                    let idx = rb.ifd;
+                    let loc = cog.level(idx).and_then(|d| {
+                        let cu = rg_georef::rescale_pixel(u, base.width, d.width);
+                        let cv = rg_georef::rescale_pixel(v, base.height, d.height);
+                        rg_georef::point_block_at_pixel(cog, b, idx, cu, cv)
+                    });
+                    locs.push(loc);
+                }
+                let mut slot = rg_plan::SeriesSlot::Covered(locs);
+                let companions = slot.companions(self.sources.indices(), inputs);
+                let rg_plan::SeriesSlot::Covered(locs) = slot else {
+                    return None;
+                };
+                if !locs.iter().flatten().all(|l| resident(&self.blocks, l))
+                    || !companions.iter().all(|c| {
+                        self.blocks
+                            .retained_rows(&c.read.key)
+                            .is_some_and(|rows| rows.contains(&c.read.row))
+                    })
+                {
+                    continue 'level;
+                }
+                let mut hit = evaluate_point_with(
+                    &self.blocks,
+                    &mut self.frame,
+                    &locs,
+                    &companions,
+                    primary,
+                    prog,
+                    scene,
+                );
+                hit.scene = scene as u32;
+                if hit.valid {
+                    return Some(hit);
+                }
+                covering.get_or_insert(hit);
+                break 'level;
+            }
+        }
+        covering
+    }
 }
