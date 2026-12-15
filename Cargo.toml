@@ -105,10 +105,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.rg-format]
-opt-level = 3
+opt-level = "s"
 
 [profile.wasm-release.package.rg-transport]
-opt-level = 3
+opt-level = "s"
 
 [profile.wasm-release.package.cogzilla-codec]
 opt-level = 3
