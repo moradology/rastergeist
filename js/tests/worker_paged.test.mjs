@@ -471,6 +471,24 @@ test("sampled standalone worker automatically batches a wide stack", { skip }, a
   assert.equal(counters.pagedLedger.resident, 0);
 });
 
+test("overview firstPaint arrives during the first batch on cold and replacement views", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  h.g.uploadCost = 2;
+  const scenes = Array.from({ length: 3 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  for (const viewportId of [1, 2]) {
+    const from = h.events.length;
+    const done = await h.render(query(compileFormula, { type: "nativeMosaic3857", scenes, viewportId,
+      viewportStats: "sampled", overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url),
+      slowMo: "paced", paceWatchdogMs: 60_000 }));
+    const events = h.events.slice(from);
+    const [paint] = paintsOf(h, viewportId);
+    assert.equal(paintsOf(h, viewportId).length, 1);
+    assert.equal(events.slice(0, events.indexOf(paint)).filter(e => e.type === "nativeView").length, 1);
+    assert.ok(paint.firstPaintMs >= paint.firstEmitMs && paint.firstPaintMs < done.elapsedMs);
+  }
+});
+
 test("standalone overview releases scratch, restyles and replays after context loss", { skip }, async t => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
   const h = await worker(t);

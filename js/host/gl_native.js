@@ -626,7 +626,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
   }
 
   // Shade directly into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now, paint = true, accumulate = false) {
+  drawDirect(bounds, width, height, showMesh, now, paint = true, { accumulate = false, preview = false } = {}) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -634,7 +634,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.clearColor(BG[0], BG[1], BG[2], 1);
-    if (!accumulate) gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!accumulate && !preview) gl.clear(gl.COLOR_BUFFER_BIT);
     // Include exactly the framebuffer pixel centers inside the display cap.
     const scale = height / (y1 - y0);
     const bottomEdge = Math.max(0, Math.min(height, Math.ceil((-CAP - y0) * scale - 0.5)));
@@ -653,7 +653,10 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     try {
       for (let i = 0; i < (showMesh ? 2 : 1); i++) {
         const pass = i === 0 ? dataPass : this.overlay;
-        const claim = i === 0 && needsClaim;
+        // A preview must preserve the base image and never allocate another claim
+        // target. Without display stencil, paint opaque fragments back to front.
+        const reverse = preview && !directStencil;
+        const claim = i === 0 && needsClaim && !reverse;
         if (claim && !directStencil) {
           const target = this.ensureDirectClaimTarget(width, height);
           if (!target) {
@@ -699,7 +702,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
         if (i === 0) this.passContext.setViewport(0, 0, width, height);
         if (claim) this.beginClaims(accumulate ? "overview" : "direct", !accumulate);
         try {
-          if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
+          if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now, reverse) || flashing;
         } finally {
           if (claim) gl.disable(gl.STENCIL_TEST);
         }

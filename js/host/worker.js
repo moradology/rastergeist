@@ -2817,9 +2817,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     keepNewest(paintRects, georeferenced ? gridRect(bounds, width, height, rect) : [x, y, x + w, y + h]);
   };
   const paintVisible = () => {
-    if (overview) return run.hasSamples && (!native.overview ||
-      (!native.publishedOverview && native.overview.seq > 1));
     const camera = curBounds;
+    // Completed batches release their strip geometry. Their image remains visible
+    // over the previous publication, even between manifest installations.
+    if (overview && run.hasSamples && camera && (!native.overview || native.overview.seq > 1)) {
+      const shift = drawnCopy(bounds, (camera[0] + camera[2]) / 2);
+      return rectsMeet(bounds, [camera[0] - shift, camera[1], camera[2] - shift, camera[3]]);
+    }
     if (paintRects.length) {
       if (!georeferenced) return paintRects.some((rect) => rectsMeet(rect, [0, 0, canvas.width, canvas.height]));
       if (!camera) return false;

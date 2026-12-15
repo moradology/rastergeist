@@ -1,5 +1,5 @@
 // Standalone only. The only GL work allowed to advance the claim mask is a
-// completed Rust batch. Ordinary frames just sample the last presentable image.
+// completed Rust batch. Partial uploads draw only to the display.
 import { withDrawTarget, withReadFbo, withPackState } from "./gl_scope.js";
 import { drawGrid, sampleSize } from "./viewport_stats.js";
 import { BG, program } from "./programs.js";
@@ -25,7 +25,7 @@ export class Overview {
           gl.stencilMask(0xff);
           gl.clearStencil(0);
           // All ones encodes NaN outside the sample footprint.
-          gl.clearColor(...(key === "image" ? [...BG.slice(0, 3), 1] : [1, 1, 1, 1]));
+          gl.clearColor(...(key === "image" ? [0, 0, 0, 0] : [1, 1, 1, 1]));
           gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         });
       }
@@ -52,7 +52,7 @@ export class Overview {
     const { image, bounds, width, height, sample } = build;
     this.rawPass?.beginFrame();
     withDrawTarget(gl, image.fbo, () =>
-      this.drawDirect(bounds, width, height, false, performance.now(), true, true),
+      this.drawDirect(bounds, width, height, false, performance.now(), true, { accumulate: true }),
     );
     if (sample && this.drawsPaged) {
       withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true));
@@ -109,47 +109,59 @@ export class Overview {
   }
 
   drawOverview(bounds, width, height, paint) {
-    const gl = this.gl,
-      image = this.publishedOverview ?? this.overview.image;
-    const [x0, y0, x1, y1] = this.publishedOverview?.bounds ?? this.overview.bounds;
-    const [l, b, r, t] = bounds;
-    const copy = WORLD * Math.round((l + r - (x0 + x1)) / (2 * WORLD));
+    const { gl, publishedOverview, overview } = this;
     gl.viewport(0, 0, width, height);
     for (const cap of [gl.BLEND, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.DEPTH_TEST]) gl.disable(cap);
     gl.clearColor(...BG.slice(0, 3), 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (paint) {
-      const p = (this.overviewPass ??= program(
-        gl,
-        `#version 300 es
+      if (publishedOverview) this.drawOverviewImage(publishedOverview, publishedOverview.bounds, bounds);
+      if (overview && !overview.complete && this.drawsPaged) {
+        this.drawDirect(bounds, width, height, false, performance.now(), true, { preview: true });
+      }
+      // Completed batches have priority over every fragment in the live batch.
+      if (overview) this.drawOverviewImage(overview.image, overview.bounds, bounds);
+      gl.disable(gl.BLEND);
+    }
+    return this.finishFrame("direct", width * height, bounds, false, false);
+  }
+
+  drawOverviewImage(image, [x0, y0, x1, y1], [l, b, r, t]) {
+    const gl = this.gl;
+    const copy = WORLD * Math.round((l + r - (x0 + x1)) / (2 * WORLD));
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const p = (this.overviewPass ??= program(
+      gl,
+      `#version 300 es
 precision highp float;
 uniform sampler2D u_image;
 in vec2 uv;
 out vec4 color;
 void main(){ color = texture(u_image, uv); }`,
-        `#version 300 es
+      `#version 300 es
 uniform vec4 u_rect;
 out vec2 uv;
 void main(){
   uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   gl_Position = vec4(mix(u_rect.xy,u_rect.zw,uv),0.,1.);
 }`,
-      ));
-      gl.useProgram(p.p);
-      gl.bindVertexArray(null);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, image.tex);
-      gl.uniform1i(p.u_image, 0);
-      gl.uniform4f(
-        p.u_rect,
-        (2 * (x0 + copy - l)) / (r - l) - 1,
-        (2 * (y0 - b)) / (t - b) - 1,
-        (2 * (x1 + copy - l)) / (r - l) - 1,
-        (2 * (y1 - b)) / (t - b) - 1,
-      );
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 1;
-    }
-    return this.finishFrame("direct", width * height, bounds, false, false);
+    ));
+    gl.useProgram(p.p);
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, image.tex);
+    gl.uniform1i(p.u_image, 0);
+    gl.uniform4f(
+      p.u_rect,
+      (2 * (x0 + copy - l)) / (r - l) - 1,
+      (2 * (y0 - b)) / (t - b) - 1,
+      (2 * (x1 + copy - l)) / (r - l) - 1,
+      (2 * (y1 - b)) / (t - b) - 1,
+    );
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.frame.draws++;
+    this.frame.instances++;
+    this.frame.scenesDrawn++;
   }
 }

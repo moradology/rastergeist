@@ -8,6 +8,7 @@ async function render(base) {
   const mod = (p) => import(new URL(p, base));
   const { NativeRenderer, GpuLedger, createTexture } = await mod("../host/gl_native.js");
   const { drawGrid, sampleSize } = await mod("../host/gl/viewport_stats.js");
+  const { boundsRegion } = await mod("../host/gl/coverage.js");
   const { POLL } = await mod("../host/abi.js");
   const { compileFormula } = await mod("../host/expr.js");
   const { NativeSession } = await mod("./raw_expr_harness.mjs");
@@ -97,8 +98,9 @@ async function render(base) {
     const submit = (camera = bounds) =>
       abi.submit(rgb ? "nativeMosaicRgb" : "nativeMosaic", { ...args, bounds: camera }, { nearestFilter: true, overview });
     let q, begins = 0, ledgerDiff = 0;
-    const read = () => {
-      r.draw(bounds, width, height, false, true);
+    const read = (liveOnly = false) => {
+      if (liveOnly) r.drawDirect(bounds, width, height, false, performance.now());
+      else r.draw(bounds, width, height, false, true);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer));
       check(!gl.isContextLost() && !gl.getError(), "GL readback");
     };
@@ -118,7 +120,9 @@ async function render(base) {
       }
       return false;
     };
-    function pump(cancel = false) {
+    const prior = 0xffff00ff;
+    let locked, partial = 0;
+    function pump(cancel = false, progressive = false) {
       for (let step = 0; step < 200000; step++) {
         const rec = abi.poll(1000000);
         switch (rec.code) {
@@ -160,6 +164,21 @@ async function render(base) {
             const pixels = rec.desc
               ? new Uint32Array(wasm.memory.buffer, abi.fragmentPtr(rec.token), rec.len / 4)
               : abi.bandStrip(rec);
+            // Force a frame mid-strip even if the engine emits a whole tile.
+            if (progressive && batches < 2 && !partial && desc[6] > 1) {
+              const half = [...desc];
+              half[6] = Math.floor(desc[6] / 2);
+              r.upload(half, pixels.subarray(0, half[6] * desc[7]));
+              read();
+              for (let i = 0; i < data.length; i++) {
+                if (locked && locked[i] !== prior) check(data[i] === locked[i], "partial strip overwrote claim");
+                else if (data[i] !== prior) {
+                  check(data[i] !== background, "preview cleared base");
+                  partial++;
+                }
+              }
+              check(r.stripVisible(half, boundsRegion(bounds)) === (partial > 0), "raw strip paint timing");
+            }
             r.upload(desc, pixels);
             uploaded += rec.len;
             abi.releaseFrag(rec.token);
@@ -175,7 +194,33 @@ async function render(base) {
               rejected(() => abi.acknowledgeOverview(q, rec.seq + 1)),
               "accepted future ack",
             );
+            if (progressive && batches <= 2) {
+              check(!rec.last && partial > 0, "no live partial strip in batch " + batches);
+              read(true);
+              const live = data.slice();
+              read();
+              let fresh = 0, conflicts = 0, retained = 0;
+              for (let i = 0; i < data.length; i++) {
+                if (locked && locked[i] !== prior) {
+                  if (live[i] !== background && live[i] !== locked[i]) conflicts++;
+                  check(data[i] === locked[i], "live batch overwrote claim");
+                } else if (live[i] !== background) {
+                  fresh++;
+                  check(data[i] === live[i], "hidden live batch");
+                } else {
+                  retained++;
+                  check(data[i] === prior, "lost prior publication");
+                }
+              }
+              check(fresh > partial && retained && (!locked || conflicts), "missing progressive coverage or overlap");
+              locked = data.slice();
+              partial = 0;
+            }
             r.compositeOverview(q, rec.seq, rec.last);
+            if (progressive && batches <= 2) {
+              read();
+              check(data.every((v, i) => v === locked[i]), "batch flickered on completion");
+            }
             if (rec.last) {
               const sample = r.publishOverview(q);
               if (grid) check(grid.every((v, i) => v === sample.bytes[i]), "warm replay changed samples");
@@ -230,12 +275,19 @@ async function render(base) {
       oracle.set(data);
       metrics.coldMs = performance.now() - start;
       const warm = performance.now();
+      // Make the old publication unmistakable under a replay of the same sources.
+      const progressive = count === 16;
+      if (progressive) {
+        gl.bindTexture(gl.TEXTURE_2D, r.publishedOverview.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE,
+          new Uint8Array(data.fill(prior).buffer));
+      }
       q = submit();
       if (!auto) r.beginOverview(q, bounds, width, height, !rgb);
       expected = count;
       last = false;
       batches = 0;
-      pump();
+      pump(false, progressive);
       read();
       metrics.warmMs = performance.now() - warm;
       check(
@@ -243,19 +295,16 @@ async function render(base) {
         "warm replay changed pixels",
       );
       const settled = r.gpuBytes;
-      // Interrupt a warm replacement after the first strip. A stale ack or
-      // paint must neither overwrite the previous image nor retain a pool.
+      // A preview must leave the published texture intact for cancellation.
       q = submit();
       const next = q;
       if (!auto) r.beginOverview(next, bounds, width, height, !rgb);
       pump(true);
       read();
-      check(
-        data.every((v, i) => v === oracle[i]),
-        "partial replacement painted",
-      );
       abi.supersedeActive();
       r.cancelOverview();
+      read();
+      check(data.every((v, i) => v === oracle[i]), "preview changed publication");
       check(abi.pagePoolStats().gpuBytes === r.gpuBytes, "supersession drift");
       q = submit();
       const replacement = q;
