@@ -1233,7 +1233,7 @@
         }
         return;
       }
-      client.setStyle(style); // Published overviews replay the sampled query.
+      client.setStyle(style); // Compatible scalar Overview edits restyle in place.
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
@@ -1271,8 +1271,8 @@
     $("autoStretchBtn").onclick = () => {
       const style = client.autoStretch();
       if (!style) return;
-      $("vmin").value = String(Number(style.vmin.toPrecision(4)));
-      $("vmax").value = String(Number(style.vmax.toPrecision(4)));
+      $("vmin").value = String(style.vmin);
+      $("vmax").value = String(style.vmax);
       currentStyle(); // record the new stretch as the last valid one
     };
     // Proof events are snapshots. Count a viewport once even when view, progress

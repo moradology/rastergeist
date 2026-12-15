@@ -467,6 +467,9 @@ test("sampled standalone worker automatically batches a wide stack", { skip }, a
   await h.render(opts);
   assert.equal(h.count("nativeView"), Math.ceil(scenes.length / 16));
   const counters = await h.counters();
+  await h.send({ type: "nativeStyle", style: { rampKind: 1 } });
+  assert.equal(h.events.findLast(e => e.type === "nativeStyled").gets, 0);
+  assert.equal(h.count("replayStarted"), 0);
   assertParity(h, counters, "automatic overview");
   assert.equal(counters.pagedLedger.resident, 0);
 });
@@ -520,9 +523,19 @@ test("standalone overview releases scratch, restyles and replays after context l
   assertParity(h, first, "published overview");
   assert.equal(first.pagedLedger.resident, 0);
   assert.equal(first.panCacheBytes, 0);
+  const requests = fetch.mock.callCount();
   await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 1, vmax: 200 } });
+  const ack = h.events.findLast(e => e.type === "nativeStyled");
+  assert.equal(ack.qid, done.qid);
+  assert.deepEqual([ack.applied, ack.gets, ack.uploads, ack.rows, ack.replaying], [true, 0, 0, 0, undefined]);
+  assert.equal(h.count("replayStarted"), 0);
+  assert.equal(h.count("nativeView"), 3);
+  assert.equal(fetch.mock.callCount(), requests);
+
+  // Even a downgrade needs new pixels after the page pools are released.
+  await h.send({ type: "nativeStyle", seq: 2, style: { resample: 0 } });
   await h.until(() => h.count("done") === 2);
-  assert.equal(h.events.find(e => e.type === "nativeStyled").replaying, true);
+  assert.equal(h.events.findLast(e => e.type === "nativeStyled").replaying, true);
   assert.equal(h.count("replayStarted"), 1);
   assert.equal(h.count("nativeView"), 6);
   assertParity(h, await h.counters(), "restyled overview");
@@ -538,6 +551,64 @@ test("standalone overview releases scratch, restyles and replays after context l
   await h.until(() => h.count("done") === 3);
   assert.notEqual(h.events.findLast(e => e.type === "done").qid, interrupted);
   assertParity(h, await h.counters(), "restored overview");
+});
+
+test("opaque to nonzero partial alpha restyles Overview without replay", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 2 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const paletteBytes = new Uint8Array(1024).fill(255);
+  const done = await h.render(query(compileFormula, { type: "nativeMosaic3857", scenes,
+    viewportStats: "sampled", sources: scenes.map(s => s.url), overview: { maxBatchScenes: 1 }, paletteBytes, discrete: false }));
+  const requests = fetch.mock.callCount();
+  const partial = paletteBytes.map((v, i) => i % 4 === 3 ? 160 : v);
+  await h.send({ type: "nativeStyle", style: { paletteBytes: partial } });
+  const ack = h.events.findLast(e => e.type === "nativeStyled");
+  assert.equal(ack.qid, done.qid);
+  assert.deepEqual([ack.applied, ack.replaying, ack.gets, ack.uploads, ack.rows], [true, undefined, 0, 0, 0]);
+  await new Promise(resolve => setTimeout(resolve, 0)); // Include deferred replans.
+  await h.send({ type: "rendererState" });
+  const state = h.events.findLast(e => e.type === "rendererState");
+  assert.equal(state.planned.lutOpaque, true);
+  assert.equal(state.lutAlphaOpaque, false);
+  assert.equal(h.count("replayStarted"), 0);
+  assert.equal(h.count("nativeView"), 2);
+  assert.equal(fetch.mock.callCount(), requests);
+  assertParity(h, await h.counters(), "partial alpha");
+});
+
+test("Overview keeps the active query mid-stream and replays changes to stencil visibility", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 4 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const paletteBytes = new Uint8Array(1024).fill(255);
+  paletteBytes[3] = 0;
+  await h.send(query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url), paletteBytes, discrete: false, resample: 0 }));
+  await h.until(() => h.count("nativeView") >= 2);
+  assert.equal(h.count("done"), 0);
+  async function edit(style, replay) {
+    const done = h.count("done"), started = h.count("replayStarted");
+    await h.send({ type: "nativeStyle", style });
+    const ack = h.events.findLast(e => e.type === "nativeStyled");
+    assert.equal(Boolean(ack.replaying), replay);
+    if (replay) await h.until(() => h.count("done") > done);
+    else assert.equal(ack.gets, 0);
+    assert.equal(h.count("replayStarted"), started + Number(replay));
+  }
+  const changed = paletteBytes.slice();
+  changed[7] = 128;
+  await edit({ paletteBytes: changed }, false);
+  await h.until(() => h.count("done") === 1);
+  assert.equal(h.count("nativeView"), 4);
+  await edit({ vmin: 1 }, true);
+  const moved = changed.slice();
+  moved[3] = 255;
+  moved[7] = 0;
+  await edit({ paletteBytes: moved }, true);
+  await edit({ discrete: true }, true);
+  await edit({ vmin: 3 }, false);
+  await edit({ discrete: false, resample: 1 }, true);
 });
 
 test("optional sample failure publishes the replacement, image failure preserves it", { skip }, async t => {

@@ -12,7 +12,26 @@ export function sampleSize(width, height, availableBytes = Infinity) {
 
 export function sampleBins(values, { vmin, vmax }) {
   const bins = Array(64).fill(0);
-  for (const v of values) bins[Math.max(0, Math.min(63, Math.floor(64 * (v - vmin) / (vmax - vmin))))]++;
+  const span = vmax - vmin;
+  const bin = v => Math.max(0, Math.min(63, Math.floor(64 * (v - vmin) / span)));
+  if (!(span > 0) || !Number.isFinite(span)) {
+    for (const v of values) bins[bin(v)]++;
+    return bins;
+  }
+  // summarizeGrid retains sorted finite samples. Search using the original
+  // predicate: solving for a threshold can round a boundary the other way.
+  let start = 0;
+  for (let i = 0; i < 63; i++) {
+    let lo = start, hi = values.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (bin(values[mid]) <= i) lo = mid + 1;
+      else hi = mid;
+    }
+    bins[i] = lo - start;
+    start = lo;
+  }
+  bins[63] = values.length - start;
   return bins;
 }
 

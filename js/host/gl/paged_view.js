@@ -518,8 +518,8 @@ export class PagedView {
   }
 
   // Uniforms of the standalone paged data pass for a camera span of spanX × spanY.
-  _beginPagedPass(pass, spanX, spanY) {
-    this.passContext.beginFrame({ scale: [2 / spanX, 2 / spanY] });
+  _beginPagedPass(pass, spanX, spanY, packScalar = false) {
+    this.passContext.beginFrame({ packScalar, scale: [2 / spanX, 2 / spanY] });
     this.passContext.usePass(pass);
     if (this.drawsPaged) this.bindPagedPass(pass);
   }

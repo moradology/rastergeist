@@ -626,7 +626,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
   }
 
   // Shade directly into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now, paint = true, { accumulate = false, preview = false, clip = null } = {}) {
+  drawDirect(bounds, width, height, showMesh, now, paint = true, { accumulate = false, packScalar = false, preview = false, clip = null } = {}) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -675,7 +675,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
             gl.clear(gl.COLOR_BUFFER_BIT);
             gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
             gl.enable(gl.SCISSOR_TEST);
-            this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
+            this.beginPass(pass, dataPass, x1 - x0, y1 - y0, packScalar);
             this.passContext.setViewport(0, 0, width, height);
             this.beginClaims("private-d24s8");
             try {
@@ -702,7 +702,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
           }
           continue;
         }
-        this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
+        this.beginPass(pass, dataPass, x1 - x0, y1 - y0, packScalar);
         if (i === 0) this.passContext.setViewport(0, 0, width, height);
         if (claim) this.beginClaims(accumulate ? "overview" : "direct", !accumulate);
         try {
@@ -736,9 +736,9 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
   }
 
   // Uniforms shared by every tile of one pass, for a camera span of spanX × spanY.
-  beginPass(pass, dataPass, spanX, spanY) {
+  beginPass(pass, dataPass, spanX, spanY, packScalar = false) {
     const gl = this.gl;
-    if (pass === dataPass) return this._beginPagedPass(pass, spanX, spanY);
+    if (pass === dataPass) return this._beginPagedPass(pass, spanX, spanY, packScalar);
     this.passContext.beginFrame({ scale: [2 / spanX, 2 / spanY] });
     this.passContext.usePass(pass);
     gl.enable(gl.BLEND);

@@ -1344,7 +1344,7 @@ function isLutOpaque(lut) {
   return true;
 }
 
-function resolveStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+function resolveStyle({ vmin, vmax, resample = 1, rampKind = 0, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   if (rgbIrBytes) {
     return {
       rgb: true,
@@ -1420,6 +1420,22 @@ function applyStyle(resolved) {
 
 function updateStyle(styleMsg) {
   applyStyle(resolveStyle(styleMsg));
+}
+
+// Only zero alpha changes which scene wins stencil. Encode the set of
+// rejected indices, using the resident LUT when resolveStyle skipped upload.
+function zeroAlphaMask(lut) {
+  let mask = "";
+  for (let i = 0; i < 256; i++) if (lut[4 * i + 3] === 0) mask += String.fromCharCode(i);
+  return mask;
+}
+
+function canRestyleOverview(signature, desired) {
+  return signature?.scalar && signature.query === submittedQid && !desired.rgb &&
+    signature.bilinear === desired.bilinear && signature.discrete === desired.discrete &&
+    (!signature.continuousHasTransparent ||
+      (signature.vmin === desired.vmin && signature.vmax === desired.vmax)) &&
+    signature.zeroAlphaMask === zeroAlphaMask(desired.lut ?? native.lutCopy);
 }
 
 function needsReplan(planned, desired) {
@@ -2267,7 +2283,8 @@ self.onmessage = async (ev) => {
       throw error;
     }
     amendReplay(patch);
-    if (native?.overview || native?.publishedOverview) {
+    const overview = native?.overview ?? native?.publishedOverview;
+    if (overview && !canRestyleOverview(overview.signature, resolved)) {
       reply(true, { replaying: true });
       void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
       return;
@@ -2277,10 +2294,12 @@ self.onmessage = async (ev) => {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
+        if (overview) repaintDue = true;
         // An upgrading replacement keeps sampling nearest until its donors have arrived.
         applyStyle(current.live && current.filter === "upgrading"
           ? { ...resolved, bilinear: false }
           : resolved);
+        if (overview && !native.overview) native.restylePublishedOverview();
         // The displayed render's sketch, even after a probe or a point series replaced
         // `current`. Never the previous render's for a submit the engine has not accepted.
         const rebinned = replayToken.phase === "accepted" && lastRender?.sketch
@@ -2296,6 +2315,8 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
+    // Overview compatibility already accounts for every index that can change stencil ownership.
+    if (overview) return;
     const plan = needsReplan(replayToken.planned, resolved);
     if (plan.replan) {
       const epoch = replayToken.epoch;
@@ -2789,10 +2810,18 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   commitSubmit(qid, upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned);
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   run.viewportId = msg.viewportId;
-  if (overview) {
+  function beginOverview() {
     native.beginOverview(qid, bounds, width, height, sampled && msg.viewportId !== cancelledSampleId);
+    const scalar = !native.isRgba;
+    const mask = scalar ? zeroAlphaMask(native.lutCopy) : "";
+    native.overview.signature = {
+      query: qid, scalar, bilinear: native.bilinear, discrete: native.discrete,
+      zeroAlphaMask: mask, continuousHasTransparent: !native.discrete && mask.length > 0,
+      vmin: style().vmin, vmax: style().vmax,
+    };
     syncFixedGpuBytes();
   }
+  if (overview) beginOverview();
   if (mosaic && !msg.composite) {
     run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = (state, by) => {
@@ -3052,9 +3081,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         if (strategy !== "auto" || overview || rec.query !== qid) throw Error("Unexpected overview begin");
         overview = true;
         paintStrips.limit = Infinity;
-        if (upgrading) updateStyle(style());
-        native.beginOverview(qid, bounds, width, height, sampled && msg.viewportId !== cancelledSampleId);
-        syncFixedGpuBytes();
+        // Overview batches have all their donors when committed. End the
+        // temporary nearest preview before the first permanent draw.
+        if (upgrading) {
+          updateStyle(style());
+          run.filter = native.bilinear ? "exact" : "nearestPending";
+          replayToken = Object.freeze({ ...replayToken, planned });
+        }
+        beginOverview();
       } else if (code === POLL.overviewBatchReady) {
         if (!overview || rec.query !== qid || finalBatch) throw Error("Unexpected overview batch");
         const expected = reportedFixed + native.bytes;

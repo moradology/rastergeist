@@ -3,7 +3,7 @@
 import { overviewBytes } from "../../stac/admission.js";
 import { withDrawTarget, withReadFbo, withPackState } from "./gl_scope.js";
 import { drawGrid, sampleSize } from "./viewport_stats.js";
-import { BG, program } from "./programs.js";
+import { BG, COLOR_LOOKUP_GLSL, SCALAR_STYLE_GLSL, program } from "./programs.js";
 import { TAP_LEVELS } from "../quality.js";
 import { drawnCopy, overviewView } from "./coverage.js";
 
@@ -21,6 +21,29 @@ function optionalSample(gl, build, work) {
   }
 }
 
+// The preview and accumulation passes also use unit 1 for page tables.
+function withOverviewState(gl, work) {
+  const mask = gl.getParameter(gl.COLOR_WRITEMASK);
+  const active = gl.getParameter(gl.ACTIVE_TEXTURE);
+  gl.activeTexture(gl.TEXTURE1);
+  const binding = gl.getParameter(gl.TEXTURE_BINDING_2D);
+  try {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.colorMask(true, true, true, true);
+    return work();
+  } finally {
+    if (mask) gl.colorMask(...mask);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, binding);
+    gl.activeTexture(active);
+  }
+}
+
+// NativeRenderer.style replaces lutCopy on byte changes and never mutates it.
+function scalarStyle(renderer) {
+  return { ramp: [...renderer.ramp], discrete: renderer.discrete, lutBytes: renderer.lutCopy };
+}
+
 export class Overview {
   beginOverview(query, bounds, width, height, sampled = false) {
     if (this.disposed || this.installing || this.gl.isContextLost()) throw Error("Overview renderer unavailable");
@@ -29,19 +52,31 @@ export class Overview {
     this.releasePan("overview");
     this.releaseDirectClaimTarget();
     this.releaseViewportComposite();
-    if (this.publishedOverview && this.gpuBytes + overviewBytes(width, height, sampled) > this.byteCap) {
+    // A compatible edit to the new build can diverge from the retained LUT
+    // even if the two palettes match when Rust starts planning scratch.
+    const reserve = this.publishedLut ? 0 : this.publishedOverview?.style?.lutBytes.byteLength ?? 0;
+    if (this.publishedOverview && this.gpuBytes + reserve + overviewBytes(width, height, sampled) > this.byteCap) {
       this.releasePublishedOverview();
     }
     const gl = this.gl;
+    return withOverviewState(gl, () => this.allocateOverview(query, bounds, width, height, sampled));
+  }
+
+  allocateOverview(query, bounds, width, height, sampled) {
+    const gl = this.gl;
+    if (this.publishedOverview?.style) this.ensurePublishedLut();
     const build = (this.overview = { query, bounds: [...bounds], width, height, seq: 1 });
     try {
       const target = (build.image = this.createClaimTarget(width, height));
       if (!target) throw Error("Overview exceeds GPU budget");
+      target.scalar = !this.isRgba;
       withDrawTarget(gl, target.fbo, () => {
         gl.disable(gl.SCISSOR_TEST);
         gl.stencilMask(0xff);
         gl.clearStencil(0);
-        gl.clearColor(0, 0, 0, 0);
+        // 0xffffffff is unclaimed. Every byte of a valid zero is zero.
+        if (target.scalar) gl.clearColor(1, 1, 1, 1);
+        else gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       });
     } catch (error) {
@@ -64,6 +99,7 @@ export class Overview {
       });
       if (build.sampleError && build.sample) {
         this.destroyClaimTarget(build.sample);
+    if (this.publishedLut && !this.publishedLutBytes) this.releasePublishedLut();
         build.sample = null;
       }
     }
@@ -87,18 +123,23 @@ export class Overview {
     this.rawPass?.beginFrame();
     // Accumulated pixels survive idle quality recovery. Only previews may adapt.
     const liveTaps = this.maxTaps;
+    const dither = image.scalar && gl.isEnabled(gl.DITHER);
     try {
       this.maxTaps = TAP_LEVELS[0];
-      withDrawTarget(gl, image.fbo, () =>
-        this.drawDirect(bounds, width, height, false, performance.now(), true, { accumulate: true }),
-      );
-      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error("Overview batch draw failed");
-      if (sample && this.drawsPaged) {
-        optionalSample(gl, build, () =>
-          withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true)),
+      if (image.scalar) gl.disable(gl.DITHER);
+      withOverviewState(gl, () => {
+        withDrawTarget(gl, image.fbo, () =>
+          this.drawDirect(bounds, width, height, false, performance.now(), true, { accumulate: true, packScalar: image.scalar }),
         );
-      }
+        if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error("Overview batch draw failed");
+        if (sample && this.drawsPaged) {
+          optionalSample(gl, build, () =>
+            withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true)),
+          );
+        }
+      });
     } finally {
+      if (dither) gl.enable(gl.DITHER);
       this.maxTaps = liveTaps;
     }
     this.releasePaged();
@@ -131,7 +172,11 @@ export class Overview {
       }
     }
     this.releasePublishedOverview();
-    this.publishedOverview = { bounds, width, height, tex: image.tex, bytes: width * height * 4 };
+    this.publishedOverview = {
+      bounds, width, height, tex: image.tex, bytes: width * height * 4,
+      scalar: image.scalar, signature: build.signature,
+      style: image.scalar ? scalarStyle(this) : null,
+    };
     image.tex = null;
     image.bytes -= width * height * 4;
     this.cancelOverview();
@@ -145,11 +190,47 @@ export class Overview {
     this.releasePaged();
     this.destroyClaimTarget(build.image);
     this.destroyClaimTarget(build.sample);
+    if (this.publishedLut && !this.publishedLutBytes) this.releasePublishedLut();
+  }
+
+  restylePublishedOverview() {
+    if (this.publishedOverview?.scalar && !this.overview) this.publishedOverview.style = scalarStyle(this);
+  }
+
+  ensurePublishedLut() {
+    if (this.publishedLut) return;
+    const size = this.publishedOverview.style.lutBytes.byteLength;
+    if (this.gpuBytes + size > this.byteCap) throw Error("Overview LUT exceeds GPU budget");
+    this.publishedLut = this.texture(this.gl.RGBA8, 256, 1);
+    this.accountFixed(size);
+  }
+
+  releasePublishedLut() {
+    if (!this.publishedLut) return;
+    const size = this.publishedOverview.style.lutBytes.byteLength;
+    this.gl.deleteTexture(this.publishedLut);
+    this.publishedLut = this.publishedLutBytes = null;
+    this.accountFixed(-size);
+  }
+
+  overviewLut(style) {
+    const bytes = style?.lutBytes;
+    if (!bytes || bytes === this.lutCopy) return this.lut;
+    const gl = this.gl;
+    this.ensurePublishedLut();
+    const previous = this.publishedLutBytes;
+    if (!previous || (previous !== bytes && bytes.some((v, i) => v !== previous[i]))) {
+      gl.bindTexture(gl.TEXTURE_2D, this.publishedLut);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    }
+    this.publishedLutBytes = bytes;
+    return this.publishedLut;
   }
 
   releasePublishedOverview() {
     const image = this.publishedOverview;
     if (!image) return;
+    this.releasePublishedLut();
     this.publishedOverview = null;
     this.gl.deleteTexture(image.tex);
     this.accountFixed(-image.bytes);
@@ -164,7 +245,7 @@ export class Overview {
     const clearColor = gl.getParameter(gl.COLOR_CLEAR_VALUE);
     const blend = [gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA]
       .map(key => gl.getParameter(key));
-    return withDrawTarget(gl, null, () => {
+    return withOverviewState(gl, () => withDrawTarget(gl, null, () => {
       try {
         gl.viewport(0, 0, width, height);
         for (const cap of caps) gl.disable(cap);
@@ -193,7 +274,7 @@ export class Overview {
         gl.blendFuncSeparate(...blend);
         caps.forEach((cap, i) => enabled[i] ? gl.enable(cap) : gl.disable(cap));
       }
-    });
+    }));
   }
 
   drawOverviewImage(image, [x0, y0, x1, y1], [l, b, r, t]) {
@@ -205,10 +286,25 @@ export class Overview {
       gl,
       `#version 300 es
 precision highp float;
-uniform sampler2D u_image;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D u_image, u_lut;
+uniform bool u_scalar, u_discrete;
+uniform vec2 u_ramp;
+uniform vec3 u_bg;
+${COLOR_LOOKUP_GLSL}
 in vec2 uv;
 out vec4 color;
-void main(){ color = texture(u_image, uv); }`,
+void main() {
+  if (!u_scalar) { color = texture(u_image, uv); return; }
+  ivec2 size = textureSize(u_image, 0);
+  ivec2 pixel = clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - 1);
+  uvec4 b = uvec4(round(texelFetch(u_image, pixel, 0) * 255.));
+  uint bits = b.r | (b.g << 8) | (b.b << 16) | (b.a << 24);
+  if (bits == 0xffffffffu) discard;
+  float value = uintBitsToFloat(bits);
+  ${SCALAR_STYLE_GLSL}
+}`,
       `#version 300 es
 uniform vec4 u_rect;
 out vec2 uv;
@@ -219,6 +315,18 @@ void main(){
     ));
     gl.useProgram(p.p);
     gl.bindVertexArray(null);
+    gl.uniform1i(p.u_scalar, +image.scalar);
+    // WebGL validates both samplers even for RGB. A raw preview may have
+    // left an integer page table on unit 1.
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.overviewLut(image.style));
+    gl.uniform1i(p.u_lut, 1);
+    if (image.scalar) {
+      const style = image.style ?? this;
+      gl.uniform2f(p.u_ramp, ...style.ramp);
+      gl.uniform1i(p.u_discrete, +style.discrete);
+      gl.uniform3f(p.u_bg, BG[0], BG[1], BG[2]);
+    }
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, image.tex);
     gl.uniform1i(p.u_image, 0);

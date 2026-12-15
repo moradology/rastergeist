@@ -5,7 +5,17 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runInChrome, sandbox } from "./swiftshader.mjs";
 import { MockWebGL2 } from "./maplibre_harness.mjs";
-import { readGrid, sampleSize, summarizeGrid } from "../host/gl/viewport_stats.js";
+import { readGrid, sampleBins, sampleSize, summarizeGrid } from "../host/gl/viewport_stats.js";
+
+test("binary sample bins match linear binning at ties, clipped tails and degenerate stretches", () => {
+  const values = Float32Array.from({ length: 65536 }, (_, i) => (i % 1025 - 512) / 256).sort();
+  for (const [vmin, vmax] of [[-1, 1], [-.3, .9], [0, 1e-40], [-1e30, 1e30], [1, 1], [1, -1], [0, Infinity], [NaN, 1]]) {
+    const expected = Array(64).fill(0);
+    for (const v of values) expected[Math.max(0, Math.min(63, Math.floor(64 * (v - vmin) / (vmax - vmin))))]++;
+    assert.deepEqual(sampleBins(values, { vmin, vmax }), expected);
+  }
+  assert.deepEqual(sampleBins([], { vmin: 0, vmax: 1 }), Array(64).fill(0));
+});
 
 test("bounded grid and linear P2/P50/P98 exclude nodata and uncovered points", () => {
   assert.deepEqual(sampleSize(5600, 2200), [256, 101]);
@@ -95,7 +105,16 @@ test("shipped worker skips full analytics, cancels before readback and samples o
       const { sketch } = await once("sketch");
       const style = client.autoStretch();
       const styled = await once("sketch");
-      report({cancelled, before, reads, events, id:client.renderId, sketch, style,
+      const id = client.renderId, directEvents = events.slice(), directReads = reads.splice(0);
+      client.render({...opts, overview:{maxBatchScenes:1}, forceReplay:true});
+      await once("done");
+      await once("sketch");
+      const sampled = reads.splice(0);
+      const ack = once("styled");
+      client.autoStretch();
+      const { bins, gets, uploads, rows } = await ack;
+      const overview = { sampled, reads, bins, gets, uploads, rows, replays:messages.filter(m=>m==="replayStarted").length };
+      report({cancelled, before, reads:directReads, events:directEvents, id, sketch, style, overview,
         bins:styled.sketch.bins, immediate:[first.sketch, done.sketch], histogram:done.histogram});
     } catch (err) { report({error:String(err.stack ?? err)}); }
     finally { clearTimeout(timer); client.dispose(); }
@@ -113,5 +132,7 @@ test("shipped worker skips full analytics, cancels before readback and samples o
   assert.deepEqual([s.valid, s.invalid, s.min, s.p2, s.p50, s.p98, s.max],
     [65520, 16, 1, 18, 96, 173, 190]);
   assert.deepEqual([out.style.vmin, out.style.vmax], [s.p2, s.p98]);
+  assert.deepEqual(out.overview, { sampled: [[256, 256]], reads: [], bins: out.bins,
+    gets: 0, uploads: 0, rows: 0, replays: 0 });
   assert.equal(out.bins.reduce((a, b) => a + b), s.valid);
 });
