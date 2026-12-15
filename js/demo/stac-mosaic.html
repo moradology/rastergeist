@@ -316,7 +316,7 @@
 
       <div class="stats" id="statsBox">
         <div class="stats-hdr">
-          <span title="Each visible location is counted once, from the topmost scene whose footprint covers it (footprint precedence). Where that scene is nodata, the location counts as invalid even if a lower scene shows through.">Viewport stats · topmost covering scene</span>
+          <span title="Each grid point is sampled once at the finest resident level, from the topmost scene whose footprint covers it (footprint precedence). Where that scene is nodata, the location counts as invalid even if a lower scene shows through.">Viewport stats · topmost covering scene</span>
           <button id="autoStretchBtn" class="secondary" type="button" disabled>Auto P2–P98</button>
         </div>
         <div id="statsLine">Waiting for viewport…</div>
@@ -809,7 +809,7 @@
         mosaic: mosaic.mosaic,
         ...(mode.rgb
           ? { rgb: unwrapRgbExpr(expr), gamma: mode.gamma ?? 1.0 }
-          : { formula: expr }),
+          : { formula: expr, viewportStats: "sampled" }),
         env: mosaic.formulaEnv,
         bounds: getBounds(),
         width: w,
@@ -1025,12 +1025,16 @@
       scheduleRefresh(refreshDelay);
     });
     function onViewChanged(delayMs) {
+      client.cancelViewportStats();
+      showStats(null);
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
       refreshDelay = delayMs;
       cameraFrame.request();
     }
 
     function jumpToPreset(key) {
+      client.cancelViewportStats();
+      showStats(null);
       const p = PRESETS[key] ?? PRESETS.tahoe;
       [cam.cx, cam.cy] = lonLatTo3857(p.lon, p.lat);
       cam.res = p.res;
@@ -1262,16 +1266,17 @@
         $("statsLine").textContent = "Waiting for viewport…";
         return;
       }
-      $("statsLine").textContent = s.valid
+      const grid = s.sampleWidth ? `Sampled ${s.sampleWidth}×${s.sampleHeight} · ` : "";
+      $("statsLine").textContent = grid + (s.valid
         ? `${fmt.format(s.valid)} valid · ${fmt.format(s.invalid)} invalid · min ${fmt.format(s.min)} · ` +
           `P50 ${fmt.format(s.p50)} · max ${fmt.format(s.max)}`
-        : `No valid values (${fmt.format(s.invalid)} invalid)`;
+        : `No valid values (${fmt.format(s.invalid)} invalid)`);
     }
     $("autoStretchBtn").onclick = () => {
       const style = client.autoStretch();
       if (!style) return;
-      $("vmin").value = Number(style.vmin.toPrecision(4));
-      $("vmax").value = Number(style.vmax.toPrecision(4));
+      $("vmin").value = String(Number(style.vmin.toPrecision(4)));
+      $("vmax").value = String(Number(style.vmax.toPrecision(4)));
       currentStyle(); // record the new stretch as the last valid one
     };
     // Proof events are snapshots. Count a viewport once even when view, progress
@@ -1352,6 +1357,12 @@
     });
     client.on("view", (m) => {
       if (!isStale(m)) showTiles(m.proof);
+    });
+    client.on("statsError", (e) => {
+      if (e.viewportId !== undefined && !isStale(e)) {
+        showStats(null);
+        $("statsLine").textContent = "Viewport sample unavailable";
+      }
     });
     client.on("sketch", (e) => { if (!isStale(e)) showStats(e.sketch); });
     client.on("ready", (event) => {

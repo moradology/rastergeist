@@ -316,6 +316,39 @@ describe("stac-mosaic.html glue (real page script)", () => {
     });
   }
 
+  test("sampled HUD and Auto reject late results during gestures and after replacement", async () => {
+    const p = await boot();
+    assert.equal(p.worker.renders().at(-1).viewportStats, "sampled");
+    const viewportId = p.client.renderId;
+    const done = { type: "done", viewportId, qid: 3, stats: { bytesBlocks: 0 }, httpGets: 0, headerGets: 0 };
+    const sample = { type: "viewportSample", viewportId, qid: 3, sketch: {
+      sampleWidth: 256, sampleHeight: 128, valid: 100, invalid: 4, min: -1, max: 1,
+      p2: -0.25, p50: 0.125, p98: 0.75, bins: [],
+    } };
+    p.worker.emit(done);
+    p.worker.emit({ ...sample, qid: 2 });
+    assert.equal(p.client.sketch, null);
+    p.worker.emit(sample);
+    assert.match(p.$("statsLine").textContent, /Sampled 256×128 · 100 valid .*P50 0.125/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+    p.$("autoStretchBtn").onclick();
+    assert.equal(Number(p.$("vmin").value), -0.25);
+    assert.equal(Number(p.$("vmax").value), 0.75);
+
+    p.$("mapWrap").dispatch("wheel", { deltaY: -100, clientX: 256, clientY: 192 });
+    assert.equal(p.worker.of("cancelViewportStats").length, 1);
+    p.worker.emit(sample); // still the same render ID before the camera frame
+    assert.equal(p.client.autoStretch(), null);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    assert.match(p.$("statsLine").textContent, /Waiting/);
+    p.set("maxCloud", 0);
+    p.frame();
+    await flush();
+    assert.ok(p.client.renderId !== viewportId || p.worker.of("cancel").length);
+    p.worker.emit(sample);
+    assert.equal(p.client.sketch, null);
+  });
+
   test("HUD separates planned tiles, page occupancy, allocation and actual foreground traffic", async () => {
     const p = await boot();
     const viewportId = p.client.renderId;
@@ -736,6 +769,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     wrap.dispatch("wheel", { deltaY: -100, clientX: 256, clientY: 192 });
     p.frame();
     assert.equal(cameras().length, beforeWheel, "small wheel zoom stays within CSS budget");
+    assert.equal(p.worker.of("cancelViewportStats").length, 1, "CSS-only camera movement cancels analytics");
     const m = /^translate\(([-\d.]+)%, ([-\d.]+)%\) scale\(([-\d.]+), ([-\d.]+)\)$/.exec(canvas.style.transform);
     assert.ok(m, `expected translate+scale transform, got ${canvas.style.transform}`);
     const [, dx, dy, sx, sy] = m.map(Number);

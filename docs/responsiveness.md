@@ -292,7 +292,13 @@ Rust's residency ledger assigns slots and table windows and emits ordered Manife
 
 **Resident coverage.** The planner checks registered upper-scene footprints at the levels the shader may sample. It includes the filter reach around a lower page. An upper page can certify coverage after all contributing rows arrive and every value is valid. A pending witness can defer a lower fetch. Missing coverage, nodata or uncertain registration leaves the lower data eligible for streaming.
 
-**Analytics.** Native-center masks identify the exact pixels needed for viewport reductions. Display occlusion never removes an outstanding analytics dependency. A standalone R32UI pool can supply resident words in bounded readback strips. Rust computes the sketch and histogram.
+**Default analytics.** Native-center masks identify the exact pixels needed for viewport reductions. Display occlusion never removes an outstanding analytics dependency. A standalone R32UI pool can supply resident words in bounded readback strips. Rust computes the sketch and histogram.
+
+**Sampled analytics.** The STAC demo sets `viewportStats: "sampled"` on standalone scalar mosaics. This omits native masks and reductions. The worker sends `done` with a null sketch, waits for the committed frame to paint and allows 100 ms for movement before sampling. One aspect-preserving grid covers the viewport, capped at 256 pixels per side and reduced further if GPU space is tight. One asynchronous readback transfers at most 256 KiB. Drawing the grid still costs up to one draw per scene.
+
+The `sketch` event reports `sampleWidth` and `sampleHeight`. Counts, extrema and linearly interpolated percentiles describe grid points inside scene footprints. Each point uses the finest resident texel of the topmost covering scene before display filtering and styling. Nodata there counts as invalid even when a lower scene shows through. Small features may fall between samples. Auto P2–P98 uses these percentiles and restyles reuse the grid values. Call `client.cancelViewportStats()` when a CSS gesture moves the image ahead of `setCamera`. The next render will submit even if the camera returns to the same bounds.
+
+Run `node js/tests/bench_viewport_stats.mjs` to compare full resident page reads and the sampled pass on the same synthetic 180-scene mosaic in SwiftShader. It reports read API time, synchronous submission time and elapsed time including the asynchronous wait, excluding the debounce and CPU reduction.
 
 **Context restore.** The worker resets the ledger and reinstalls the pool before sending page mappings and strips. See [page pool architecture and measurements](page-pool.md).
 

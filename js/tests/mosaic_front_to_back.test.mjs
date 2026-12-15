@@ -14,6 +14,7 @@ async function claimPixels(nativeUrl, fixturesUrl) {
   const canvas = Object.assign(document.createElement("canvas"), {width:32, height:32});
   const gl = canvas.getContext("webgl2", {antialias:false, stencil:true, preserveDrawingBuffer:true});
   const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), {pagedNative:true});
+  const { readGrid, summarizeGrid } = await import(new URL("./gl/viewport_stats.js", nativeUrl));
   const results = [];
   for (const count of [4,16]) {
     const r = new NativeRenderer(gl, (...args) => createTexture(gl,...args), caps, new GpuLedger(), {pagedNative:true});
@@ -31,6 +32,15 @@ async function claimPixels(nativeUrl, fixturesUrl) {
     };
     const draws = r.draw(bounds,32,32,false).draws;
     const claims = read();
+    // Display falls through nodata. Analytics must count the top footprint
+    // even over valid donors and exclude the uncovered 8-column margin.
+    const controller = new AbortController(), before = r.gpuBytes;
+    const pending = readGrid(r, bounds, 32, 32, controller.signal);
+    controller.abort();
+    if (r.gpuBytes !== before || await pending !== null) throw Error("cancelled transfer survived abort");
+    const grid = await readGrid(r, [0,-32,40,0], 40, 32, new AbortController().signal);
+    const { sketch } = summarizeGrid(grid, 40, 32, { vmin: 0, vmax: 255 });
+    const sample = [sketch.valid, sketch.invalid, sketch.min, sketch.max];
     // Independent painter control: reverse draw order, with stencil disabled.
     r.pagedScenes.reverse();
     r.mosaicClaims = false;
@@ -76,7 +86,7 @@ async function claimPixels(nativeUrl, fixturesUrl) {
     gl.deleteRenderbuffer(stencil);
     gl.deleteTexture(tex);
     r.dispose();
-    results.push({count,draws,mismatches,wrongOwner,valid,holes,badWrites,bytes:r.gpuBytes,error:gl.getError()});
+    results.push({count,draws,sample,mismatches,wrongOwner,valid,holes,badWrites,bytes:r.gpuBytes,error:gl.getError()});
   }
   return results;
 }
@@ -95,7 +105,8 @@ test("4 and 16 scene stencil claims match a painter and write exactly once at ea
   assert.ok(!result.error, result.error);
   for (const run of result.runs) {
     t.diagnostic(JSON.stringify(run));
-    assert.deepEqual(run,{count:run.count, draws:run.count, mismatches:0, wrongOwner:0,
+    const top = 992 / run.count;
+    assert.deepEqual(run,{count:run.count, draws:run.count, sample:[top,1024-top,run.count,run.count], mismatches:0, wrongOwner:0,
       valid:992, holes:32, badWrites:0, bytes:0, error:0});
   }
 });
