@@ -1366,7 +1366,12 @@ fn deflate_stop_keeps_the_ignore_trailing_policy() {
 
 #[test]
 fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() {
-    for compression in [Compression::None, Compression::Deflate, Compression::Zstd] {
+    for compression in [
+        Compression::None,
+        Compression::Deflate,
+        Compression::Lzw,
+        Compression::Zstd,
+    ] {
         for (sample_type, predictor) in [
             (SampleType::Uint16, Predictor::HorizontalInt),
             (SampleType::Float32, Predictor::FloatingPoint),
@@ -1382,6 +1387,7 @@ fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() 
             let input = match compression {
                 Compression::Zstd => with_checksum(&filtered),
                 Compression::Deflate => zlib(&filtered),
+                Compression::Lzw => encode(compression, &filtered),
                 _ => filtered,
             };
             for window in [1u32, 3, 11] {
@@ -1427,18 +1433,16 @@ fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() 
 }
 
 #[test]
-fn window_refuses_history_codecs_and_out_of_window_reads() {
-    for codec in [Compression::Lzw, Compression::Jpeg] {
-        assert!(matches!(
-            StreamBlockDecoder::with_mode(
-                spec(codec, 2, 3),
-                vec![],
-                None,
-                SinkMode::Window { rows: 1 }
-            ),
-            Err(FormatError::InvalidWindow)
-        ));
-    }
+fn window_refuses_jpeg_and_out_of_window_reads() {
+    assert!(matches!(
+        StreamBlockDecoder::with_mode(
+            spec(Compression::Jpeg, 2, 3),
+            vec![],
+            None,
+            SinkMode::Window { rows: 1 }
+        ),
+        Err(FormatError::InvalidWindow)
+    ));
     let mut dec = StreamBlockDecoder::with_mode(
         spec(Compression::None, 2, 3),
         vec![],

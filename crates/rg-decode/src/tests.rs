@@ -267,6 +267,67 @@ fn retained_suffix_starts_at_the_earliest_byte_an_aliased_block_still_needs() {
 }
 
 #[test]
+fn lzw_512_tile_reverses_predictor_across_bounded_windows() {
+    // Each filtered row starts with y and continues with unit deltas. Long
+    // phrases span windows whose previous rows have already been rewritten.
+    let mut filtered = vec![1; 512 * 512];
+    for (y, row) in filtered.chunks_exact_mut(512).enumerate() {
+        row[0] = y as u8;
+    }
+    let input = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+        .encode(&filtered)
+        .unwrap();
+    let mut b = block(0, 0, input.len() as u32);
+    b.spec.compression = Compression::Lzw;
+    b.spec.predictor = Predictor::HorizontalInt;
+    b.spec.width = 512;
+    b.spec.height = 512;
+    b.sink_mode = SinkMode::Window { rows: 7 };
+    assert!(b.footprint().unwrap() < 32 * 1024);
+    let d = desc(vec![b]);
+    let mut w = DecodeWorker::with_budget(
+        STAGING_BYTES + fetch_overhead(1).unwrap() + b.footprint().unwrap(),
+    )
+    .with_window_limit(7);
+    open(&mut w, &d);
+    w.ingest(d.fetch, &input).unwrap();
+    w.fetch_end(d.fetch, true).unwrap();
+    let mut next = 0;
+    while let Some(event) = w.next_event(7 * 512) {
+        match event {
+            Event::Strip {
+                key,
+                generation,
+                rows,
+                bytes,
+                ..
+            } => {
+                assert_eq!(rows, next..(next + 7).min(512));
+                assert_eq!(bytes.len(), rows.len() * 512);
+                for (y, row) in rows.clone().zip(bytes.chunks_exact(512)) {
+                    assert!(
+                        row.iter()
+                            .enumerate()
+                            .all(|(x, &value)| value == (x + y as usize) as u8)
+                    );
+                }
+                next = rows.end;
+                w.ack_rows(key, generation, next);
+            }
+            Event::Block {
+                kind: BlockEnd::Settled { rows: 512 },
+                ..
+            }
+            | Event::Progress { .. } => {}
+            e => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(next, 512);
+    assert_eq!(w.used(), STAGING_BYTES);
+    assert!(!w.has_fetch(d.fetch));
+}
+
+#[test]
 fn high_ratio_deflate_progresses_through_one_row_slabs_at_eof() {
     let pixels: Vec<_> = (0..32768).map(|i| (i % 17) as u8).collect();
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());

@@ -184,6 +184,7 @@ impl IfdMetaBuilder {
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
+            tile_summary: None,
             tile_offsets: tile_offsets.into_boxed_slice(),
             tile_byte_counts: tile_byte_counts.into_boxed_slice(),
         }

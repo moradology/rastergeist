@@ -13,6 +13,9 @@ pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
         .ifds
         .iter()
         .filter_map(|meta| {
+            if let Some(summary) = meta.tile_summary {
+                return summary.min_data_offset.zip(summary.max_data_offset);
+            }
             let mut offsets = meta
                 .tile_offsets
                 .iter()
@@ -52,6 +55,9 @@ pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
 // planner range arithmetic, including indices completed by live top-up reads.
 fn index_fits(index: &CogIndex, size: u64) -> bool {
     index.ifds.iter().all(|level| {
+        if let Some(summary) = level.tile_summary {
+            return summary.max_data_end <= size;
+        }
         level
             .tile_offsets
             .iter()
@@ -166,7 +172,12 @@ impl SourceTable {
             self.indices[&id]
                 .ifds
                 .iter()
-                .map(|l| !l.tile_byte_counts.contains(&0) && !l.tile_offsets.contains(&0))
+                .map(|level| {
+                    level.tile_summary.map_or_else(
+                        || !level.tile_byte_counts.contains(&0) && !level.tile_offsets.contains(&0),
+                        |s| s.all_present && s.min_data_offset != Some(0),
+                    )
+                })
                 .collect()
         })[usize::from(ifd)]
     }

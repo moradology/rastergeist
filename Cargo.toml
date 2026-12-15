@@ -46,8 +46,8 @@ rg-wasm = { path = "crates/rg-wasm" }
 # (MIT code; default `catalog` feature embeds third-party colormap data under
 # BSD-3-Clause, Apache-2.0, PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see
 # THIRD_PARTY_NOTICES.md).
-cmaps = "0.1"
-cog-header = "0.2"
+cmaps = { git = "https://github.com/moradology/cmaps", rev = "98d1eba" }
+cog-header = { git = "https://github.com/moradology/cog-header", rev = "46525f1" }
 cogzilla-raster = "0.15"
 exactcover = { git = "https://github.com/moradology/exactcover", rev = "0b01f99", default-features = false }
 isoline = { git = "https://github.com/moradology/isoline", rev = "61d3d52" }
@@ -63,7 +63,7 @@ deltiff = { git = "https://github.com/moradology/deltiff", rev = "d74f5d9" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 parqour = "0.1"
 thiserror = "2"
-tifflzw = "0.1"
+tifflzw = { git = "https://github.com/moradology/tifflzw", rev = "0820a42" }
 ruzstd = { version = "=0.9.1", path = "vendor/ruzstd", default-features = false, features = ["std"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 zarr-virtual = "0.1"

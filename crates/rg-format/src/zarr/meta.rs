@@ -1037,6 +1037,7 @@ impl Array {
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
+            tile_summary: None,
             tile_offsets: Box::new([0]),
             tile_byte_counts: Box::new([]),
         };
@@ -1216,6 +1217,7 @@ impl Array {
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
+            tile_summary: None,
             tile_offsets: Box::new([0]),
             tile_byte_counts: Box::new([]),
         };

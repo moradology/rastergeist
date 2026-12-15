@@ -104,6 +104,9 @@ pub struct IfdMeta {
     pub pixel_to_crs: Affine2D,
     pub crs_to_pixel: Affine2D,
     pub gcp_poly: Option<GcpPoly>,
+    /// Bounds validated by the TIFF parser. Clear when replacing or editing
+    /// either array. Synthetic levels have no precomputed summary.
+    pub tile_summary: Option<cog_header::TileTableSummary>,
     pub tile_offsets: Box<[u64]>,
     pub tile_byte_counts: Box<[u32]>,
 }
@@ -587,33 +590,22 @@ const IDENTITY_AFFINE: Affine2D = Affine2D {
 };
 
 fn convert_mask(mask: cog_header::MaskIfd) -> Result<MaskIfdMeta, FormatError> {
-    let (width, height) = mask.size();
-    let (tiles_across, tiles_down) = mask.tile_grid();
-    let ml = *mask.layout();
+    let cog_header::MaskIfdParts {
+        width,
+        height,
+        tiles_across,
+        tiles_down,
+        layout: ml,
+        tile_table,
+        ..
+    } = mask.into_full_parts();
     let (tile_width, tile_height) = ml.block_size();
     let is_stripped = matches!(ml.chunking(), Chunking::Strips { .. });
     let compression = map_compression(ml.compression())?;
     let predictor = map_predictor(ml.predictor())?;
     let bits_per_sample = ml.bits_per_sample();
 
-    let n = mask.tiles().len();
-    let mut tile_offsets = Vec::with_capacity(n);
-    let mut tile_byte_counts = Vec::with_capacity(n);
-    for loc in mask.tiles() {
-        match loc {
-            cog_header::TileLocation::Data(r) => {
-                let len = u32::try_from(r.len())
-                    .map_err(|_| FormatError::BlockTooLarge)?;
-                tile_offsets.push(r.start());
-                tile_byte_counts.push(len);
-            }
-            cog_header::TileLocation::Sparse => {
-                tile_offsets.push(0);
-                tile_byte_counts.push(0);
-            }
-        }
-    }
-
+    let (tile_offsets, tile_byte_counts) = tile_table.into_arrays();
     let layout = MaskBlockLayout {
         tile_width,
         tile_height,
@@ -634,33 +626,25 @@ fn convert_mask(mask: cog_header::MaskIfd) -> Result<MaskIfdMeta, FormatError> {
         predictor,
         is_stripped,
         layout,
-        tile_offsets: tile_offsets.into_boxed_slice(),
-        tile_byte_counts: tile_byte_counts.into_boxed_slice(),
+        tile_offsets,
+        tile_byte_counts,
     })
 }
 
 fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
-    let (width, height) = ifd.size();
-    let (tiles_across, tiles_down) = ifd.tile_grid();
-    let n = ifd.tiles().len();
-    let mut tile_offsets = Vec::with_capacity(n);
-    let mut tile_byte_counts = Vec::with_capacity(n);
-    for loc in ifd.tiles() {
-        match loc {
-            cog_header::TileLocation::Data(r) => {
-                let len = u32::try_from(r.len())
-                    .map_err(|_| FormatError::BlockTooLarge)?;
-                tile_offsets.push(r.start());
-                tile_byte_counts.push(len);
-            }
-            cog_header::TileLocation::Sparse => {
-                tile_offsets.push(0);
-                tile_byte_counts.push(0);
-            }
-        }
-    }
-
-    let (bl, transform, mask) = ifd.into_parts();
+    let cog_header::IfdParts {
+        width,
+        height,
+        tiles_across,
+        tiles_down,
+        layout: bl,
+        tile_table,
+        transform,
+        mask,
+        ..
+    } = ifd.into_full_parts();
+    let tile_summary = Some(tile_table.summary());
+    let (tile_offsets, tile_byte_counts) = tile_table.into_arrays();
     let (tile_width, tile_height) = bl.block_size();
     let is_stripped = matches!(bl.chunking(), Chunking::Strips { .. });
     let sample_type = map_sample_type(bl.sample_type())?;
@@ -725,8 +709,9 @@ fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
         pixel_to_crs,
         crs_to_pixel,
         gcp_poly,
-        tile_offsets: tile_offsets.into_boxed_slice(),
-        tile_byte_counts: tile_byte_counts.into_boxed_slice(),
+        tile_summary,
+        tile_offsets,
+        tile_byte_counts,
     })
 }
 
@@ -986,6 +971,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(idx.ifds.len(), 4);
+    }
+
+    #[test]
+    fn header_handoff_preserves_tile_storage_and_summary() {
+        let file = build_chained_ifd_tiff(&[(16, 16)], 256);
+        let header = cog_header::parse_cog(&file).unwrap();
+        let table = header.full_res().tile_table();
+        let offsets = table.offsets().as_ptr();
+        let counts = table.byte_counts().as_ptr();
+        let summary = table.summary();
+        let index = CogIndex::from_header(header).unwrap();
+        let level = index.full_res();
+        assert_eq!(level.tile_offsets.as_ptr(), offsets);
+        assert_eq!(level.tile_byte_counts.as_ptr(), counts);
+        assert_eq!(level.tile_summary, Some(summary));
     }
 
     #[test]
