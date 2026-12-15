@@ -293,8 +293,13 @@ impl FrameState {
         };
         let (left, right) = decoder.buffered_output();
         while remaining != 0 {
-            let dst = sink.spare();
-            if dst.is_empty() {
+            let src = if offset < left.len() {
+                &left[offset..]
+            } else {
+                &right[offset - left.len()..]
+            };
+            let n = sink.write_bytes(&src[..remaining.min(src.len())])?;
+            if n == 0 {
                 self.unit = Unit::Drain {
                     offset,
                     remaining,
@@ -302,17 +307,9 @@ impl FrameState {
                 };
                 return Ok(false);
             }
-            let n = remaining.min(dst.len());
-            let dst = &mut dst[..n];
-            let suffix = &left[offset.min(left.len())..];
-            let (head, tail) = dst.split_at_mut(n.min(suffix.len()));
-            head.copy_from_slice(&suffix[..head.len()]);
-            let start = offset.saturating_sub(left.len());
-            tail.copy_from_slice(&right[start..start + tail.len()]);
             if let Some(checksum) = &mut self.checksum {
-                checksum.write(dst);
+                checksum.write(&src[..n]);
             }
-            sink.commit(n)?;
             offset += n;
             remaining -= n;
         }

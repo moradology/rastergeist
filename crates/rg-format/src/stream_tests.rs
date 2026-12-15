@@ -1804,6 +1804,35 @@ fn tifflzw_whole_block_fast_path_strips_tiles_and_predictors() {
 }
 
 #[test]
+fn predictor3_decodes_whole_and_split_rows_from_borrowed_input() {
+    for sample_type in [
+        SampleType::Float16,
+        SampleType::Float32,
+        SampleType::Float64,
+        SampleType::CFloat64,
+    ] {
+        for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+            for spp in [1, 2, 3, 4, 5, 8, 17] {
+                let block = BlockSpec {
+                    sample_type,
+                    byte_order,
+                    samples_per_pixel: spp,
+                    layout: SampleLayout::Interleaved { spp },
+                    predictor: Predictor::FloatingPoint,
+                    ..spec(Compression::None, 37, 7)
+                };
+                let stride = block.row_stride_bytes().unwrap();
+                let raw = samples(block.total_decoded_bytes().unwrap());
+                let predicted = predict(block, &raw);
+                for chunk in [stride, stride + 1, 3 * stride - 1, raw.len()] {
+                    check_chunks(block, &predicted, &raw, chunk);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn cfloat64_predictor3_round_trips_streaming_and_direct() {
     for byte_order in [ByteOrder::Little, ByteOrder::Big] {
         for spp in [1u16, 3] {

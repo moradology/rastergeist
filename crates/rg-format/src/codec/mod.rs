@@ -279,9 +279,8 @@ impl StreamBlockDecoder {
             }
             match codec {
                 Codec::Zarr(c) => c.push(input, sink).map(|()| input.len()),
-                Codec::Uncompressed(c) => {
-                    let n = sink.spare().len().min(input.len());
-                    c.push(&input[..n], sink)?;
+                Codec::Uncompressed(_) => {
+                    let n = sink.write_bytes(input)?;
                     Ok(if sink.horizon_room() == 0 {
                         input.len()
                     } else {
