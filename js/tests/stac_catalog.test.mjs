@@ -705,7 +705,9 @@ test("antimeridian-crossing viewports and items split across both hemispheres co
 });
 
 test("truncated pages (limit=1 or next link) never satisfy child viewports, even via in-flight sharing", async () => {
-  const west = makeItem("west", [-130, 30, -110, 45], { cloud: 5 });
+  // Keep `west` realistic (~2°×2°) so `groundAreaKm2(world) > MAX_MOSAIC_SCENES * typical`
+  // suppresses world-scale gap-fill and isolates truncated-page child handling.
+  const west = makeItem("west", [-122, 37, -120, 39], { cloud: 5 });
   const east = makeItem("east", [10, 30, 30, 45], { cloud: 5 });
   const world = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
   const eastView = [1500000, 3800000, 2800000, 5200000];
@@ -1025,7 +1027,7 @@ describe("unified residual pan-delta planner", () => {
   });
 
   test("two identical child waiters joining a truncated parent start one child POST", async () => {
-    const west = makeItem("west", [-130, 30, -110, 45]);
+    const west = makeItem("west", [-122, 37, -120, 39]);
     const east = makeItem("east", [10, 30, 30, 45]);
     const world = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
     const eastView = [1500000, 3800000, 2800000, 5200000];
