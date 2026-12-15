@@ -458,6 +458,19 @@ test("a screen patch counts as painted only where the camera shows it", { skip }
   assert.ok(paintsOf(h, 2)[0].firstPaintMs <= seen.elapsedMs + 16);
 });
 
+test("sampled standalone worker automatically batches a wide stack", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t, { pagedNative: { pageSize: 256 } });
+  const scenes = Array.from({ length: 200 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    sources: scenes.map(s => s.url) });
+  await h.render(opts);
+  assert.equal(h.count("nativeView"), Math.ceil(scenes.length / 16));
+  const counters = await h.counters();
+  assertParity(h, counters, "automatic overview");
+  assert.equal(counters.pagedLedger.resident, 0);
+});
+
 test("standalone overview releases scratch, restyles and replays after context loss", { skip }, async t => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
   const h = await worker(t);

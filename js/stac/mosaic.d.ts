@@ -7,7 +7,7 @@ import { bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857Clamped as lonLatTo
 export { bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857 };
 export declare const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
 /** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
-export declare const MAX_MOSAIC_SCENES = 256;
+export declare const MAX_MOSAIC_SCENES = 1024;
 /** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
 export declare const MAX_SCENE_INPUTS = 16;
 export interface RasterBandInfo {

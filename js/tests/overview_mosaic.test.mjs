@@ -7,7 +7,7 @@ import { runInChrome, sandbox } from "./swiftshader.mjs";
 async function render(base) {
   const mod = (p) => import(new URL(p, base));
   const { NativeRenderer, GpuLedger, createTexture } = await mod("../host/gl_native.js");
-  const { readGrid, sampleSize } = await mod("../host/gl/viewport_stats.js");
+  const { drawGrid, sampleSize } = await mod("../host/gl/viewport_stats.js");
   const { POLL } = await mod("../host/abi.js");
   const { compileFormula } = await mod("../host/expr.js");
   const { NativeSession } = await mod("./raw_expr_harness.mjs");
@@ -55,7 +55,9 @@ async function render(base) {
     const { items, bbox } = wideFixture(count, {
       seamWidthDegrees: count === 16 ? undefined : (24 * (count === 170 ? 1 : 3)) / width,
     });
+    check(items.length === count && new Set(items.map(i => i.id)).size === count, "fixture count");
     const bounds = bboxTo3857(bbox);
+    const auto = batch === "auto";
     const bands = rgb ? 3 : 2;
     const files = items.flatMap((item, i) => Array.from({ length: bands }, (_, b) => file(item, i, b)));
     const session = new NativeSession(wasm, files, raw),
@@ -91,11 +93,10 @@ async function render(base) {
       vmax: 4000,
       gamma: 1.1,
     };
-    const overview = batch ? { maxBatchScenes: batch, scratchCap: 48 * 2 ** 20 } : null;
-    const submit = () =>
-      abi.submit(rgb ? "nativeMosaicRgb" : "nativeMosaic", args, { nearestFilter: true, overview });
-    let q = submit();
-    if (overview) r.beginOverview(q, bounds, width, height, !rgb);
+    const overview = auto ? "auto" : batch ? { maxBatchScenes: batch, scratchCap: 48 * 2 ** 20 } : null;
+    const submit = (camera = bounds) =>
+      abi.submit(rgb ? "nativeMosaicRgb" : "nativeMosaic", { ...args, bounds: camera }, { nearestFilter: true, overview });
+    let q, begins = 0, ledgerDiff = 0;
     const read = () => {
       r.draw(bounds, width, height, false, true);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer));
@@ -107,7 +108,7 @@ async function render(base) {
       expected = count,
       fetched = 0,
       uploaded = 0;
-    const start = performance.now();
+    let start;
     let grid, firstBatchMs;
     const rejected = (fn) => {
       try {
@@ -131,6 +132,11 @@ async function render(base) {
             fetched += part.length;
             break;
           }
+          case POLL.overviewBegin:
+            check(auto && rec.query === q && !r.overview, "unexpected strategy switch");
+            begins++;
+            r.beginOverview(q, bounds, width, height, !rgb);
+            break;
           case POLL.view:
           case POLL.gpuLayer:
             check((rec.code === POLL.gpuLayer) === raw, "wrong shader route");
@@ -162,6 +168,7 @@ async function render(base) {
           }
           case POLL.overviewBatchReady:
             check(!last && rec.query === q && rec.seq === ++batches, "batch order");
+            ledgerDiff = Math.max(ledgerDiff, Math.abs(rec.gpuBytes - r.gpuBytes));
             check(rec.gpuBytes === r.gpuBytes, `ledger ${rec.gpuBytes} vs ${r.gpuBytes}`);
             for (const scene of r.pagedScenes) check(scene.index === --expected, "canonical scene order");
             check(
@@ -200,16 +207,31 @@ async function render(base) {
       }
       throw Error("No completion");
     }
+    function zoomIn() {
+      const [w, s, e, n] = items[0].bbox;
+      const dx = (e - w) / 4, dy = (n - s) / 4;
+      const camera = bboxTo3857([w + dx, s + dy, e - dx, n - dy]);
+      const before = begins;
+      q = submit(camera);
+      pump();
+      check(begins === before && !r.publishedOverview && r.pagedScenes.length === 1, "zoom must use native");
+      check(abi.pagePoolStats().gpuBytes === r.gpuBytes, "native ledger drift");
+    }
+    if (auto) zoomIn();
+    fetched = uploaded = 0;
+    start = performance.now();
+    q = submit();
+    if (overview && !auto) r.beginOverview(q, bounds, width, height, !rgb);
     const stats = pump();
     const metrics = { uploaded, fetched, arena: stats.peakArenaBytes, firstBatchMs };
     if (overview) {
-      check(last && expected === 0 && batches >= Math.ceil(count / batch), "premature completion");
+      check(last && expected === 0 && batches >= Math.ceil(count / (auto ? 16 : batch)), "premature completion");
       read();
       oracle.set(data);
       metrics.coldMs = performance.now() - start;
       const warm = performance.now();
       q = submit();
-      r.beginOverview(q, bounds, width, height, !rgb);
+      if (!auto) r.beginOverview(q, bounds, width, height, !rgb);
       expected = count;
       last = false;
       batches = 0;
@@ -223,8 +245,9 @@ async function render(base) {
       const settled = r.gpuBytes;
       // Interrupt a warm replacement after the first strip. A stale ack or
       // paint must neither overwrite the previous image nor retain a pool.
-      const next = submit();
-      r.beginOverview(next, bounds, width, height, !rgb);
+      q = submit();
+      const next = q;
+      if (!auto) r.beginOverview(next, bounds, width, height, !rgb);
       pump(true);
       read();
       check(
@@ -234,8 +257,9 @@ async function render(base) {
       abi.supersedeActive();
       r.cancelOverview();
       check(abi.pagePoolStats().gpuBytes === r.gpuBytes, "supersession drift");
-      const replacement = submit();
-      r.beginOverview(replacement, bounds, width, height, !rgb);
+      q = submit();
+      const replacement = q;
+      if (!auto) r.beginOverview(replacement, bounds, width, height, !rgb);
       check(
         rejected(() => abi.acknowledgeOverview(next, 1)) && rejected(() => r.compositeOverview(next, 1)),
         "stale supersession",
@@ -256,8 +280,18 @@ async function render(base) {
       );
     } else {
       if (!rgb) {
-        grid = await readGrid(r, bounds, ...sampleSize(width, height), new AbortController().signal);
-        check(grid, "native grid unavailable");
+        // Synchronous reference readback, like the pixel oracle below. SwiftShader
+        // can exceed the interactive worker's five-second sample deadline.
+        const [w, h] = sampleSize(width, height);
+        const target = r.createClaimTarget(w, h);
+        check(target && r.drawsPaged, "native grid unavailable");
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+        drawGrid(r, bounds, w, h);
+        grid = new Uint8Array(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, grid);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        r.destroyClaimTarget(target);
+        check(!gl.getError(), "native sample readback");
       }
       // Render one scene at a time with the original native pass. CPU owns
       // first-valid selection, completely independently of the batch stencil.
@@ -270,11 +304,15 @@ async function render(base) {
       }
       r.pagedScenes = scenes;
     }
+    if (auto) {
+      check(begins === 4, "one overview begin per wide query");
+      zoomIn();
+    }
     const peak = r.peakGpuBytes;
     r.dispose();
     session.dispose();
     check(r.gpuBytes === width * height * 8, "renderer leak " + r.gpuBytes);
-    return { oracle, grid, peak, batches, ...metrics };
+    return { oracle, grid, peak, batches, ledgerDiff, ...metrics };
   }
   const results = [];
   for (const [count, batch, raw, rgb] of [
@@ -283,6 +321,7 @@ async function render(base) {
     [64, 3, true, true],
     [170, 16, true, false],
     [256, 16, true, false],
+    [1024, "auto", true, false],
   ]) {
     const native = await run(count, 0, raw, rgb);
     const { oracle, grid, ...metrics } = await run(count, batch, raw, rgb);
@@ -319,6 +358,7 @@ test("WASM overview batches match independent WebGL2 scene contributions", { tim
     t.diagnostic(JSON.stringify(row));
     assert.equal(row.uncovered, 0);
     assert.equal(row.different, 0);
+    assert.equal(row.ledgerDiff, 0);
     assert.ok(row.peak < 100 * 2 ** 20);
   }
 });

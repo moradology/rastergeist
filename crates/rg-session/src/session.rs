@@ -1348,9 +1348,10 @@ impl Session {
         let restarted = self.held_incarnation != self.engine.run_incarnation();
         let stale = match r.tag {
             PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
-            PollTag::OverviewBatchReady | PollTag::NativeStrip | PollTag::NativeBandStrip => {
-                active != Some(q) || restarted
-            }
+            PollTag::OverviewBegin
+            | PollTag::OverviewBatchReady
+            | PollTag::NativeStrip
+            | PollTag::NativeBandStrip => active != Some(q) || restarted,
             // A finished or superseded query's pixels still belong to it (the host routes by
             // id); only a restart under the same id makes them pre-restart garbage.
             PollTag::Emit => restarted && active == Some(q),
@@ -1402,6 +1403,13 @@ impl Session {
         }
         self.decode_attachment = None;
         let action = self.engine.poll_held(budget);
+        if matches!(action, Action::Yield) && self.engine.take_overview_begin() {
+            return PollRecord {
+                tag: PollTag::OverviewBegin,
+                query: self.query_hint(),
+                payload: Payload::None,
+            };
+        }
         if matches!(action, Action::Yield)
             && budget.0 > 0
             && let Some((seq, last, bytes)) = self.engine.overview_ready()

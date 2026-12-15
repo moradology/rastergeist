@@ -16,7 +16,8 @@
 //! and height (u32 each) and 16 column-major f64 Mercator-to-clip coefficients before
 //! the submit kind. Bit 4 appends the two lists of per-scene value and key program bytes
 //! to the options before the submit kind. Bit 5 appends overview scratch bytes (u64)
-//! and maximum batch scenes (u32). Command 76 acknowledges a query and sequence (two u32).
+//! and maximum batch scenes (u32). Bit 6 instead requests automatic strategy selection.
+//! Command 76 acknowledges a query and sequence (two u32).
 //! See [`encode_cmd`] for variant layouts;
 //! it is the executable specification.
 //!
@@ -243,7 +244,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
             let flags = r.u32()?;
-            if flags & !63 != 0 {
+            if flags & !127 != 0 || flags & 96 == 96 {
                 return err("unknown submit flags");
             }
             let projection = if flags & 4 != 0 {
@@ -265,7 +266,9 @@ fn decode(r: &mut Rd) -> R<Cmd> {
                 (vec![], vec![])
             };
             let options = SubmitOptions {
-                mosaic_strategy: if flags & 32 != 0 {
+                mosaic_strategy: if flags & 64 != 0 {
+                    rg_exec::MosaicStrategy::Auto
+                } else if flags & 32 != 0 {
                     rg_exec::MosaicStrategy::Overview {
                         scratch_cap: r.u64()?,
                         max_batch_scenes: r.u32()? as usize,
@@ -1004,7 +1007,11 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             | u32::from(o.projection.is_some()) << 2
             | u32::from(!o.lut_opaque) << 3
             | u32::from(!o.scene_values.is_empty() || !o.scene_keys.is_empty()) << 4
-            | u32::from(o.mosaic_strategy != rg_exec::MosaicStrategy::Native) << 5,
+            | u32::from(matches!(
+                o.mosaic_strategy,
+                rg_exec::MosaicStrategy::Overview { .. }
+            )) << 5
+            | u32::from(o.mosaic_strategy == rg_exec::MosaicStrategy::Auto) << 6,
     );
     if let Some(p) = o.projection {
         w.u32(p.viewport[0]).u32(p.viewport[1]);

@@ -320,7 +320,7 @@ function normalizeDiskCacheBytes(bytes) {
 }
 
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
-export const MAX_MOSAIC_SCENES = 256;
+export const MAX_MOSAIC_SCENES = 1024;
 
 /**
  * Validate `mosaic` scenes (bottom first). Each scene is a URL string, `{ url, band?, bounds3857? }`
@@ -1148,7 +1148,7 @@ export class RastergeistClient {
       if (composite.op) msg.composite = composite;
     }
     if (scenes && !rgb && !msg.composite && opts.viewportStats === "sampled") msg.viewportStats = "sampled";
-    if (scenes && !msg.composite && opts.overview && (rgb || msg.viewportStats === "sampled")) {
+    if (scenes && !msg.composite && opts.overview !== undefined && (rgb || msg.viewportStats === "sampled")) {
       msg.overview = opts.overview;
     }
     if (scenes) msg.scenes = scenes;

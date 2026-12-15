@@ -65,6 +65,7 @@ fn camera_tile_mode(
 /// the host draws from; the caller turns it into `Action::NativeView`.
 pub(crate) enum StepOutcome {
     CodecHeaders,
+    OverviewBegin,
     /// Planning continues on the next step. `cost` is the budget spent.
     Pending {
         cost: u64,
@@ -426,7 +427,7 @@ impl Engine {
                                     .all(|b| self.sources.geometry_confirmed(b.source));
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
-                            if self.cfg.gpu_expr && !planner.meshes().is_empty() {
+                            let views = if self.cfg.gpu_expr && !planner.meshes().is_empty() {
                                 let lut_opaque = limits.lut_opaque;
                                 let views: Option<Vec<_>> = planner
                                     .meshes()
@@ -492,37 +493,84 @@ impl Engine {
                                         })
                                     })
                                     .collect();
-                                if let Some(views) = views
-                                    && views.iter().all(|v| {
+                                views.filter(|views| {
+                                    views.iter().all(|v| {
                                         v.expr.inputs.iter().map(|b| b.dtype).eq(views[0]
                                             .expr
                                             .inputs
                                             .iter()
                                             .map(|b| b.dtype))
-                                    })
-                                    && views.iter().map(|v| v.group).collect::<BTreeSet<_>>().len()
+                                    }) && views
+                                        .iter()
+                                        .map(|v| v.group)
+                                        .collect::<BTreeSet<_>>()
+                                        .len()
                                         == views.len()
-                                {
-                                    let raw = match self.residency.plan_bands(
-                                        q.id,
-                                        views,
-                                        true,
+                                })
+                            } else {
+                                None
+                            };
+                            if *strategy == MosaicStrategy::Auto {
+                                let wide = !*analytics
+                                    && projection.is_none()
+                                    && self.ledger_residency
+                                    && self.residency.is_paged()
+                                    && overview::exceeds_native_budget(
+                                        planner.meshes(),
+                                        views.as_deref(),
                                         limits,
                                         display,
+                                        self.last_rendered.as_ref().is_some_and(|r| r.overview),
                                         self.native_gpu_bytes,
-                                        layout.view.row_streaming,
-                                    ) {
-                                        Ok(raw) => raw,
-                                        Err(e) => {
-                                            break 'step Err(PlanError::ResidencyOverflow {
-                                                needed: e.needed,
-                                                cap: e.cap,
-                                            });
-                                        }
-                                    };
-                                    stage.mosaic_raw_work = Some(raw.work);
-                                    manifest = Some((0, Some(Action::GpuLayer(raw.manifest))));
+                                    );
+                                *strategy = if wide {
+                                    MosaicStrategy::Overview {
+                                        scratch_cap: overview::SCRATCH,
+                                        max_batch_scenes: 16,
+                                    }
+                                } else {
+                                    MosaicStrategy::Native
+                                };
+                                if let Some(Target::Mosaic {
+                                    strategy: retry, ..
+                                }) = &mut q.retry_target
+                                {
+                                    *retry = *strategy;
                                 }
+                                if wide {
+                                    have.clear();
+                                    let mut cursor = overview::Cursor::new(&stage.target)
+                                        .expect("eligible mosaic");
+                                    cursor.begin_pending = true;
+                                    q.overview = Some(cursor);
+                                    if let Some(rendered) = &mut q.rendered {
+                                        rendered.overview = true;
+                                    }
+                                    self.residency.clear();
+                                    // Generation change restarts the fit on the first range.
+                                    return StepOutcome::OverviewBegin;
+                                }
+                            }
+                            if let Some(views) = views {
+                                let raw = match self.residency.plan_bands(
+                                    q.id,
+                                    views,
+                                    true,
+                                    limits,
+                                    display,
+                                    self.native_gpu_bytes,
+                                    layout.view.row_streaming,
+                                ) {
+                                    Ok(raw) => raw,
+                                    Err(e) => {
+                                        break 'step Err(PlanError::ResidencyOverflow {
+                                            needed: e.needed,
+                                            cap: e.cap,
+                                        });
+                                    }
+                                };
+                                stage.mosaic_raw_work = Some(raw.work);
+                                manifest = Some((0, Some(Action::GpuLayer(raw.manifest))));
                             }
                             if stage.mosaic_raw_work.is_none() {
                                 limits.deferred_scenes = stage.deferred_scenes;

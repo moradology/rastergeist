@@ -35,7 +35,7 @@ const GAP_CLOUD_UNKNOWN = 15;
 // Under "cloud", a scene this many days older than the newest is worth half as much.
 const CLOUD_AGE_HALF_WEIGHT_DAYS = 3650;
 /** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
-export const MAX_MOSAIC_SCENES = 256;
+export const MAX_MOSAIC_SCENES = 1024;
 /** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
 export const MAX_SCENE_INPUTS = 16;
 export function bboxesIntersect(a, b) {

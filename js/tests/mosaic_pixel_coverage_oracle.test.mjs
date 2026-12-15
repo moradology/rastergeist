@@ -50,6 +50,7 @@ async function render(base, measure, width, height) {
     const start = performance.now();
     // Longitude is linear in Mercator. The seam starts exactly at width/2.
     const { items, bbox, options } = wideFixture(count, { seamWidthDegrees: 24 * 3 / width });
+    if (items.length !== count) throw Error("Wrong fixture count");
     const catalog = new LazyStacCatalog();
     catalog.addItems(omit ? items.filter(item => !/^z13-\d+-0$/.test(item.id)) : items);
     const bounds = bboxTo3857(bbox);
@@ -78,7 +79,7 @@ async function render(base, measure, width, height) {
     }
     return { layers, ...stats, ms: performance.now() - start };
   }
-  const result = { complete: [64, 170, 256].map(count => shoot(count)), missing: shoot(64, true) };
+  const result = { complete: [64, 170, 256, 1000, 1024].map(count => shoot(count)), missing: shoot(64, true) };
   r.dispose();
   return result;
 }
@@ -113,6 +114,6 @@ test("SwiftShader wide UTM mosaics cover every pixel and expose a three-pixel se
     assert.deepEqual(stats, { layers, uncovered: run * height, gap: run / width,
       maxRowRun: run, maxColumnRun: run ? height : 0 });
   }
-  result.complete.forEach((stats, i) => check(stats, [64, 170, 256][i], 0));
+  result.complete.forEach((stats, i) => check(stats, [64, 170, 256, 1000, 1024][i], 0));
   check(result.missing, 56, 3);
 });

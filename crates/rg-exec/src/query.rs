@@ -2358,8 +2358,9 @@ impl Engine {
         )
     }
 
-    /// A standalone host may opt into bounded batches after discarding its
-    /// native pools. Exact analytics and projected views stay native.
+    /// Standalone hosts may select automatic batching and handle OverviewBegin,
+    /// or discard native pools up front for an explicit overview. Exact analytics
+    /// and projected views stay native.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_native_mosaic_with_strategy(
         &mut self,
@@ -2525,6 +2526,7 @@ impl Engine {
             camera,
             scenes,
             admitted_from: 0,
+            strategy: MosaicStrategy::Native,
             ..
         }) = &q.phase
         else {

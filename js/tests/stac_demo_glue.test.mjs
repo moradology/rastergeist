@@ -296,15 +296,14 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.ok(!SCRIPT.includes("style.visibility"));
   });
 
-  for (const count of [170, 256]) {
-    test(`wide Auto budgets ${count} four-zone scenes and learns mapped cost on refresh`, async () => {
+  for (const count of [170, 256, 1024]) {
+    test(`wide Auto retains ${count} four-zone scenes regardless of last batch cost`, async () => {
       // The fixture extends 24 degrees east of the wide Tahoe camera.
       const p = await mount("?preset=wide", { gpuBudgetBytes: 512 << 20, size: { width: 5600, height: 2200 } });
       const { items } = wideFixture(count);
       for (const call of p.net.calls) call.respond(items);
       await flush();
-      const admitted = Math.min(count, 173); // 390.94 MiB available, 2.25 MiB per NDVI root
-      assert.equal(p.worker.renders().at(-1).scenes.length, admitted);
+      assert.equal(p.worker.renders().at(-1).scenes.length, count);
       assert.equal(p.$("crsBadge").textContent.split(" + ").length, 4);
       p.worker.emit({ type: "done", viewportId: p.client.renderId,
         proof: { gpuBytes: 511 << 20, paged: { mappedBytes: 400 << 20 }, pagedLedger: { mapped: 1600 } },
@@ -312,8 +311,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
       p.set("maxCloud", 24);
       p.frame();
       await flush();
-      const expected = Math.floor(((511 << 20) - 5600 * 2200 * 8) * 15 / 16 / ((400 << 20) / admitted));
-      assert.equal(p.worker.renders().at(-1).scenes.length, expected);
+      assert.equal(p.worker.renders().at(-1).scenes.length, count);
     });
   }
 
@@ -393,7 +391,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     }
   });
 
-  test("Auto explains when even one root cannot fit the viewport", async () => {
+  test("Auto explains when the drawable alone exhausts the GPU budget", async () => {
     const p = await mount("", { gpuBudgetBytes: 32 << 20, size: { width: 4096, height: 1024 } });
     for (const call of p.net.calls) {
       call.respond(TAHOE_ITEMS);
@@ -403,15 +401,13 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.match(p.status(), /GPU budget too small/);
   });
 
-  test("Auto retries a native IFD budget miss with fewer scenes and stops at one", async () => {
+  test("Auto surfaces budget errors without dropping scenes or retrying", async () => {
     const p = await boot();
     const fail = () => p.worker.emit({ type: "error", viewportId: p.client.renderId,
       message: "Native mosaic unavailable: plan error: no common IFD fits the native GPU budget" });
     fail();
-    assert.equal(p.worker.renders().at(-1).scenes.length, 1);
-    assert.equal(p.$("alert").hidden, true);
-    fail();
-    assert.equal(p.worker.renders().length, 2);
+    assert.equal(p.worker.renders().length, 1);
+    assert.equal(p.worker.renders().at(-1).scenes.length, 2);
     assert.match(p.$("alert").textContent, /no common IFD/);
   });
 
