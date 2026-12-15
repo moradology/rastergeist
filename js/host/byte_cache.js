@@ -419,6 +419,12 @@ export function createByteCache(options = {}, env = globalThis) {
       rows = await db.lookupCandidates(key, v.versionKey, lo, lookbackHex, hi);
       validator = v.validator;
       isStrong = v.strong;
+      const cl = rows.find(r => r.completeLength != null)?.completeLength;
+      if (cl != null && cl > start && targetEnd > cl &&
+          rows.every(r => r.completeLength == null || r.completeLength === cl)) {
+        targetEnd = cl;
+        hi = hex64(targetEnd);
+      }
     } else {
       const fresh = await db.lookupFreshCandidates(key, lo, lookbackHex, hi, now());
       if (!fresh) return null;
