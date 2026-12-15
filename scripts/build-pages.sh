@@ -70,7 +70,7 @@ for path, modules in [
     (Path("dist/host/gl/scene_geometry.js"), ["./programs.js", "./manifest_codec.js"]),
     (Path("dist/host/gl/raw_pass.js"), ["./programs.js", "./expr_glsl.js", "./shader_cache.js"]),
     (Path("dist/host/gl/programs.js"), ["./expr_glsl.js","./stack.js"]),
-    (Path("dist/host/gl/overview.js"), ["../quality.js", "./coverage.js", "./programs.js", "./viewport_stats.js", "./gl_scope.js"]),
+    (Path("dist/host/gl/overview.js"), ["../../stac/admission.js", "../quality.js", "./coverage.js", "./programs.js", "./viewport_stats.js", "./gl_scope.js"]),
     (Path("dist/host/gl/viewport_stats.js"), ["./gl_scope.js"]),
     (Path("dist/host/gl/page_pool.js"), ["./programs.js", "./manifest_codec.js", "./gl_scope.js"]),
     (Path("dist/host/gl/paged_view.js"), ["../../geo/mercator.js", "./programs.js", "./manifest_codec.js",
