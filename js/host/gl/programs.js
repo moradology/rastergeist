@@ -410,6 +410,19 @@ const fragmentPosition = `bool fragmentPosition(vec2 pixel, vec2 screen, vec2 dx
   return true;
 }`;
 
+// Shared fragment body. Keep the continuous lookup visible to native_aniso's probe.
+export const SCALAR_STYLE_GLSL = `if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) discard;
+    vec4 c = lutColor(int(r));
+    if (c.a <= 0.) discard;
+    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
+  } else {
+    vec4 c = lutColor(rampIndex(value));
+    if (c.a <= 0.) discard;
+    color = vec4(mix(u_bg,c.rgb,c.a),1.);
+  }`;
+
 // Paged data passes of the standalone renderer: one fragment resolves the fine level, its
 // row frontier and the root fallback, so the scene is one draw and each pixel one write.
 const pagedData = (stack) => `#version 300 es
@@ -426,12 +439,15 @@ uniform vec2 u_ramp;
 uniform vec3 u_bg;
 uniform int u_max_taps;
 uniform bool u_bilinear, u_discrete;
-uniform bool u_sample_grid;
+uniform int u_output_mode; // 0 display, 1 nearest stats, 2 filtered Overview
 out vec4 color;
 ${COLOR_LOOKUP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
 ${pagedScalarSampling(stack)}
 ${fragmentPosition}
+vec4 packedFloat(uint bits) {
+  return vec4((uvec4(bits) >> uvec4(0,8,16,24)) & 255u) / 255.;
+}
 void main() {
   // Derivatives must be evaluated before the non-uniform level walk.
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
@@ -441,26 +457,20 @@ void main() {
   if (!fragmentPosition(v_px, v_screen, dx, dy, q)) discard;
   // A grid point samples the finest resident texel, before stretch or filtering.
   // Preserve footprint precedence even for nodata. White (NaN) is outside all scenes.
-  if (u_sample_grid) { dx = vec2(0.); dy = vec2(0.); }
-  int state = sampleLevels(q, dx, dy, !u_sample_grid && u_bilinear && !u_discrete, value, l, blend);
-  if (u_sample_grid) {
+  bool sampleGrid = u_output_mode == 1;
+  if (sampleGrid) { dx = vec2(0.); dy = vec2(0.); }
+  int state = sampleLevels(q, dx, dy, !sampleGrid && u_bilinear && !u_discrete, value, l, blend);
+  if (sampleGrid) {
     uint bits = state == PRESENT && !isnan(value) && !isinf(value) ? floatBitsToUint(value) : 0x7f800000u;
-    color = vec4((uvec4(bits) >> uvec4(0,8,16,24)) & 255u) / 255.;
+    color = packedFloat(bits);
     return;
   }
   // Nothing resident under this fragment: the cleared background stays.
   if (state != PRESENT) discard;
-  if (u_discrete) {
-    float r = floor(value + 0.5);
-    if (r < 0. || r > 255.) discard;
-    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
-    if (c.a <= 0.) discard;
-    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
-    return;
-  }
-  vec4 c = lutColor(rampIndex(value));
-  if (c.a <= 0.) discard;
-  color = vec4(mix(u_bg,c.rgb,c.a),1.);
+  if (isnan(value) || isinf(value)) discard;
+  ${SCALAR_STYLE_GLSL}
+  // Only visible values may claim stencil, including when a LUT has holes.
+  if (u_output_mode == 2) color = packedFloat(floatBitsToUint(value));
 }`;
 const pagedRgbaData = `#version 300 es
 precision highp float;

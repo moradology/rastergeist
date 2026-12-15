@@ -328,6 +328,25 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.worker.of("cancelViewportStats").at(-1)?.viewportId, viewportId);
   });
 
+  test("instant scalar Overview Auto preserves sampled HUD, precision and timing", async () => {
+    const p = await boot();
+    const emit = m => p.worker.emit({ viewportId: p.client.renderId, qid: 1, ...m });
+    emit({ type: "done", stats: {}, firstPaintMs: 12, elapsedMs: 80 });
+    const sketch = { sampleWidth: 2, sampleHeight: 1, valid: 2, invalid: 0, min: 0, max: 1,
+      p2: .12345678, p50: .5, p98: .98765432, bins: [] };
+    emit({ type: "viewportSample", sketch });
+    p.$("autoStretchBtn").onclick();
+    const bins = Array(64).fill(0);
+    bins[0] = bins[63] = 1;
+    emit({ type: "nativeStyled", applied: true, styleMs: .02, gets: 0, uploads: 0, rows: 0, bins });
+    assert.deepEqual(p.client.sketch.bins, bins);
+    assert.equal(Number(p.$("vmin").value), sketch.p2);
+    assert.equal(Number(p.$("vmax").value), sketch.p98);
+    assert.equal(p.$("mTime").textContent, "12 / 80 ms");
+    assert.match(p.$("statsLine").textContent, /P50 0.5/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+  });
+
   test("Overview style ack never fabricates counters and failed replay clears the HUD", async () => {
     const p = await boot();
     const viewportId = p.client.renderId;

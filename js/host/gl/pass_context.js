@@ -51,7 +51,7 @@ export class PassContext {
   beginFrame(frameUniforms = {}) {
     this.activePass = null;
     this.frameUniforms = {
-      sampleGrid: Boolean(frameUniforms.sampleGrid),
+      outputMode: frameUniforms.sampleGrid ? 1 : frameUniforms.packScalar ? 2 : 0,
       scale: frameUniforms.scale ? [frameUniforms.scale[0], frameUniforms.scale[1]] : null,
       viewport: frameUniforms.viewport
         ? [frameUniforms.viewport[0], frameUniforms.viewport[1], frameUniforms.viewport[2], frameUniforms.viewport[3]]
@@ -109,9 +109,9 @@ export class PassContext {
     const state = this.stateFor(pass);
     const u = this.frameUniforms;
 
-    if (pass.u_sample_grid != null && state.sampleGrid !== u.sampleGrid) {
-      state.sampleGrid = u.sampleGrid;
-      gl.uniform1i(pass.u_sample_grid, +u.sampleGrid);
+    if (pass.u_output_mode != null && state.outputMode !== u.outputMode) {
+      state.outputMode = u.outputMode;
+      gl.uniform1i(pass.u_output_mode, u.outputMode);
     }
     const scale = opts?.scale ?? u.scale;
     if (scale && pass.u_scale != null && !sameVec(state.scale, scale)) {

@@ -36,6 +36,38 @@ async function render(base) {
 
   const background = 0xff170f0b;
 
+  // A finite top scene overflows the filter sum at 8:1 minification.
+  // Its fragments must leave stencil open to the lower scene in both paths.
+  {
+    const { mosaicStack, encodeR32ui } = await mod("./paged_harness.mjs");
+    const r = new NativeRenderer(gl, (...a) => createTexture(gl, ...a), caps);
+    const bounds = [0, -32, 32, 0];
+    const stack = mosaicStack(2);
+    r.layer("mosaic", "b0");
+    r.style(0, 255, false, lut);
+    r.beginOverview(1, bounds, 4, 4);
+    r.manifest(stack.manifest);
+    for (const [desc, words] of stack.strips) {
+      words.fill(encodeR32ui(desc[10] ? 2e38 : 7));
+      r.upload(desc, words);
+    }
+    const pixels = new Uint32Array(16);
+    const checkRed = (red, label) => {
+      gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(pixels.buffer));
+      check(pixels.every(v => (v & 255) === red), label + " " + pixels[0].toString(16));
+    };
+    r.drawDirect(bounds, 4, 4, false, performance.now());
+    checkRed(255, "finite nearest control");
+    r.style(0, 255, true, lut);
+    r.drawDirect(bounds, 4, 4, false, performance.now());
+    checkRed(7, "direct filter overflow");
+    r.compositeOverview(1, 1, true);
+    r.publishOverview(1);
+    r.draw(bounds, 4, 4, false, true);
+    checkRed(7, "Overview filter overflow");
+    r.dispose();
+  }
+
   // Place a real U16 TIFF around each STAC polygon in its own UTM zone.
   // Leave overlapping margins with nodata cutouts to expose cross-batch order.
   function file({ bbox: [w, s, e, n], properties }, index, band) {
@@ -77,7 +109,34 @@ async function render(base) {
     );
     r.layer("wide", "utm", rgb);
     r.setScenes(items.map((i) => i.id));
-    r.style(-1, 1, false, lut);
+    const bilinear = count === 16;
+    const initial = () => r.style(-1, 1, bilinear, lut);
+    const alternate = lut.map((v, i) => i % 4 === 3 ? 160 : 255 - v);
+    const restyle = () => {
+      r.style(-.35, .25, bilinear, alternate);
+      if (!r.overview) r.restylePublishedOverview();
+    };
+    function checkState(work) {
+      const marker = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, marker);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.colorMask(false, true, false, true);
+      const dither = gl.isEnabled(gl.DITHER);
+      try {
+        work();
+        check(gl.isEnabled(gl.DITHER) === dither, "Overview leaked dither state");
+        check(gl.getParameter(gl.COLOR_WRITEMASK).join() === "false,true,false,true", "Overview leaked color mask");
+        check(gl.getParameter(gl.ACTIVE_TEXTURE) === gl.TEXTURE3, "Overview leaked active unit");
+        gl.activeTexture(gl.TEXTURE1);
+        check(gl.getParameter(gl.TEXTURE_BINDING_2D) === marker, "Overview leaked unit 1 binding");
+      } finally {
+        gl.deleteTexture(marker);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.colorMask(true, true, true, true);
+      }
+    }
+    initial();
     if (raw) r.enableRaw();
     abi.setPagedNative(true, 256);
     abi.setNativeGpuBudget(cap);
@@ -100,7 +159,7 @@ async function render(base) {
     };
     const overview = auto ? "auto" : batch ? { maxBatchScenes: batch, scratchCap: 48 * 2 ** 20 } : null;
     const submit = (camera = bounds) =>
-      abi.submit(rgb ? "nativeMosaicRgb" : "nativeMosaic", { ...args, bounds: camera }, { nearestFilter: true, overview });
+      abi.submit(rgb ? "nativeMosaicRgb" : "nativeMosaic", { ...args, bounds: camera }, { nearestFilter: !bilinear, overview });
     let q, begins = 0, ledgerDiff = 0;
     const read = (liveOnly = false) => {
       if (liveOnly) r.drawDirect(bounds, width, height, false, performance.now());
@@ -115,7 +174,7 @@ async function render(base) {
       fetched = 0,
       uploaded = 0;
     let start;
-    let grid, firstBatchMs;
+    let grid, firstBatchMs, styled, transparent;
     const rejected = (fn) => {
       try {
         fn();
@@ -250,7 +309,7 @@ async function render(base) {
                 if (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === this.overview.image.fbo) taps = this.maxTaps;
                 return direct.apply(this, args);
               };
-              r.compositeOverview(q, rec.seq, rec.last);
+              checkState(() => r.compositeOverview(q, rec.seq, rec.last));
               delete r.drawDirect;
               check(taps === 24 && r.maxTaps === 1, "permanent draw must isolate adaptive taps");
               r.maxTaps = 24;
@@ -258,10 +317,15 @@ async function render(base) {
             if (progressive && batches <= 2) {
               read();
               check(data.every((v, i) => v === locked[i]), "batch flickered on completion");
+              if (batches === 2) {
+                restyle();
+                read();
+                check(data.some((v, i) => v !== locked[i]), "completed batches did not restyle");
+              }
             }
             if (rec.last) {
               const sample = r.publishOverview(q);
-              if (grid) check(grid.every((v, i) => v === sample.bytes[i]), "warm replay changed samples");
+              if (grid && !r.discrete) check(grid.every((v, i) => v === sample.bytes[i]), "warm replay changed samples");
               grid ??= sample?.bytes;
             } else
               check(
@@ -313,9 +377,53 @@ async function render(base) {
       oracle.set(data);
       metrics.coldMs = performance.now() - start;
       const warm = performance.now();
-      // Make the old publication unmistakable under a replay of the same sources.
       const progressive = count === 16;
       if (progressive) {
+        restyle();
+        read();
+        styled = data.slice();
+        // An incompatible scalar replacement must not restyle the retained winners.
+        const before = r.gpuBytes;
+        const replacement = lut.slice();
+        replacement[3] = 0;
+        r.style(0, 255, false, replacement, true);
+        checkState(() => r.beginOverview(q, bounds, width, height));
+        checkState(() => read());
+        const frozen = r.publishedLut;
+        check(frozen && data.every((v, i) => v === styled[i]), "scalar replacement changed retained pixels");
+        r.cancelOverview();
+        read();
+        check(data.every((v, i) => v === styled[i]), "cancel changed retained style");
+        check(r.gpuBytes === before + lut.byteLength && abi.pagePoolStats().gpuBytes === r.gpuBytes,
+          "retained LUT ledger drift");
+        r.style(50, 100, false, lut);
+        r.createClaimTarget = () => null;
+        checkState(() => check(rejected(() => r.beginOverview(q, bounds, width, height)),
+          "replacement allocation should fail"));
+        delete r.createClaimTarget;
+        read();
+        check(r.publishedLut === frozen && data.every((v, i) => v === styled[i]), "failed replay changed retained style");
+        // An empty RGB replacement must neither reinterpret nor recolor the scalar base.
+        r.layer("wide", "rgb", true);
+        r.style(100, 4000, false, null);
+        r.beginOverview(q, bounds, width, height);
+        read();
+        check(data.every((v, i) => v === styled[i]), "RGB stretch changed the scalar publication");
+        r.cancelOverview();
+        r.layer("wide", "utm", false);
+        // Alpha byte zero is not a coverage mask. Check zero, outside,
+        // and discrete rounding/range before replacing the base with magenta.
+        r.style(0, 255, false, lut, true);
+        r.restylePublishedOverview(); // Synthetic fixture below replaces the packed image too.
+        gl.bindTexture(gl.TEXTURE_2D, r.publishedOverview.tex);
+        const values = new Float32Array([0, 0, 1.6, 256]);
+        new Uint32Array(values.buffer)[1] = 0xffffffff;
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(values.buffer));
+        read();
+        check(data[0] === 0xffb4ff00 && data[1] === background &&
+          data[2] === 0xffb4fd02 && data[3] === background, "scalar sentinel or discrete lookup");
+        initial();
+        r.publishedOverview.scalar = false; // the magenta fixture is ordinary RGBA
         gl.bindTexture(gl.TEXTURE_2D, r.publishedOverview.tex);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE,
           new Uint8Array(data.fill(prior).buffer));
@@ -328,6 +436,12 @@ async function render(base) {
       batches = 0;
       pump(false, progressive);
       read();
+      if (progressive) {
+        check(data.every((v, i) => v === styled[i]), "mid-stream and published restyles differ");
+        initial();
+        r.restylePublishedOverview();
+        read();
+      }
       metrics.warmMs = performance.now() - warm;
       check(
         data.every((v, i) => v === oracle[i]),
@@ -400,6 +514,51 @@ async function render(base) {
       }
       r.pagedScenes = scenes;
     }
+    if (!raw) {
+      restyle();
+      read();
+      styled = data.slice();
+      check(styled.some((v, i) => v !== oracle[i]), "paged restyle control had no effect");
+    }
+    if (count === 16) {
+      if (!overview) {
+        restyle();
+        read();
+        styled = data.slice();
+      }
+      check(styled.some((v, i) => v !== oracle[i]), "restyle control had no effect");
+      // Rebuild with holes in the continuous LUT. Transparent top scenes
+      // must leave stencil open for the next visible scene, even across batches.
+      const holes = lut.map((v, i) => i % 4 === 3 && (i >> 2) % 3 === 0 ? 0 : v);
+      r.style(-1, 1, bilinear, holes);
+      if (overview) {
+        q = submit();
+        r.beginOverview(q, bounds, width, height, true);
+        expected = count;
+        last = false;
+        batches = 0;
+        pump();
+      }
+      read();
+      transparent = data.slice();
+      check(transparent.some((v, i) => v !== background && v !== oracle[i]), "no lower scene exposed");
+    }
+    let discrete;
+    if (count === 16) {
+      // Real fractional categories from TIFF samples, with transparent indices
+      // and overlapping donors in separate batches.
+      r.style(0, 1, false, lut.map((v, i) => i % 4 === 3 && (i >> 2) % 5 === 0 ? 0 : v), true);
+      q = abi.submit("nativeMosaic", { ...args, ir: formula("x/16") },
+        { nearestFilter: true, overview, lutOpaque: false });
+      if (overview) r.beginOverview(q, bounds, width, height);
+      expected = count;
+      last = false;
+      batches = 0;
+      pump();
+      read();
+      discrete = data.slice();
+      check(new Set(discrete).size > 50 && discrete.includes(background), "discrete control lacks categories or holes");
+    }
     if (auto) {
       check(begins === 4, "one overview begin per wide query");
       zoomIn();
@@ -408,7 +567,7 @@ async function render(base) {
     r.dispose();
     session.dispose();
     check(r.gpuBytes === width * height * 8, "renderer leak " + r.gpuBytes);
-    return { oracle, grid, peak, batches, ledgerDiff, ...metrics };
+    return { oracle, grid, styled, transparent, discrete, peak, batches, ledgerDiff, ...metrics };
   }
   const results = [];
   for (const [count, batch, raw, rgb, height = 900] of [
@@ -421,7 +580,13 @@ async function render(base) {
     [1024, "auto", true, false],
   ]) {
     const native = await run(count, 0, raw, rgb, height);
-    const { oracle, grid, ...metrics } = await run(count, batch, raw, rgb, height);
+    const { oracle, grid, styled, transparent, discrete, ...metrics } = await run(count, batch, raw, rgb, height);
+    if (!raw) check(styled.every((v, i) => v === native.styled[i]), "paged restyle differs from direct");
+    if (count === 16) {
+      check(styled.every((v, i) => v === native.styled[i]), "filtered NDVI restyle differs from direct");
+      check(discrete.every((v, i) => v === native.discrete[i]), "discrete accumulation differs from direct");
+      check(transparent.every((v, i) => v === native.transparent[i]), "transparent LUT replay differs from direct");
+    }
     if (!rgb)
       check(
         grid.length === native.grid.length && grid.every((v, i) => v === native.grid[i]),
