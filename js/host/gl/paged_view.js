@@ -402,27 +402,43 @@ export class PagedView {
    * right)` lists, per world copy of a scene, the planes [a, b, c] bounding the view in the
    * scene's origin-relative coordinates (see boundsRegion in ./coverage.js).
    */
-  stripVisible(desc, region) {
+  stripVisible(desc, region, coverage = null) {
     if (!this.drawsPaged) return false;
+    let visible = false;
     const [, , ifd, tx, ty, start, count, w] = desc, id = desc[10];
     for (const scene of this.pagedScenes) {
-      let level;
+      let level, rows = count;
       if (this.gpuLayer) {
         const binding = scene.rawLayer?.bindings.find(b => b.poolId === id);
-        level = binding ? scene.levels[binding.windows.findIndex(win => win.ifd === ifd)] : undefined;
+        const index = binding?.windows.findIndex(win => win.ifd === ifd);
+        level = scene.levels[index];
+        if (this.overview && level) {
+          // An expression cannot paint until all its inputs have matching ready rows.
+          const x = tx * level.tile[0], y = ty * level.tile[1] + start;
+          for (const b of scene.rawLayer.bindings) {
+            rows = this.pools.get(b.poolId).tileRows(b.windows[index].ifd, x, y, x + w, y + rows, 0);
+            if (!rows) break;
+          }
+          if (!rows) continue;
+        }
       } else if (scene.group === (id ?? this.paged.group)) {
         level = scene.levels.find(l => l.ifd === ifd);
       }
       if (!level) continue;
       const u0 = (tx * level.tile[0] - level.anchor[0] - level.phase[0]) / level.scale[0];
       const v0 = (ty * level.tile[1] + start - level.anchor[1] - level.phase[1]) / level.scale[1];
-      const rect = [u0, v0, u0 + w / level.scale[0], v0 + count / level.scale[1]];
+      const rect = [u0, v0, u0 + w / level.scale[0], v0 + rows / level.scale[1]];
       const [left, , right] = scene.bbox;
       for (const planes of region(scene.origin[0], scene.origin[1], left, right)) {
-        if (meshRectMeets(scene.mesh, scene.indices, scene.ni, rect, planes)) return true;
+        const box = coverage ? [Infinity, Infinity, -Infinity, -Infinity] : null;
+        if (!meshRectMeets(scene.mesh, scene.indices, scene.ni, rect, planes, box)) continue;
+        if (!coverage) return true;
+        visible = true;
+        const x = planes.originX, y = scene.origin[1];
+        coverage.push([x + box[0], y + box[1], x + box[2], y + box[3]]);
       }
     }
-    return false;
+    return visible;
   }
 
   /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */
@@ -510,10 +526,11 @@ export class PagedView {
 
   // Draw the scene at every world copy that meets `cull`, relative to the camera centre
   // (mx, my): one instanced draw whatever the number of tiles, levels or copies.
-  drawScenesInView(pass, dataPass, mx, my, cull, now) {
+  drawScenesInView(pass, dataPass, mx, my, cull, now, reverse = false) {
     if (!this.drawsPaged) return false;
     let flashing = false;
-    for (const scene of (this.stack ? [this.paged] : this.pagedScenes)) {
+    const scenes = this.stack ? [this.paged] : this.pagedScenes;
+    for (const scene of reverse ? scenes.slice().reverse() : scenes) {
       flashing = this._drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) || flashing;
     }
     return flashing;

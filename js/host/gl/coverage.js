@@ -68,7 +68,7 @@ function clipPolygon(src, n, dst, f0, f1, f2, f3, f4) {
 // with positive area, the convex region where every plane [a, b, c] holds a*x + b*y + c >= 0
 // (x, y origin-relative EPSG:3857). Each triangle is clipped against the rectangle in (u, v)
 // and the planes in (x, y), so the answer is exact for the piecewise-affine mesh that is drawn.
-export function meshRectMeets(mesh, indices, ni, rect, planes) {
+export function meshRectMeets(mesh, indices, ni, rect, planes, envelope = null) {
   const u0 = rect[0], v0 = rect[1], u1 = rect[2], v1 = rect[3], np = planes.length;
   // Each clip adds at most one vertex to a convex polygon.
   if (clipIn.length < 4 * (7 + np)) {
@@ -98,9 +98,17 @@ export function meshRectMeets(mesh, indices, ni, rect, planes) {
     if (n < 3) continue;
     let area = 0;
     for (let j = 0, p = 4 * (n - 1); j < n; p = 4 * j++) area += src[p + 2] * src[4 * j + 3] - src[4 * j + 2] * src[p + 3];
-    if (Math.abs(area) > 1e-9) return true;
+    if (!(Math.abs(area) > 1e-9)) continue;
+    if (!envelope) return true;
+    // At batch retirement keep the envelope of the clipped, uploaded rows.
+    for (let j = 0; j < 4 * n; j += 4) {
+      envelope[0] = Math.min(envelope[0], src[j]);
+      envelope[1] = Math.min(envelope[1], src[j + 1]);
+      envelope[2] = Math.max(envelope[2], src[j]);
+      envelope[3] = Math.max(envelope[3], src[j + 1]);
+    }
   }
-  return false;
+  return envelope !== null && envelope[0] < envelope[2];
 }
 
 // The region of PagedView.stripVisible for an axis-aligned camera `bounds` (EPSG:3857, clipped
@@ -114,6 +122,7 @@ export function boundsRegion([x0, y0, x1, y1]) {
     copies.length = 0;
     for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= Math.floor((x1 - ox - left) / WORLD); k++) {
       const dx = ox + k * WORLD, planes = slots[copies.length] ??= [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+      planes.originX = dx;
       planes[0][2] = dx - x0;
       planes[1][2] = x1 - dx;
       planes[2][2] = oy - lo;
@@ -134,6 +143,15 @@ export function gridRect([x0, y0, x1, y1], width, height, [x, y, w, h]) {
 /** The world-copy shift NativeRenderer.drawComposite gives a grid over `bounds` for a camera centred at `cx`. */
 export function drawnCopy(bounds, cx) {
   return WORLD * Math.round((cx - (bounds[0] + bounds[2]) / 2) / WORLD);
+}
+
+// The part of the camera covered by the single displayed overview copy,
+// expressed in the original build's coordinates.
+export function overviewView(bounds, [l, b, r, t]) {
+  const shift = drawnCopy(bounds, (l + r) / 2);
+  const view = [Math.max(l - shift, bounds[0]), Math.max(b, bounds[1]),
+    Math.min(r - shift, bounds[2]), Math.min(t, bounds[3])];
+  return view[0] < view[2] && view[1] < view[3] ? view : null;
 }
 
 /** Whether two [x0, y0, x1, y1] rectangles overlap with positive area. */
@@ -202,6 +220,10 @@ export class StripCoverage {
         this.size -= dropped.length;
       }
     }
+  }
+
+  *runs() {
+    for (const runs of this.tiles.values()) yield* runs;
   }
 
   /** Whether `test(desc)` holds for any run. */
