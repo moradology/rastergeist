@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
+import { measureCoverage } from "./mosaic_coverage.mjs";
 
 const roots = process.argv.slice(2);
 if (!roots.length) roots.push(".");
@@ -34,19 +35,19 @@ const server = createServer(async (req, res) => {
 
 // Decode the actual composited screen outside the timed section. The renderer clears to #0b0f17.
 async function gaps(page, png) {
-  return page.evaluate(async encoded => {
+  const pixels = await page.evaluateHandle(async encoded => {
     const bitmap = await createImageBitmap(await (await fetch("data:image/png;base64," + encoded)).blob());
     const { width, height } = bitmap;
     const ctx = new OffscreenCanvas(width, height).getContext("2d");
     ctx.drawImage(bitmap, 0, 0);
     bitmap.close();
-    const { data } = ctx.getImageData(0, 0, width, height);
-    let blank = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i] === 11 && data[i+1] === 15 && data[i+2] === 23) blank++;
-    }
-    return blank / (width * height);
+    return ctx.getImageData(0, 0, width, height);
   }, png.toString("base64"));
+  try {
+    return await pixels.evaluate(measureCoverage);
+  } finally {
+    await pixels.dispose();
+  }
 }
 
 async function trace(browser, index) {
@@ -99,9 +100,12 @@ async function trace(browser, index) {
       seq = state.seq;
       const png = await page.screenshot();
       await writeFile(resolve(directory, n + "-" + step + ".png"), png);
-      const gap = await gaps(page, png);
-      assert.ok(state.scenes > 0 && gap < 1, "Empty render");
-      const row = { index, n, step, ms, gap, scenes: state.scenes, ...counts, bounds: state.bounds };
+      // Live imagery can contain genuine nodata. The deterministic footprint
+      // assertions live in mosaic_pixel_coverage_oracle.test.mjs.
+      assert.ok(state.scenes > 0, "No scenes");
+      const coverage = await gaps(page, png);
+      assert.notEqual(coverage.uncovered, viewport.width * viewport.height, "Entire screenshot is clear");
+      const row = { index, n, step, ms, ...coverage, scenes: state.scenes, ...counts, bounds: state.bounds };
       rows.push(row);
       console.log(JSON.stringify(row));
     }
