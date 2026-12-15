@@ -7,6 +7,8 @@ mod codec;
 mod cog;
 #[cfg(all(feature = "metadata", any(test, feature = "test-util")))]
 pub mod fixture;
+#[cfg(feature = "metadata")]
+pub mod probe;
 mod sink;
 #[cfg(feature = "metadata")]
 pub mod source;

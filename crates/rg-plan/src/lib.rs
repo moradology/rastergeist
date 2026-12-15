@@ -263,6 +263,9 @@ pub enum BlockStorage {
 /// Metadata and exact liveness schedule for one physical source block.
 #[derive(Debug, Clone)]
 pub struct PlannedBlock {
+    /// Uses padding beside the storage flags. Exceptional addresses reuse the
+    /// object and length slots, never entering the byte range scheduler.
+    pub delivery: Delivery,
     pub storage: BlockStorage,
     /// Verified maximum frame history, enforced when admitting a Zstd row ring.
     pub zstd_window: Option<u32>,
@@ -390,12 +393,18 @@ fn resolve_tile_blocks(
         loc,
     ))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Range,
+    Whole,
+    Inline,
+}
 impl PlannedBlock {
     /// Resolve a page before admission. Sparse results have no storage or consumers
     /// and must be removed from the dependency graph by the caller.
     pub fn resolve_address(
         &mut self,
-        page: rg_core::ObjectId,
+        page: rg_format::PageId,
         address: BlockAddress,
     ) -> Result<(), PlanError> {
         if self.address() != (BlockAddress::Pending { page }) {
@@ -406,9 +415,22 @@ impl PlannedBlock {
                 object,
                 offset,
                 len,
-            } if object == page && len != 0 && offset.checked_add(u64::from(len)).is_some() => {
+            } if len != 0 && offset.checked_add(u64::from(len)).is_some() => {
+                self.object = object;
                 self.offset = offset;
                 self.compressed_len = len;
+            }
+            BlockAddress::Whole { object, max_bytes } if max_bytes > 0 => {
+                self.delivery = Delivery::Whole;
+                self.object = object;
+                self.compressed_len = max_bytes;
+            }
+            BlockAddress::Inline { payload } => {
+                self.delivery = Delivery::Inline;
+                self.object = rg_core::ObjectId(payload.0);
+            }
+            BlockAddress::Pending { page: next } if next != page => {
+                self.object = rg_core::ObjectId(next.0)
             }
             BlockAddress::Fill { value } => self.fill = Some(value),
             BlockAddress::Sparse => self.sparse = true,
@@ -425,8 +447,19 @@ impl PlannedBlock {
             BlockAddress::Sparse
         } else if let Some(value) = self.fill {
             BlockAddress::Fill { value }
+        } else if self.delivery == Delivery::Whole {
+            BlockAddress::Whole {
+                object: self.object,
+                max_bytes: self.compressed_len,
+            }
+        } else if self.delivery == Delivery::Inline {
+            BlockAddress::Inline {
+                payload: rg_format::PayloadId(self.object.0),
+            }
         } else if self.compressed_len == 0 {
-            BlockAddress::Pending { page: self.object }
+            BlockAddress::Pending {
+                page: rg_format::PageId(self.object.0),
+            }
         } else {
             BlockAddress::Range {
                 object: self.object,
@@ -888,11 +921,18 @@ impl PlanBuilder {
                     offset,
                     len,
                 } => (object, offset, len, None),
-                BlockAddress::Pending { page } => (page, 0, 0, None),
+                BlockAddress::Pending { page } => (rg_core::ObjectId(page.0), 0, 0, None),
+                BlockAddress::Inline { payload } => (rg_core::ObjectId(payload.0), 0, 0, None),
+                BlockAddress::Whole { object, max_bytes } => (object, 0, max_bytes, None),
                 BlockAddress::Fill { value } => (rg_core::ObjectId::ROOT, 0, 0, Some(value)),
                 BlockAddress::Sparse => unreachable!("sparse blocks have no dependencies"),
             };
             PlannedBlock {
+                delivery: match address {
+                    BlockAddress::Inline { .. } => Delivery::Inline,
+                    BlockAddress::Whole { .. } => Delivery::Whole,
+                    _ => Delivery::Range,
+                },
                 storage: BlockStorage::Whole,
                 zstd_window: None,
                 object,

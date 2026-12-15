@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+format-virtual-zarr = ["zarr"]
 default = ["metadata", "zarr"]
 metadata = ["dep:cog-header"]
 zarr = ["metadata", "dep:zarr-virtual", "dep:serde_json"]

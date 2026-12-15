@@ -270,21 +270,21 @@ impl Engine {
         let keep = (reason == QueryExit::Superseded)
             .then_some(keep_sources)
             .flatten();
-        // Only preserve `Parsing` state and issued COG metadata fetches for
-        // sources that are both still referenced by the superseding query AND
-        // currently have an issued root metadata fetch in flight.
-        let keep_parsing: Option<BTreeSet<rg_core::SourceId>> = keep.map(|k| {
-            self.fetches
-                .values()
-                .filter(|f| {
-                    f.is_metadata()
-                        && f.phase.is_issued()
-                        && f.object == rg_core::ObjectId::ROOT
-                        && k.contains(&f.source())
-                        && self.sources.is_parsing(f.source())
-                })
-                .map(|f| f.source())
-                .collect()
+        // A parser may wait for every response in a wave. If even one request
+        // will be discarded, restart the entire wave with a fresh parser.
+        let keep_parsing = keep.map(|k| {
+            let mut issued = BTreeSet::new();
+            let mut discarded = BTreeSet::new();
+            for f in self.fetches.values().filter(|f| f.is_metadata()) {
+                let source = f.source();
+                if !f.phase.is_issued() || f.object != rg_core::ObjectId::ROOT {
+                    discarded.insert(source);
+                } else if k.contains(&source) && self.sources.is_parsing(source) {
+                    issued.insert(source);
+                }
+            }
+            issued.retain(|s| !discarded.contains(s) && !self.sources.has_queued(*s));
+            issued
         });
         // Leases are released after the caller's final `finish` filled the layers.
         self.histogram_cache.release_leases();
@@ -1145,6 +1145,70 @@ mod tests {
                 );
             }
             engine.assert_arena_accounting();
+        }
+    }
+
+    #[test]
+    fn supersede_restarts_mixed_object_probe_wave() {
+        use crate::WorkBudget;
+        use rg_core::{FetchMode, ObjectId, ReadRequest};
+        use rg_format::FormatError;
+        use rg_format::probe::{IndexedProbe, ProbeResponse, ProbeStep, SourceProbe};
+
+        struct MixedProbe(bool);
+        impl IndexedProbe for MixedProbe {
+            fn poll(&mut self) -> Result<ProbeStep, FormatError> {
+                assert!(!self.0, "polled a parser still waiting for its wave");
+                self.0 = true;
+                Ok(ProbeStep::Need(
+                    [ObjectId::ROOT, ObjectId(7)]
+                        .map(|object| ReadRequest {
+                            object,
+                            mode: FetchMode::Range,
+                            offset: 0,
+                            len: 16,
+                        })
+                        .to_vec(),
+                ))
+            }
+
+            fn push(
+                &mut self,
+                _: ReadRequest,
+                _: ProbeResponse<'_>,
+                _: Vec<u8>,
+            ) -> Result<(), FormatError> {
+                unreachable!()
+            }
+
+            fn retained_meta_bytes(&self) -> usize {
+                0
+            }
+        }
+
+        for issued in [1, 2] {
+            let mut engine = Engine::new(Config::default());
+            let source = SourceId(1);
+            engine.declare_reader(source, || SourceProbe::Indexed(Box::new(MixedProbe(false))));
+            engine.submit_probe(&[source]);
+            let mut old = BTreeSet::new();
+            for _ in 0..issued {
+                let Action::Fetch { id, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+                    panic!("expected probe request");
+                };
+                old.insert(id);
+            }
+            engine.submit_probe(&[source]);
+            let mut fresh = Vec::new();
+            for _ in 0..issued + 2 {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::Cancel { id } => assert!(old.remove(&id)),
+                    Action::Fetch { object, .. } => fresh.push(object),
+                    other => panic!("unexpected action: {other:?}"),
+                }
+            }
+            assert!(old.is_empty());
+            assert_eq!(fresh, [ObjectId::ROOT, ObjectId(7)]);
         }
     }
 

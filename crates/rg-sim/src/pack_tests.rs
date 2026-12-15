@@ -187,7 +187,7 @@ fn exposed_last_modified_and_explicit_opaque_trust() {
         let mut net = SimNet::new(4, 111, 811);
         net.add_source(SourceId(1), TIFF.to_vec(), exposed.unwrap_or(""));
         if exposed.is_none() {
-            net.etags.remove(&SourceId(1));
+            net.etags.remove(&(SourceId(1), rg_core::ObjectId::ROOT));
         }
         let (_, stats) = net.run_query(&mut engine, query()).unwrap();
         assert_eq!(stats.bytes_ingested_metadata > 0, live_probe);

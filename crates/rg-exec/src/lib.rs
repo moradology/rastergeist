@@ -66,6 +66,7 @@ use query::{
 };
 mod block_stats;
 mod coverage;
+mod directory;
 mod scene_fits;
 mod sources;
 mod zarr;
@@ -927,8 +928,17 @@ impl Engine {
         }
     }
     /// Classify the live request before transport or cache lookup begins.
+    pub fn fetch_mode(&self, id: FetchId) -> Option<rg_core::FetchMode> {
+        self.fetches.get(&id).map(|f| f.mode)
+    }
     pub fn fetch_is_metadata(&self, id: FetchId) -> bool {
         self.fetches.get(&id).is_some_and(Fetch::is_metadata)
+            && !self.query.as_ref().is_some_and(|q| {
+                matches!(
+                    q.directory.inflight.get(&id),
+                    Some(directory::Destination::Block(_))
+                )
+            })
     }
 
     pub fn band_pool_stats(&self) -> impl Iterator<Item = PagePoolStats> + '_ {
@@ -1086,6 +1096,12 @@ impl Engine {
         let f = self.fetches.get(&id)?;
         if self.is_zarr(f.source) {
             self.zarr_validator(f.source, f.object)
+        } else if f.object != rg_core::ObjectId::ROOT {
+            self.sources
+                .children
+                .get(&(f.source, f.object))?
+                .0
+                .as_deref()
         } else {
             self.sources.validator(f.source)
         }
@@ -1098,6 +1114,38 @@ impl Engine {
         };
         if self.is_zarr(source) {
             return self.zarr_response_begin(id, source, meta);
+        }
+        let f = &self.fetches[&id];
+        if f.object != rg_core::ObjectId::ROOT {
+            let object = f.object;
+            let size = if f.mode == rg_core::FetchMode::Range {
+                meta.complete_length
+            } else {
+                meta.content_length
+            };
+            let (validator, length) = self.sources.children.entry((source, object)).or_default();
+            if meta.status == 412
+                || validator.is_some() && *validator != meta.validator
+                || length.zip(size).is_some_and(|(a, b)| a != b)
+            {
+                self.sources.remove(source);
+                self.source_replaced(source);
+                return Err(ExecError::RangeContract(
+                    id,
+                    "object identity changed".into(),
+                ));
+            }
+            self.fetches
+                .response_begin(id, meta, |_, _| Ok(()))
+                .map_err(|e| ExecError::RangeContract(id, e.0))?;
+            if validator.is_none() {
+                validator.clone_from(&meta.validator)
+            }
+            if length.is_none() {
+                *length = size
+            }
+            self.network.begin(id, source);
+            return Ok(());
         }
         match self.sources.pin_validator(source, meta) {
             sources::PinOutcome::Changed(_) | sources::PinOutcome::PackStale
@@ -1176,7 +1224,11 @@ impl Engine {
                 "packed source requires response headers before bytes".into(),
             ));
         }
-        if let Some(f) = self.fetches.get(&id).filter(|f| self.is_zarr(f.source)) {
+        if let Some(f) = self
+            .fetches
+            .get(&id)
+            .filter(|f| f.object != rg_core::ObjectId::ROOT || self.is_zarr(f.source))
+        {
             if f.phase != rg_transport::FetchPhase::Streaming {
                 return Err(ExecError::RangeContract(
                     id,
@@ -1216,7 +1268,12 @@ impl Engine {
                 .ingest(id, chunk, self.query.is_some(), |_| None)
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
             if let Some(q) = self.query.as_mut() {
-                if q.codec_headers.inflight.contains_key(&id) {
+                if q.codec_headers.inflight.contains_key(&id)
+                    || matches!(
+                        q.directory.inflight.get(&id),
+                        Some(directory::Destination::Block(_))
+                    )
+                {
                     q.stats.bytes_ingested_blocks += ingest.metadata_bytes;
                 } else {
                     q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
@@ -1239,7 +1296,6 @@ impl Engine {
 
     /// Signal completion (or failure) of an in-flight fetch.
     pub fn fetch_end(&mut self, id: FetchId, result: Result<(), String>) {
-        self.fetches.mark_streaming(id);
         let Some(fetch) = self.fetches.get(&id) else {
             return;
         };
@@ -1307,6 +1363,7 @@ impl Engine {
         if let Some(Fetch {
             source,
             range,
+            mode,
             body: FetchBody::Metadata { buf, .. },
             object,
             ..
@@ -1328,6 +1385,16 @@ impl Engine {
                     }
                     q.codec_headers.prefixes.insert(probe.key, buf);
                 }
+            } else if let Some(dest) = self
+                .query
+                .as_mut()
+                .and_then(|q| q.directory.inflight.remove(&id))
+            {
+                if let Err(e) = self.finish_directory_read(source, dest, &buf)
+                    && let Some(q) = &mut self.query
+                {
+                    q.fail(e)
+                }
             } else if self.is_zarr(source) {
                 if let Err(e) = self.finish_zarr_metadata(source, object, range, buf)
                     && let Some(q) = &mut self.query
@@ -1335,7 +1402,19 @@ impl Engine {
                     q.fail(e);
                 }
             } else {
-                self.sources.push_chunk(source, range.start, buf);
+                if let Err(e) = self.sources.push_chunk(
+                    source,
+                    rg_core::ReadRequest {
+                        object,
+                        mode,
+                        offset: range.start,
+                        len: range.end - range.start,
+                    },
+                    buf,
+                ) && let Some(q) = &mut self.query
+                {
+                    q.fail(e.into());
+                }
             }
         }
         if background {
@@ -1382,14 +1461,26 @@ impl Engine {
             return None;
         }
         let idx = self.header_position(&queued)?;
-        let (source, offset, len) = self.sources.take_queued(idx)?;
+        let (source, request) = self.sources.take_queued(idx)?;
+        let rg_core::ReadRequest {
+            object,
+            offset,
+            len,
+            ..
+        } = request;
         self.preempt_background_for(source);
         let id = self.alloc_fetch_id();
-        self.fetches
-            .insert(id, Fetch::metadata(source, offset..offset + len));
+        self.fetches.insert(
+            id,
+            if object == rg_core::ObjectId::ROOT && request.mode == rg_core::FetchMode::Range {
+                Fetch::metadata(source, offset..offset + len)
+            } else {
+                Fetch::request(source, request)
+            },
+        );
         self.pending_actions.push_back(Action::Fetch {
             class: crate::FetchClass::Foreground,
-            object: rg_core::ObjectId::ROOT,
+            object,
             id,
             source,
             offset,
@@ -1557,22 +1648,27 @@ impl Engine {
                 let Some(parser) = self.sources.parser_mut(source) else {
                     continue;
                 };
-                match parser.poll_parse(probe) {
-                    Ok(SparseParseResult::Complete(index)) => {
+                match parser.poll(probe) {
+                    Ok(rg_format::probe::ProbeStep::Ready(index)) => {
                         let parser = std::mem::take(parser);
-                        if !self.sources.packed_index_fits(source, &index) {
-                            self.retry_stale_pack(source);
-                            return Action::Yield;
-                        }
-                        if self.draining_enabled
-                            && !self.sources.packed(source)
-                            && let Some(bytes) = parser.prefix()
-                        {
-                            self.seed_probe(source, &index, bytes);
+                        if let SourceIndex::Tiff(cog) = index.as_ref() {
+                            if !self.sources.packed_index_fits(source, cog) {
+                                self.retry_stale_pack(source);
+                                return Action::Yield;
+                            }
+                            if self.draining_enabled
+                                && !self.sources.packed(source)
+                                && let Some(bytes) = parser.prefix()
+                            {
+                                self.seed_probe(source, cog, bytes);
+                            }
                         }
                         self.sources.finish_parse(source, *index);
                     }
-                    Ok(SparseParseResult::NeedsRanges(ranges)) => {
+                    Ok(rg_format::probe::ProbeStep::Need(ranges)) => {
+                        if ranges.is_empty() || ranges.iter().any(|r| !directory::valid(*r)) {
+                            return self.fail_query(FormatError::FailedBlock.into());
+                        }
                         self.sources.queue_ranges(source, ranges);
                     }
                     Err(_) if self.sources.packed(source) => {
@@ -1597,8 +1693,18 @@ impl Engine {
                 return Action::Idle;
             }
 
-            if waiting_for_zarr || self.fetches.values().any(Fetch::is_metadata) {
-                if let Some(action) = self.poll_zarr_pages() {
+            if waiting_for_zarr
+                || self.fetches.iter().any(|(id, f)| {
+                    f.is_metadata()
+                        && !self.query.as_ref().is_some_and(|q| {
+                            matches!(
+                                q.directory.inflight.get(id),
+                                Some(directory::Destination::Block(_))
+                            )
+                        })
+                })
+            {
+                if let Some(action) = self.poll_directory_pages() {
                     return action;
                 }
                 return Action::Idle;
@@ -1747,7 +1853,7 @@ impl Engine {
             return Action::Yield;
         }
 
-        if let Some(action) = self.poll_zarr_pages() {
+        if let Some(action) = self.poll_directory_pages() {
             return action;
         }
         loop {
@@ -2024,6 +2130,23 @@ impl Engine {
         if self.fetches.dispatch_gated() {
             return None;
         }
+        if let Some(b) = self.query.as_ref()?.directory.whole.front().copied()
+            && self
+                .budget()
+                .foreground_fits(self.network.origin(b.key.source))
+        {
+            self.query.as_mut()?.directory.whole.pop_front();
+            return Some(self.issue_directory_read(
+                b.key.source,
+                rg_core::ReadRequest {
+                    object: b.object,
+                    mode: rg_core::FetchMode::Whole,
+                    offset: 0,
+                    len: b.len.into(),
+                },
+                directory::Destination::Block(b.key),
+            ));
+        }
         // A segment for a parked ring must not monopolize a connection needed
         // by the other contributors. Resume it after its unread suffix drains.
         let eligible: Vec<_> = self
@@ -2217,7 +2340,7 @@ impl Engine {
         let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;
         let split_for_decode = !contiguous_only && self.allow_decode_range_split(&blocks);
         if contiguous_only {
-            return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
+            return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, _, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
@@ -2233,14 +2356,14 @@ impl Engine {
                 .as_ref()
                 .and_then(|q| q.plan())
                 .is_some_and(|plan| !plan.accumulators.is_empty());
-        let fenced = |source, start, end| {
+        let fenced = |source, object, start, end| {
             ((key_first || contiguous_only) && start < end)
-                || frontier.is_some_and(|f| !f.allows_gap(source, start, end))
+                || frontier.is_some_and(|f| !f.allows_gap(source, object, start, end))
         };
         let fixed = |blocks, gap| {
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
-            coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
-                !fenced(source, start, end)
+            coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, object, start, end| {
+                !fenced(source, object, start, end)
             })
         };
         if let Schedule::Fixed { max_gap_bytes } = self.link.schedule() {
@@ -2265,26 +2388,37 @@ impl Engine {
                     cost.decode_lanes = self.decode_pool.live_lanes().max(1);
                     cost.decode_bps = self.batch_decode_bps(plan, &blocks);
                 }
-                optimize_block_ranges(blocks, cost, count, bytes, cap, |source, start, end| {
-                    let planned = &self.query.as_ref().unwrap().physical_offsets;
-                    self.fetches.values().any(|f| {
-                        f.source == source
-                            && f.shares().iter().any(|s| {
-                                s.sink == rg_transport::ShareSink::Compressed
-                                    && s.block.offset < end
-                                    && s.end() > start
-                            })
-                    }) || fenced(source, start, end)
-                        || planned
-                            .range((source, start)..(source, end))
-                            .next()
-                            .is_some()
-                        || self.sources.level_boundaries(source).is_some_and(|bounds| {
-                            bounds
-                                .get(bounds.partition_point(|&off| off < start))
-                                .is_some_and(|&off| off < end)
-                        })
-                })
+                optimize_block_ranges(
+                    blocks,
+                    cost,
+                    count,
+                    bytes,
+                    cap,
+                    |source, object, start, end| {
+                        let planned = &self.query.as_ref().unwrap().physical_offsets;
+                        self.fetches.values().any(|f| {
+                            f.source == source
+                                && f.object == object
+                                && f.shares().iter().any(|s| {
+                                    s.sink == rg_transport::ShareSink::Compressed
+                                        && s.block.offset < end
+                                        && s.end() > start
+                                })
+                        }) || fenced(source, object, start, end)
+                            || planned
+                                .range((source, object, start)..(source, object, end))
+                                .next()
+                                .is_some()
+                            || self
+                                .sources
+                                .level_boundaries(source, object)
+                                .is_some_and(|bounds| {
+                                    bounds
+                                        .get(bounds.partition_point(|&off| off < start))
+                                        .is_some_and(|&off| off < end)
+                                })
+                    },
+                )
             } else {
                 fixed(blocks, self.cfg.coalesce_max_gap_bytes)
             });

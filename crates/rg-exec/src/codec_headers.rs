@@ -7,6 +7,7 @@ use rg_plan::CompositeGrid;
 
 pub(crate) struct Probe {
     pub key: BlockKey,
+    pub object: rg_core::ObjectId,
     pub offset: u64,
     pub compressed_len: u32,
     pub decoded_len: usize,
@@ -59,6 +60,7 @@ impl CodecHeaders {
                 })
                 .map(|b| Probe {
                     key: b.key,
+                    object: b.object,
                     offset: b.offset,
                     compressed_len: b.compressed_len,
                     decoded_len: b.storage_bytes(),
@@ -82,7 +84,7 @@ impl Engine {
             let len = probe.compressed_len.min(18) as usize;
             let block = CoalescedBlock {
                 key,
-                object: rg_core::ObjectId::ROOT,
+                object: probe.object,
                 offset: probe.offset,
                 len: probe.compressed_len,
             };
@@ -148,16 +150,19 @@ impl Engine {
         let probe = q.codec_headers.queue.remove(index)?;
         let key = probe.key;
         let offset = probe.offset;
+        let object = probe.object;
         q.codec_headers.inflight.insert(id, probe);
         q.codec_headers.charged += len;
         self.arena.charge(len);
         q.stats.http_block_fetches += 1;
         q.stats.issued_block_bytes += len as u64;
-        self.fetches
-            .insert(id, Fetch::metadata(key.source, offset..offset + len as u64));
+        self.fetches.insert(
+            id,
+            Fetch::object_metadata(key.source, object, offset..offset + len as u64),
+        );
         self.pending_actions.push_back(Action::Fetch {
             class: crate::FetchClass::Foreground,
-            object: rg_core::ObjectId::ROOT,
+            object,
             source: key.source,
             id,
             offset,

@@ -77,7 +77,7 @@ pub fn optimize_block_ranges(
     inflight: usize,
     pending_bytes: u64,
     max_span_bytes: u64,
-    crosses_priority: impl Fn(SourceId, u64, u64) -> bool,
+    crosses_priority: impl Fn(SourceId, rg_core::ObjectId, u64, u64) -> bool,
 ) -> Vec<CoalescedRange> {
     let cap = if network.transport == Transport::Multiplexed
         && network.decode_lanes > 1
@@ -99,7 +99,7 @@ pub fn optimize_block_ranges(
             let (a, b) = (&pair[0], &pair[1]);
             (a.source == b.source
                 && a.object == b.object
-                && (a.end >= b.start || !crosses_priority(a.source, a.end, b.start)))
+                && (a.end >= b.start || !crosses_priority(a.source, a.object, a.end, b.start)))
             .then(|| (b.start.saturating_sub(a.end), i))
         })
         .collect();

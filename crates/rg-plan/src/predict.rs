@@ -512,6 +512,7 @@ fn predict(
                         }
                         let entry = candidates.entry(key).or_insert_with(|| PredictedBlock {
                             block: PlannedBlock {
+                                delivery: crate::Delivery::Range,
                                 storage: BlockStorage::Whole,
                                 zstd_window: None,
                                 object,

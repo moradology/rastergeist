@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+format-virtual-zarr = ["rg-exec/format-virtual-zarr"]
+
 [dependencies]
 rg-core.workspace = true
 rg-decode.workspace = true

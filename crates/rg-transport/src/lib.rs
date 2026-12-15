@@ -49,9 +49,13 @@ pub fn coalesce_block_ranges(
     gap_threshold: u64,
     max_span_bytes: u64,
 ) -> Vec<CoalescedRange> {
-    coalesce_block_ranges_where(reqs, gap_threshold, max_span_bytes, u64::MAX, |_, _, _| {
-        true
-    })
+    coalesce_block_ranges_where(
+        reqs,
+        gap_threshold,
+        max_span_bytes,
+        u64::MAX,
+        |_, _, _, _| true,
+    )
 }
 
 /// Also bound total discarded gap bytes per coalesced response and let the
@@ -61,7 +65,7 @@ pub fn coalesce_block_ranges_where(
     gap_threshold: u64,
     max_span_bytes: u64,
     max_gap_bytes_per_span: u64,
-    allow_gap: impl Fn(SourceId, u64, u64) -> bool,
+    allow_gap: impl Fn(SourceId, rg_core::ObjectId, u64, u64) -> bool,
 ) -> Vec<CoalescedRange> {
     if reqs.is_empty() {
         return Vec::new();
@@ -89,7 +93,8 @@ pub fn coalesce_block_ranges_where(
                 let extends_within_cap = r.offset <= last.end.saturating_add(gap_threshold)
                     && new_end.saturating_sub(last.start) <= max_span_bytes
                     && total_gap <= max_gap_bytes_per_span
-                    && (last.end >= r.offset || allow_gap(r.key.source, last.end, r.offset));
+                    && (last.end >= r.offset
+                        || allow_gap(r.key.source, r.object, last.end, r.offset));
                 if contained || extends_within_cap {
                     if !contained {
                         gap_bytes = total_gap;

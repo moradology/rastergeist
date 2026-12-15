@@ -1030,3 +1030,9 @@ mod tests {
 pub extern "C" fn rg_analysis_features() -> u32 {
     u32::from(cfg!(feature = "zonal-stats")) | (u32::from(cfg!(feature = "contours")) << 1)
 }
+
+/// Bit 0: bounded whole GET records. Bit 1: Kerchunk source declaration.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_source_capabilities() -> u32 {
+    1 | (u32::from(cfg!(feature = "format-virtual-zarr")) << 1)
+}

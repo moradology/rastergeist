@@ -1666,6 +1666,8 @@ fn superseded_ranges_feed_only_the_new_strip_and_fragment_programs() {
     net.inflight.insert(
         id,
         InflightStream {
+            object: rg_core::ObjectId::ROOT,
+            mode: rg_core::FetchMode::Range,
             source,
             offset: range.start as u64,
             cursor: cursor as u64,

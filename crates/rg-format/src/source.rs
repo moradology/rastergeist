@@ -44,17 +44,28 @@ pub struct LevelIndex {
     pub gcp_poly: Option<GcpPoly>,
 }
 
-/// The location may be pending even when the key and decoded size are final.
+/// Directory node identity is independent of the object containing its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PageId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PayloadId(pub u32);
 /// Sparse cells are invalid. Fill cells carry a sample subject to normal nodata rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BlockAddress {
+    Whole {
+        object: ObjectId,
+        max_bytes: u32,
+    },
+    Inline {
+        payload: PayloadId,
+    },
     Range {
         object: ObjectId,
         offset: u64,
         len: u32,
     },
     Pending {
-        page: ObjectId,
+        page: PageId,
     },
     Fill {
         value: f64,
@@ -416,7 +427,9 @@ impl SourceIndex {
                 },
                 BlockAddress::Sparse => BlockLocation::Fill { value: None },
                 BlockAddress::Fill { value } => BlockLocation::Fill { value: Some(value) },
-                BlockAddress::Pending { .. } => return None,
+                BlockAddress::Whole { .. }
+                | BlockAddress::Inline { .. }
+                | BlockAddress::Pending { .. } => return None,
             },
         ))
     }

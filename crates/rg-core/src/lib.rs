@@ -236,3 +236,26 @@ impl Summary {
         }
     }
 }
+
+/// Selected before dispatch. Whole bodies are bounded and never range-resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchMode {
+    Range,
+    Head,
+    Whole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRequest {
+    pub object: ObjectId,
+    pub mode: FetchMode,
+    pub offset: u64,
+    /// Range length or maximum whole body bytes. Zero only for HEAD.
+    pub len: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectUri {
+    Store(String),
+    FileRelative(String),
+    Absolute(String),
+}

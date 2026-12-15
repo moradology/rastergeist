@@ -338,7 +338,8 @@ export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
         inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
       throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
     }
-    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch, cache }) => ({
+    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch, cache, sourceKind, selection }) => ({
+      ...(sourceKind ? { sourceKind, selection } : {}),
       ...(prefetch === false || scene.prefetch === false ? { prefetch: false } : {}),
       ...(cache === "off" || scene.cache === "off" ? { cache: "off" } : {}),
       ...(scale === undefined ? {} : {scale}), ...(addOffset === undefined ? {} : {addOffset}),

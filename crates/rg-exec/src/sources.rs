@@ -1,6 +1,8 @@
 //! Source metadata table: one `SourceEntry` per source, parsing or ready.
 
 use super::*;
+use rg_core::ReadRequest;
+use rg_format::probe::SourceProbe;
 use std::cell::OnceCell;
 
 // BlockKey sorts by source first. A cold pan should only visit the retiring
@@ -63,9 +65,9 @@ struct ObjectIdentity {
 /// ready; derived caches live inside `Ready`, so replacing the entry drops them.
 pub(crate) enum SourceEntry {
     Parsing {
-        parser: SparseCogParser,
+        parser: SourceProbe,
         /// Header ranges awaiting dispatch (FIFO per source).
-        queued: VecDeque<std::ops::Range<u64>>,
+        queued: VecDeque<ReadRequest>,
         /// The parser has new bytes (or has not run yet) and must be polled.
         poll_needed: bool,
         /// Validator pinned by metadata responses; carried into `Ready`.
@@ -100,6 +102,8 @@ pub(crate) struct SourceTable {
     identities: BTreeMap<SourceId, ObjectIdentity>,
     stats: BTreeMap<SourceId, rg_format::stats::BlockStatsTable>,
     indices: BTreeMap<SourceId, SourceIndex>,
+    readers: BTreeMap<SourceId, Box<dyn Fn() -> SourceProbe + Send + Sync>>,
+    pub(super) children: BTreeMap<(SourceId, rg_core::ObjectId), (Option<String>, Option<u64>)>,
 }
 
 impl SourceTable {
@@ -110,7 +114,7 @@ impl SourceTable {
             bytes = bytes.saturating_add(match entry {
                 SourceEntry::Parsing { parser, queued, .. } => {
                     parser.retained_meta_bytes() as u64
-                        + (queued.capacity() * size_of::<std::ops::Range<u64>>()) as u64
+                        + (queued.capacity() * size_of::<ReadRequest>()) as u64
                 }
                 SourceEntry::Ready {
                     index_bytes,
@@ -158,7 +162,9 @@ impl SourceTable {
 
     fn admit(&mut self, id: SourceId) {
         // A COG re-probe cannot reconstruct an externally supplied directory.
-        if matches!(self.index(id), Some(SourceIndex::Indexed(_))) {
+        if matches!(self.index(id), Some(SourceIndex::Indexed(_)))
+            && !self.readers.contains_key(&id)
+        {
             return;
         }
         self.charge(id);
@@ -189,6 +195,12 @@ impl SourceTable {
         self.indices.get(&id)
     }
 
+    pub(super) fn reader(&self, id: SourceId) -> Option<&dyn rg_format::DirectoryReader> {
+        match self.index(id)? {
+            SourceIndex::Indexed(i) => i.reader(),
+            _ => None,
+        }
+    }
     pub(super) fn zarr(&self, id: SourceId) -> Option<&rg_format::ZarrIndex> {
         if let SourceIndex::Zarr(index) = self.indices.get(&id)? {
             Some(index)
@@ -230,7 +242,7 @@ impl SourceTable {
     }
 
     /// Only the parser that observed the object can carry its identity into Ready.
-    pub(super) fn finish_parse(&mut self, id: SourceId, index: CogIndex) {
+    pub(super) fn finish_parse(&mut self, id: SourceId, index: impl Into<SourceIndex>) {
         let Some(SourceEntry::Parsing { validator, .. }) = self.entries.get_mut(&id) else {
             unreachable!("only a parsing source can complete");
         };
@@ -242,7 +254,9 @@ impl SourceTable {
     /// External registration supersedes both in-flight parses and ready indices.
     pub(super) fn install_external(&mut self, id: SourceId, index: impl Into<SourceIndex>) -> bool {
         let replaced = self.entries.contains_key(&id);
+        self.readers.remove(&id);
         if replaced {
+            self.children.retain(|(s, _), _| *s != id);
             self.identities.remove(&id);
             self.stats.remove(&id);
         }
@@ -272,7 +286,10 @@ impl SourceTable {
             .entries
             .entry(id)
             .or_insert_with(|| SourceEntry::Parsing {
-                parser: SparseCogParser::default(),
+                parser: self
+                    .readers
+                    .get(&id)
+                    .map_or_else(SourceProbe::default, |make| make()),
                 queued: VecDeque::new(),
                 poll_needed: true,
                 validator: None,
@@ -315,7 +332,7 @@ impl SourceTable {
         matches!(self.entries.get(&id), Some(SourceEntry::Parsing { queued, .. }) if !queued.is_empty())
     }
 
-    pub(crate) fn parser_mut(&mut self, id: SourceId) -> Option<&mut SparseCogParser> {
+    pub(crate) fn parser_mut(&mut self, id: SourceId) -> Option<&mut SourceProbe> {
         match self.entries.get_mut(&id) {
             Some(SourceEntry::Parsing { parser, .. }) => Some(parser),
             _ => None,
@@ -323,11 +340,7 @@ impl SourceTable {
     }
 
     /// The parser asked for ranges: stop polling until their bytes arrive.
-    pub(crate) fn queue_ranges(
-        &mut self,
-        id: SourceId,
-        ranges: impl IntoIterator<Item = (u64, u64)>,
-    ) {
+    pub(crate) fn queue_ranges(&mut self, id: SourceId, ranges: Vec<ReadRequest>) {
         if let Some(SourceEntry::Parsing {
             queued,
             poll_needed,
@@ -335,26 +348,46 @@ impl SourceTable {
         }) = self.entries.get_mut(&id)
         {
             *poll_needed = false;
-            for (start, end) in ranges {
-                if end > start {
-                    queued.push_back(start..end);
-                }
-            }
+            queued.extend(ranges);
         }
     }
 
     /// Feed a fetched header chunk to a still-parsing source.
-    pub(crate) fn push_chunk(&mut self, id: SourceId, offset: u64, buf: Vec<u8>) {
+    pub(crate) fn push_chunk(
+        &mut self,
+        id: SourceId,
+        request: ReadRequest,
+        buf: Vec<u8>,
+    ) -> Result<(), FormatError> {
         if let Some(SourceEntry::Parsing {
             parser,
+            validator,
             poll_needed,
             ..
         }) = self.entries.get_mut(&id)
         {
-            parser.push_chunk(offset, buf);
+            let (size, pin) = if request.object == rg_core::ObjectId::ROOT {
+                (
+                    self.identities.get(&id).and_then(|i| i.size),
+                    validator.as_deref(),
+                )
+            } else {
+                self.children
+                    .get(&(id, request.object))
+                    .map_or((None, None), |(v, n)| (*n, v.as_deref()))
+            };
+            parser.push(
+                request,
+                rg_format::probe::ProbeResponse {
+                    size,
+                    validator: pin,
+                },
+                buf,
+            )?;
             *poll_needed = true;
             self.charge(id);
         }
+        Ok(())
     }
 
     /// Queued header ranges in dispatch order (sources ascending, FIFO within).
@@ -377,12 +410,12 @@ impl SourceTable {
     }
 
     /// Remove the `pos`th range of `queued_sources` order.
-    pub(crate) fn take_queued(&mut self, mut pos: usize) -> Option<(SourceId, u64, u64)> {
+    pub(crate) fn take_queued(&mut self, mut pos: usize) -> Option<(SourceId, ReadRequest)> {
         for (&id, e) in &mut self.entries {
             if let SourceEntry::Parsing { queued, .. } = e {
                 if pos < queued.len() {
                     let r = queued.remove(pos)?;
-                    return Some((id, r.start, r.end - r.start));
+                    return Some((id, r));
                 }
                 pos -= queued.len();
             } else if let SourceEntry::Ready {
@@ -392,7 +425,15 @@ impl SourceTable {
             {
                 if pos == 0 {
                     *queued = false;
-                    return Some((id, 0, 1));
+                    return Some((
+                        id,
+                        ReadRequest {
+                            object: rg_core::ObjectId::ROOT,
+                            mode: rg_core::FetchMode::Range,
+                            offset: 0,
+                            len: 1,
+                        },
+                    ));
                 }
                 pos -= 1;
             }
@@ -487,7 +528,7 @@ impl SourceTable {
         self.entries.insert(
             id,
             SourceEntry::Parsing {
-                parser,
+                parser: SourceProbe::Tiff(parser),
                 queued: VecDeque::new(),
                 poll_needed: false,
                 validator,
@@ -550,7 +591,7 @@ impl SourceTable {
         if meta.status == 412 {
             return PinOutcome::Changed("HTTP 412".into());
         }
-        if meta.status == 206
+        if matches!(meta.status, 200 | 206)
             && let Some(pinned) = slot
             && meta.validator.as_ref() != Some(pinned)
         {
@@ -570,7 +611,11 @@ impl SourceTable {
         }
         let identity = self.identities.entry(id).or_default();
         identity.response_observed = true;
-        if let Some(n) = meta.complete_length {
+        if let Some(n) = meta.complete_length.or_else(|| {
+            (meta.status == 200)
+                .then_some(meta.content_length)
+                .flatten()
+        }) {
             identity.size = Some(n);
             if let Some(v) = meta
                 .validator
@@ -643,6 +688,7 @@ impl SourceTable {
     }
 
     pub(super) fn remove(&mut self, id: SourceId) {
+        self.children.retain(|(s, _), _| *s != id);
         self.uncharge(id);
         self.entries.remove(&id);
         self.indices.remove(&id);
@@ -654,7 +700,10 @@ impl SourceTable {
     /// dormant until a new query requests it, so it never holds up unrelated sources.
     /// Sources in `keep` also retain their in-progress `Parsing` state so in-flight
     /// metadata fetches survive a superseding query that still references them.
-    pub(crate) fn drop_parsing_except(&mut self, keep: Option<&std::collections::BTreeSet<SourceId>>) {
+    pub(crate) fn drop_parsing_except(
+        &mut self,
+        keep: Option<&std::collections::BTreeSet<SourceId>>,
+    ) {
         self.entries.retain(|id, e| {
             if let SourceEntry::Ready {
                 identity_queued, ..
@@ -678,6 +727,9 @@ impl SourceTable {
                 *poll_needed = false;
                 return true;
             }
+            if !self.children.is_empty() {
+                self.children.retain(|(s, _), _| s != id);
+            }
             self.identities.remove(id);
             self.stats.remove(id);
             if let Some(record) = self.cache.remove(id) {
@@ -688,7 +740,15 @@ impl SourceTable {
     }
 
     /// Physical level boundaries of a ready source, if already derived.
-    pub(crate) fn level_boundaries(&self, id: SourceId) -> Option<&[u64]> {
+    pub(crate) fn level_boundaries(
+        &self,
+        id: SourceId,
+        object: rg_core::ObjectId,
+    ) -> Option<&[u64]> {
+        // Only TIFF has physical level boundaries, all on the root.
+        if object != rg_core::ObjectId::ROOT {
+            return None;
+        }
         match self.entries.get(&id) {
             Some(SourceEntry::Ready {
                 level_boundaries, ..
@@ -944,6 +1004,32 @@ impl Engine {
         accepted
     }
 
+    pub fn declare_reader(
+        &mut self,
+        id: SourceId,
+        make: impl Fn() -> SourceProbe + Send + Sync + 'static,
+    ) {
+        self.sources
+            .readers
+            .entry(id)
+            .or_insert_with(|| Box::new(make));
+    }
+    pub fn object_uri(
+        &self,
+        id: SourceId,
+        object: rg_core::ObjectId,
+    ) -> Option<rg_core::ObjectUri> {
+        if let Some(key) = self.object_key(id, object) {
+            return Some(rg_core::ObjectUri::Store(key));
+        }
+        if object == rg_core::ObjectId::ROOT {
+            return None;
+        }
+        if let Some(SourceEntry::Parsing { parser: reader, .. }) = self.sources.entries.get(&id) {
+            return reader.object_uri(object);
+        }
+        self.sources.reader(id)?.object_uri(object)
+    }
     pub fn register_index(&mut self, source: SourceId, index: SourceIndex) {
         match index {
             index @ (SourceIndex::Tiff(_) | SourceIndex::Indexed(_)) => {

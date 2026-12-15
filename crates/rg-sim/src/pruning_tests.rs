@@ -105,7 +105,7 @@ fn engine(variant: Sidecar, paged: bool) -> (Engine, SimNet) {
     net.drive(&mut engine, |_, a| panic!("{a:?}")).unwrap();
     if variant != Sidecar::Absent {
         for id in ids {
-            let table = table(&net.files[&id], variant);
+            let table = table(&net.files[&(id, rg_core::ObjectId::ROOT)], variant);
             assert_eq!(engine.attach_stats(id, table), variant != Sidecar::Stale);
         }
     }
@@ -201,7 +201,8 @@ fn displayed(
     let bins = Some((-1., 2., 17));
     match device {
         Device::Native(format) => {
-            let cog = rg_format::parse_cog(&net.files[&SourceId(0)]).unwrap();
+            let cog =
+                rg_format::parse_cog(&net.files[&(SourceId(0), rg_core::ObjectId::ROOT)]).unwrap();
             let mut tiles = Vec::new();
             for ty in 0..H.div_ceil(TILE) {
                 for tx in 0..W.div_ceil(TILE) {
@@ -844,7 +845,10 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
         }
         let src = SourceId(1);
         assert_eq!(
-            e.attach_stats(src, table(&net.files[&src], sidecar)),
+            e.attach_stats(
+                src,
+                table(&net.files[&(src, rg_core::ObjectId::ROOT)], sidecar)
+            ),
             sidecar != Sidecar::Stale
         );
         let camera = Camera3857 {

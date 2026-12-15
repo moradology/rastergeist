@@ -46,6 +46,7 @@ pub enum PollTag {
     ProvisionalStretch,
     Idle,
     Fetch,
+    FetchWhole,
     Emit,
     Done,
     Yield,
@@ -77,6 +78,7 @@ impl PollTag {
             Self::ProvisionalStretch => 19,
             Self::Idle => 0,
             Self::Fetch => 1,
+            Self::FetchWhole => 25,
             Self::Emit => 2,
             Self::Done => 3,
             Self::Yield => 4,
@@ -105,6 +107,7 @@ impl PollTag {
             19 => Self::ProvisionalStretch,
             0 => Self::Idle,
             1 => Self::Fetch,
+            25 => Self::FetchWhole,
             2 => Self::Emit,
             3 => Self::Done,
             4 => Self::Yield,
@@ -601,7 +604,7 @@ impl PollRecord {
                 id: r.u64()?,
                 bytes: r.u32()?,
             },
-            PollTag::Fetch => {
+            PollTag::Fetch | PollTag::FetchWhole => {
                 let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);
                 Payload::Fetch {
                     id,
