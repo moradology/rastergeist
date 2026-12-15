@@ -1194,6 +1194,7 @@ export class RastergeistClient {
       ? { ...style, paletteBytes: clonePaletteBytes(style.paletteBytes) }
       : style;
     const saved = { ...opts, mode };
+    if (Array.isArray(opts.bounds)) saved.bounds = msg.bounds = [...opts.bounds];
     if (!msg.viewportStats) delete saved.viewportStats;
     if (hasOwn(saved, "paletteBytes")) saved.paletteBytes = clonePaletteBytes(saved.paletteBytes);
     delete saved.forceReplay;

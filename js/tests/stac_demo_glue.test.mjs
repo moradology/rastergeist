@@ -316,6 +316,39 @@ describe("stac-mosaic.html glue (real page script)", () => {
     });
   }
 
+  test("mutating the submitted bounds before setCamera cancels the stale sample", async () => {
+    const p = await boot();
+    const bounds = [0, 0, 10, 10];
+    p.client.render({ ...p.client.lastRenderOpts, bounds });
+    const viewportId = p.client.renderId;
+    p.worker.emit({ type: "done", viewportId, qid: 1, stats: {} });
+    bounds[0] = 1;
+    p.client.setCamera(bounds, 512, 384);
+    p.worker.emit({ type: "viewportSample", viewportId, qid: 1, sketch: { valid: 2, p2: 1, p98: 2, bins: [] } });
+    assert.equal(p.client.sketch, null);
+    assert.equal(p.worker.of("cancelViewportStats").at(-1)?.viewportId, viewportId);
+  });
+
+  test("same-ID replay clears the sampled HUD and disables Auto until the replacement sample", async () => {
+    const p = await boot();
+    const viewportId = p.client.renderId;
+    const done = { type: "done", viewportId, qid: 1, stats: {} };
+    const sample = { type: "viewportSample", viewportId, qid: 1,
+      sketch: { sampleWidth: 2, sampleHeight: 1, valid: 2, invalid: 0, min: 1, max: 3, p2: 1, p50: 2, p98: 3, bins: [] } };
+    p.worker.emit(done);
+    p.worker.emit(sample);
+    assert.match(p.$("statsLine").textContent, /P50 2/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+    p.worker.emit({ ...done, qid: 2 });
+    p.worker.emit(sample);
+    assert.equal(p.client.sketch, null);
+    assert.match(p.$("statsLine").textContent, /Waiting/);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    p.worker.emit({ ...sample, qid: 2, sketch: { ...sample.sketch, p50: 2.5 } });
+    assert.match(p.$("statsLine").textContent, /P50 2\.5/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+  });
+
   test("sampled HUD and Auto reject late results during gestures and after replacement", async () => {
     const p = await boot();
     assert.equal(p.worker.renders().at(-1).viewportStats, "sampled");

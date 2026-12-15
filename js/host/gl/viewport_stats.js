@@ -69,11 +69,18 @@ function drawGrid(renderer, bounds, w, h) {
   }
 }
 
+function checkSampleError(gl, stage) {
+  const error = gl.getError();
+  if (error !== gl.NO_ERROR) throw Error(`Viewport sample ${stage} failed (GL error 0x${error.toString(16)})`);
+}
+
 // Queue the transfer into a pack buffer. Never wait for the GPU in a frame,
 // and release the temporary resources even if a camera message wins the race.
 export async function readGrid(renderer, bounds, w, h, signal) {
   if (signal.aborted || !renderer.drawsPaged) return null;
   const { gl } = renderer;
+  // Discard errors left by earlier display work before starting this pass.
+  for (let i = 0; i < 16 && gl.getError() !== gl.NO_ERROR; i++) {}
   const fbo = gl.createFramebuffer(), color = gl.createRenderbuffer(), buffer = gl.createBuffer();
   let fence;
   const size = w * h * 4;
@@ -105,6 +112,7 @@ export async function readGrid(renderer, bounds, w, h, signal) {
         gl.bufferData(gl.PIXEL_PACK_BUFFER, size, gl.STREAM_READ);
         gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
       });
+      checkSampleError(gl, "draw/readPixels");
       fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
     } finally {
@@ -119,6 +127,7 @@ export async function readGrid(renderer, bounds, w, h, signal) {
       if (status !== gl.TIMEOUT_EXPIRED) {
         const bytes = new Uint8Array(size);
         withPackState(gl, { packBuffer: buffer }, () => gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, bytes));
+        checkSampleError(gl, "getBufferSubData");
         return gl.isContextLost() ? null : bytes;
       }
       await new Promise(resolve => setTimeout(resolve, 4));

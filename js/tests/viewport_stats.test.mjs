@@ -4,7 +4,8 @@ import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runInChrome, sandbox } from "./swiftshader.mjs";
-import { sampleSize, summarizeGrid } from "../host/gl/viewport_stats.js";
+import { MockWebGL2 } from "./maplibre_harness.mjs";
+import { readGrid, sampleSize, summarizeGrid } from "../host/gl/viewport_stats.js";
 
 test("bounded grid and linear P2/P50/P98 exclude nodata and uncovered points", () => {
   assert.deepEqual(sampleSize(5600, 2200), [256, 101]);
@@ -19,6 +20,30 @@ test("bounded grid and linear P2/P50/P98 exclude nodata and uncovered points", (
   assert.equal(empty.valid, 0);
   assert.ok(Number.isNaN(empty.p50));
 });
+
+for (const failedCall of ["readPixels", "getBufferSubData"]) {
+  test(`viewport sample rejects INVALID_OPERATION from ${failedCall} instead of returning zeros`, async () => {
+    const gl = new MockWebGL2();
+    let error = gl.NO_ERROR, reserved = 0;
+    Object.assign(gl, {
+      clearBufferfv() {}, bufferData() {}, readPixels() {}, getBufferSubData() {},
+      fenceSync: () => ({}), deleteSync() {}, flush() {}, clientWaitSync: () => 0x911a,
+      [failedCall]() { error = gl.INVALID_OPERATION; },
+      getError() {
+        const result = error;
+        error = gl.NO_ERROR;
+        return result;
+      },
+    });
+    const renderer = {
+      gl, drawsPaged: true, frame: {}, pagedScenes: [], dataPass() {},
+      passContext: { beginFrame() {}, endFrame() {} },
+      accountFixed(bytes) { reserved += bytes; },
+    };
+    await assert.rejects(readGrid(renderer, [0, 0, 1, 1], 1, 1, new AbortController().signal), /0x502/);
+    assert.equal(reserved, 0);
+  });
+}
 
 test("shipped worker skips full analytics, cancels before readback and samples once after done", async t => {
   const root = new URL("../../dist/", import.meta.url);

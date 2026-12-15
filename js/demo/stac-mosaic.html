@@ -1381,6 +1381,8 @@
     });
     client.on("done", (m) => {
       if (isStale(m)) return; // a superseded viewport's completion must not overwrite the HUD
+      // A replay can reuse the viewport ID while its replacement sample is pending.
+      if (!m.sketch) showStats(null);
       lastProgress = null;
       clearAlert("worker");
       clearAlert("render");
