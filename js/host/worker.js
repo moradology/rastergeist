@@ -3,6 +3,7 @@
 // queries (`viewport3857` / `xyzTile`) with dual-texture WebGL2 compositing (no blank flashes
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
+import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
@@ -347,6 +348,46 @@ let replayToken = null;
 // next render is accepted. It outlives `current`, which a probe or a point series replaces, so a
 // restyle can still re-bin the displayed render's sketch afterwards.
 let lastRender = null;
+let sampleJob = null;
+let cancelledSampleId = null;
+
+function cancelSample() {
+  if (!sampleJob) return;
+  clearTimeout(sampleJob.timer);
+  sampleJob.controller.abort();
+  sampleJob = null;
+}
+
+// Called only after presentation of the committed mosaic. A CSS-only gesture
+// can cancel this even before the worker receives its next camera.
+function scheduleSample(render) {
+  if (!render?.grid || render.sketch || sampleJob || replayToken?.phase !== "accepted" ||
+      render.viewportId === cancelledSampleId ||
+      !curBounds.every((v, i) => v === render.grid.bounds[i])) return;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const job = sampleJob = { controller };
+  job.timer = setTimeout(async () => {
+    try {
+      const { bounds, width, height } = render.grid;
+      const [w, h] = sampleSize(width, height, native.byteCap - native.gpuBytes);
+      const bytes = await readGrid(native, bounds, w, h, signal);
+      if (signal.aborted || lastRender !== render || !replayToken) return;
+      if (!bytes) throw Error("Viewport sample unavailable");
+      const { values, sketch } = summarizeGrid(bytes, w, h, replayToken.msg);
+      render.values = values;
+      render.sketch = sketch;
+      self.postMessage({ type: "viewportSample", viewportId: render.viewportId, qid: render.qid, sketch, rampColors });
+    } catch (error) {
+      if (!signal.aborted && lastRender === render) {
+        render.grid = null;
+        self.postMessage({ type: "statsError", viewportId: render.viewportId, qid: render.qid, message: error.message });
+      }
+    } finally {
+      if (sampleJob === job) sampleJob = null;
+    }
+  }, 100);
+}
 let submitEpoch = 0;
 let replanTimer = null;
 function clearReplanTimer() {
@@ -397,7 +438,10 @@ let generation = 0;
 
 // The only writer of `surface` and `generation`.
 function transition(next) {
-  if (surface.name === "active" && next.name !== "active") generation++;
+  if (surface.name === "active" && next.name !== "active") {
+    cancelSample();
+    generation++;
+  }
   surface = next;
 }
 function hiddenOver(under) {
@@ -782,6 +826,7 @@ function drawFrame(epoch, requested) {
     frame = drawNative({ exact, repaint });
     if (frame.kind !== "lost") {
       display.presented({ painted, camera: curBounds });
+      scheduleSample(lastRender);
       if (current.viewed && current.hasSamples) current.paintedData = true;
       current.framePresented?.();
     }
@@ -1669,6 +1714,7 @@ async function probe(msg) {
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
+  cancelSample();
   try {
     msg = prepareRenderPrograms(msg);
   } catch (err) {
@@ -2134,7 +2180,13 @@ self.onmessage = async (ev) => {
     }
     return;
   }
+  if (msg.type === "cancelViewportStats") {
+    cancelledSampleId = msg.viewportId;
+    cancelSample();
+    return;
+  }
   if (msg.type === "cancel") {
+    cancelSample();
     // Retire first: an unfinished filter upgrade restores the host's latest style as it ends.
     retire("abort");
     clearReplanTimer();
@@ -2161,6 +2213,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "camera") {
+    cancelSample();
     // Reversing while every request is still waiting for headers costs no body
     // progress. Once any response starts, let the replacement match its blocks.
     if (msg.reverseWheel && current.live && current.kind === "render" && activeControllers.size &&
@@ -2212,7 +2265,8 @@ self.onmessage = async (ev) => {
         // The displayed render's sketch, even after a probe or a point series replaced
         // `current`. Never the previous render's for a submit the engine has not accepted.
         const rebinned = replayToken.phase === "accepted" && lastRender?.sketch
-          ? sketchBins(lastRender.qid, replayToken.msg) : null;
+          ? (lastRender.values ? sampleBins(lastRender.values, replayToken.msg) : sketchBins(lastRender.qid, replayToken.msg))
+          : null;
         const bins = rebinned?.length ? rebinned : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
@@ -2635,6 +2689,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     bilinear: Boolean(native?.bilinear),
     lutOpaque: native ? native.lutOpaque !== false : true,
   });
+  const sampled = mosaic && !msg.composite && !isRgb && !relay && msg.viewportStats === "sampled";
   let qid = 0;
   if (isRgb) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
@@ -2665,17 +2720,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
       ? 0 : resample;
+    // No histogram means no footprint masks, per-tile reduction or resident readback.
+    // Sampled views use the committed page tables after presentation instead.
     // Viewport analytics and the custom palette are per-query submit options. A renderer
     // with its own textures mirrors their R32UI words: Rust asks for them instead of decoding
     // resident tiles again for analytics, and plans without bilinear gutter donors while the
     // mosaic samples nearest.
-    const histogram = { min: vmin, max: vmax, bins: 32 };
+    const histogram = sampled ? null : { min: vmin, max: vmax, bins: 32 };
     if (mosaic) {
       qid = abi.submit(msg.composite ? "composite" : "nativeMosaic", {
         ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay || Boolean(msg.composite && capabilities.stackLimit), lutOpaque: native.lutOpaque !== false,
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
         sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
@@ -3089,11 +3146,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const resident = abi.residentStats(run.qid) ?? NO_RESIDENT;
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
           residentHiddenTiles: resident.hiddenTiles, ...l2Counters() };
-        const sketch = nativeMode ? readSketch(style(), rec.query) : null;
+        const sketch = nativeMode && !sampled ? readSketch(style(), rec.query) : null;
         // Deliver the last batch before completion, even when both occur in one pump turn.
         relay?.flush();
         run.to("done", { sketch }); // terminal poll record
-        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch };
+        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch, grid: sampled ? { bounds, width, height } : null };
         self.postMessage({
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,

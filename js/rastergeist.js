@@ -811,6 +811,13 @@ export class RastergeistClient {
       if (m.type === "nativeStyled" && m.seq !== undefined) this._restyles = this._restyles.filter((r) => r.seq !== m.seq);
       return;
     }
+    if (m.type === "viewportSample" || (m.type === "statsError" && m.viewportId !== undefined)) {
+      const r = this._render;
+      if (m.viewportId !== r.id || m.qid !== r.qid || r.phase !== "done" || r.sampleCancelled) return;
+      if (m.type === "viewportSample") this._trackSketch(m);
+      else this._emit("statsError", m);
+      return;
+    }
     if (!this._advanceRender(m)) return;
     if (m.type === "pixelsUnavailable") {
       this._pixelWaiters.shift()?.reject(new Error(m.reason));
@@ -906,8 +913,8 @@ export class RastergeistClient {
   // Only the latest render's analytics are surfaced. Late results of a
   // superseded render must not overwrite the HUD for the current viewport.
   _trackSketch(m) {
-    if (m.viewportId !== this._render.id || RENDER_CLOSED.has(this._render.phase)) return;
-    if (m.type === "done") {
+    if (m.viewportId !== this._render.id || this._render.sampleCancelled || RENDER_CLOSED.has(this._render.phase)) return;
+    if (m.type === "done" || m.type === "viewportSample") {
       this._sketch = m.sketch ? { ...m.sketch, bins: [...m.sketch.bins] } : null;
     } else if (m.type === "nativeStyled" && this._sketch && m.bins) {
       this._sketch = { ...this._sketch, bins: [...m.bins] };
@@ -917,7 +924,7 @@ export class RastergeistClient {
     if (!this._sketch) return;
     this._emit("sketch", {
       viewportId: m.viewportId,
-      reason: m.type === "done" ? "done" : "styled",
+      reason: m.type === "nativeStyled" ? "styled" : "done",
       sketch: this._sketch,
       rampColors: m.rampColors ?? [],
     });
@@ -1008,6 +1015,7 @@ export class RastergeistClient {
       if (r.painted) return false;
       r.painted = true;
     } else if (m.type === "done") {
+      r.qid = m.qid;
       r.phase = "done";
     } else if (r.phase === "done") {
       r.phase = "live"; // a replay of the completed render
@@ -1049,8 +1057,19 @@ export class RastergeistClient {
     return this._sendPrefetchPolicy?.() ?? false;
   }
 
+  /** Also used for CSS-only gestures before the worker camera moves. */
+  cancelViewportStats() {
+    if (this.lastRenderOpts?.viewportStats !== "sampled" || this._render.sampleCancelled) return;
+    this._render.sampleCancelled = true;
+    this._sketch = null;
+    this.invalidateRender();
+    this._post({ type: "cancelViewportStats", viewportId: this.renderId });
+  }
+
   setCamera(bounds, width, height, opts) {
     if (!this.ready) return false;
+    if (this.lastRenderOpts?.viewportStats === "sampled" &&
+        bounds.some((v, i) => v !== this.lastRenderOpts.bounds?.[i])) this.cancelViewportStats();
     const msg = { type: "camera", bounds, width, height };
     if (this._prefetch === "auto" || opts?.motion || opts?.intent) {
       msg.t = performance.timeOrigin + performance.now();
@@ -1128,6 +1147,7 @@ export class RastergeistClient {
       if (composite.op && rgb) throw new TypeError("A composite requires a scalar value expression");
       if (composite.op) msg.composite = composite;
     }
+    if (scenes && !rgb && !msg.composite && opts.viewportStats === "sampled") msg.viewportStats = "sampled";
     if (scenes) msg.scenes = scenes;
     for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k) && !(scenes && k === "inputs")) msg[k] = opts[k];
     return { msg, mode, style };
@@ -1174,6 +1194,8 @@ export class RastergeistClient {
       ? { ...style, paletteBytes: clonePaletteBytes(style.paletteBytes) }
       : style;
     const saved = { ...opts, mode };
+    if (Array.isArray(opts.bounds)) saved.bounds = msg.bounds = [...opts.bounds];
+    if (!msg.viewportStats) delete saved.viewportStats;
     if (hasOwn(saved, "paletteBytes")) saved.paletteBytes = clonePaletteBytes(saved.paletteBytes);
     delete saved.forceReplay;
     delete saved.coldReload;

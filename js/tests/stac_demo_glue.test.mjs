@@ -316,6 +316,72 @@ describe("stac-mosaic.html glue (real page script)", () => {
     });
   }
 
+  test("mutating the submitted bounds before setCamera cancels the stale sample", async () => {
+    const p = await boot();
+    const bounds = [0, 0, 10, 10];
+    p.client.render({ ...p.client.lastRenderOpts, bounds });
+    const viewportId = p.client.renderId;
+    p.worker.emit({ type: "done", viewportId, qid: 1, stats: {} });
+    bounds[0] = 1;
+    p.client.setCamera(bounds, 512, 384);
+    p.worker.emit({ type: "viewportSample", viewportId, qid: 1, sketch: { valid: 2, p2: 1, p98: 2, bins: [] } });
+    assert.equal(p.client.sketch, null);
+    assert.equal(p.worker.of("cancelViewportStats").at(-1)?.viewportId, viewportId);
+  });
+
+  test("same-ID replay clears the sampled HUD and disables Auto until the replacement sample", async () => {
+    const p = await boot();
+    const viewportId = p.client.renderId;
+    const done = { type: "done", viewportId, qid: 1, stats: {} };
+    const sample = { type: "viewportSample", viewportId, qid: 1,
+      sketch: { sampleWidth: 2, sampleHeight: 1, valid: 2, invalid: 0, min: 1, max: 3, p2: 1, p50: 2, p98: 3, bins: [] } };
+    p.worker.emit(done);
+    p.worker.emit(sample);
+    assert.match(p.$("statsLine").textContent, /P50 2/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+    p.worker.emit({ ...done, qid: 2 });
+    p.worker.emit(sample);
+    assert.equal(p.client.sketch, null);
+    assert.match(p.$("statsLine").textContent, /Waiting/);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    p.worker.emit({ ...sample, qid: 2, sketch: { ...sample.sketch, p50: 2.5 } });
+    assert.match(p.$("statsLine").textContent, /P50 2\.5/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+  });
+
+  test("sampled HUD and Auto reject late results during gestures and after replacement", async () => {
+    const p = await boot();
+    assert.equal(p.worker.renders().at(-1).viewportStats, "sampled");
+    const viewportId = p.client.renderId;
+    const done = { type: "done", viewportId, qid: 3, stats: { bytesBlocks: 0 }, httpGets: 0, headerGets: 0 };
+    const sample = { type: "viewportSample", viewportId, qid: 3, sketch: {
+      sampleWidth: 256, sampleHeight: 128, valid: 100, invalid: 4, min: -1, max: 1,
+      p2: -0.25, p50: 0.125, p98: 0.75, bins: [],
+    } };
+    p.worker.emit(done);
+    p.worker.emit({ ...sample, qid: 2 });
+    assert.equal(p.client.sketch, null);
+    p.worker.emit(sample);
+    assert.match(p.$("statsLine").textContent, /Sampled 256×128 · 100 valid .*P50 0.125/);
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+    p.$("autoStretchBtn").onclick();
+    assert.equal(Number(p.$("vmin").value), -0.25);
+    assert.equal(Number(p.$("vmax").value), 0.75);
+
+    p.$("mapWrap").dispatch("wheel", { deltaY: -100, clientX: 256, clientY: 192 });
+    assert.equal(p.worker.of("cancelViewportStats").length, 1);
+    p.worker.emit(sample); // still the same render ID before the camera frame
+    assert.equal(p.client.autoStretch(), null);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    assert.match(p.$("statsLine").textContent, /Waiting/);
+    p.set("maxCloud", 0);
+    p.frame();
+    await flush();
+    assert.ok(p.client.renderId !== viewportId || p.worker.of("cancel").length);
+    p.worker.emit(sample);
+    assert.equal(p.client.sketch, null);
+  });
+
   test("HUD separates planned tiles, page occupancy, allocation and actual foreground traffic", async () => {
     const p = await boot();
     const viewportId = p.client.renderId;
@@ -736,6 +802,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     wrap.dispatch("wheel", { deltaY: -100, clientX: 256, clientY: 192 });
     p.frame();
     assert.equal(cameras().length, beforeWheel, "small wheel zoom stays within CSS budget");
+    assert.equal(p.worker.of("cancelViewportStats").length, 1, "CSS-only camera movement cancels analytics");
     const m = /^translate\(([-\d.]+)%, ([-\d.]+)%\) scale\(([-\d.]+), ([-\d.]+)\)$/.exec(canvas.style.transform);
     assert.ok(m, `expected translate+scale transform, got ${canvas.style.transform}`);
     const [, dx, dy, sx, sy] = m.map(Number);

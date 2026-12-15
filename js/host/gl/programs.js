@@ -426,6 +426,7 @@ uniform vec2 u_ramp;
 uniform vec3 u_bg;
 uniform int u_max_taps;
 uniform bool u_bilinear, u_discrete;
+uniform bool u_sample_grid;
 out vec4 color;
 ${COLOR_LOOKUP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
@@ -438,7 +439,15 @@ void main() {
   float value, blend;
   vec2 q;
   if (!fragmentPosition(v_px, v_screen, dx, dy, q)) discard;
-  int state = sampleLevels(q, dx, dy, u_bilinear && !u_discrete, value, l, blend);
+  // A grid point samples the finest resident texel, before stretch or filtering.
+  // Preserve footprint precedence even for nodata. White (NaN) is outside all scenes.
+  if (u_sample_grid) { dx = vec2(0.); dy = vec2(0.); }
+  int state = sampleLevels(q, dx, dy, !u_sample_grid && u_bilinear && !u_discrete, value, l, blend);
+  if (u_sample_grid) {
+    uint bits = state == PRESENT && !isnan(value) && !isinf(value) ? floatBitsToUint(value) : 0x7f800000u;
+    color = vec4((uvec4(bits) >> uvec4(0,8,16,24)) & 255u) / 255.;
+    return;
+  }
   // Nothing resident under this fragment: the cleared background stays.
   if (state != PRESENT) discard;
   if (u_discrete) {

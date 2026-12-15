@@ -277,6 +277,9 @@ export interface InspectSeriesOptions {
   timeoutMs?: number;
 }
 export interface RenderOptions extends StyleOptions {
+  /** Standalone scalar mosaics only. Skip full analytics and emit sketch after
+   * paint on a grid up to 256 px per side. done.sketch is null in this mode. */
+  viewportStats?: "sampled";
   composite?: CompositeSpec;
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
@@ -590,6 +593,9 @@ export interface RunStats {
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {
+  /** Present for sampled sketches. Counts and moments refer to covered grid points. */
+  sampleWidth?: number;
+  sampleHeight?: number;
   /** Finite visible pixels and masked, nodata or non-finite visible pixels. */
   valid: number;
   invalid: number;
@@ -598,7 +604,7 @@ export interface ViewportSketch {
   max: number;
   mean: number;
   stddev: number;
-  /** DDSketch percentiles (at most 0.39% relative error). */
+  /** DDSketch percentiles (at most 0.39% relative error), or linear quantiles of the sampled grid. */
   p2: number;
   p50: number;
   p98: number;
@@ -726,6 +732,7 @@ export interface RastergeistEventMap {
   view: [ViewMessage];
   cancelled: [CancelledMessage];
   sketch: [SketchEvent];
+  statsError: [{ type: "statsError"; message: string; viewportId?: number; qid?: number }];
   packInstalled: [{ type: "packInstalled"; entries: ("Installed" | "Partial" | "Rejected")[] }];
   provisionalStretch: [{ type: "provisionalStretch"; qid: number; viewportId?: number; p02: number; p98: number; approx: "block-footprint" }];
 }
@@ -856,6 +863,8 @@ export declare class RastergeistClient {
   on<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): () => void;
   off<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): void;
 
+  /** Cancel pending sampled analytics and forget the current sampled sketch. */
+  cancelViewportStats(): void;
   /** Reproject resident content. With automatic prefetch, movement can fetch compressed source blocks. */
   setCamera(bounds: Bounds3857, width: number, height: number, opts?: {
     reverseWheel?: boolean; dpr?: number; motion?: "drag" | "notch" | "continuous" | "program" | "unknown";
