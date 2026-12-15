@@ -327,7 +327,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
+source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -337,7 +337,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-core"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
+source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
 dependencies = [
  "libm",
 ]
@@ -345,7 +345,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=790d7d2#790d7d21559267ffc950a9b2046c129444f73ae9"
+source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -375,7 +375,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+https://github.com/moradology/rastermath?rev=6937c14#6937c14a27671e522a659d928a985cdd1b5e7789"
+source = "git+https://github.com/moradology/rastermath?rev=ef1fcba#ef1fcba5fd024ca2c76cc8153d4d8fdb8c607b9a"
 
 [[package]]
 name = "rg-core"

@@ -186,12 +186,25 @@ impl ViewProjection for Projection<'_> {
         Some(([fe, fn_], if south { -CAP } else { CAP }))
     }
 
-    // `pure-proj` encapsulates TransverseMercator's Krüger series coefficients
-    // and Helmert parameters, so we cannot compute a proven conservative interval
-    // bound here without heuristic edge sampling. Return `None` so `Footprint::new`
-    // traces the full view window conservatively.
     fn tm_envelope(&self) -> Option<Bounds> {
-        None
+        if !matches!(self.src.projection(), CrsProjection::TransverseMercator(_)) {
+            return None;
+        }
+        let mut b = EMPTY;
+        for [u, v] in corners(self.rect()) {
+            let (x, y) = self.grid.project_edge(u, v);
+            extend(&mut b, [x, y]);
+        }
+        let envelope = self
+            .src
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .conservative_bounds(pure_proj::Bounds::new(b[0], b[1], b[2], b[3]))?;
+        Some([
+            envelope.min_x,
+            envelope.min_y,
+            envelope.max_x,
+            envelope.max_y,
+        ])
     }
 
     fn inverse(&self, p: Point) -> Option<Point> {

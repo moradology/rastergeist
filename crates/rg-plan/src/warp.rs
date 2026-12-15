@@ -14,34 +14,6 @@ fn local_coord(value: f64, origin: u32) -> f32 {
     }
 }
 
-#[inline]
-fn record_row(
-    cols: &[f64],
-    rows: &[f64],
-    gw: f64,
-    gh: f64,
-    origin: [u32; 2],
-    u_row: &mut [f32],
-    v_row: &mut [f32],
-    bounds: &mut Rect,
-) {
-    for i in 0..cols.len() {
-        let (x, y) = (cols[i], rows[i]);
-        if (0.0..gw).contains(&x) && (0.0..gh).contains(&y) {
-            let (col, row) = (x as u32, y as u32);
-            bounds.x0 = bounds.x0.min(col);
-            bounds.y0 = bounds.y0.min(row);
-            bounds.x1 = bounds.x1.max(col + 1);
-            bounds.y1 = bounds.y1.max(row + 1);
-            u_row[i] = local_coord(x, origin[0]);
-            v_row[i] = local_coord(y, origin[1]);
-        } else {
-            u_row[i] = f32::NAN;
-            v_row[i] = f32::NAN;
-        }
-    }
-}
-
 impl ReprojPlanMeta {
     pub(crate) fn new(
         dst_crs: CrsModel,
@@ -95,97 +67,96 @@ impl ReprojPlanMeta {
         u: &mut [f32],
         v: &mut [f32],
     ) -> (Rect, u64) {
+        (
+            self.evaluate_patch(slot, rect, Some((origin, u, v))),
+            rect.area(),
+        )
+    }
+
+    pub(super) fn patch_bounds(&self, slot: usize, rect: Rect) -> Rect {
+        self.evaluate_patch(slot, rect, None)
+    }
+
+    fn evaluate_patch(
+        &self,
+        slot: usize,
+        rect: Rect,
+        mut output: Option<([u32; 2], &mut [f32], &mut [f32])>,
+    ) -> Rect {
         let grid = &self.src_grids[slot];
         let src = &self.src_crs_models[slot];
-        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        let dst = self.dst_pixel_to_crs;
+        let warp = grid.warp(src, &self.dst_crs, dst);
         let mut bounds = Rect::new(grid.width, grid.height, 0, 0);
-        if w == 0 || h == 0 {
-            return (bounds, 0);
+        let w = rect.width() as usize;
+        if rect.is_empty() {
+            return bounds;
         }
-
-        // Always evaluate destination pixel centers against the unshifted global
-        // `dst_pixel_to_crs` so arbitrary patch partitions (16 / 32 / 64 px) produce
-        // bit-identical coordinates.
-        let dst_affine = pure_affine(self.dst_pixel_to_crs);
-        let src_affine = pure_affine(grid.pixel_to_crs);
-
-        const STACK_W: usize = 256;
-        let mut cols_stack = [0.0f64; STACK_W];
-        let mut rows_stack = [0.0f64; STACK_W];
-        let mut cols_heap;
-        let mut rows_heap;
-        let (cols, rows): (&mut [f64], &mut [f64]) = if w <= STACK_W {
-            (&mut cols_stack[..w], &mut rows_stack[..w])
-        } else {
-            cols_heap = vec![0.0f64; w];
-            rows_heap = vec![0.0f64; w];
-            (&mut cols_heap, &mut rows_heap)
-        };
-
-        let gw = f64::from(grid.width);
-        let gh = f64::from(grid.height);
-        let periodic = src.is_geographic() || src.is_web_mercator();
-        // Use `pure_proj::Warp` for full-resolution non-periodic grids. Reduced overviews
-        // must go through `GeoGrid::unproject_in_crs` so base-IFD inversion + `rescale`
-        // preserves exact half-open right/bottom edge ownership.
-        let use_warp_formula = !periodic && grid.is_unreduced();
-
-        if use_warp_formula
-            && let Some(warp) = Warp::new(src, &src_affine, &self.dst_crs, &dst_affine)
+        if output.is_none()
+            && let Some(warp) = &warp
         {
-            for j in 0..h {
-                let _ = warp.row_from(rect.y0 as usize + j, rect.x0 as usize, cols, rows);
-                let row_off = j * w;
-                record_row(
-                    cols,
-                    rows,
-                    gw,
-                    gh,
-                    origin,
-                    &mut u[row_off..row_off + w],
-                    &mut v[row_off..row_off + w],
-                    &mut bounds,
-                );
-            }
-            return (bounds, (w * h) as u64);
+            return warp
+                .source_bounds_in_grid(
+                    rect.x0 as usize,
+                    rect.y0 as usize,
+                    w,
+                    rect.height() as usize,
+                    [grid.width, grid.height],
+                )
+                .map_or(bounds, |b| {
+                    Rect::new(
+                        b.min_x as u32,
+                        b.min_y as u32,
+                        b.max_x as u32 + 1,
+                        b.max_y as u32 + 1,
+                    )
+                });
         }
 
-        // Canonical path for reduced overviews, periodic CRSs (geographic / Web Mercator),
-        // or degenerate affines: global pixel centers -> SoA CRS transform -> `GeoGrid::unproject_in_crs`.
-        let tr = self.dst_crs.transformer_to(src);
-        let o = &dst_affine;
-        for j in 0..h {
-            let y_c = f64::from(rect.y0 + j as u32) + 0.5;
-            let (bx, by) = (o.b * y_c + o.c, o.e * y_c + o.f);
-            for i in 0..w {
-                let x_c = f64::from(rect.x0 + i as u32) + 0.5;
-                cols[i] = o.a * x_c + bx;
-                rows[i] = o.d * x_c + by;
-            }
-            let _ = tr.points_soa(cols, rows);
-            for (cx, ry) in cols.iter_mut().zip(rows.iter_mut()) {
-                if cx.is_finite() && ry.is_finite() {
-                    let (ux, vy) = grid.unproject_in_crs(src, *cx, *ry);
-                    *cx = ux;
-                    *ry = vy;
-                } else {
-                    *cx = f64::NAN;
-                    *ry = f64::NAN;
+        // A scaled overview can be invertible even when its base determinant
+        // falls below Warp's threshold. Keep canonical unprojection for that case.
+        let in_crs = warp.is_none();
+        let warp = warp.unwrap_or_else(|| {
+            Warp::new(
+                src,
+                &pure_proj::Affine2D::IDENTITY,
+                &self.dst_crs,
+                &pure_affine(dst),
+            )
+            .expect("identity affine is invertible")
+        });
+        let (mut cols, mut rows) = ([0.; 256], [0.; 256]);
+        let mut index = 0;
+        for y in rect.y0..rect.y1 {
+            for x in (rect.x0..rect.x1).step_by(cols.len()) {
+                let n = cols.len().min((rect.x1 - x) as usize);
+                let _ = warp.row_from(y as usize, x as usize, &mut cols[..n], &mut rows[..n]);
+                for i in 0..n {
+                    let (u, v) = if in_crs {
+                        grid.unproject_in_crs(src, cols[i], rows[i])
+                    } else {
+                        (cols[i], rows[i])
+                    };
+                    let inside = (0.0..f64::from(grid.width)).contains(&u)
+                        && (0.0..f64::from(grid.height)).contains(&v);
+                    if inside {
+                        bounds.x0 = bounds.x0.min(u as u32);
+                        bounds.y0 = bounds.y0.min(v as u32);
+                        bounds.x1 = bounds.x1.max(u as u32 + 1);
+                        bounds.y1 = bounds.y1.max(v as u32 + 1);
+                    }
+                    if let Some((origin, us, vs)) = &mut output {
+                        (us[index], vs[index]) = if inside {
+                            (local_coord(u, origin[0]), local_coord(v, origin[1]))
+                        } else {
+                            (f32::NAN, f32::NAN)
+                        };
+                    }
+                    index += 1;
                 }
             }
-            let row_off = j * w;
-            record_row(
-                cols,
-                rows,
-                gw,
-                gh,
-                origin,
-                &mut u[row_off..row_off + w],
-                &mut v[row_off..row_off + w],
-                &mut bounds,
-            );
         }
-        (bounds, (w * h) as u64)
+        bounds
     }
 }
 
@@ -390,6 +361,7 @@ mod tests {
         );
         assert!(u[1].is_nan() && v[1].is_nan());
         assert!(bounds.is_empty());
+        assert_eq!(meta.patch_bounds(0, Rect::new(0, 0, 2, 1)), bounds);
     }
 
     #[test]
@@ -425,6 +397,22 @@ mod tests {
                 CrsModel::WEB_MERCATOR,
                 Affine2D::from_gdal([-13_692_000.0, 12.0, 0.0, 4_572_000.0, 0.0, -12.0]),
                 None,
+            ),
+            (
+                "periodic_overview",
+                CrsModel::WGS84,
+                Affine2D::from_gdal([170., 0.05, 0., 10., 0., -0.05]),
+                CrsModel::WGS84,
+                Affine2D::from_gdal([-191., 0.5, 0., 10., 0., -0.05]),
+                Some((517, 259)),
+            ),
+            (
+                "tiny_base_determinant",
+                CrsModel::WGS84,
+                Affine2D::from_gdal([0., 8e-16, 0., 0., 0., -8e-16]),
+                CrsModel::WGS84,
+                Affine2D::from_gdal([0., 8e-16, 0., 0., 0., -8e-16]),
+                Some((517, 259)),
             ),
             (
                 "projected_overview",
@@ -488,12 +476,27 @@ mod tests {
                 &mut v64_full,
             );
 
+            if over.is_some() {
+                let grid = &meta.src_grids[0];
+                for i in 0..64 {
+                    let (x, y) = dst_affine.forward(i as f64 + 0.5, 0.5);
+                    let (u, v) = grid.unproject_in_crs(&meta.src_crs_models[0], x, y);
+                    if (0.0..f64::from(grid.width)).contains(&u) {
+                        assert_eq!(u64_full[i], local_coord(u, 0), "{name} at {i}");
+                        assert_eq!(v64_full[i], local_coord(v, 0), "{name} at {i}");
+                    } else {
+                        assert!(u64_full[i].is_nan() && v64_full[i].is_nan());
+                    }
+                }
+            }
             for pw in [16u32, 32u32] {
                 let mut x0 = 0u32;
                 while x0 < 64 {
                     let mut up = vec![0.0f32; (pw * h) as usize];
                     let mut vp = vec![0.0f32; (pw * h) as usize];
-                    meta.fill_patch(0, Rect::new(x0, 0, x0 + pw, h), [0, 0], &mut up, &mut vp);
+                    let rect = Rect::new(x0, 0, x0 + pw, h);
+                    let (bounds, _) = meta.fill_patch(0, rect, [0, 0], &mut up, &mut vp);
+                    assert_eq!(meta.patch_bounds(0, rect), bounds, "{name} at {x0}");
                     for j in 0..h as usize {
                         for i in 0..pw as usize {
                             let fk = j * 64 + x0 as usize + i;

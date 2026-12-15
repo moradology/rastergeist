@@ -1176,24 +1176,6 @@ impl Plan {
             ..Default::default()
         };
 
-        // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
-        let largest = Rect::new(
-            0,
-            0,
-            target.width.min(patch),
-            target.height.min(patch_height),
-        );
-        let max_px = if composite {
-            composite_cell_pixels(largest)
-        } else {
-            usize::try_from(largest.area()).map_err(|_| PlanError::BudgetInfeasible {
-                needed: usize::MAX,
-                budget: arena_budget,
-            })?
-        };
-        let mut u_scratch = vec![f32::NAN; max_px];
-        let mut v_scratch = vec![f32::NAN; max_px];
-
         let (mut warp_calls, mut proj_points) = (0, 0);
         let py_count = target.height.div_ceil(patch_height);
         let px_count = target.width.div_ceil(patch);
@@ -1205,9 +1187,6 @@ impl Plan {
                 let x1 = x0.saturating_add(patch).min(target.width);
                 let y1 = y0.saturating_add(patch_height).min(target.height);
                 let out_rect = Rect::new(x0, y0, x1, y1);
-                let uw = out_rect.width() as usize;
-                let uh = out_rect.height() as usize;
-
                 let mut warps: Vec<UnitInputWarp> = Vec::with_capacity(inputs.len());
                 // Owning-texel bounds per bit-identical coordinate class (origin is always 0).
                 let mut class_bounds: Vec<Option<Rect>> = vec![None; inputs.len()];
@@ -1219,38 +1198,14 @@ impl Plan {
                     let class = meta.uv_class(inp_idx);
                     let bounds = if let Some(bounds) = class_bounds[class] {
                         bounds
-                    } else if composite {
-                        let mut bounds = Rect::new(ifd.width, ifd.height, 0, 0);
-                        for cell in composite_cells(out_rect) {
-                            let len = cell.area() as usize;
-                            let (b, points) = meta.fill_patch(
-                                inp_idx,
-                                cell,
-                                [0, 0],
-                                &mut u_scratch[..len],
-                                &mut v_scratch[..len],
-                            );
-                            warp_calls += 1;
-                            proj_points += points;
-                            bounds.x0 = bounds.x0.min(b.x0);
-                            bounds.y0 = bounds.y0.min(b.y0);
-                            bounds.x1 = bounds.x1.max(b.x1);
-                            bounds.y1 = bounds.y1.max(b.y1);
-                        }
-                        bounds
                     } else {
-                        let (bounds, points) = meta.fill_patch(
-                            inp_idx,
-                            out_rect,
-                            [0, 0],
-                            &mut u_scratch[..uw * uh],
-                            &mut v_scratch[..uw * uh],
-                        );
+                        // Global pixel centers make the union over execution cells exact.
+                        let bounds = meta.patch_bounds(inp_idx, out_rect);
                         warp_calls += 1;
-                        proj_points += points;
+                        proj_points += out_rect.area();
+                        class_bounds[class] = Some(bounds);
                         bounds
                     };
-                    class_bounds[class] = Some(bounds);
                     let band_offset = match ifd.planar_config {
                         PlanarConfig::Chunky => binding.band,
                         PlanarConfig::Planar => 0,
