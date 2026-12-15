@@ -23,3 +23,7 @@ rg-format = { workspace = true, features = ["test-util"] }
 [[bench]]
 name = "source_lookup"
 harness = false
+
+[[bench]]
+name = "page_camera"
+harness = false
