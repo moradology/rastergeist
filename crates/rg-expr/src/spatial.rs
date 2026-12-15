@@ -20,6 +20,9 @@ pub const MAX_STENCIL_RADIUS: u16 = 64;
 /// Maximum allowed cumulative halo across nested stencil stages.
 pub const MAX_EFFECTIVE_HALO: u32 = 256;
 
+/// Maximum allowed cumulative compiled instructions across all stages of a [`SpatialProgram`].
+pub const MAX_SPATIAL_INSNS: usize = 65_536;
+
 /// Handle to an immutable SSA node inside a [`SpatialDag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpatialNodeId(pub u32);
@@ -207,16 +210,22 @@ impl SpatialProgram {
         if self.stages.is_empty() {
             return Err(InvalidProgram("empty spatial program"));
         }
+        if self.input_halos.len() > 256 {
+            return Err(InvalidProgram("too many input halos"));
+        }
         let root_idx = self.root.0 as usize;
         if root_idx >= self.stages.len() {
             return Err(InvalidProgram("root stage out of range"));
         }
 
         // 1. Structural & topological DAG checks on every stage.
+        let mut total_insns: usize = 0;
+        let mut expected_num_inputs: usize = 0;
         for (idx, stage) in self.stages.iter().enumerate() {
             match &stage.kind {
                 StageKind::Stencil { op, input } => {
                     op.validate()?;
+                    total_insns = total_insns.saturating_add(1);
                     let dep = input.0 as usize;
                     if dep >= self.stages.len() {
                         return Err(InvalidProgram("stage reference out of range"));
@@ -227,6 +236,10 @@ impl SpatialProgram {
                 }
                 StageKind::Pointwise { program, inputs } => {
                     program.validate()?;
+                    if program.outputs().len() != 1 {
+                        return Err(InvalidProgram("pointwise stage must have single output"));
+                    }
+                    total_insns = total_insns.saturating_add(program.insns().len());
                     if inputs.len() != usize::from(program.num_inputs()) {
                         return Err(InvalidProgram("stage input count mismatch"));
                     }
@@ -244,14 +257,22 @@ impl SpatialProgram {
                                 }
                             }
                             StageInput::Band(b) => {
-                                if usize::from(b) >= self.input_halos.len() {
+                                let slot = usize::from(b);
+                                if slot >= self.input_halos.len() {
                                     return Err(InvalidProgram("band index out of range"));
                                 }
+                                expected_num_inputs = expected_num_inputs.max(slot + 1);
                             }
                         }
                     }
                 }
             }
+            if total_insns > MAX_SPATIAL_INSNS {
+                return Err(InvalidProgram("spatial program exceeds instruction budget"));
+            }
+        }
+        if self.input_halos.len() != expected_num_inputs {
+            return Err(InvalidProgram("input halo length mismatch"));
         }
 
         // 2. Reachability from root, backwards halo propagation, and spacing check.
@@ -507,8 +528,10 @@ impl SpatialDag {
     }
 
     pub fn add(&mut self, a: SpatialNodeId, b: SpatialNodeId) -> SpatialNodeId {
-        if let (SpatialNode::Pointwise(Op::Const(ab)), SpatialNode::Pointwise(Op::Const(bb))) =
-            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        if let (
+            Some(SpatialNode::Pointwise(Op::Const(ab))),
+            Some(SpatialNode::Pointwise(Op::Const(bb))),
+        ) = (self.nodes.get(a.0 as usize), self.nodes.get(b.0 as usize))
         {
             return self.constant(ab.get() + bb.get());
         }
@@ -517,8 +540,10 @@ impl SpatialDag {
     }
 
     pub fn sub(&mut self, a: SpatialNodeId, b: SpatialNodeId) -> SpatialNodeId {
-        if let (SpatialNode::Pointwise(Op::Const(ab)), SpatialNode::Pointwise(Op::Const(bb))) =
-            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        if let (
+            Some(SpatialNode::Pointwise(Op::Const(ab))),
+            Some(SpatialNode::Pointwise(Op::Const(bb))),
+        ) = (self.nodes.get(a.0 as usize), self.nodes.get(b.0 as usize))
         {
             return self.constant(ab.get() - bb.get());
         }
@@ -526,8 +551,10 @@ impl SpatialDag {
     }
 
     pub fn mul(&mut self, a: SpatialNodeId, b: SpatialNodeId) -> SpatialNodeId {
-        if let (SpatialNode::Pointwise(Op::Const(ab)), SpatialNode::Pointwise(Op::Const(bb))) =
-            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        if let (
+            Some(SpatialNode::Pointwise(Op::Const(ab))),
+            Some(SpatialNode::Pointwise(Op::Const(bb))),
+        ) = (self.nodes.get(a.0 as usize), self.nodes.get(b.0 as usize))
         {
             return self.constant(ab.get() * bb.get());
         }
@@ -536,8 +563,10 @@ impl SpatialDag {
     }
 
     pub fn div(&mut self, a: SpatialNodeId, b: SpatialNodeId) -> SpatialNodeId {
-        if let (SpatialNode::Pointwise(Op::Const(ab)), SpatialNode::Pointwise(Op::Const(bb))) =
-            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        if let (
+            Some(SpatialNode::Pointwise(Op::Const(ab))),
+            Some(SpatialNode::Pointwise(Op::Const(bb))),
+        ) = (self.nodes.get(a.0 as usize), self.nodes.get(b.0 as usize))
         {
             let denom = bb.get();
             if denom != 0.0 {
@@ -1073,6 +1102,8 @@ impl SpatialDag {
         // - Every reachable stencil node.
         // - Every direct input of a reachable stencil node.
         // - The root node.
+        // - Every non-leaf pointwise node consumed by more than one distinct stage,
+        //   preventing quadratic re-compilation/duplication of shared pointwise chains.
         let mut is_stage = vec![false; self.nodes.len()];
         is_stage[root.0 as usize] = true;
         for &nid in &order {
@@ -1082,8 +1113,45 @@ impl SpatialDag {
             }
         }
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Owner {
+            None,
+            One(SpatialNodeId),
+            Shared,
+        }
+        let mut owner = vec![Owner::None; self.nodes.len()];
+        for &nid in order.iter().rev() {
+            let idx = nid.0 as usize;
+            let is_non_leaf_pointwise = matches!(
+                self.nodes[idx],
+                SpatialNode::Pointwise(op) if !matches!(op, Op::Band { .. } | Op::Const(_))
+            );
+            if !is_stage[idx] && is_non_leaf_pointwise && owner[idx] == Owner::Shared {
+                is_stage[idx] = true;
+            }
+            if let SpatialNode::Pointwise(op) = self.nodes[idx] {
+                let prop = if is_stage[idx] {
+                    Owner::One(nid)
+                } else {
+                    owner[idx]
+                };
+                for &child in op.operands() {
+                    let cidx = child.0 as usize;
+                    if is_stage[cidx] {
+                        continue;
+                    }
+                    owner[cidx] = match (owner[cidx], prop) {
+                        (Owner::None, p) => p,
+                        (Owner::One(a), Owner::One(b)) if a == b => Owner::One(a),
+                        _ => Owner::Shared,
+                    };
+                }
+            }
+        }
+
         let mut stages: Vec<Stage> = Vec::new();
         let mut node_to_stage: BTreeMap<SpatialNodeId, StageId> = BTreeMap::new();
+        let mut total_insns: usize = 0;
 
         for &nid in &order {
             if !is_stage[nid.0 as usize] {
@@ -1092,6 +1160,12 @@ impl SpatialDag {
             let stage_id = StageId(stages.len() as u32);
             match self.nodes[nid.0 as usize] {
                 SpatialNode::Stencil { op, input } => {
+                    total_insns = total_insns.saturating_add(1);
+                    if total_insns > MAX_SPATIAL_INSNS {
+                        return Err(CompileError::InvalidProgram(
+                            "spatial program exceeds instruction budget",
+                        ));
+                    }
                     let input_stage = node_to_stage[&input];
                     stages.push(Stage {
                         kind: StageKind::Stencil {
@@ -1103,6 +1177,12 @@ impl SpatialDag {
                 }
                 SpatialNode::Pointwise(_) => {
                     let (program, inputs) = self.compile_pointwise_stage(nid, &node_to_stage)?;
+                    total_insns = total_insns.saturating_add(program.insns().len());
+                    if total_insns > MAX_SPATIAL_INSNS {
+                        return Err(CompileError::InvalidProgram(
+                            "spatial program exceeds instruction budget",
+                        ));
+                    }
                     stages.push(Stage {
                         kind: StageKind::Pointwise { program, inputs },
                         required_halo: 0,
@@ -1117,8 +1197,10 @@ impl SpatialDag {
         // Backward halo propagation from root.
         let mut requires_spacing = false;
         for idx in (0..stages.len()).rev() {
-            let h = stages[idx].required_halo;
-            match &stages[idx].kind {
+            let (earlier, rest) = stages.split_at_mut(idx);
+            let stage = &rest[0];
+            let h = stage.required_halo;
+            match &stage.kind {
                 StageKind::Stencil { op, input } => {
                     if op.requires_spacing() {
                         requires_spacing = true;
@@ -1131,19 +1213,15 @@ impl SpatialDag {
                             "effective halo exceeds maximum",
                         ));
                     }
-                    let dep = input.0 as usize;
-                    stages[dep].required_halo = stages[dep].required_halo.max(next_h);
+                    let dep = &mut earlier[input.0 as usize];
+                    dep.required_halo = dep.required_halo.max(next_h);
                 }
                 StageKind::Pointwise { inputs, .. } => {
-                    let deps: Vec<usize> = inputs
-                        .iter()
-                        .filter_map(|inp| match inp {
-                            StageInput::Stage(dep) => Some(dep.0 as usize),
-                            StageInput::Band(_) => None,
-                        })
-                        .collect();
-                    for dep in deps {
-                        stages[dep].required_halo = stages[dep].required_halo.max(h);
+                    for &inp in inputs {
+                        if let StageInput::Stage(dep_id) = inp {
+                            let dep = &mut earlier[dep_id.0 as usize];
+                            dep.required_halo = dep.required_halo.max(h);
+                        }
                     }
                 }
             }
@@ -1930,5 +2008,211 @@ mod tests {
         assert!(!slope.same_program(&aspect));
         assert!(!mean1.same_program(&mean2));
         assert!(!lee4.same_program(&lee5));
+    }
+
+    #[test]
+    fn shared_pointwise_chain_feeding_multiple_stencils_compiles_linearly() {
+        // Shared chain of length N = 128 feeding K = 32 distinct pre-stencil branches.
+        // Without cross-stage materialization this would emit O(N * K) > 4000 insns.
+        let mut dag = SpatialDag::new();
+        let mut chain = dag.band(0);
+        for i in 0..128 {
+            let c = dag.constant(i as f32 + 1.0);
+            chain = dag.add(chain, c);
+        }
+
+        let mut acc: Option<SpatialNodeId> = None;
+        for k in 0..32 {
+            let offset = dag.constant(1000.0 + k as f32);
+            let shifted = dag.add(chain, offset);
+            let s = dag.slope(shifted);
+            acc = Some(match acc {
+                None => s,
+                Some(prev) => dag.add(prev, s),
+            });
+        }
+        let root = acc.unwrap();
+
+        let compiled = dag.compile(root).unwrap();
+        let sp = compiled.as_spatial().unwrap();
+        assert_eq!(sp.input_halos(), &[1]);
+        assert!(sp.requires_spacing());
+
+        let total_insns: usize = sp
+            .stages()
+            .iter()
+            .map(|s| match &s.kind {
+                StageKind::Pointwise { program, .. } => program.insns().len(),
+                StageKind::Stencil { .. } => 1,
+            })
+            .sum();
+        // Linear in N + K (~257 for the shared chain + ~3*32 for branches + 32 stencils + ~64 root).
+        // Quadratic duplication would exceed 4,000 instructions.
+        assert!(
+            total_insns < 600,
+            "expected linear compiled instruction count, got {total_insns}"
+        );
+    }
+
+    #[test]
+    fn instruction_budget_is_enforced() {
+        // Build a valid pointwise stage of 1024 instructions and repeat it across stages
+        // until total instructions exceed MAX_SPATIAL_INSNS.
+        let mut dag = Dag::new();
+        let mut cur = dag.band(0);
+        for i in 0..512 {
+            let c = dag.constant(i as f32 + 1.0);
+            cur = dag.add(cur, c);
+        }
+        let big_prog = dag.compile(cur).unwrap();
+        assert!(big_prog.insns().len() > 1000);
+
+        let num_stages = (MAX_SPATIAL_INSNS / big_prog.insns().len()) + 2;
+        let mut stages = Vec::with_capacity(num_stages);
+        stages.push(Stage {
+            kind: StageKind::Pointwise {
+                program: big_prog.clone(),
+                inputs: vec![StageInput::Band(0)],
+            },
+            required_halo: 0,
+        });
+        for i in 1..num_stages {
+            stages.push(Stage {
+                kind: StageKind::Pointwise {
+                    program: big_prog.clone(),
+                    inputs: vec![StageInput::Stage(StageId((i - 1) as u32))],
+                },
+                required_halo: 0,
+            });
+        }
+        let root = StageId((num_stages - 1) as u32);
+        assert!(matches!(
+            SpatialProgram::new(stages, root, vec![0], false),
+            Err(CompileError::InvalidProgram(
+                "spatial program exceeds instruction budget"
+            ))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_oversized_and_mismatched_input_halos() {
+        let band0 = Program::compile(&Expr::band(0)).unwrap();
+        let const_prog = Program::compile(&Expr::constant(1.0)).unwrap();
+
+        // > 256 input_halos must be rejected (prevents silent u16 truncation or bogus slots).
+        assert!(matches!(
+            SpatialProgram::new(
+                vec![Stage {
+                    kind: StageKind::Pointwise {
+                        program: band0.clone(),
+                        inputs: vec![StageInput::Band(0)],
+                    },
+                    required_halo: 0,
+                }],
+                StageId(0),
+                vec![0; 257],
+                false,
+            ),
+            Err(CompileError::InvalidProgram("too many input halos"))
+        ));
+
+        // Extra trailing entries beyond highest referenced band + 1 must be rejected.
+        assert!(matches!(
+            SpatialProgram::new(
+                vec![Stage {
+                    kind: StageKind::Pointwise {
+                        program: band0,
+                        inputs: vec![StageInput::Band(0)],
+                    },
+                    required_halo: 0,
+                }],
+                StageId(0),
+                vec![0, 0],
+                false,
+            ),
+            Err(CompileError::InvalidProgram("input halo length mismatch"))
+        ));
+
+        // Non-empty input_halos when no physical bands are referenced must be rejected.
+        assert!(matches!(
+            SpatialProgram::new(
+                vec![Stage {
+                    kind: StageKind::Pointwise {
+                        program: const_prog,
+                        inputs: vec![],
+                    },
+                    required_halo: 0,
+                }],
+                StageId(0),
+                vec![0],
+                false,
+            ),
+            Err(CompileError::InvalidProgram("input halo length mismatch"))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_multi_output_pointwise_stage() {
+        let mut dag = Dag::new();
+        let b0 = dag.band(0);
+        let b1 = dag.band(1);
+        let b2 = dag.band(2);
+        let rgb_prog = dag.compile_multi(&[b0, b1, b2]).unwrap();
+        assert_eq!(rgb_prog.outputs().len(), 3);
+
+        assert!(matches!(
+            SpatialProgram::new(
+                vec![Stage {
+                    kind: StageKind::Pointwise {
+                        program: rgb_prog,
+                        inputs: vec![
+                            StageInput::Band(0),
+                            StageInput::Band(1),
+                            StageInput::Band(2),
+                        ],
+                    },
+                    required_halo: 0,
+                }],
+                StageId(0),
+                vec![0, 0, 0],
+                false,
+            ),
+            Err(CompileError::InvalidProgram(
+                "pointwise stage must have single output"
+            ))
+        ));
+    }
+
+    #[test]
+    fn slope_of_abs_of_focal_mean_stage_halos() {
+        // slope(abs(focal_mean(a, radius=2))) -> stage halos [3, 1, 1, 0]
+        let mut dag = SpatialDag::new();
+        let a = dag.band(0);
+        let m = dag.focal_mean(a, 2);
+        let ab = dag.abs(m);
+        let root = dag.slope(ab);
+
+        let compiled = dag.compile(root).unwrap();
+        let sp = compiled.as_spatial().unwrap();
+        let stage_halos: Vec<u32> = sp.stages().iter().map(|s| s.required_halo).collect();
+        assert_eq!(stage_halos, vec![3, 1, 1, 0]);
+        assert_eq!(sp.input_halos(), &[3]);
+        assert!(sp.requires_spacing());
+    }
+
+    #[test]
+    fn arithmetic_builders_do_not_panic_on_invalid_handles() {
+        let mut dag = SpatialDag::new();
+        let bad = SpatialNodeId(99);
+        let r1 = dag.add(bad, bad);
+        let r2 = dag.sub(bad, bad);
+        let r3 = dag.mul(bad, bad);
+        let r4 = dag.div(bad, bad);
+        for root in [r1, r2, r3, r4] {
+            assert!(matches!(
+                dag.compile(root),
+                Err(CompileError::InvalidProgram("node out of range"))
+            ));
+        }
     }
 }

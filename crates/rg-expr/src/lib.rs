@@ -16,8 +16,9 @@ pub mod spatial;
 pub use interval::{AbsVal, Prune, Validity3, decide};
 #[cfg(feature = "stencils")]
 pub use spatial::{
-    CompiledExpr, MAX_EFFECTIVE_HALO, MAX_STENCIL_RADIUS, SPATIAL_WIRE_VERSION, SpatialDag,
-    SpatialNode, SpatialNodeId, SpatialProgram, Stage, StageId, StageInput, StageKind, Stencil,
+    CompiledExpr, MAX_EFFECTIVE_HALO, MAX_SPATIAL_INSNS, MAX_STENCIL_RADIUS, SPATIAL_WIRE_VERSION,
+    SpatialDag, SpatialNode, SpatialNodeId, SpatialProgram, Stage, StageId, StageInput, StageKind,
+    Stencil,
 };
 
 pub const MAX_REGS: usize = 16;
