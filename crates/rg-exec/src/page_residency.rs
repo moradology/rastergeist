@@ -475,6 +475,10 @@ impl PageState {
         *self = Self::default();
     }
 
+    pub(super) fn resident_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
+        self.pages.keys().map(|key| key.group)
+    }
+
     /// Evict every page of `groups`; the slots released, for `EVICT` commands.
     pub fn invalidate(&mut self, groups: &BTreeSet<GroupId>) -> Vec<Slot> {
         let keys: Vec<_> = self

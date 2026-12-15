@@ -1120,3 +1120,24 @@ fn packed_source_withheld_manifest_defers_rendered_publish_until_verified() {
     );
     assert!(!e.composite_mask_only);
 }
+
+#[test]
+fn source_cache_pins_pages_across_manifest_rollback() {
+    for bands in [false, true] {
+        let mut t = Model::new();
+        t.install(bands);
+        let mut e = crate::Engine::new(crate::Config::default());
+        e.register_source_index(SOURCE, t.sources.index(SOURCE).unwrap().clone());
+        e.cfg.source_cache_entries = 0;
+        t.plan(!bands, CAMERA).unwrap();
+        e.residency = t.l;
+        e.trim_source_cache();
+        assert!(e.has_source_metadata(SOURCE));
+        e.residency.rollback();
+        e.trim_source_cache();
+        assert!(e.has_source_metadata(SOURCE));
+        e.residency.clear();
+        e.trim_source_cache();
+        assert!(!e.has_source_metadata(SOURCE));
+    }
+}

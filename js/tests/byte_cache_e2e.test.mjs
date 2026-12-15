@@ -169,9 +169,9 @@ async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64
   });
   await waitFor(() => events.find(e => e.type === "ready"));
 
-  async function probe(seq = 1) {
+  async function probe(seq = 1, sources = ["https://tiles.example.test/svalbard.tif"]) {
     const before = events.length;
-    await send({ type: "probe", seq, sources: ["https://tiles.example.test/svalbard.tif"] });
+    await send({ type: "probe", seq, sources });
     return waitFor(() => {
       const slice = events.slice(before);
       const err = slice.find(e => e.type === "probeError");
@@ -233,7 +233,7 @@ async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64
   return { send, events, probe, renderAndWait, inspect, readPixels, clearDiskCache, shutdown };
 }
 
-test("real worker populates IDB L2 cache on first render and serves fresh worker with 0 HTTP imagery GETs and identical output", async t => {
+function mockSvalbardCache(t) {
   const mem = createMemoryIDB();
   const prevIDB = globalThis.indexedDB;
   const prevRange = globalThis.IDBKeyRange;
@@ -264,10 +264,35 @@ test("real worker populates IDB L2 cache on first render and serves fresh worker
       headers: {
         "Content-Range": `bytes ${start}-${end - 1}/${svalbardTiff.length}`,
         "ETag": '"svalbard-v1"',
+        // Only persist the target, keeping pressure probes out of the test IDB.
+        ...(String(url).includes("/pressure/") ? { "Cache-Control": "no-store" } : {}),
       },
     }));
   });
 
+  return { mem, requests };
+}
+
+test("same worker reparses an evicted COG from IDB without an HTTP request", async t => {
+  const { mem, requests } = mockSvalbardCache(t);
+  const worker = await spawnFreshWorker(t, "long-pan");
+  const cold = await worker.probe(1);
+  assert.ok(cold.httpGets > 0);
+  await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
+
+  const urls = Array.from({ length: 256 }, (_, i) => `https://tiles.example.test/pressure/${i}.tif`);
+  await worker.probe(2, urls);
+  requests.length = 0;
+  const revisit = await worker.probe(3);
+  assert.deepEqual(revisit.bounds, cold.bounds);
+  assert.ok(revisit.bytesMeta > 0, "evicted index must reparse");
+  assert.equal(revisit.httpGets, 0);
+  assert.equal((await worker.probe(4)).bytesMeta, 0, "reparsed index must stay warm");
+  assert.equal(requests.length, 0);
+});
+
+test("real worker populates IDB L2 cache on first render and serves fresh worker with 0 HTTP imagery GETs and identical output", async t => {
+  const { mem, requests } = mockSvalbardCache(t);
   // 1. First worker (cold): probe footprint, then render — fetches header + imagery blocks over HTTP and populates IDB.
   const w1 = await spawnFreshWorker(t, "w1", { diskCache: "idb" });
   const probed = await w1.probe(1);

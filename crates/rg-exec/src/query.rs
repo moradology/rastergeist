@@ -554,6 +554,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) retrying_pack: bool,
     pub(crate) series_programs: Vec<Program>,
     pub(crate) is_view: bool,
+    pub(crate) is_probe: bool,
     pub(crate) progressive: Option<ProgressiveMosaic>,
     pub(crate) phase: QueryPhase,
 }
@@ -1394,7 +1395,8 @@ impl Engine {
                 }
             }
         }
-        let is_view = !matches!(target, Target::Probe | Target::PointSeries { .. });
+        let is_probe = matches!(target, Target::Probe);
+        let is_view = !is_probe && !matches!(target, Target::PointSeries { .. });
         let mut rendered = None;
         if is_view {
             self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
@@ -1480,6 +1482,7 @@ impl Engine {
                     .then_some(id)
             })
             .collect();
+        self.completed_probe = Vec::new();
         self.query = Some(ActiveQuery {
             inherited_spans,
             rendered,
@@ -1506,10 +1509,15 @@ impl Engine {
             retrying_pack: false,
             series_programs: Vec::new(),
             is_view,
+            is_probe,
             residency_gen: self.residency.generation(),
             progressive: None,
             phase,
         });
+        for source in keep_sources {
+            self.sources.touch(source);
+        }
+        self.trim_source_cache();
         if !calibration.0.is_empty() || !calibration.1.is_empty() {
             self.set_scene_programs(calibration.0, calibration.1);
         }

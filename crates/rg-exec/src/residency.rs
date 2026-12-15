@@ -7,6 +7,7 @@ use rg_expr::Program;
 use rg_kernel::RgbStretch;
 use rg_plan::{InputBinding, SceneMesh};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// `VERTEX_BYTES` in `gl_native.js`: vec2 offset high, vec2 offset low, vec2 pixel.
 pub(crate) const VERTEX_BYTES: u64 = 24;
@@ -31,6 +32,14 @@ impl GroupId {
     pub(crate) fn raw(self) -> u32 {
         self.0
     }
+}
+
+// Group IDs are dense within a layer. Keep both directions together across
+// layer resets and derived-view rollback, sharing the same binding allocation.
+#[derive(Default)]
+struct BindingGroups {
+    ids: BTreeMap<(Arc<[InputBinding]>, Option<usize>), GroupId>,
+    bindings: Vec<Arc<[InputBinding]>>,
 }
 
 pub(crate) type TileKey = (GroupId, TileCoord);
@@ -89,7 +98,7 @@ pub(crate) struct ResidencyLedger {
     programs: Vec<Program>,
     stretch: Option<[u32; 7]>,
     rgba: bool,
-    groups: BTreeMap<(Vec<InputBinding>, Option<usize>), GroupId>,
+    groups: BindingGroups,
     /// The query whose manifest is installed (for settling).
     view_query: Option<rg_core::QueryId>,
     fixed_bytes: u64,
@@ -132,7 +141,7 @@ pub(crate) struct DerivedRollback {
     programs: Vec<Program>,
     stretch: Option<[u32; 7]>,
     rgba: bool,
-    groups: BTreeMap<(Vec<InputBinding>, Option<usize>), GroupId>,
+    groups: BindingGroups,
     view_query: Option<rg_core::QueryId>,
     seq: u32,
     pending: Pending<Undo>,
@@ -422,13 +431,12 @@ impl ResidencyLedger {
         let before = self.take_view();
         let views: Vec<_> = indexed.iter().map(|(_, v)| *v).collect();
         let rank = self.priority.as_ref().map(|priority| {
-            let sources: BTreeMap<_, _> = self
-                .groups
-                .iter()
-                .filter_map(|((inputs, _), group)| inputs.first().map(|i| (*group, i.source)))
-                .collect();
+            let bindings = &self.groups.bindings;
             move |group: GroupId, coord: TileCoord| {
-                sources.get(&group).map_or(i8::MIN, |s| priority(*s, coord))
+                bindings
+                    .get(group.0 as usize)
+                    .and_then(|inputs| inputs.first())
+                    .map_or(i8::MIN, |input| priority(input.source, coord))
             }
         });
         let (decisions, extra) = match self.pages.begin_views(
@@ -649,8 +657,15 @@ impl ResidencyLedger {
     }
 
     fn binding_group(&mut self, inputs: &[InputBinding], slot: Option<usize>) -> GroupId {
-        let next = GroupId(self.groups.len() as u32);
-        *self.groups.entry((inputs.to_vec(), slot)).or_insert(next)
+        let groups = &mut self.groups;
+        *groups
+            .ids
+            .entry((Arc::from(inputs), slot))
+            .or_insert_with_key(|(bindings, _)| {
+                let id = GroupId(groups.bindings.len() as u32);
+                groups.bindings.push(bindings.clone());
+                id
+            })
     }
 
     /// Await source metadata before selecting the evaluated or band port.
@@ -683,16 +698,17 @@ impl ResidencyLedger {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
         self.select_mode(mode);
         if !mosaic {
-            let keep = self.groups.len() == 1
+            let keep = self.groups.ids.len() == 1
                 && self
                     .groups
+                    .ids
                     .keys()
-                    .any(|(key, slot)| slot.is_none() && key == inputs);
+                    .any(|(key, slot)| slot.is_none() && key.as_ref() == inputs);
             if !keep && self.pages.holds_layer() {
                 self.clear_layer();
             }
             if !keep {
-                self.groups.clear();
+                self.groups = BindingGroups::default();
             }
         }
         let bits = stretch.map(|s| {
@@ -767,7 +783,12 @@ impl ResidencyLedger {
         }
         let groups: Vec<_> = stack
             .iter()
-            .map(|s| self.groups.get(&(s.clone(), None)).copied())
+            .map(|s| {
+                self.groups
+                    .ids
+                    .get(&(Arc::from(s.as_slice()), None))
+                    .copied()
+            })
             .collect::<Option<_>>()?;
         let reference = mesh.levels[usize::from(mesh.ref_level)];
         let mut meshes = Vec::new();
@@ -856,6 +877,30 @@ impl ResidencyLedger {
         }
     }
 
+    /// Include hidden pages and both sides of a reversible manifest. Historical
+    /// group IDs alone are not residency evidence.
+    pub(super) fn pin_sources(&self, pins: &mut BTreeSet<SourceId>) {
+        let pin_pages = |pages: &PageState, pins: &mut BTreeSet<SourceId>| {
+            // PageKey sorts by group first, so each group needs one lookup.
+            let mut previous = None;
+            for group in pages.resident_groups() {
+                if previous == Some(group) {
+                    continue;
+                }
+                previous = Some(group);
+                if let Some(bindings) = self.groups.bindings.get(group.0 as usize) {
+                    pins.extend(bindings.iter().map(|b| b.source));
+                }
+            }
+        };
+        pin_pages(&self.pages, pins);
+        self.bands.pin_sources(pins);
+        if let Some(undo) = self.pending.rollback_state() {
+            pin_pages(&undo.view.pages, pins);
+            undo.view.bands.pin_sources(pins);
+        }
+    }
+
     /// Source replacement: every tile of a binding group reading `source` goes.
     /// The evictions wait in the outbox for the next manifest. Returns true if
     /// an undelivered manifest was dropped.
@@ -863,6 +908,7 @@ impl ResidencyLedger {
         let dropped = self.tile_event();
         let dead: BTreeSet<GroupId> = self
             .groups
+            .ids
             .iter()
             .filter(|((inputs, _), _)| inputs.iter().any(|i| i.source == source))
             .map(|(_, &g)| g)

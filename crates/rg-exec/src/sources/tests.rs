@@ -150,3 +150,92 @@ fn parser_completion_keeps_identity_until_ready_replacement() {
     );
     assert_fresh(&e);
 }
+
+#[test]
+fn lru_refreshes_warm_hits_and_drops_revision_state() {
+    let mut e = Engine::new(Config {
+        source_cache_entries: 2,
+        ..Default::default()
+    });
+    let (_, fetch, meta) = begin_probe(&mut e);
+    e.ingest_bytes(fetch, &TIFF[..meta.content_length.unwrap() as usize])
+        .unwrap();
+    e.fetch_end(fetch, Ok(()));
+    assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Done { .. }));
+    let index = rg_format::parse_cog(TIFF).unwrap();
+    e.register_source_index(SourceId(8), index.clone());
+    e.submit_probe(&[ID]);
+    assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Done { .. }));
+    e.register_source_index(SourceId(9), index.clone());
+    assert!(!e.has_source_metadata(SourceId(8)));
+    assert!(e.sources.stats(ID).is_some());
+    // A new query releases the completed probe's result pins.
+    e.submit_probe(&[SourceId(9)]);
+    assert!(matches!(e.poll(WorkBudget::UNLIMITED), Action::Done { .. }));
+    e.register_source_index(SourceId(10), index);
+    assert!(!e.has_source_metadata(ID));
+    assert!(!e.sources.identities.contains_key(&ID));
+    assert!(!e.sources.has_stats());
+    e.submit_probe(&[ID]);
+    let Action::Fetch { id, .. } = e.poll(WorkBudget::UNLIMITED) else {
+        panic!()
+    };
+    assert_eq!(e.fetch_validator(id), None);
+}
+
+#[test]
+fn byte_pressure_protects_active_and_inflight_sources() {
+    let mut e = Engine::new(Config::default());
+    let index = rg_format::parse_cog(TIFF).unwrap();
+    e.register_source_index(ID, index.clone());
+    let bytes = usize::try_from(e.source_cache_usage().1).unwrap();
+    e.cfg.source_cache_bytes = bytes;
+    let other = SourceId(8);
+    e.submit_probe(&[ID]);
+    let fetch = e.alloc_fetch_id();
+    e.fetches.insert(fetch, Fetch::metadata(ID, 0..1));
+    e.register_source_index(other, index.clone());
+    assert!(e.has_source_metadata(ID));
+    assert!(!e.has_source_metadata(other));
+    e.cfg.source_cache_bytes = 0;
+    e.trim_source_cache();
+    assert!(e.has_source_metadata(ID));
+    e.discard_fetch(fetch, false);
+    e.trim_source_cache();
+    assert!(e.has_source_metadata(ID));
+    e.cancel_active();
+    assert_eq!(e.source_cache_usage(), (0, 0));
+    e.cfg.source_cache_bytes = bytes;
+    e.register_source_index(other, index);
+    let fetch = e.alloc_fetch_id();
+    e.fetches.insert(fetch, Fetch::metadata(other, 0..1));
+    assert_eq!(
+        e.install_snapshot(
+            ID,
+            [(0, TIFF[..8].to_vec())],
+            None,
+            SIZE,
+            IndexOrigin::Probed
+        ),
+        InstallStatus::Partial
+    );
+    assert!(e.has_source_metadata(other));
+    assert!(!e.sources.is_parsing(ID));
+}
+
+#[test]
+fn shared_ifds_charge_more_than_four_gib_without_wrapping() {
+    let mut index = rg_format::parse_cog(TIFF).unwrap();
+    std::sync::Arc::make_mut(&mut index.ifds)[0].tile_offsets = vec![0; 1 << 19].into_boxed_slice();
+    let mut table = SourceTable::default();
+    for id in 0..1024 {
+        table.install_external(SourceId(id), index.clone());
+        table.admit(SourceId(id));
+    }
+    let one = table.cache[&SourceId(0)].bytes;
+    assert!(table.bytes > u64::from(u32::MAX));
+    assert_eq!(table.bytes, 1024 * one);
+    table.charge(SourceId(0));
+    table.remove(SourceId(1));
+    assert_eq!(table.bytes, 1023 * one);
+}

@@ -374,6 +374,7 @@ impl Engine {
     ///
     /// Completes with `Action::Done` once every header is parsed (immediately for warm sources),
     /// or `Action::Failed` on network/format errors, after which `source_bounds_3857` can be read.
+    /// Successful results stay pinned against eviction until the next submission.
     /// Like any submission, this cancels the active query.
     pub fn submit_probe(&mut self, sources: &[SourceId]) -> QueryId {
         let inputs = sources

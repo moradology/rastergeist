@@ -137,13 +137,18 @@ impl IfdMeta {
     }
 
     /// Heap bytes retained by this IFD's tile offset, byte-count, and layout tables.
-    pub fn retained_meta_bytes(&self) -> usize {
-        self.tile_offsets.len() * std::mem::size_of::<u64>()
-            + self.tile_byte_counts.len() * std::mem::size_of::<u32>()
-            + self.extra_samples.len() * std::mem::size_of::<u16>()
-            + self.jpeg_tables.as_ref().map_or(0, |b| b.len())
-            + self.layout.extra_samples.len() * std::mem::size_of::<u16>()
-            + self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len())
+    pub fn retained_meta_bytes(&self) -> u64 {
+        use std::mem::size_of_val;
+        [
+            size_of_val(&*self.tile_offsets),
+            size_of_val(&*self.tile_byte_counts),
+            size_of_val(self.extra_samples.as_slice()),
+            self.jpeg_tables.as_ref().map_or(0, |b| b.len()),
+            self.layout.extra_samples.len() * size_of::<u16>(),
+            self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len()),
+        ]
+        .into_iter()
+        .fold(0u64, |bytes, n| bytes.saturating_add(n as u64))
     }
 
     /// Locate tile `(tx, ty)` for 0-based `band`.
@@ -194,6 +199,56 @@ pub struct CogIndex {
 }
 
 impl CogIndex {
+    /// Logical payload per index. Each source pays for its entire IFD table,
+    /// even when clones share the same Arc. Totals can exceed wasm32 memory.
+    pub fn retained_meta_bytes(&self) -> u64 {
+        use std::mem::size_of_val;
+        let mut bytes = 0u64;
+        for ifd in self.ifds.iter() {
+            bytes = bytes.saturating_add(ifd.retained_meta_bytes());
+            if let Some(mask) = ifd.mask_ifd.as_deref() {
+                bytes = bytes
+                    .saturating_add(size_of_val(mask) as u64)
+                    .saturating_add(size_of_val(&*mask.tile_offsets) as u64)
+                    .saturating_add(size_of_val(&*mask.tile_byte_counts) as u64);
+            }
+        }
+        let mut add = |n: usize| bytes = bytes.saturating_add(n as u64);
+        add(size_of_val(self));
+        add(size_of_val(&*self.ifds));
+        add(self.rpc.as_deref().map_or(0, size_of_val));
+        add(size_of_val(self.ifd_offsets.as_slice()));
+        add(self
+            .geo_keys
+            .gt_citation
+            .as_ref()
+            .map_or(0, String::capacity));
+        add(self
+            .geo_keys
+            .pcs_citation
+            .as_ref()
+            .map_or(0, String::capacity));
+        add(self.nodata_raw.as_ref().map_or(0, String::capacity));
+        add(size_of_val(self.scales.as_slice()));
+        add(size_of_val(self.offsets.as_slice()));
+        add(size_of_val(self.scales_f64.as_slice()));
+        add(size_of_val(self.offsets_f64.as_slice()));
+        add(self.color_map.as_deref().map_or(0, size_of_val));
+        add(size_of_val(self.band_descriptions.as_slice()));
+        for description in &self.band_descriptions {
+            add(description.capacity());
+        }
+        add(size_of_val(self.band_metadata.as_slice()));
+        for band in &self.band_metadata {
+            add(size_of_val(band.as_slice()));
+            for (key, value) in band {
+                add(key.capacity());
+                add(value.capacity());
+            }
+        }
+        bytes
+    }
+
     /// Canonical EPSG code from [`Self::geo_keys`], matching `cog_header::CogIndex::epsg`.
     pub fn epsg(&self) -> Option<u16> {
         let is_standard_epsg = |code: u16| (1024..=32766).contains(&code);
@@ -388,6 +443,14 @@ impl ParserState {
 }
 
 impl SparseCogParser {
+    /// Header bytes held while waiting for further ranges.
+    pub fn retained_meta_bytes(&self) -> usize {
+        match &self.state {
+            ParserState::InitialProbe => 0,
+            ParserState::Parsing { buf, .. } => buf.resident_len() as usize,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

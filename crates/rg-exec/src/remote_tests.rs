@@ -1021,3 +1021,34 @@ fn downloaded_native_jpeg_awaiting_host_survives_supersede_but_not_cancel() {
     assert!(!e.blocks.contains_key(&key));
     e.assert_arena_accounting();
 }
+
+#[test]
+fn metadata_pressure_preserves_queued_and_dispatched_external_decode() {
+    let bytes = gray_jpeg();
+    let mut e = setup(Compression::Jpeg, 8, &[bytes.len() as u32], 0);
+    e.set_external_jpeg(true);
+    let Action::Fetch { id, .. } = next(&mut e) else {
+        panic!()
+    };
+    e.response_begin(id, &meta(0, bytes.len() as u64)).unwrap();
+    e.ingest_bytes(id, &bytes).unwrap();
+    e.fetch_end(id, Ok(()));
+    // Isolate the decoder pin from the previously displayed view.
+    e.last_rendered = None;
+    e.cfg.source_cache_entries = 0;
+    e.supersede_active();
+    assert!(e.has_source_metadata(SourceId(0)));
+    let Action::ExternalDecode {
+        key, generation, ..
+    } = next(&mut e)
+    else {
+        panic!("lost queued JPEG decode");
+    };
+    e.trim_source_cache();
+    assert_eq!(e.residency(&key), Some(Residency::AwaitingHost));
+    assert!(e.external_pending(key, generation, e.epoch));
+    e.external_failed(key, generation).unwrap();
+    e.trim_source_cache();
+    assert!(!e.has_source_metadata(key.source));
+    e.assert_arena_accounting();
+}

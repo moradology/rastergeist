@@ -241,6 +241,10 @@ impl<'a> StatsView<'a> {
 #[derive(Debug, Clone)]
 pub struct BlockStatsTable(Vec<u8>);
 impl BlockStatsTable {
+    pub fn retained_meta_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         StatsView::parse(&bytes)?;
         Ok(Self(bytes))

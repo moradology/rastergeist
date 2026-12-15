@@ -22,6 +22,9 @@ const FINISHED_RETAINED: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SessionConfig {
+    /// Soft bounds on retained COG metadata. Live sources can exceed either.
+    pub source_cache_bytes: usize,
+    pub source_cache_entries: usize,
     pub arena_bytes: usize,
     pub streaming_band_rows: u32,
     pub max_inflight_fetches: usize,
@@ -31,6 +34,8 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            source_cache_bytes: Config::default().source_cache_bytes,
+            source_cache_entries: Config::default().source_cache_entries,
             arena_bytes: 16 * 1024 * 1024,
             streaming_band_rows: 16,
             // Multiplexed origins can use more streams than an HTTP/1.1 pool.
@@ -189,11 +194,18 @@ pub fn ramp_lut_by_name(name: &str) -> Option<[u8; 1024]> {
 }
 
 impl Session {
+    /// Cached COG source count and logical metadata bytes, charging shared IFDs per source.
+    pub fn source_cache_usage(&self) -> (usize, u64) {
+        self.engine.source_cache_usage()
+    }
+
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
             // Foreground retention is gated by active motion and the host prefetch policy.
             demotion_tee: true,
             gpu_expr: config.gpu_expr,
+            source_cache_bytes: config.source_cache_bytes,
+            source_cache_entries: config.source_cache_entries,
             arena_bytes: config.arena_bytes,
             max_inflight_fetches: config.max_inflight_fetches,
             streaming_band_rows: config.streaming_band_rows.max(1),

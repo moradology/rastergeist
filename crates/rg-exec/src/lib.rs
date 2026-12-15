@@ -152,6 +152,9 @@ pub struct Config {
     pub max_inflight_fetches: usize,
     /// Vertical subdivision of each tile into streaming row bands (e.g. 16 or 32 rows).
     pub streaming_band_rows: u32,
+    /// Soft limits on cached COG metadata. Live sources may exceed either.
+    pub source_cache_bytes: usize,
+    pub source_cache_entries: usize,
     /// Initial metadata header probe size (bytes).
     pub header_probe_bytes: u64,
     /// Maximum byte gap between two admitted blocks to merge into one coalesced HTTP GET.
@@ -190,6 +193,8 @@ impl Default for Config {
             arena_bytes: 16 * 1024 * 1024, // 16 MiB default cap
             max_inflight_fetches: 6,
             streaming_band_rows: 16,
+            source_cache_bytes: 32 << 20,
+            source_cache_entries: 256,
             header_probe_bytes: 64 * 1024,
             coalesce_max_gap_bytes: 64 * 1024,
             coalesce_max_span_bytes: 2 * 1024 * 1024,
@@ -492,6 +497,8 @@ pub struct Engine {
 
     /// Active query.
     query: Option<ActiveQuery>,
+    // The host reads bounds and metadata after receiving Done.
+    completed_probe: Vec<InputBinding>,
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
     scene_fits: scene_fits::SceneFits,
@@ -612,6 +619,7 @@ impl Engine {
             draining_enabled: true,
             pending_actions: VecDeque::new(),
             query: None,
+            completed_probe: Vec::new(),
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             scene_fits: scene_fits::SceneFits::default(),
@@ -810,6 +818,7 @@ impl Engine {
         let owner = self.residency.view_query();
         let dropped = self.residency.clear();
         self.residency_wiped(owner, dropped);
+        self.trim_source_cache();
     }
 
     // A delivered view has no queued manifest to drop, but its running owner
@@ -1222,6 +1231,7 @@ impl Engine {
         let Some(fetch) = self.fetches.get(&id) else {
             return;
         };
+        let background = fetch.is_background();
         let error = match result {
             Ok(()) if self.decode_pool.unfinished(id) => Some(ExecError::DecodeProtocol(
                 "remote end before block completion",
@@ -1249,6 +1259,9 @@ impl Engine {
             // An error EOF need not mean the worker disposed its decoders.
             // Keep their credit until a cancellation acknowledgement arrives.
             self.discard_fetch(id, self.decode_pool.is_active(id));
+            if background {
+                self.trim_source_cache();
+            }
             return;
         }
         // The next slice shares the same decoder. Queue it only after the preceding
@@ -1312,6 +1325,9 @@ impl Engine {
             } else {
                 self.sources.push_chunk(source, range.start, buf);
             }
+        }
+        if background {
+            self.trim_source_cache();
         }
     }
 

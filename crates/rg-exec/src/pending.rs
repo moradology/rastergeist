@@ -44,6 +44,10 @@ impl<S> Pending<S> {
         self.0 = Some((Stage::Queued, snapshot));
     }
 
+    pub fn rollback_state(&self) -> Option<&S> {
+        self.0.as_ref().map(|(_, snapshot)| &snapshot.state)
+    }
+
     /// Whether the latest manifest has not reached the host yet.
     pub fn is_queued(&self) -> bool {
         self.queued_state().is_some()

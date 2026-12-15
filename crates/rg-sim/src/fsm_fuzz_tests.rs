@@ -384,6 +384,7 @@ impl Host {
             streaming_band_rows: rows,
             max_inflight_fetches: rng.range(2, 9),
             gpu_expr: false,
+            ..SessionConfig::default()
         });
         let mut h = Self {
             s,

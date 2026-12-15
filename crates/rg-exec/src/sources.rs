@@ -3,6 +3,20 @@
 use super::*;
 use std::cell::OnceCell;
 
+// BlockKey sorts by source first. A cold pan should only visit the retiring
+// source's blocks in each of the two warm stores.
+pub(super) fn source_blocks(source: SourceId) -> std::ops::RangeInclusive<BlockKey> {
+    BlockKey {
+        source,
+        ifd: 0,
+        block_idx: 0,
+    }..=BlockKey {
+        source,
+        ifd: u16::MAX,
+        block_idx: u32::MAX,
+    }
+}
+
 pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
     if cog.ifds.len() < 2 {
         return Vec::new();
@@ -129,6 +143,7 @@ pub(crate) enum SourceEntry {
         // borrow a plain `BTreeMap<SourceId, CogIndex>`; it is always present
         // exactly when the entry is `Ready`.
         validator: Option<String>,
+        index_bytes: u64,
         identity_queued: bool,
         level_boundaries: OnceCell<Vec<u64>>,
         dense_levels: OnceCell<Vec<bool>>,
@@ -137,7 +152,17 @@ pub(crate) enum SourceEntry {
 }
 
 #[derive(Default)]
+struct CacheRecord {
+    used: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct SourceTable {
+    // Only COGs participate. Zarr virtual geometry belongs to its live store.
+    cache: BTreeMap<SourceId, CacheRecord>,
+    clock: u64,
+    bytes: u64,
     entries: BTreeMap<SourceId, SourceEntry>,
     identities: BTreeMap<SourceId, ObjectIdentity>,
     stats: BTreeMap<SourceId, rg_format::stats::BlockStatsTable>,
@@ -145,6 +170,79 @@ pub(crate) struct SourceTable {
 }
 
 impl SourceTable {
+    fn charge(&mut self, id: SourceId) {
+        let mut bytes = 0u64;
+        if let Some(entry) = self.entries.get(&id) {
+            bytes = size_of::<SourceEntry>() as u64 + self.validator(id).map_or(0, str::len) as u64;
+            bytes = bytes.saturating_add(match entry {
+                SourceEntry::Parsing { parser, queued, .. } => {
+                    parser.retained_meta_bytes() as u64
+                        + (queued.capacity() * size_of::<std::ops::Range<u64>>()) as u64
+                }
+                SourceEntry::Ready {
+                    index_bytes,
+                    level_boundaries,
+                    dense_levels,
+                    ..
+                } => {
+                    let boundaries = level_boundaries
+                        .get()
+                        .map_or(0, |v| v.capacity() * size_of::<u64>());
+                    index_bytes
+                        .saturating_add(boundaries as u64)
+                        .saturating_add(dense_levels.get().map_or(0, Vec::capacity) as u64)
+                }
+            });
+        }
+        if let Some(identity) = self.identities.get(&id) {
+            bytes = bytes
+                .saturating_add(size_of::<ObjectIdentity>() as u64)
+                .saturating_add(identity.modified.as_ref().map_or(0, String::capacity) as u64)
+                .saturating_add(
+                    identity
+                        .confirmed_validator
+                        .as_ref()
+                        .map_or(0, String::capacity) as u64,
+                );
+        }
+        if let Some(stats) = self.stats.get(&id) {
+            bytes = bytes.saturating_add(stats.retained_meta_bytes() as u64);
+        }
+        let record = self.cache.entry(id).or_default();
+        self.bytes = self
+            .bytes
+            .saturating_sub(record.bytes)
+            .saturating_add(bytes);
+        record.bytes = bytes;
+    }
+
+    pub(super) fn touch(&mut self, id: SourceId) {
+        if let Some(record) = self.cache.get_mut(&id) {
+            self.clock += 1;
+            record.used = self.clock;
+        }
+    }
+
+    fn admit(&mut self, id: SourceId) {
+        self.charge(id);
+        self.touch(id);
+    }
+
+    /// Include lazily materialized level tables and response identities.
+    pub(super) fn refresh_charges(&mut self, inputs: &[InputBinding]) {
+        for input in inputs {
+            if self.cache.contains_key(&input.source) {
+                self.charge(input.source);
+            }
+        }
+    }
+
+    fn uncharge(&mut self, id: SourceId) {
+        if let Some(record) = self.cache.remove(&id) {
+            self.bytes = self.bytes.saturating_sub(record.bytes);
+        }
+    }
+
     /// Ready indices, for planners.
     pub(crate) fn indices(&self) -> &BTreeMap<SourceId, CogIndex> {
         &self.indices
@@ -193,6 +291,7 @@ impl SourceTable {
         };
         let validator = validator.take();
         self.set_ready(id, index, validator);
+        self.admit(id);
     }
 
     /// External registration supersedes both in-flight parses and ready indices.
@@ -202,6 +301,7 @@ impl SourceTable {
             self.identities.remove(&id);
             self.stats.remove(&id);
         }
+        self.uncharge(id);
         self.set_ready(id, index, None);
         replaced
     }
@@ -211,6 +311,7 @@ impl SourceTable {
             id,
             SourceEntry::Ready {
                 validator,
+                index_bytes: index.retained_meta_bytes(),
                 identity_queued: false,
                 level_boundaries: OnceCell::new(),
                 dense_levels: OnceCell::new(),
@@ -232,8 +333,9 @@ impl SourceTable {
                 validator: None,
             }) {
             SourceEntry::Parsing { poll_needed, .. } => *poll_needed = true,
-            SourceEntry::Ready { .. } => {}
+            SourceEntry::Ready { .. } => return,
         }
+        self.admit(id);
     }
 
     pub(crate) fn any_poll_needed(&self) -> bool {
@@ -306,6 +408,7 @@ impl SourceTable {
         {
             parser.push_chunk(offset, buf);
             *poll_needed = true;
+            self.charge(id);
         }
     }
 
@@ -459,7 +562,10 @@ impl SourceTable {
                 InstallStatus::Installed
             }
             // Poll again on demand. A spatial page may contain assets outside the query.
-            SparseParseResult::NeedsRanges(_) => InstallStatus::Partial,
+            SparseParseResult::NeedsRanges(_) => {
+                self.admit(id);
+                InstallStatus::Partial
+            }
         }
     }
 
@@ -592,6 +698,7 @@ impl SourceTable {
     }
 
     pub(super) fn remove(&mut self, id: SourceId) {
+        self.uncharge(id);
         self.entries.remove(&id);
         self.indices.remove(&id);
         self.identities.remove(&id);
@@ -627,6 +734,10 @@ impl SourceTable {
                 return true;
             }
             self.identities.remove(id);
+            self.stats.remove(id);
+            if let Some(record) = self.cache.remove(id) {
+                self.bytes = self.bytes.saturating_sub(record.bytes);
+            }
             false
         });
     }
@@ -671,6 +782,64 @@ impl SourceTable {
 }
 
 impl Engine {
+    /// COG entries and logical payload bytes (shared IFDs charged per source), excluding map nodes,
+    /// allocator overhead, and the separate decoded and compressed block pools.
+    pub fn source_cache_usage(&self) -> (usize, u64) {
+        (self.sources.cache.len(), self.sources.bytes)
+    }
+
+    fn source_cache_over_budget(&self) -> bool {
+        self.sources.cache.len() > self.cfg.source_cache_entries
+            || self.sources.bytes > self.cfg.source_cache_bytes as u64
+    }
+
+    pub(super) fn trim_source_cache(&mut self) {
+        if !self.source_cache_over_budget() {
+            return;
+        }
+        let mut pins: BTreeSet<_> = self.fetches.values().map(Fetch::source).collect();
+        if let Some(q) = &self.query {
+            pins.extend(q.inputs.iter().map(|b| b.source));
+        }
+        pins.extend(self.completed_probe.iter().map(|b| b.source));
+        // The download can outlive its fetch and query. The ready block owns
+        // the decode both while queued and after dispatch to the host.
+        for (key, block) in &self.blocks {
+            if block.residency(0, 0) == Residency::AwaitingHost {
+                pins.insert(key.source);
+            }
+        }
+        // Readout and composite pages may still refer to the published view
+        // while a replacement is planning or an unrelated probe is running.
+        if let Some(view) = &self.last_rendered {
+            pins.extend(
+                view.groups
+                    .iter()
+                    .chain(&view.levels)
+                    .flatten()
+                    .map(|b| b.source),
+            );
+        }
+        self.residency.pin_sources(&mut pins);
+        let mut victims: Vec<_> = self
+            .sources
+            .cache
+            .iter()
+            .filter(|(id, _)| !pins.contains(id))
+            .map(|(&id, record)| (record.used, id))
+            .collect();
+        victims.sort_unstable();
+        for (_, source) in victims {
+            if !self.source_cache_over_budget() {
+                break;
+            }
+            self.sources.remove(source);
+            // Do not signal replacement or roll back an unrelated manifest.
+            self.evict_source_prefetch(source);
+            self.drop_source_caches(source);
+        }
+    }
+
     pub fn install_snapshot(
         &mut self,
         id: SourceId,
@@ -679,8 +848,13 @@ impl Engine {
         size: u64,
         origin: IndexOrigin,
     ) -> InstallStatus {
-        self.sources
-            .install_snapshot(id, chunks, validator, size, origin)
+        let status = self
+            .sources
+            .install_snapshot(id, chunks, validator, size, origin);
+        if status != InstallStatus::Rejected {
+            self.trim_source_cache();
+        }
+        status
     }
 
     /// Install an entry with both validators available to browsers. A bucket may
@@ -695,12 +869,16 @@ impl Engine {
         modified: Option<String>,
         trust: PackTrust,
     ) -> InstallStatus {
-        let status = self.install_snapshot(id, chunks, validator, size, origin);
+        let status = self
+            .sources
+            .install_snapshot(id, chunks, validator, size, origin);
         if status != InstallStatus::Rejected
             && let Some(identity) = self.sources.identities.get_mut(&id)
         {
             identity.trust = trust;
             identity.modified = modified;
+            self.sources.charge(id);
+            self.trim_source_cache();
         }
         status
     }
@@ -710,7 +888,12 @@ impl Engine {
         source: SourceId,
         table: rg_format::stats::BlockStatsTable,
     ) -> bool {
-        self.sources.attach_stats(source, table)
+        let accepted = self.sources.attach_stats(source, table);
+        if accepted && !self.zarr.contains(source) {
+            self.sources.admit(source);
+            self.trim_source_cache();
+        }
+        accepted
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
@@ -719,6 +902,8 @@ impl Engine {
         if had_zarr || replaced {
             self.source_replaced(source);
         }
+        self.sources.admit(source);
+        self.trim_source_cache();
     }
 
     /// Single `SourceReplaced(source)` invalidation path: the table entry (and with it
@@ -770,12 +955,6 @@ impl Engine {
             self.composite_key_first_skipped.clear();
             self.drop_rendered_groups(source);
         }
-        self.decode_pool.invalidate_tables(source);
-        self.jpeg_fallback.retain(|(s, _)| *s != source);
-        self.histogram_cache.invalidate(source);
-        self.scene_fits.invalidate(source);
-        self.mask_cache.invalidate(source);
-        self.validity.invalidate(source);
         // Evictions for the replaced tiles ride the next manifest. A manifest
         // the host has not received is dropped first, not resurrected later.
         let dropped = self.residency.invalidate(source);
@@ -790,16 +969,27 @@ impl Engine {
         for id in stale {
             self.discard_fetch(id, true);
         }
+        self.drop_source_caches(source);
+    }
+
+    fn drop_source_caches(&mut self, source: SourceId) {
+        self.decode_pool.invalidate_tables(source);
+        self.jpeg_fallback.retain(|(s, _)| *s != source);
+        self.histogram_cache.invalidate(source);
+        self.scene_fits.invalidate(source);
+        self.mask_cache.invalidate(source);
+        self.validity.invalidate(source);
         if self.split_block_key().is_some_and(|k| k.source == source) {
             self.clear_split_block();
         }
-        self.blocks.retain(|key, block| {
-            if key.source != source {
-                return true;
-            }
-            self.arena.release(block.state.allocated_bytes());
-            false
-        });
+        let keys: Vec<_> = self
+            .blocks
+            .range(source_blocks(source))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            self.drop_if(&key, |_| true);
+        }
         self.assert_arena_accounting();
     }
 }
