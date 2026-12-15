@@ -1510,6 +1510,10 @@ impl Engine {
             progressive: None,
             phase,
         });
+        for source in keep_sources {
+            self.sources.touch(source);
+        }
+        self.trim_source_cache();
         if !calibration.0.is_empty() || !calibration.1.is_empty() {
             self.set_scene_programs(calibration.0, calibration.1);
         }

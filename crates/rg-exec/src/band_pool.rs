@@ -136,6 +136,14 @@ impl BandPools {
     pub fn stats(&self) -> impl Iterator<Item = PagePoolStats> + '_ {
         self.pools.values().map(|p| p.pages.stats())
     }
+    pub(super) fn pin_sources(&self, pins: &mut BTreeSet<SourceId>) {
+        for (&(_, (source, _)), pool) in &self.pools {
+            if !pool.stale && pool.pages.has_pages() {
+                pins.insert(source);
+            }
+        }
+    }
+
     pub fn invalidate(&mut self, source: SourceId) -> bool {
         let mut changed = false;
         for (&(_, (s, _)), p) in &mut self.pools {

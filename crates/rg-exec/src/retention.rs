@@ -113,6 +113,7 @@ impl Engine {
     pub fn supersede_active(&mut self) {
         self.detach_query();
         self.limit_detached();
+        self.trim_source_cache();
     }
 
     /// Supersede the active query for a replacement; see [`QueryExit`].
@@ -187,6 +188,7 @@ impl Engine {
         }
         self.arena
             .release(q.accumulators.charged() + q.codec_headers.charged);
+        self.sources.refresh_charges(&q.inputs);
         let action = match exit {
             QueryExit::Completed => {
                 if !q.inputs.is_empty() && q.is_view {
@@ -349,6 +351,9 @@ impl Engine {
         }
         if plan.reconcile_drain {
             self.limit_detached();
+        }
+        if reason != QueryExit::Superseded {
+            self.trim_source_cache();
         }
         self.assert_arena_accounting();
     }

@@ -1019,22 +1019,32 @@ impl Engine {
 
     pub(super) fn clear_source_prefetch(&mut self, source: SourceId) {
         self.install_tile_priority(None);
-        let keys: Vec<_> = self
-            .prefetch
-            .store
-            .entries()
-            .keys()
-            .filter(|k| k.source == source)
-            .copied()
-            .collect();
-        for k in keys {
-            self.remove_compressed(k, RemovalCause::Cancelled);
-        }
+        self.remove_source_compressed(source);
         *self.prefetch.store.epochs.entry(source).or_default() += 1;
         self.prefetch.native_grids.clear();
         self.prefetch.cursor = PredictionCursor::default();
         self.prefetch.ranges.clear();
         self.prefetch.predicted.clear();
+    }
+
+    pub(super) fn evict_source_prefetch(&mut self, source: SourceId) {
+        self.remove_source_compressed(source);
+        self.prefetch.store.epochs.remove(&source);
+        self.prefetch.ranges.retain(|r| r.source != source);
+        self.prefetch.predicted.retain(|k, _| k.source != source);
+    }
+
+    fn remove_source_compressed(&mut self, source: SourceId) {
+        let keys: Vec<_> = self
+            .prefetch
+            .store
+            .entries()
+            .range(sources::source_blocks(source))
+            .map(|(&key, _)| key)
+            .collect();
+        for k in keys {
+            self.remove_compressed(k, RemovalCause::Cancelled);
+        }
         self.prefetch.recent.retain(|k, _| k.source != source);
         self.prefetch
             .previous_view

@@ -194,6 +194,61 @@ pub struct CogIndex {
 }
 
 impl CogIndex {
+    /// Estimated resident payload, counting shared IFD storage once per index.
+    pub fn retained_meta_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        size_of_val(self)
+            + size_of_val(&*self.ifds)
+            + self
+                .ifds
+                .iter()
+                .map(|ifd| {
+                    ifd.retained_meta_bytes()
+                        + ifd.mask_ifd.as_deref().map_or(0, |mask| {
+                            size_of_val(mask)
+                                + size_of_val(&*mask.tile_offsets)
+                                + size_of_val(&*mask.tile_byte_counts)
+                        })
+                })
+                .sum::<usize>()
+            + self.rpc.as_deref().map_or(0, size_of_val)
+            + size_of_val(self.ifd_offsets.as_slice())
+            + self
+                .geo_keys
+                .gt_citation
+                .as_ref()
+                .map_or(0, String::capacity)
+            + self
+                .geo_keys
+                .pcs_citation
+                .as_ref()
+                .map_or(0, String::capacity)
+            + self.nodata_raw.as_ref().map_or(0, String::capacity)
+            + size_of_val(self.scales.as_slice())
+            + size_of_val(self.offsets.as_slice())
+            + size_of_val(self.scales_f64.as_slice())
+            + size_of_val(self.offsets_f64.as_slice())
+            + self.color_map.as_deref().map_or(0, size_of_val)
+            + size_of_val(self.band_descriptions.as_slice())
+            + self
+                .band_descriptions
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + size_of_val(self.band_metadata.as_slice())
+            + self
+                .band_metadata
+                .iter()
+                .map(|band| {
+                    size_of_val(band.as_slice())
+                        + band
+                            .iter()
+                            .map(|(k, v)| k.capacity() + v.capacity())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
     /// Canonical EPSG code from [`Self::geo_keys`], matching `cog_header::CogIndex::epsg`.
     pub fn epsg(&self) -> Option<u16> {
         let is_standard_epsg = |code: u16| (1024..=32766).contains(&code);
@@ -388,6 +443,14 @@ impl ParserState {
 }
 
 impl SparseCogParser {
+    /// Header bytes held while waiting for further ranges.
+    pub fn retained_meta_bytes(&self) -> usize {
+        match &self.state {
+            ParserState::InitialProbe => 0,
+            ParserState::Parsing { buf, .. } => buf.resident_len() as usize,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

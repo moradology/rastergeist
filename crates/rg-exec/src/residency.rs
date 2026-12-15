@@ -856,6 +856,22 @@ impl ResidencyLedger {
         }
     }
 
+    /// Include hidden pages and both sides of a reversible manifest. Historical
+    /// group IDs alone are not residency evidence.
+    pub(super) fn pin_sources(&self, pins: &mut BTreeSet<SourceId>) {
+        let mut groups: BTreeSet<_> = self.pages.resident_groups().collect();
+        self.bands.pin_sources(pins);
+        if let Some(undo) = self.pending.rollback_state() {
+            groups.extend(undo.view.pages.resident_groups());
+            undo.view.bands.pin_sources(pins);
+        }
+        for ((bindings, _), group) in &self.groups {
+            if groups.contains(group) {
+                pins.extend(bindings.iter().map(|b| b.source));
+            }
+        }
+    }
+
     /// Source replacement: every tile of a binding group reading `source` goes.
     /// The evictions wait in the outbox for the next manifest. Returns true if
     /// an undelivered manifest was dropped.
