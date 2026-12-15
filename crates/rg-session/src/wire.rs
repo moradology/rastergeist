@@ -434,6 +434,8 @@ fn decode(r: &mut Rd) -> R<Cmd> {
     })
 }
 
+#[cfg(feature = "zonal-stats")]
+mod analysis;
 fn decode_submit(r: &mut Rd) -> R<Submit> {
     Ok(match r.u32()? {
         0 => Submit::SingleBand {
@@ -584,6 +586,8 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
                 }
             }
         }
+        #[cfg(feature = "zonal-stats")]
+        13 => analysis::decode(r)?,
         9 => Submit::Probe {
             sources: r.words()?,
         },
@@ -1261,6 +1265,16 @@ fn encode_submit_body(w: &mut Wr, s: &Submit) {
                 .u32(*level)
                 .bytes(ir);
         }
+        #[cfg(feature = "zonal-stats")]
+        Submit::Analysis {
+            bindings,
+            ir,
+            grid,
+            operation,
+        } => {
+            w.u32(13).pairs(bindings).bytes(ir);
+            analysis::encode(w, *grid, operation);
+        }
         Submit::Probe { sources } => {
             w.u32(9).words(sources);
         }
@@ -1349,6 +1363,8 @@ fn kind_code(kind: RunKind) -> u32 {
     match kind {
         RunKind::Render => 0,
         RunKind::Probe => 1,
+        #[cfg(feature = "zonal-stats")]
+        RunKind::Analysis => 2,
     }
 }
 

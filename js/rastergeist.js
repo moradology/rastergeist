@@ -274,7 +274,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["replayStarted", "ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
+const EVENTS = ["analysisResult", "replayStarted", "ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   replayStarted: "replayStarted",
   ready: "ready",
@@ -607,6 +607,7 @@ export class RastergeistClient {
     this._queued = null;
     this.lastRenderOpts = null;
     this._seriesIr = null;
+    this._supportsZonalStats = false;
     this.lastStyle = {};
     // The latest render, as one record (replaced on every submit; see `_beginRender`):
     //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
@@ -643,6 +644,8 @@ export class RastergeistClient {
   get rgb() { return isRgbOpts(this.lastRenderOpts); }
   /** Latest worker WebGL context state ("active", "lost", "restoring", "failed"), or null before any report. */
   get contextState() { return this._contextState; }
+  /** Whether the initialized worker supports polygon statistics. */
+  get supportsZonalStats() { return this._supportsZonalStats; }
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
 
@@ -718,6 +721,7 @@ export class RastergeistClient {
       diskCacheBytes: this._diskCacheBytes,
     };
     Object.assign(init,this._decodeBridge.options);
+    if (opts.analysis) init.analysis = true;
     if (opts.singleViewport) init.singleViewport = true;
     init.pagedNative = this._pagedNative;
     if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
@@ -785,6 +789,7 @@ export class RastergeistClient {
     if (this.disposed || !m || typeof m !== "object") return;
     if (this._decodeBridge.handle(m,this._worker)) return;
     if (m.type === "ready") {
+      this._supportsZonalStats = m.capabilities?.zonalStats === true;
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
       // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()
@@ -827,6 +832,17 @@ export class RastergeistClient {
     if (m.type === "nativeView") this._mode = this._render.mode = "native";
     if (m.type === "pixels") {
       this._pixelWaiters.shift()?.resolve(m);
+      return;
+    }
+    if (m.type === "analysisResult" || m.type === "analysisError") {
+      const w = this._inspectWaiters.get(m.seq);
+      if (!w) return;
+      this._inspectWaiters.delete(m.seq);
+      if (m.type === "analysisError") w.reject(new Error(m.message));
+      else {
+        w.resolve(m.result);
+        this._emit("analysisResult", m);
+      }
       return;
     }
     if (m.type === "seriesStarted") {
@@ -1478,6 +1494,41 @@ export class RastergeistClient {
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
+  /** Exact polygon coverage on the source grid. Supersedes the current worker query. */
+  async zonalStats(opts) {
+    if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
+    if (!this.supportsZonalStats) throw new Error("Unsupported zonalStats: WASM lacks zonal-stats. Initialize with { analysis: true }");
+    const {signal, timeoutMs = 20000} = opts;
+    signal?.throwIfAborted();
+    const msg = zonalRequest(opts);
+    this.cancelPendingRender();
+    this._lastKey = null;
+    this._restyles = [];
+    const seq = ++this._requestSeq;
+    return new Promise((resolve, reject) => {
+      const cancel = error => {
+        if (!this._inspectWaiters.delete(seq)) return;
+        cleanup();
+        this._post({type:"cancelAnalysis", seq});
+        reject(error);
+      };
+      const abort = () => cancel(signal.reason);
+      const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+        ? setTimeout(() => cancel(new Error("zonalStats() timed out")), timeoutMs) : null;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      };
+      signal?.addEventListener("abort", abort, {once:true});
+      this._inspectWaiters.set(seq, {
+        resolve(value) { cleanup(); resolve(value); },
+        reject(error) { cleanup(); reject(error); },
+      });
+      try { this._post({...msg, seq}); }
+      catch (error) { this._inspectWaiters.delete(seq); cleanup(); reject(error); }
+    });
+  }
+
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   async inspectSeries(x,y,opts = {}) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
@@ -1572,4 +1623,49 @@ export class RastergeistClient {
   dispose() {
     if (!this.disposed) this._transition("disposed");
   }
+}
+
+
+// Cumulative polygon ends count rings. Ring ends count XY pairs.
+function zonalRequest({inputs, geometry, geometryCrs = "EPSG:4326", weighting = "area",
+    ifd = 0, quantiles = [], formula, env, irBytes, sourceRevision}) {
+  if (!Array.isArray(inputs) || !inputs.length || inputs.length > MAX_SOURCES ||
+      inputs.some(i => typeof i?.url !== "string" || !i.url || !Number.isInteger(i.band ?? 0) || i.band < 0 || i.band > 65535)) {
+    throw new TypeError("Invalid zonalStats inputs");
+  }
+  const crs = ["source", "EPSG:4326", "EPSG:3857"].indexOf(geometryCrs);
+  const weight = ["area", "coverage"].indexOf(weighting);
+  if (crs < 0 || weight < 0 || !Number.isInteger(ifd) || ifd < 0 || ifd > 65535) {
+    throw new RangeError("Invalid geometryCrs, weighting or ifd");
+  }
+  if (!Array.isArray(quantiles) || quantiles.length > 65536 ||
+      !quantiles.every(q => Number.isFinite(q) && q >= 0 && q <= 1)) throw new RangeError("Invalid quantiles");
+  const polygons = geometry?.type === "Polygon" ? [geometry.coordinates]
+    : geometry?.type === "MultiPolygon" ? geometry.coordinates : null;
+  if (!Array.isArray(polygons) || !polygons.length) throw new TypeError("Expected a nonempty Polygon or MultiPolygon");
+  const polygonEnds = [], ringEnds = [], coordinates = [];
+  for (const polygon of polygons) {
+    if (!Array.isArray(polygon) || !polygon.length) throw new TypeError("Empty polygon");
+    for (const ring of polygon) {
+      if (!Array.isArray(ring) || ring.length < 4 || ringEnds.length >= 4096 || coordinates.length / 2 + ring.length > 65536) {
+        throw new RangeError("Invalid polygon ring size");
+      }
+      for (const point of ring) {
+        if (!Array.isArray(point) || point.length !== 2 || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+          throw new TypeError("Expected finite XY coordinates");
+        }
+        coordinates.push(point[0], point[1]);
+      }
+      if (ring[0][0] !== ring.at(-1)[0] || ring[0][1] !== ring.at(-1)[1]) throw new TypeError("Polygon rings must be closed");
+      ringEnds.push(coordinates.length / 2);
+    }
+    polygonEnds.push(ringEnds.length);
+  }
+  if (formula != null || irBytes == null) {
+    const bands = Object.fromEntries(inputs.map((_, i) => [`b${i}`, i]));
+    irBytes = compileFormula(formula ?? "b0", {...bands, ...env});
+  }
+  if (!(irBytes instanceof Uint8Array) || !irBytes.length) throw new TypeError("Expected expression IR bytes");
+  return {type:"analysis", operation:"zonal", inputs, sourceRevision, irBytes, ifd, crs, weighting:weight,
+    polygonEnds, ringEnds, coordinates, quantiles};
 }

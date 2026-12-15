@@ -7,6 +7,32 @@ fallback without `wasm-opt`. To check an existing artifact, pass its path
 as the only argument. Both measurements use bytes, with `gzip -9nc` for
 the compressed stream to omit the filename and timestamp.
 
+## Optional zonal statistics (#82)
+
+Measured on the same machine with Rust 1.100.1, Binaryen 134 and Apple
+gzip 487.40.2 using the locked `wasm-release` profile at `8d18128`.
+The default artifact has the same raw length as the unmodified build.
+Its compressed size decreased by 17 bytes.
+
+| Artifact | Raw bytes | gzip-9 bytes |
+|---|---:|---:|
+| Unmodified 8d18128 | 3,449,518 | 1,274,043 |
+| Default display | 3,449,518 | 1,274,026 |
+| With `zonal-stats` | 3,552,355 | 1,314,561 |
+| Increment over default | +102,837 | +40,535 |
+
+The display budget applies to `rg_wasm.wasm`. An analysis-enabled client
+downloads `rg_analysis.wasm` in its place. Reproduce both measurements with
+
+```sh
+./scripts/build-pages.sh
+./scripts/check-wasm-size.sh dist/wasm/rg_wasm.wasm
+for file in dist/wasm/*.wasm; do
+  python3 scripts/verify_simd.py "$file"
+  gzip -9nc < "$file" | wc -c
+done
+```
+
 ## Overview compositor size check
 
 The overview worktree produced the following byte counts with the same

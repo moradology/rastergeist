@@ -1570,3 +1570,34 @@ describe("fallback scope", () => {
     assert.equal(client.lastRenderOpts.mode, "native");
   });
 });
+
+test("zonalStats checks capabilities, aborts, times out and ignores late results", async () => {
+  const {client,worker} = makeClient();
+  const init = client.init(new MockOffscreen(),{analysis:true});
+  assert.equal(worker.last("init").analysis,true);
+  worker.emit({type:"ready",capabilities:{zonalStats:true}});
+  await init;
+  const opts = {inputs:[{url:"a"}],geometry:{type:"Polygon",coordinates:[[[0,0],[1,0],[1,1],[0,0]]]}};
+  await assert.rejects(client.zonalStats({...opts,geometry:{type:"Polygon",coordinates:[]}}),/polygon/i);
+  for (const coordinates of [Array(4097).fill(opts.geometry.coordinates[0]), [Array(65537).fill([0,0])]]) {
+    await assert.rejects(client.zonalStats({...opts,geometry:{type:"Polygon",coordinates}}), /polygon ring size/i);
+  }
+  assert.equal(worker.count("analysis"),0);
+  await assert.rejects(client.zonalStats({...opts,quantiles:[NaN]}),/quantile/i);
+  const controller = new AbortController();
+  const p = client.zonalStats({...opts,signal:controller.signal});
+  const {seq,crs,ifd,weighting,irBytes} = worker.last("analysis");
+  assert.deepEqual([crs,ifd,weighting,irBytes],[1,0,0,compileFormula("b0",{b0:0})]);
+  controller.abort();
+  await assert.rejects(p,{name:"AbortError"});
+  assert.equal(worker.last("cancelAnalysis").seq,seq);
+  worker.emit({type:"analysisResult",seq,result:{}});
+  await assert.rejects(client.zonalStats({...opts,timeoutMs:5}),/timed out/);
+  const pending = client.zonalStats(opts);
+  client.dispose();
+  await assert.rejects(pending,/disposed/);
+  const disabled = await readyClient();
+  await assert.rejects(disabled.client.zonalStats(opts),/WASM lacks zonal-stats/);
+  assert.equal(disabled.worker.count("analysis"),0);
+  disabled.client.dispose();
+});

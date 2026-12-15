@@ -345,14 +345,31 @@ impl StripZonalPort {
     /// and optional [`DdSketch`] quantiles.
     pub fn finish(&self) -> ZonalSummary {
         let stats = self.finish_band_stats();
-        let area_m2 = match stats.measure {
-            GeomMeasure::Polygon { area_m2 } => area_m2,
-            _ => None,
-        };
         let sketch = if stats.residual_pixel_set {
             self.residual_sketch.clone()
         } else {
             self.sketch.clone()
+        };
+        self.summary(stats, sketch)
+    }
+
+    /// Finalize a pixel-set report. Passing no polygon area makes exactcover
+    /// count masked samples and compute validity over touched pixels, while
+    /// preserving fractional coverage for sum, count and area.
+    pub fn into_pixel_summary(mut self) -> ZonalSummary {
+        let stats = self.acc.finish(None);
+        let sketch = if stats.residual_pixel_set {
+            self.residual_sketch.take()
+        } else {
+            self.sketch.take()
+        };
+        self.summary(stats, sketch)
+    }
+
+    fn summary(&self, stats: BandStats, sketch: Option<DdSketch>) -> ZonalSummary {
+        let area_m2 = match stats.measure {
+            GeomMeasure::Polygon { area_m2 } => area_m2,
+            _ => None,
         };
         ZonalSummary {
             min: stats.min.map(StatScalar::as_f64),

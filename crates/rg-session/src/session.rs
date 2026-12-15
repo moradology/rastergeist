@@ -17,7 +17,7 @@ use crate::prepare::{Ctx, Prepared, pick_ramp, prepare};
 use crate::record::{DoneSummary, Payload, PollRecord, PollTag};
 use crate::registry::Registry;
 
-/// How many finished run records are retained (running runs are always retained).
+/// How many finished run records are retained per history (running runs are always retained).
 const FINISHED_RETAINED: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
@@ -377,14 +377,26 @@ impl Session {
     }
 
     fn prune(&mut self) {
-        let finished: Vec<QueryId> = self
-            .runs
-            .iter()
-            .filter(|(_, r)| !r.is_running())
-            .map(|(&q, _)| q)
-            .collect();
-        for q in &finished[..finished.len().saturating_sub(FINISHED_RETAINED)] {
-            self.runs.remove(q);
+        // Analyses never replace the displayed frame. Keep their terminal records
+        // separately bounded so they cannot evict its sketch.
+        let mut retained = [0; 2];
+        let mut expired = Vec::new();
+        for (&q, run) in self.runs.iter().rev() {
+            if run.is_running() {
+                continue;
+            }
+            let history = match run.kind {
+                #[cfg(feature = "zonal-stats")]
+                RunKind::Analysis => 1,
+                _ => 0,
+            };
+            retained[history] += 1;
+            if retained[history] > FINISHED_RETAINED {
+                expired.push(q);
+            }
+        }
+        for q in expired {
+            self.runs.remove(&q);
         }
     }
 
@@ -572,6 +584,8 @@ impl Session {
                 values,
                 keys,
             ),
+            #[cfg(feature = "zonal-stats")]
+            Prepared::Analysis(spec) => e.submit_analysis(*spec),
             Prepared::Probe(sources) => e.submit_probe(&sources),
         };
         self.begin(query, kind)
@@ -1381,7 +1395,14 @@ impl Session {
             self.held = Some(self.advance(budget));
             self.held_incarnation = self.engine.run_incarnation();
         }
-        self.held.as_ref().map_or(0, |r| r.encode().len())
+        #[cfg(feature = "zonal-stats")]
+        {
+            self.held.as_ref().map_or(0, PollRecord::encoded_len)
+        }
+        #[cfg(not(feature = "zonal-stats"))]
+        {
+            self.held.as_ref().map_or(0, |r| r.encode().len())
+        }
     }
 
     /// Advance the engine by up to `budget` work units.
@@ -1662,6 +1683,13 @@ impl Session {
                     return self.stale_terminal_yield();
                 }
                 let summary = summarize(&stats);
+                #[cfg(feature = "zonal-stats")]
+                let mut stats = stats;
+                #[cfg(feature = "zonal-stats")]
+                if let Some(result) = stats.analysis.take() {
+                    self.finish(query, RunOutcome::Done(Box::new(stats)));
+                    return PollRecord::analysis(query, summary.counters, *result);
+                }
                 self.finish(query, RunOutcome::Done(Box::new(stats)));
                 PollRecord {
                     tag: PollTag::Done,

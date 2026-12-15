@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-cargo build --locked -p rg-wasm --target wasm32-unknown-unknown --profile wasm-release
+cargo build --locked -p rg-wasm --target wasm32-unknown-unknown --profile wasm-release ${2:+--features "$2"}
 
 WASM="target/wasm32-unknown-unknown/wasm-release/rg_wasm.wasm"
 OUT="${1:-target/wasm32-unknown-unknown/release/rg_wasm.wasm}"

@@ -107,7 +107,7 @@
     "wasm/"
   ],
   "scripts": {
-    "prepack": "node -e \"for (const f of ['wasm/rg_wasm.wasm']) if (!require('fs').existsSync(f)) { console.error('missing js/' + f + ': run scripts/build-wasm.sh, then copy into js/wasm/'); process.exit(1); }\""
+    "prepack": "node -e \"for (const f of ['wasm/rg_wasm.wasm','wasm/rg_analysis.wasm']) if (!require('fs').existsSync(f)) { console.error('missing js/' + f + ': run scripts/build-pages.sh, then copy dist/wasm into js/'); process.exit(1); }\""
   },
   "sideEffects": false,
   "dependencies": {},

@@ -224,7 +224,7 @@ fn point_sample(blocks: &impl BlockRows, read: &PointRead) -> (f64, rg_format::B
 }
 
 /// Whether `opacity` hides an opaque texel, exactly as render's `apply_opacity` does.
-fn transparent(opacity: f32) -> bool {
+pub(super) fn transparent(opacity: f32) -> bool {
     let mut texel = [0, 0, 0, 255];
     rg_kernel::apply_opacity(&mut texel, &[opacity]);
     texel[3] == 0

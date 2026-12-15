@@ -203,6 +203,41 @@ export interface NormalizedStyle {
   gamma?: number;
 }
 
+export interface AnalysisOptions {
+  inputs: SourceInput[];
+  sourceRevision?: string | number;
+  formula?: string;
+  env?: FormulaEnv;
+  irBytes?: Uint8Array;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface ZonalOptions extends AnalysisOptions {
+  geometry: {type: "Polygon"; coordinates: number[][][]} | {type: "MultiPolygon"; coordinates: number[][][][]};
+  geometryCrs?: "EPSG:4326" | "EPSG:3857" | "source";
+  ifd?: number;
+  weighting?: "area" | "coverage";
+  quantiles?: number[];
+}
+
+export interface ZonalStats {
+  min: number | null;
+  max: number | null;
+  mean: number | null;
+  std: number | null;
+  /** Sum and count always use fractional coverage. */
+  sum: number;
+  count: number;
+  /** Authalic on geographic grids, map-plane on projected grids. */
+  areaM2: number | null;
+  validPixels: number;
+  maskedPixels: number;
+  validPercent: number;
+  /** Approximate DDSketch estimates over valid pixel samples. */
+  quantiles: (number | null)[];
+}
+
 export interface SourceInput {
   prefetch?: false;
   /** Set to `"off"` to opt this source out of persistent L2 disk caching. */
@@ -429,6 +464,8 @@ export interface PagedNativeOptions {
 }
 
 export interface InitOptions {
+  /** Load rg_analysis.wasm at startup. */
+  analysis?: boolean;
   /** Persistent L2 compressed-byte cache backend. Overrides constructor `diskCache`. */
   diskCache?: DiskCacheMode;
   /** Maximum persistent L2 disk cache budget in bytes. Overrides constructor `diskCacheBytes`. */
@@ -532,6 +569,7 @@ export interface GpuProfile {
   gpuBudgetBytes: number;
 }
 export interface Capabilities extends GpuProfile {
+  zonalStats?: boolean;
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
@@ -728,6 +766,7 @@ export interface RastergeistEventMap {
   progress: [ProgressMessage];
   firstPaint: [FirstPaintMessage];
   done: [DoneMessage];
+  analysisResult: [{ type: "analysisResult"; seq: number; result: ZonalStats; bytesFetched: number; httpGets: number }];
   /** The client's `mode` is already `"patches"` when this fires. */
   fallback: [FallbackMessage];
   error: [ErrorMessage];
@@ -932,6 +971,8 @@ export declare class RastergeistClient {
   cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
+  readonly supportsZonalStats: boolean;
+  zonalStats(options: ZonalOptions): Promise<ZonalStats>;
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
   /**

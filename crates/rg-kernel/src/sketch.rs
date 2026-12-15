@@ -225,6 +225,14 @@ impl DdSketch {
         Self::default()
     }
 
+    /// Conservative allocation bound for incremental inserts. Each sample
+    /// contributes at most one signed bucket and one exponent group.
+    #[cfg(feature = "zonal-stats")]
+    pub fn max_heap_bytes(samples: usize) -> usize {
+        let capacity = |limit| samples.clamp(4, limit).next_power_of_two();
+        capacity(65536) * size_of::<Bucket>() + capacity(256) * size_of::<MomentGroup>()
+    }
+
     pub fn bucket_count(&self) -> usize {
         self.buckets.len()
     }

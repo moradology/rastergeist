@@ -393,10 +393,7 @@ impl Engine {
                 + self.unreleased_frags.values().sum::<usize>()
                 + self.pool_bytes
                 + self.readout_cache.bytes
-                + self
-                    .query
-                    .as_ref()
-                    .map_or(0, |q| q.accumulators.charged() + q.codec_headers.charged),
+                + self.query.as_ref().map_or(0, ActiveQuery::charged),
         );
     }
 
@@ -1157,6 +1154,9 @@ impl Engine {
     /// Release an emitted native strip AND recycle its aligned `Vec<u32>` into the strip pool.
     pub fn release_with_strip(&mut self, token: FragToken, data: StripData) {
         self.release(token);
+        self.recycle_strip(data);
+    }
+    pub(crate) fn recycle_strip(&mut self, data: StripData) {
         let words = data.into_words();
         let cap = words.capacity() * size_of::<u32>();
         if cap > 0 && self.strip_buf_pool.len() < 8 && cap <= self.arena.free() {

@@ -2427,3 +2427,164 @@ fn pack_reports_only_retained_entries_with_and_without_probe_pins() {
         assert_eq!(s.source_bounds_3857(SourceId(100)).is_some(), pinned);
     }
 }
+
+#[cfg(feature = "zonal-stats")]
+fn zonal_submission() -> Submit {
+    use rg_exec::analysis::*;
+    Submit::Analysis {
+        bindings: vec![(1, 0)],
+        ir: BAND0_IR.to_vec(),
+        grid: AnalysisGrid::Source { ifd: 0 },
+        operation: AnalysisOp::Zonal(ZonalSpec {
+            geometry: ZoneGeometry::Polygon(vec![vec![
+                [-1., -1.],
+                [1., -1.],
+                [1., 1.],
+                [-1., 1.],
+                [-1., -1.],
+            ]]),
+            crs: GeometryCrs::Wgs84,
+            weighting: Weighting::Coverage,
+            quantiles: vec![0., 0.5, 1.],
+        }),
+    }
+}
+
+#[cfg(feature = "zonal-stats")]
+#[test]
+fn zonal_wire_and_single_terminal() {
+    let mut bytes = encode_cmd(&Cmd::SubmitWith(
+        zonal_submission(),
+        SubmitOptions::default(),
+    ));
+    for n in 0..bytes.len() {
+        assert!(decode_cmd(&bytes[..n]).is_err());
+    }
+    let cmd = decode_cmd(&bytes).unwrap();
+    assert_eq!(encode_cmd(&cmd), bytes);
+    bytes.push(0);
+    assert!(decode_cmd(&bytes).is_err());
+
+    let file = cog_bytes();
+    let mut s = session();
+    register(&mut s, 1, &file);
+    let mut host = Host::new(file);
+    let mut led = Ledger::default();
+    let mut rng = Rng(82);
+    led.events(&s.command(cmd));
+    for _ in 0..10_000 {
+        let rec = host.step(&mut s, &mut led, &mut rng, u64::MAX);
+        if rec.tag == PollTag::AnalysisDone {
+            assert_eq!(rec.tag.code(), 24);
+            assert_eq!(rec.encoded_len(), 16 + 72 + 80 + 24);
+            assert_eq!(PollRecord::decode(&rec.encode()).unwrap().0, rec);
+            assert_eq!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::Idle);
+            led.assert_exactly_once();
+            return;
+        }
+        assert!(
+            matches!(rec.tag, PollTag::Fetch | PollTag::Yield | PollTag::Idle),
+            "{rec:?}"
+        );
+    }
+    panic!("missing analysis terminal");
+}
+
+#[cfg(feature = "zonal-stats")]
+#[test]
+fn oversized_zones_leave_active_query_running() {
+    use rg_exec::analysis::*;
+    let mut s = session();
+    let (q, _) = submit(&mut s, viewport(&[1]));
+    for (rings, vertices) in [(1, 65_536), (4_096, 4)] {
+        let mut sub = zonal_submission();
+        let Submit::Analysis { operation, .. } = &mut sub else {
+            unreachable!()
+        };
+        let AnalysisOp::Zonal(spec) = &mut *operation;
+        spec.geometry = ZoneGeometry::Polygon(vec![vec![[0., 0.]; vertices]; rings]);
+        assert!(operation.validate().is_ok());
+        let AnalysisOp::Zonal(spec) = operation;
+        let ZoneGeometry::Polygon(poly) = &mut spec.geometry else {
+            unreachable!()
+        };
+        if rings == 1 {
+            poly[0].push([0., 0.]);
+        } else {
+            poly.push(poly[0].clone());
+        }
+        assert!(matches!(
+            s.command(Cmd::Submit(sub)).as_slice(),
+            [Event::Rejected { .. }]
+        ));
+        assert_eq!(s.active(), Some(q));
+    }
+}
+
+#[cfg(feature = "zonal-stats")]
+#[test]
+fn analysis_terminal_quantile_limit() {
+    for count in [65_536, 65_537] {
+        let rec = PollRecord {
+            tag: PollTag::AnalysisDone,
+            query: 1,
+            payload: Payload::AnalysisDone {
+                counters: [0; 8],
+                kind: 0,
+                data: vec![0; 80 + 8 * count],
+            },
+        };
+        assert_eq!(PollRecord::decode(&rec.encode()).is_ok(), count == 65_536);
+    }
+}
+
+#[cfg(feature = "zonal-stats")]
+#[test]
+fn analyses_preserve_displayed_sketch_and_bound_their_own_history() {
+    let file = cog_bytes();
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: false,
+        ..Default::default()
+    });
+    register(&mut s, 1, &file);
+    let mut host = Host::new(file);
+    let mut led = Ledger::default();
+    let mut rng = Rng(82);
+    let mut complete = |s: &mut Session, cmd, expected| {
+        led.events(&s.command(cmd));
+        let q = s.active().unwrap();
+        for _ in 0..10_000 {
+            let rec = host.step(s, &mut led, &mut rng, u64::MAX);
+            if rec.tag == expected {
+                assert_eq!(rec.query, q.0);
+                return q;
+            }
+        }
+        panic!("missing {expected:?}");
+    };
+    let render = complete(
+        &mut s,
+        Cmd::SubmitWith(
+            native_camera(),
+            SubmitOptions {
+                native_histogram: Some((0., 4000., 32)),
+                ..Default::default()
+            },
+        ),
+        PollTag::Done,
+    );
+    let sketch = s.sketch_summary(render).unwrap();
+    let analyses: Vec<_> = (0..33)
+        .map(|_| {
+            complete(
+                &mut s,
+                Cmd::Submit(zonal_submission()),
+                PollTag::AnalysisDone,
+            )
+        })
+        .collect();
+    assert_eq!(s.sketch_summary(render).unwrap(), sketch);
+    assert!(s.run(analyses[0]).is_none());
+    assert_eq!(s.outcome(analyses[1]), Some(Outcome::Done));
+    led.assert_exactly_once();
+}

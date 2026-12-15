@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) enum Target {
+    #[cfg(feature = "zonal-stats")]
+    Analysis(Arc<analysis::AnalysisRequest>),
     Composite {
         scenes: Arc<[MosaicScene]>,
         camera: Camera3857,
@@ -259,8 +261,10 @@ impl ReplayRequest {
     }
 }
 
-/// Histogram accumulation for a running query.
+/// Per-run reductions. Replay creates a fresh accumulator from the target.
 pub(crate) enum Analytics {
+    #[cfg(feature = "zonal-stats")]
+    Analysis(Box<analysis::Analysis>),
     /// No histogram requested.
     None,
     /// Per-unit partials, merged in unit order at completion.
@@ -283,6 +287,8 @@ impl Analytics {
                 partials.insert(unit, hist);
             }
             Self::None => *self = Self::Window(BTreeMap::from([(unit, hist)])),
+            #[cfg(feature = "zonal-stats")]
+            Self::Analysis(_) => unreachable!(),
             Self::Native(_) => unreachable!("native analytics record per tile strips"),
         }
     }
@@ -515,6 +521,8 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
+    #[cfg(feature = "zonal-stats")]
+    pub(crate) analysis_bytes: usize,
     /// Issued local spans inherited at submission. Keep this plan's own
     /// admission waves independent of the order their responses arrive in.
     inherited_spans: Vec<FetchId>,
@@ -563,6 +571,13 @@ pub(crate) struct ActiveQuery {
 }
 
 impl ActiveQuery {
+    pub(crate) fn charged(&self) -> usize {
+        let bytes = self.accumulators.charged() + self.codec_headers.charged;
+        #[cfg(feature = "zonal-stats")]
+        let bytes = bytes + self.analysis_bytes;
+        bytes
+    }
+
     pub(crate) fn plan(&self) -> Option<&Plan> {
         self.phase.run().map(|r| &r.plan)
     }
@@ -1411,6 +1426,8 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
+            #[cfg(feature = "zonal-stats")]
+            Target::Analysis(_) => true,
             Target::Window { .. }
             | Target::Composite { .. }
             | Target::Camera { .. }
@@ -1431,6 +1448,8 @@ impl Engine {
         }
         let is_probe = matches!(target, Target::Probe);
         let is_view = !is_probe && !matches!(target, Target::PointSeries { .. });
+        #[cfg(feature = "zonal-stats")]
+        let is_view = is_view && !matches!(target, Target::Analysis(_));
         let mut rendered = None;
         if is_view {
             self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
@@ -1529,6 +1548,8 @@ impl Engine {
             .collect();
         self.completed_probe = Vec::new();
         self.query = Some(ActiveQuery {
+            #[cfg(feature = "zonal-stats")]
+            analysis_bytes: 0,
             inherited_spans,
             rendered,
             composite_install: None,
