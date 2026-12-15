@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import {
-  LazyStacCatalog, MAX_STAC_GRID_LEVEL, bounds3857ToBbox4326, bboxTo3857, isAbortError, isTimeoutError, lonLatTo3857, searchStac,
+  LazyStacCatalog, MAX_STAC_GRID_LEVEL, bounds3857ToBbox4326, bboxTo3857, epsg3857ToLonLat, isAbortError, isTimeoutError, lonLatTo3857, searchStac,
 } from "../stac/mosaic.js";
 
 function makeItem(id, bbox = [-120.6, 38.7, -119.7, 39.4], { cloud = 5, datetime = "2026-10-15T18:50:00Z" } = {}) {
@@ -2113,4 +2113,90 @@ test("replacing a cached band scale invalidates an otherwise unchanged coverage 
   changed.assets.red["raster:bands"][0].scale = 0.05;
   catalog.addItems([changed]);
   assert.equal(catalog.isCovered(TAHOE), false);
+});
+
+// 80 × 51 sample grid in Mercator. Ocean occupies the first 24 columns.
+// Three tall triangular gaps exceed the entire point budget before the short
+// northeastern wedge begins. None reaches a column center.
+function seamFixture(coast = 24, width = 0.35) {
+  const step = 30000;
+  const point = (x, y) => epsg3857ToLonLat(-14400000 + x * step, 4000000 + y * step);
+  const view = [-14400000, 4000000, -12000000, 5530000];
+  const seams = [30, 40, 50, 70];
+  const bottom = x => x === 70 ? 49 : 0;
+  const polygon = (id, west, east, ring) => ({
+    ...makeItem(id, [...point(west, 0), ...point(east, 51)]),
+    geometry: { type: "Polygon", coordinates: [ring.map(([x, y]) => point(x, y))] },
+  });
+  const land = [coast, ...seams].map((x, i) => {
+    const east = seams[i] ?? 80;
+    const edge = [[i === 0 ? x : x + width, 51]];
+    if (bottom(x)) edge.push([x, bottom(x)]);
+    return polygon("land-" + i, x, east, [[x, 0], [east, 0], [east, 51], ...edge, [x, 0]]);
+  });
+  const fillers = seams.map(x => polygon("fill-" + x, x, x + width,
+    [[x, 0], [x + width, 0], [x + width, 51], [x, 51], [x, 0]]));
+  const cells = request => request.intersects.coordinates.map(p => {
+    const [x, y] = lonLatTo3857(...p);
+    return [(x - view[0]) / step, (y - view[1]) / step];
+  });
+  const hits = ([x, y], seam) => {
+    const height = (y - bottom(seam)) / (51 - bottom(seam));
+    return x > seam && x < seam + width * height;
+  };
+  return { view, land, seams, fillers, cells, hits };
+}
+
+test("one gap POST samples ocean and every sub-cell wedge, including the last two rows", async () => {
+  const { view, land, seams, fillers, cells, hits } = seamFixture();
+  const calls = [];
+  const catalog = new LazyStacCatalog({
+    limit: land.length, maxGapRequests: 3,
+    fetchImpl: async (_, init) => {
+      const request = JSON.parse(init.body);
+      calls.push(request);
+      if (request.bbox) return ok(land);
+      const points = cells(request);
+      return ok(fillers.filter((_, i) => points.some(p => hits(p, seams[i]))));
+    },
+  });
+  await catalog.ensureCoverage(view);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].intersects.type, "MultiPoint");
+  const points = cells(calls[1]);
+  assert.equal(points.length, 128);
+  assert.equal(points.filter(([x]) => x < 24).length, 64);
+  const mosaic = catalog.buildVisibleMosaic(view, { filter: { fillViewport: true } });
+  assert.deepEqual(mosaic.scenes.map(s => s.id).sort(), [...land, ...fillers].map(s => s.id).sort());
+  assert.ok(Math.abs(mosaic.footprintCoverage - 0.7) < 1e-10);
+});
+
+test("microscopic shared-edge roundoff does not trigger a gap POST", async () => {
+  const { view, land } = seamFixture(0, 1e-7);
+  const catalog = new LazyStacCatalog({ limit: land.length, fetchImpl: async () => ok(land) });
+  await catalog.ensureCoverage(view);
+  assert.equal(catalog.stacQueries, 1);
+});
+
+test("seams alone use the full point budget and alternate east then west on truncated pages", async () => {
+  const { view, land, cells, seams, hits } = seamFixture(0);
+  const requests = [];
+  const catalog = new LazyStacCatalog({
+    limit: 500, maxGapRequests: 3,
+    fetchImpl: async (_, init) => {
+      const request = JSON.parse(init.body);
+      if (request.intersects) requests.push(request);
+      // New IDs on truncated pages keep discovery moving without closing any gaps.
+      const features = land.map(item => ({ ...item, id: item.id + "-" + requests.length }));
+      return { ...ok(features), json: async () => ({ type: "FeatureCollection", features, numberMatched: 600 }) };
+    },
+  });
+  await catalog.ensureCoverage(view);
+  assert.equal(requests.length, 3);
+  const [all, east, west] = requests.map(cells);
+  assert.equal(all.length, 128);
+  assert.ok(requests[0].limit > 16, "fragmented seams should raise the limit above the floor");
+  assert.ok(seams.every(seam => all.some(p => hits(p, seam))));
+  assert.ok(east.length && east.every(([x]) => x >= 40));
+  assert.ok(west.length && west.every(([x]) => x < 40));
 });
