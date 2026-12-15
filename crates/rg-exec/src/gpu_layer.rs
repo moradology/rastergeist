@@ -166,8 +166,13 @@ impl Expression {
             let alpha = usize::from(b.band)
                 .checked_sub(extra)
                 .and_then(|i| ifd.extra_samples.get(i));
-            let nearest =
-                nearest || matches!(ifd.photometric, 3 | 4) || matches!(alpha, Some(1 | 2));
+            let nearest = nearest
+                || matches!(
+                    ifd.interpretation(),
+                    rg_format::SampleInterpretation::Palette
+                        | rg_format::SampleInterpretation::Mask
+                )
+                || matches!(alpha, Some(1 | 2));
             let mut domain = BandInterval::from_sig(GpuInputSig {
                 dtype,
                 nearest,

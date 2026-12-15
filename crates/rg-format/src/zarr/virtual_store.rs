@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use cogzilla_codec::{PlanarConfig, Predictor};
+use crate::{BandLayout, BlockEncoding, SampleEncoding, SampleInterpretation};
 use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
 pub use zarr_virtual::{
@@ -112,7 +112,7 @@ pub struct VirtualArrayLayout {
     sample_type: SampleType,
     codec: ChunkCodec,
     layout: SampleLayout,
-    planar_config: PlanarConfig,
+    band_layout: BandLayout,
     chunk_key: ChunkKeyEncoding,
     fill_value: Option<f64>,
 }
@@ -291,10 +291,10 @@ impl VirtualArrayLayout {
         } else {
             SampleLayout::Interleaved { spp: planes }
         };
-        let planar_config = if (0..shape.len()).any(|i| i != x && i != y && chunk_grid[i] > 1) {
-            PlanarConfig::Planar
+        let band_layout = if (0..shape.len()).any(|i| i != x && i != y && chunk_grid[i] > 1) {
+            BandLayout::Separate
         } else {
-            PlanarConfig::Chunky
+            BandLayout::Together
         };
         let decoded_bytes = u64::from(chunk_shape[x])
             .checked_mul(u64::from(chunk_shape[y]))
@@ -318,7 +318,7 @@ impl VirtualArrayLayout {
             sample_type,
             codec,
             layout,
-            planar_config,
+            band_layout,
             chunk_key: meta.chunk_key,
             fill_value,
         })
@@ -391,22 +391,16 @@ impl VirtualArrayLayout {
 
     /// Build a [`BlockSpec`] ready to pass into [`crate::StreamBlockDecoder`].
     pub fn block_spec(&self, nodata: Option<f64>) -> BlockSpec {
-        let samples_per_pixel = match self.layout {
-            SampleLayout::PlaneSequential { planes } => planes,
-            SampleLayout::Interleaved { spp } => spp,
-        };
         BlockSpec {
             width: self.chunk_width(),
             height: self.chunk_height(),
             sample_type: self.sample_type,
             layout: self.layout,
-            zarr_codec: Some(self.codec),
-            samples_per_pixel,
-            planar_config: self.planar_config,
-            compression: self.codec.compression.tiff_compression(),
-            predictor: Predictor::None,
+            band_layout: self.band_layout,
+            encoding: BlockEncoding::Chunk(self.codec.into()),
+            predictor: SampleEncoding::None,
             byte_order: self.codec.endian,
-            photometric: 1,
+            interpretation: SampleInterpretation::Gray,
             nodata,
         }
     }

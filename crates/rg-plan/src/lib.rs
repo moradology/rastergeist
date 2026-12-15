@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cogzilla_codec::PlanarConfig;
 use cogzilla_raster::Affine2D;
-use rg_format::{CogIndex, TileLocation};
 use pure_proj::CrsModel;
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
+use rg_format::BandLayout;
 use rg_format::BlockSpec;
 use rg_format::source::geometry_tile_block_index;
+use rg_format::{CogIndex, TileLocation};
 
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
@@ -366,7 +366,7 @@ pub(crate) fn alpha_companion(
             offset,
             len,
             spec,
-            band_offset: if ifd.planar_config == PlanarConfig::Chunky {
+            band_offset: if ifd.band_layout() == BandLayout::Together {
                 band
             } else {
                 0
@@ -554,7 +554,7 @@ pub struct Plan {
 fn decoded_bytes(spec: BlockSpec) -> u128 {
     u128::from(spec.width)
         * u128::from(spec.height)
-        * u128::from(spec.samples_per_pixel)
+        * u128::from(spec.samples_per_pixel())
         * spec.bytes_per_sample() as u128
 }
 
@@ -975,9 +975,9 @@ impl PlanBuilder {
                 else {
                     continue;
                 };
-                let band_offset = match ifd.planar_config {
-                    PlanarConfig::Chunky => binding.band,
-                    PlanarConfig::Planar => 0,
+                let band_offset = match ifd.band_layout() {
+                    BandLayout::Together => binding.band,
+                    BandLayout::Separate => 0,
                 };
                 let dep = BlockDep {
                     input_idx: match kind {
@@ -1206,9 +1206,9 @@ impl Plan {
                         class_bounds[class] = Some(bounds);
                         bounds
                     };
-                    let band_offset = match ifd.planar_config {
-                        PlanarConfig::Chunky => binding.band,
-                        PlanarConfig::Planar => 0,
+                    let band_offset = match ifd.band_layout() {
+                        BandLayout::Together => binding.band,
+                        BandLayout::Separate => 0,
                     };
 
                     if bounds.is_empty() {

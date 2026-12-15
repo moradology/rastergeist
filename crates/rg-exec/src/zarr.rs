@@ -117,11 +117,11 @@ impl ZarrSources {
                 let k = dep.block;
                 if let Some(index) = self.ready.get(&k.source) {
                     let level = &index.geometry().ifds[k.ifd as usize];
-                    let band = match level.planar_config {
-                        rg_format::PlanarConfig::Planar => {
+                    let band = match level.band_layout() {
+                        rg_format::BandLayout::Separate => {
                             (k.block_idx / (level.tiles_across * level.tiles_down)) as u16
                         }
-                        rg_format::PlanarConfig::Chunky => dep.band_offset,
+                        rg_format::BandLayout::Together => dep.band_offset,
                     };
                     dep.band_offset = index
                         .plane_for(k.ifd, band)

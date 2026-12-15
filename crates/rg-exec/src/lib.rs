@@ -2208,7 +2208,7 @@ impl Engine {
                     blocks.iter().any(|b| {
                         plan.blocks
                             .get(&b.key)
-                            .is_some_and(|p| p.spec.photometric == 4)
+                            .is_some_and(|p| p.spec.mask_mode() != rg_format::MaskMode::None)
                     })
                 });
         let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;

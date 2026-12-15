@@ -4,10 +4,9 @@
 
 use super::{BlockCodec, UncompressedDecoder, ZstdDecoder};
 use crate::{
-    FormatError,
+    ChunkCompression, CodecParams, Crc32c, FormatError,
     sink::RowSink,
     wire::{crc32c, crc32c_extend},
-    zarr::{ChunkCodec, ChunkCompression, Crc32c},
 };
 use blosc_decode::{DecodeLimits, Encoding, Header, StreamingBloscDecoder};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -175,7 +174,7 @@ impl Inner {
     }
 }
 impl ZarrDecoder {
-    pub(super) fn new(codec: ChunkCodec) -> Result<Self, FormatError> {
+    pub(super) fn new(codec: CodecParams) -> Result<Self, FormatError> {
         let inner = match codec.compression {
             ChunkCompression::None => Inner::Raw,
             ChunkCompression::Zstd => Inner::Zstd(ZstdDecoder::new()),

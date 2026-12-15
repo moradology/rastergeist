@@ -1,41 +1,12 @@
 //! Invert the inner byte codec chain. A checksum covers the encoded bytes of
 //! the immediately preceding codec, including any compression framing.
 
+pub use crate::{ChunkCompression, Crc32c};
 #[cfg(feature = "zarr")]
 use crate::{FormatError, crc32c};
-use cogzilla_codec::Compression;
 use rg_core::ByteOrder;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Crc32c {
-    None,
-    /// Checksum covers the outer stored bytes (`[bytes, crc32c]` or `[bytes, gzip|zstd|blosc, crc32c]`).
-    Outer,
-    /// Checksum covers the uncompressed bytes inside compression (`[bytes, crc32c, gzip|zstd|blosc]`).
-    Inner,
-}
-
-/// Bytes-to-bytes compression stage of a Zarr v2/v3 chunk codec chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChunkCompression {
-    None,
-    Gzip,
-    Zstd,
-    Blosc,
-}
-
 impl ChunkCompression {
-    /// Nearest `cogzilla_codec::Compression` tag for IFD geometry descriptors.
-    /// Zarr decoders always dispatch on `BlockSpec::zarr_codec`, not `BlockSpec::compression`.
-    #[inline]
-    pub fn tiff_compression(self) -> Compression {
-        match self {
-            Self::None | Self::Blosc => Compression::None,
-            Self::Gzip => Compression::Deflate,
-            Self::Zstd => Compression::Zstd,
-        }
-    }
-
     /// Map a Zarr v3 bytes-to-bytes codec name (`"gzip"`, `"zstd"`, `"blosc"`).
     #[inline]
     pub fn from_v3_name(name: &str) -> Option<Self> {
@@ -65,6 +36,15 @@ pub struct ChunkCodec {
     pub endian: ByteOrder,
     pub compression: ChunkCompression,
     pub crc32c: Crc32c,
+}
+
+impl From<ChunkCodec> for crate::CodecParams {
+    fn from(codec: ChunkCodec) -> Self {
+        Self {
+            compression: codec.compression,
+            crc32c: codec.crc32c,
+        }
+    }
 }
 
 impl ChunkCodec {

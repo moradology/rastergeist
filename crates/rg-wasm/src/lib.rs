@@ -689,8 +689,8 @@ pub extern "C" fn rg_action_info(h: *const EngineHandle, index: usize, out: *mut
         Some(DecodeAttachment::Jpeg { spec, .. }) if index == 0 => [
             spec.width,
             spec.height,
-            spec.samples_per_pixel.into(),
-            spec.photometric.into(),
+            spec.samples_per_pixel().into(),
+            spec.interpretation.legacy_code().into(),
         ],
         _ => return 0,
     };

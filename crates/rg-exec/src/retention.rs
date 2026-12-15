@@ -768,21 +768,19 @@ mod tests {
     }
 
     fn streaming_block(engine: &mut Engine, key: BlockKey, split: bool) {
-        use cogzilla_codec::{Compression, PlanarConfig, Predictor};
         use cogzilla_raster::SampleType;
+        use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
         use rg_format::{BlockSpec, StreamBlockDecoder};
         let spec = BlockSpec {
             width: 1,
             height: 1,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Raw,
+            predictor: SampleEncoding::None,
             byte_order: rg_core::ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         };
         let feed = if split {

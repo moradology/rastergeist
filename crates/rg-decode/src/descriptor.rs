@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{BlockKey, ByteOrder, FetchId, SampleType, SourceId};
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 use rg_format::{BlockSpec, SinkMode};
 use thiserror::Error;
 
@@ -109,19 +109,19 @@ impl BlockDescriptor {
             SinkMode::Window { rows } => rows.min(self.spec.height),
         };
         let sink = stride.checked_mul(rows as usize)?;
-        let predictor = if self.spec.predictor == Predictor::FloatingPoint {
+        let predictor = if self.spec.predictor == SampleEncoding::FloatingPoint {
             stride
         } else {
             0
         };
-        let scratch = match self.spec.compression {
-            Compression::None => 0,
-            Compression::Deflate => 48 << 10,
-            Compression::Lzw => rg_format::LZW_STREAM_BYTES,
-            Compression::Zstd => {
+        let scratch = match self.spec.encoding {
+            BlockEncoding::Raw => 0,
+            BlockEncoding::Deflate => 48 << 10,
+            BlockEncoding::Lzw => rg_format::LZW_STREAM_BYTES,
+            BlockEncoding::Zstd => {
                 rg_format::zstd_scratch_bytes(self.zstd_window(), self.len as usize)?
             }
-            Compression::Jpeg => {
+            BlockEncoding::Jpeg => {
                 // jpeg_fits_worker enforces <= 2x2 sampling and dimensions within
                 // one 16x16 MCU of the descriptor. Progressive (and multiscan baseline)
                 // zune uses i16 coefficients for a whole image, in addition to the
@@ -129,7 +129,7 @@ impl BlockDescriptor {
                 // scale with padded width even on a tile only one row high.
                 let row = (self.spec.width as usize)
                     .checked_next_multiple_of(16)?
-                    .checked_mul(self.spec.samples_per_pixel.into())?;
+                    .checked_mul(self.spec.samples_per_pixel().into())?;
                 let height = (self.spec.height as usize).checked_next_multiple_of(16)?;
                 row.checked_mul(height)?
                     .checked_mul(3)?
@@ -149,32 +149,25 @@ impl BlockDescriptor {
     }
 
     fn validate(&self) -> Result<(), DescError> {
-        if self.spec.zarr_codec.is_some()
-            || !matches!(
-                self.spec.layout,
-                rg_format::SampleLayout::Interleaved { .. }
-            )
-        {
+        if !self.spec.caps().worker {
             return Err(DescError("local chunk codec"));
         }
         if self.len == 0
             || self.spec.width == 0
             || self.spec.height == 0
-            || self.spec.samples_per_pixel == 0
+            || self.spec.samples_per_pixel() == 0
         {
             return Err(DescError("empty block"));
         }
         if let SinkMode::Window { rows } = self.sink_mode
-            && (rows == 0
-                || rows > u16::MAX.into()
-                || matches!(self.spec.compression, Compression::Jpeg))
+            && (rows == 0 || rows > u16::MAX.into() || !self.spec.caps().row_window)
         {
             return Err(DescError("invalid row window"));
         }
         if self
             .stop_row
             .is_some_and(|r| r > self.spec.height || r == u32::MAX)
-            || self.jpeg_path == JpegPath::Native && self.spec.compression != Compression::Jpeg
+            || self.jpeg_path == JpegPath::Native && self.spec.encoding != BlockEncoding::Jpeg
             || self.footprint().is_none()
         {
             return Err(DescError("invalid codec or horizon"));
@@ -276,16 +269,33 @@ impl FetchDescriptor {
                     .position(|&v| v == s.sample_type)
                     .ok_or(DescError("sample type"))? as u8,
             );
-            put!(s.samples_per_pixel);
-            out.push(if s.planar_config == PlanarConfig::Chunky {
+            put!(s.samples_per_pixel());
+            out.push(if s.band_layout == BandLayout::Together {
                 1
             } else {
                 2
             });
-            put!(s.compression.tiff_code());
-            put!(s.predictor.tiff_code());
+            let codec: u16 = match s.encoding {
+                BlockEncoding::Raw => 1,
+                BlockEncoding::Lzw => 5,
+                BlockEncoding::Jpeg => 7,
+                BlockEncoding::Deflate => 8,
+                BlockEncoding::Zstd => 50000,
+                _ => return Err(DescError("compression")),
+            };
+            let predictor: u16 = match s.predictor {
+                SampleEncoding::None => 1,
+                SampleEncoding::HorizontalInt => 2,
+                SampleEncoding::FloatingPoint => 3,
+            };
+            put!(codec);
+            put!(predictor);
             out.push(u8::from(s.byte_order == ByteOrder::Big));
-            put!(s.photometric);
+            let interpretation = s.interpretation.legacy_code();
+            if rg_format::SampleInterpretation::from_legacy(interpretation) != s.interpretation {
+                return Err(DescError("noncanonical sample interpretation"));
+            }
+            put!(interpretation);
             out.push(u8::from(b.jpeg_path == JpegPath::Native) | (u8::from(b.tee) << 1));
         }
         Ok(out)
@@ -340,23 +350,23 @@ impl FetchDescriptor {
                 .get(get!(u8) as usize)
                 .ok_or(DescError("sample type"))?;
             let samples_per_pixel = get!(u16);
-            let planar_config = match get!(u8) {
-                1 => PlanarConfig::Chunky,
-                2 => PlanarConfig::Planar,
+            let band_layout = match get!(u8) {
+                1 => BandLayout::Together,
+                2 => BandLayout::Separate,
                 _ => return Err(DescError("planar config")),
             };
-            let compression = match get!(u16) {
-                1 => Compression::None,
-                5 => Compression::Lzw,
-                7 => Compression::Jpeg,
-                8 | 32946 => Compression::Deflate,
-                50000 => Compression::Zstd,
+            let encoding = match get!(u16) {
+                1 => BlockEncoding::Raw,
+                5 => BlockEncoding::Lzw,
+                7 => BlockEncoding::Jpeg,
+                8 | 32946 => BlockEncoding::Deflate,
+                50000 => BlockEncoding::Zstd,
                 _ => return Err(DescError("compression")),
             };
             let predictor = match get!(u16) {
-                1 => Predictor::None,
-                2 => Predictor::HorizontalInt,
-                3 => Predictor::FloatingPoint,
+                1 => SampleEncoding::None,
+                2 => SampleEncoding::HorizontalInt,
+                3 => SampleEncoding::FloatingPoint,
                 _ => return Err(DescError("predictor")),
             };
             let byte_order = match get!(u8) {
@@ -364,7 +374,7 @@ impl FetchDescriptor {
                 1 => ByteOrder::Big,
                 _ => return Err(DescError("byte order")),
             };
-            let photometric = get!(u16);
+            let interpretation = rg_format::SampleInterpretation::from_legacy(get!(u16));
             let flags = get!(u8);
             let jpeg_path = match flags & !2 {
                 0 => JpegPath::Zune,
@@ -378,13 +388,11 @@ impl FetchDescriptor {
                 layout: rg_format::SampleLayout::Interleaved {
                     spp: samples_per_pixel,
                 },
-                zarr_codec: None,
-                samples_per_pixel,
-                planar_config,
-                compression,
+                band_layout,
+                encoding,
                 predictor,
                 byte_order,
-                photometric,
+                interpretation,
                 nodata: None,
             };
             blocks.push(BlockDescriptor {
@@ -421,7 +429,7 @@ impl BlockDescriptor {
     /// The JPEG decoder can hold a private table copy and a spliced stream
     /// simultaneously. The registry itself is charged once per worker.
     pub fn footprint_with_tables(&self, table_len: usize) -> Option<usize> {
-        let tables = if self.spec.compression == Compression::Jpeg {
+        let tables = if self.spec.encoding == BlockEncoding::Jpeg {
             table_len.checked_mul(8)?
         } else {
             0

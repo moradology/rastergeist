@@ -431,10 +431,7 @@ impl DecodeWorker {
             if b.jpeg_path != JpegPath::Native {
                 StreamBlockDecoder::validate_mode(b.spec, b.sink_mode)
                     .map_err(|_| DescError("unsupported block decoder"))?;
-                if !b.spec.packed_mask()
-                    && b.spec.compression != cogzilla_codec::Compression::Jpeg
-                    && b.stop_row == Some(0)
-                {
+                if b.spec.caps().early_stop && b.stop_row == Some(0) {
                     end = Some(BlockEnd::Stopped { rows: 0 });
                 }
             }
@@ -644,10 +641,7 @@ impl DecodeWorker {
         };
         match &mut s.body {
             Body::Pending => {
-                if s.desc.jpeg_path == JpegPath::Native
-                    || s.desc.spec.packed_mask()
-                    || s.desc.spec.compression == cogzilla_codec::Compression::Jpeg
-                {
+                if !s.desc.spec.caps().early_stop {
                     return true;
                 }
                 let wanted = stop.map_or(s.desc.spec.height, |r| r.min(s.desc.spec.height));
@@ -794,15 +788,10 @@ impl DecodeWorker {
         }
         if let Body::External { tile, .. } = &s.body {
             let tables = self.tables.get(&(key.source, key.ifd)).map(AsRef::as_ref);
-            let spliced = splice_jpeg_tables(tables, tile, s.desc.spec.photometric).into_owned();
+            let spliced = splice_jpeg_tables(tables, tile, s.desc.spec.interpretation).into_owned();
             let spec = s.desc.spec;
             // The host's JPEG decoder is only configured for grayscale/RGB.
-            if !jpeg_fits_worker(&spliced, spec)
-                || !matches!(
-                    (spec.samples_per_pixel, spec.photometric),
-                    (1, 0 | 1) | (3, 2 | 6)
-                )
-            {
+            if !jpeg_fits_worker(&spliced, spec) || !spec.host_jpeg_samples() {
                 drop(spliced);
                 let s = self.slots.remove(&id).unwrap();
                 self.retire_slot(fetch, s);

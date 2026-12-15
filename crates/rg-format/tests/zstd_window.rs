@@ -2,9 +2,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 use rg_format::{BlockSpec, StreamBlockDecoder};
 
 struct CountingAllocator;
@@ -31,13 +31,11 @@ fn decoder(reuse: bool) -> StreamBlockDecoder {
         height: 1,
         sample_type: SampleType::Uint8,
         layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-        zarr_codec: None,
-        samples_per_pixel: 1,
-        planar_config: PlanarConfig::Chunky,
-        compression: Compression::Zstd,
-        predictor: Predictor::None,
+        band_layout: BandLayout::Together,
+        encoding: BlockEncoding::Zstd,
+        predictor: SampleEncoding::None,
         byte_order: ByteOrder::Little,
-        photometric: 1,
+        interpretation: rg_format::SampleInterpretation::Gray,
         nodata: None,
     })
     .unwrap();

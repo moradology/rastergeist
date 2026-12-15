@@ -117,10 +117,10 @@ pub fn jpeg_fits_worker(bytes: &[u8], spec: crate::BlockSpec) -> bool {
         return false;
     };
     spec.sample_type == cogzilla_raster::SampleType::Uint8
-        && spec.predictor == cogzilla_codec::Predictor::None
+        && spec.predictor == crate::SampleEncoding::None
         && matches!(info.sof, 0xc0 | 0xc2)
         && info.precision == 8
-        && info.components as u16 == spec.samples_per_pixel
+        && info.components as u16 == spec.samples_per_pixel()
         && matches!(info.components, 1 | 3 | 4)
         && info.width > 0
         && info.height > 0
@@ -136,7 +136,7 @@ pub fn jpeg_fits_worker(bytes: &[u8], spec: crate::BlockSpec) -> bool {
 pub fn splice_jpeg_tables<'a>(
     tables: Option<&[u8]>,
     tile: &'a [u8],
-    photometric: u16,
+    interpretation: crate::SampleInterpretation,
 ) -> Cow<'a, [u8]> {
     const SOI: [u8; 2] = [0xff, 0xd8];
     const EOI: [u8; 2] = [0xff, 0xd9];
@@ -147,14 +147,16 @@ pub fn splice_jpeg_tables<'a>(
         let prefix = tables.strip_suffix(&EOI).unwrap_or(tables);
         let suffix = tile.strip_prefix(&SOI).unwrap_or(tile);
         let mut merged = Vec::with_capacity(
-            prefix.len() + suffix.len() + usize::from(photometric == 2) * RGB_HINT.len(),
+            prefix.len()
+                + suffix.len()
+                + usize::from(interpretation == crate::SampleInterpretation::Rgb) * RGB_HINT.len(),
         );
         merged.extend_from_slice(prefix);
         merged.extend_from_slice(suffix);
         insert_at = prefix.len();
         bytes = Cow::Owned(merged);
     }
-    if photometric == 2
+    if interpretation == crate::SampleInterpretation::Rgb
         && let Some((info, transform)) = sniff(&bytes)
         && info.components == 3
         && info.precision == 8
@@ -195,14 +197,14 @@ impl BlockCodec for JpegBlockDecoder {
     // the unused predictor / WebP / LERC paths that dispatcher branches into.
     fn finish(&mut self, sink: &mut RowSink) -> Result<(), FormatError> {
         let spec = sink.spec();
-        let spp = spec.samples_per_pixel as usize;
+        let spp = spec.samples_per_pixel() as usize;
         let tile_w = spec.width as usize;
         let tile_h = spec.height as usize;
 
         let merged = splice_jpeg_tables(
             self.jpeg_tables.as_deref(),
             &self.compressed,
-            spec.photometric,
+            spec.interpretation,
         );
         let bytes = merged.as_ref();
         if self.bound_scratch && !jpeg_fits_worker(bytes, spec) {
@@ -218,11 +220,11 @@ impl BlockCodec for JpegBlockDecoder {
             .dimensions()
             .ok_or_else(|| jpeg_err("JPEG header missing dimensions"))?;
 
-        let out_cs = match (spp, spec.photometric) {
+        let out_cs = match (spp, spec.interpretation) {
             (1, _) => ColorSpace::Luma,
             // Photometric=2 (RGB): keep the stream's own colorspace so zune-jpeg does no
             // conversion (RGB with Adobe transform=0, YCbCr otherwise).
-            (3, 2) => match dec.get_input_colorspace() {
+            (3, crate::SampleInterpretation::Rgb) => match dec.get_input_colorspace() {
                 // zune parses Adobe transform 0 as CMYK during header decode and
                 // resolves it to RGB for three components at the start of scan decode.
                 Some(ColorSpace::CMYK) if dec.info().is_some_and(|i| i.components == 3) => {
@@ -271,8 +273,7 @@ impl BlockCodec for JpegBlockDecoder {
                 // Lenient zune-jpeg mode can succeed on truncated entropy without writing
                 // every pixel; zero `dst` so stale reused-buffer bytes can never leak.
                 dst.fill(0);
-                dec.decode_into(dst)
-                    .map_err(|e| jpeg_err(e.to_string()))?;
+                dec.decode_into(dst).map_err(|e| jpeg_err(e.to_string()))?;
             } else {
                 let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
                 if pixels.len() < expected {
@@ -313,8 +314,8 @@ impl BlockCodec for JpegBlockDecoder {
 #[cfg(test)]
 mod jpeg_tests {
     use super::*;
+    use crate::{BandLayout, BlockEncoding, SampleEncoding};
     use crate::{BlockSpec, StreamBlockDecoder};
-    use cogzilla_codec::{Compression, PlanarConfig, Predictor};
     use cogzilla_raster::SampleType;
     use rg_core::ByteOrder;
 
@@ -435,13 +436,11 @@ mod jpeg_tests {
             height: 16,
             sample_type: SampleType::Uint8,
             layout: crate::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Jpeg,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Jpeg,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: crate::SampleInterpretation::Gray,
             nodata: None,
         };
 
@@ -472,13 +471,11 @@ mod jpeg_tests {
             height: 16,
             sample_type: SampleType::Uint8,
             layout: crate::SampleLayout::Interleaved { spp: 3 },
-            zarr_codec: None,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Jpeg,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Jpeg,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 6,
+            interpretation: crate::SampleInterpretation::YCbCr,
             nodata: None,
         };
 
@@ -507,16 +504,14 @@ mod jpeg_tests {
         let spec = BlockSpec {
             height: 8,
             layout: crate::SampleLayout::Interleaved { spp: 3 },
-            zarr_codec: None,
-            samples_per_pixel: 3,
-            photometric: 2,
+            interpretation: crate::SampleInterpretation::Rgb,
             ..gray_spec(16)
         };
         for (tile, common) in [
             (standalone.as_slice(), None),
             (&abbreviated[2..], Some(tables.as_slice())),
         ] {
-            let bytes = splice_jpeg_tables(common, tile, 2);
+            let bytes = splice_jpeg_tables(common, tile, crate::SampleInterpretation::Rgb);
             let info = jpeg_sniff(&bytes).unwrap();
             assert_eq!(
                 (
@@ -531,7 +526,7 @@ mod jpeg_tests {
             assert_eq!(info.sampling, [0x11, 0x11, 0x11, 0]);
             assert_eq!(info.adobe_transform, Some(0));
             assert!(matches!(
-                splice_jpeg_tables(None, &bytes, 2),
+                splice_jpeg_tables(None, &bytes, crate::SampleInterpretation::Rgb),
                 Cow::Borrowed(_)
             ));
             let pixels = decode(spec, &bytes).unwrap();
@@ -542,9 +537,13 @@ mod jpeg_tests {
             let marker = sniff(&wrong).unwrap().1.unwrap();
             wrong[marker] = 1;
             assert_eq!(
-                jpeg_sniff(&splice_jpeg_tables(None, &wrong, 2))
-                    .unwrap()
-                    .adobe_transform,
+                jpeg_sniff(&splice_jpeg_tables(
+                    None,
+                    &wrong,
+                    crate::SampleInterpretation::Rgb
+                ))
+                .unwrap()
+                .adobe_transform,
                 Some(0)
             );
         }
@@ -557,18 +556,22 @@ mod jpeg_tests {
         tables.truncate(tables.len() - 2);
         // DRI restart interval 0; local DQT and DHT intentionally repeat the shared tables.
         tables.extend_from_slice(&[0xff, 0xdd, 0, 4, 0, 0]);
-        let merged = splice_jpeg_tables(Some(&tables), &standalone[2..], 6);
+        let merged = splice_jpeg_tables(
+            Some(&tables),
+            &standalone[2..],
+            crate::SampleInterpretation::YCbCr,
+        );
         assert_eq!(&merged[..tables.len()], &tables);
         assert_eq!(&merged[tables.len()..], &standalone[2..]);
         assert_eq!(jpeg_sniff(&merged).unwrap().adobe_transform, None);
         for short in [&[][..], &[0xff, 0xd8], &[0xff, 0xd8, 0xff]] {
             assert!(matches!(
-                splice_jpeg_tables(Some(short), &standalone, 6),
+                splice_jpeg_tables(Some(short), &standalone, crate::SampleInterpretation::YCbCr),
                 Cow::Borrowed(_)
             ));
         }
         assert!(matches!(
-            splice_jpeg_tables(Some(&tables), &[0xff], 6),
+            splice_jpeg_tables(Some(&tables), &[0xff], crate::SampleInterpretation::YCbCr),
             Cow::Borrowed(_)
         ));
         assert!(jpeg_sniff(&[0xff, 0xd8, 0xff, 0xc0, 0, 1]).is_none());
@@ -603,13 +606,11 @@ mod jpeg_tests {
             height: side,
             sample_type: SampleType::Uint8,
             layout: crate::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Jpeg,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Jpeg,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: crate::SampleInterpretation::Gray,
             nodata: None,
         }
     }
@@ -622,7 +623,7 @@ mod jpeg_tests {
 
     #[test]
     fn jpeg_rejects_predictors() {
-        for predictor in [Predictor::HorizontalInt, Predictor::FloatingPoint] {
+        for predictor in [SampleEncoding::HorizontalInt, SampleEncoding::FloatingPoint] {
             let spec = BlockSpec {
                 predictor,
                 ..gray_spec(16)
@@ -644,8 +645,7 @@ mod jpeg_tests {
         }
         // Lenient: cut entropy data still reports a complete block, and never leaks
         // stale bytes from a reused destination buffer.
-        let mut dec =
-            StreamBlockDecoder::with_buffer(gray_spec(16), vec![0xAA; 16 * 16]).unwrap();
+        let mut dec = StreamBlockDecoder::with_buffer(gray_spec(16), vec![0xAA; 16 * 16]).unwrap();
         dec.push_bytes(&full[..full.len() - 6]).unwrap();
         let pixels = dec.finish().unwrap().buf;
         assert!(pixels.iter().all(|&v| v != 0xAA));

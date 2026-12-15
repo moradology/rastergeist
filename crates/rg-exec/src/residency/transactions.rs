@@ -923,13 +923,11 @@ fn failed_calibrated_replacement_preserves_displayed_inspect_readout_and_cache()
         height: 256,
         sample_type: cogzilla_raster::SampleType::Uint8,
         layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-        zarr_codec: None,
-        samples_per_pixel: 1,
-        planar_config: cogzilla_codec::PlanarConfig::Chunky,
-        compression: cogzilla_codec::Compression::None,
-        predictor: cogzilla_codec::Predictor::None,
+        band_layout: rg_format::BandLayout::Together,
+        encoding: rg_format::BlockEncoding::Raw,
+        predictor: rg_format::SampleEncoding::None,
         byte_order: rg_core::ByteOrder::Little,
-        photometric: 1,
+        interpretation: rg_format::SampleInterpretation::Gray,
         nodata: None,
     };
     let block = rg_format::DecodedBlock {

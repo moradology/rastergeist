@@ -80,15 +80,7 @@ pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
 pub(super) fn eligible_mask(ifd: &rg_format::IfdMeta) -> Option<&rg_format::MaskIfdMeta> {
     let mask = ifd.mask_ifd.as_deref()?;
     if (mask.width, mask.height) != (ifd.width, ifd.height)
-        || !matches!(mask.bits_per_sample, 1 | 8)
-        || (mask.bits_per_sample == 1 && mask.predictor != cogzilla_codec::Predictor::None)
-        || !matches!(
-            mask.compression,
-            cogzilla_codec::Compression::None
-                | cogzilla_codec::Compression::Deflate
-                | cogzilla_codec::Compression::Lzw
-                | cogzilla_codec::Compression::Zstd
-        )
+        || !mask.decodable()
         || ifd.tile_offsets.len() > MASK_INDEX as usize
     {
         return None;
@@ -118,23 +110,7 @@ pub fn internal_mask_block(
 }
 
 pub(super) fn mask_spec(mask: &rg_format::MaskIfdMeta, idx: u32, data: BlockSpec) -> BlockSpec {
-    BlockSpec {
-        width: mask.tile_width,
-        height: mask.block_height(idx as usize),
-        sample_type: if mask.bits_per_sample == 1 {
-            rg_core::SampleType::Uint1
-        } else {
-            rg_core::SampleType::Uint8
-        },
-        layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-        samples_per_pixel: 1,
-        compression: mask.compression,
-        predictor: mask.predictor,
-        planar_config: PlanarConfig::Chunky,
-        photometric: 4,
-        nodata: Some(0.),
-        ..data
-    }
+    mask.block_spec(idx, data.byte_order)
 }
 
 /// Eligible physical mask entry for a Count whose expression preserves input validity.
@@ -943,7 +919,7 @@ impl Plan {
                 let cog = &sources[&binding.source];
                 if inspected.insert(binding.source)
                     && cog.ifds.iter().enumerate().any(|(ifd, d)| {
-                        let planes = if d.planar_config == PlanarConfig::Planar {
+                        let planes = if d.band_layout() == BandLayout::Separate {
                             d.samples_per_pixel
                         } else {
                             1
@@ -1095,43 +1071,14 @@ impl Plan {
         for (key, (_, rows)) in spans {
             let block = self.blocks.get_mut(&key).unwrap();
             let spec = block.spec;
-            if spec.zarr_codec.is_some()
-                || spec.packed_mask()
-                || !matches!(spec.layout, rg_format::SampleLayout::Interleaved { .. })
-                || block.fill.is_some()
-                || rows == 0
-                || rows >= spec.height
-            {
+            if block.fill.is_some() || rows == 0 || rows >= spec.height {
                 continue;
             }
             let zstd_window = windows
                 .get(&key)
                 .copied()
                 .filter(|n| (1..=1 << 20).contains(n));
-            let state = match spec.compression {
-                cogzilla_codec::Compression::None => 0usize,
-                cogzilla_codec::Compression::Deflate => 64 << 10,
-                cogzilla_codec::Compression::Zstd => {
-                    let Some(window) = zstd_window else { continue };
-                    let Some(state) = rg_format::zstd_scratch_bytes(
-                        window as usize,
-                        block.compressed_len as usize,
-                    ) else {
-                        continue;
-                    };
-                    state + (2 << 10)
-                }
-                _ => continue,
-            };
-            let predictor = if spec.predictor == cogzilla_codec::Predictor::FloatingPoint {
-                spec.row_stride_bytes().unwrap_or(usize::MAX)
-            } else {
-                0
-            };
-            let Some(inflate_state) = state
-                .checked_add(predictor)
-                .and_then(|v| u32::try_from(v).ok())
-            else {
+            let Some(inflate_state) = spec.ring_scratch(zstd_window, block.compressed_len) else {
                 continue;
             };
             let whole = block.storage_bytes();
@@ -1142,7 +1089,7 @@ impl Plan {
             };
             if block.storage_bytes() >= whole {
                 block.storage = BlockStorage::Whole;
-            } else if spec.compression == cogzilla_codec::Compression::Zstd {
+            } else if spec.caps().frame_header {
                 block.zstd_window = zstd_window;
             }
         }

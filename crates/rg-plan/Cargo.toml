@@ -14,8 +14,8 @@ rg-georef.workspace = true
 rg-mesh.workspace = true
 cogzilla-raster.workspace = true
 pure-proj.workspace = true
-cogzilla-codec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+cogzilla-codec.workspace = true
 rg-format = { workspace = true, features = ["test-util"] }

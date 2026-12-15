@@ -11,11 +11,11 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{BlockKey, ByteOrder, FetchId, SampleType, SourceId};
 use rg_decode::{
     BlockDescriptor, DecodeError, DecodeWorker, Event, FetchDescriptor, JpegPath, STAGING_BYTES,
 };
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 use rg_format::{BlockSpec, SinkMode};
 use rg_transport::ResponseMeta;
 
@@ -73,7 +73,13 @@ fn drain(actor: &mut DecodeWorker, slab: usize, totals: &mut Totals) {
 }
 
 /// Decode one 1 MiB block per fetch, `blocks` times, on a single actor.
-fn run(codec: Compression, sink_mode: SinkMode, input: &[u8], slab: usize, blocks: u64) -> Totals {
+fn run(
+    codec: BlockEncoding,
+    sink_mode: SinkMode,
+    input: &[u8],
+    slab: usize,
+    blocks: u64,
+) -> Totals {
     let mut actor = DecodeWorker::default();
     let mut totals = Totals::default();
     for i in 0..blocks {
@@ -92,13 +98,11 @@ fn run(codec: Compression, sink_mode: SinkMode, input: &[u8], slab: usize, block
                 height: HEIGHT,
                 sample_type: SampleType::Uint8,
                 layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-                zarr_codec: None,
-                samples_per_pixel: 1,
-                planar_config: PlanarConfig::Chunky,
-                compression: codec,
-                predictor: Predictor::None,
+                band_layout: BandLayout::Together,
+                encoding: codec,
+                predictor: SampleEncoding::None,
                 byte_order: ByteOrder::Little,
-                photometric: 1,
+                interpretation: rg_format::SampleInterpretation::Gray,
                 nodata: None,
             },
             sink_mode,
@@ -153,7 +157,7 @@ fn run(codec: Compression, sink_mode: SinkMode, input: &[u8], slab: usize, block
     totals
 }
 
-fn report(name: &str, codec: Compression, sink_mode: SinkMode, input: &[u8], slab: usize) {
+fn report(name: &str, codec: BlockEncoding, sink_mode: SinkMode, input: &[u8], slab: usize) {
     const BLOCKS: u64 = 256;
     run(codec, sink_mode, input, slab, 16);
     let mut best = run(codec, sink_mode, input, slab, BLOCKS);
@@ -205,35 +209,35 @@ fn main() {
     let slab = 128 << 10;
     report(
         "none, full sink (immediate)",
-        Compression::None,
+        BlockEncoding::Raw,
         SinkMode::Full,
         &noise,
         slab,
     );
     report(
         "none, 16-row window (credit)",
-        Compression::None,
+        BlockEncoding::Raw,
         window,
         &noise,
         slab,
     );
     report(
         "deflate stored, full sink",
-        Compression::Deflate,
+        BlockEncoding::Deflate,
         SinkMode::Full,
         &deflate(&noise),
         slab,
     );
     report(
         "deflate 2:1, full sink (immediate)",
-        Compression::Deflate,
+        BlockEncoding::Deflate,
         SinkMode::Full,
         &deflate(&terrain),
         slab,
     );
     report(
         "deflate 2:1, 16-row window (credit)",
-        Compression::Deflate,
+        BlockEncoding::Deflate,
         window,
         &deflate(&terrain),
         slab,

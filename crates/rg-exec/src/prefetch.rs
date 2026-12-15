@@ -45,7 +45,7 @@ pub(super) struct Prefetch {
     pub previous_view: BTreeMap<BlockKey, f64>,
     pub previous_complete: bool,
     pub current_complete: bool,
-    pub decode_us: BTreeMap<u16, f64>,
+    pub decode_us: [Option<f64>; rg_format::BlockEncoding::COST_CLASSES],
     pub next_expiry: Option<f64>,
     pub(super) native: bool,
     pub(super) combined_grid: bool,
@@ -602,7 +602,7 @@ impl Engine {
                 || self.prefetch.store.entries().contains_key(&b.key)
                 || !self.blocks.get(&b.key).is_some_and(|cb| {
                     matches!(cb.state, BlockState::Decoding { .. })
-                        && !(cb.state.spec().compression == cogzilla_codec::Compression::Jpeg
+                        && !(cb.state.spec().encoding.is_jpeg()
                             && self.external_jpeg_enabled(b.key))
                 })
             {

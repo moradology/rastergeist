@@ -2,9 +2,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 
-use cog_header::{
-    ByteRange, Chunking, GeorefSource, HeaderBuffer, Parse, TiffVariant,
-};
+use cog_header::{ByteRange, Chunking, GeorefSource, HeaderBuffer, Parse, TiffVariant};
 pub use cog_header::{GcpPoly, GeoKeys, ParseLimits, PolyOrder, Rpc, TiffError};
 use cogzilla_codec::{
     BlockLayout, Compression, MaskBlockLayout, PlanarConfig, Predictor, YCbCrParams,
@@ -12,7 +10,10 @@ use cogzilla_codec::{
 use cogzilla_raster::{Affine2D, SampleType};
 use rg_core::ByteOrder;
 
-use crate::{BlockSpec, FormatError, SampleLayout, TiffByteOrder};
+use crate::{
+    BandLayout, BlockEncoding, BlockSpec, FormatError, SampleEncoding, SampleInterpretation,
+    SampleLayout, TiffByteOrder,
+};
 
 // `cog-header` caps decoded metadata at 64 MiB (default `ParseLimits`) and
 // defaults `max_rounds = 64`. These retention caps leave room for the initial
@@ -592,7 +593,11 @@ fn map_sample_type(st: cog_header::SampleType) -> Result<SampleType, FormatError
         cog_header::SampleType::CInt32 => SampleType::CInt32,
         cog_header::SampleType::CFloat32 => SampleType::CFloat32,
         cog_header::SampleType::CFloat64 => SampleType::CFloat64,
-        _ => return Err(FormatError::UnsupportedSampleType("unknown cog-header sample type")),
+        _ => {
+            return Err(FormatError::UnsupportedSampleType(
+                "unknown cog-header sample type",
+            ));
+        }
     })
 }
 
@@ -778,6 +783,73 @@ fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
     })
 }
 
+impl From<Compression> for BlockEncoding {
+    fn from(c: Compression) -> Self {
+        match c {
+            Compression::None => Self::Raw,
+            Compression::Deflate => Self::Deflate,
+            Compression::Lzw => Self::Lzw,
+            Compression::Zstd => Self::Zstd,
+            Compression::Jpeg => Self::Jpeg,
+            other => Self::Unsupported(other.tiff_code()),
+        }
+    }
+}
+
+impl From<Predictor> for SampleEncoding {
+    fn from(p: Predictor) -> Self {
+        match p {
+            Predictor::None => Self::None,
+            Predictor::HorizontalInt => Self::HorizontalInt,
+            Predictor::FloatingPoint => Self::FloatingPoint,
+        }
+    }
+}
+
+impl IfdMeta {
+    #[inline]
+    pub fn band_layout(&self) -> BandLayout {
+        match self.planar_config {
+            PlanarConfig::Chunky => BandLayout::Together,
+            PlanarConfig::Planar => BandLayout::Separate,
+        }
+    }
+    #[inline]
+    pub fn encoding(&self) -> BlockEncoding {
+        self.compression.into()
+    }
+    pub fn interpretation(&self) -> SampleInterpretation {
+        SampleInterpretation::from_legacy(self.photometric)
+    }
+}
+
+impl MaskIfdMeta {
+    pub fn decodable(&self) -> bool {
+        matches!(self.bits_per_sample, 1 | 8)
+            && (self.bits_per_sample != 1 || self.predictor == Predictor::None)
+            && BlockEncoding::from(self.compression).streams_rows()
+    }
+
+    pub fn block_spec(&self, idx: u32, byte_order: ByteOrder) -> BlockSpec {
+        BlockSpec {
+            width: self.tile_width,
+            height: self.block_height(idx as usize),
+            sample_type: if self.bits_per_sample == 1 {
+                SampleType::Uint1
+            } else {
+                SampleType::Uint8
+            },
+            layout: SampleLayout::Interleaved { spp: 1 },
+            encoding: self.compression.into(),
+            predictor: self.predictor.into(),
+            band_layout: BandLayout::Together,
+            interpretation: SampleInterpretation::Mask,
+            nodata: Some(0.),
+            byte_order,
+        }
+    }
+}
+
 impl BlockSpec {
     pub fn from_ifd(ifd: &IfdMeta, block_idx: u32, nodata: Option<f64>) -> Self {
         let samples_per_block = match ifd.planar_config {
@@ -791,13 +863,11 @@ impl BlockSpec {
             layout: SampleLayout::Interleaved {
                 spp: samples_per_block,
             },
-            zarr_codec: None,
-            samples_per_pixel: samples_per_block,
-            planar_config: ifd.planar_config,
-            compression: ifd.compression,
-            predictor: ifd.predictor,
+            band_layout: ifd.band_layout(),
+            encoding: ifd.encoding(),
+            predictor: ifd.predictor.into(),
             byte_order: from_tiff_byte_order(ifd.layout.byte_order),
-            photometric: ifd.photometric,
+            interpretation: ifd.interpretation(),
             nodata,
         }
     }

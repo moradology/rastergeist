@@ -2,9 +2,9 @@ use super::*;
 
 use std::io::Write;
 
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{ByteOrder, SampleType};
 use rg_format::SinkMode;
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 
 fn block(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
     BlockDescriptor {
@@ -22,13 +22,11 @@ fn block(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
             height: 8,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Raw,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Big,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: Some(-1.0),
         },
         sink_mode: SinkMode::Window { rows: 2 },
@@ -278,8 +276,8 @@ fn lzw_512_tile_reverses_predictor_across_bounded_windows() {
         .encode(&filtered)
         .unwrap();
     let mut b = block(0, 0, input.len() as u32);
-    b.spec.compression = Compression::Lzw;
-    b.spec.predictor = Predictor::HorizontalInt;
+    b.spec.encoding = BlockEncoding::Lzw;
+    b.spec.predictor = SampleEncoding::HorizontalInt;
     b.spec.width = 512;
     b.spec.height = 512;
     b.sink_mode = SinkMode::Window { rows: 7 };
@@ -334,7 +332,7 @@ fn high_ratio_deflate_progresses_through_one_row_slabs_at_eof() {
     z.write_all(&pixels).unwrap();
     let input = z.finish().unwrap();
     let mut b = block(0, 0, input.len() as u32);
-    b.spec.compression = Compression::Deflate;
+    b.spec.encoding = BlockEncoding::Deflate;
     b.spec.width = 128;
     b.spec.height = 256;
     b.sink_mode = SinkMode::Window { rows: 1 };
@@ -539,7 +537,7 @@ fn zstd_window_beyond_worker_credit_requests_local_retry() {
     let mut b = block(0, 0, payload.len() as u32);
     b.spec.width = 1;
     b.spec.height = 1;
-    b.spec.compression = Compression::Zstd;
+    b.spec.encoding = BlockEncoding::Zstd;
     let mut local = StreamBlockDecoder::new(b.spec).unwrap();
     local.push_bytes(&payload).unwrap();
     assert_eq!(local.finish().unwrap().buf, [42]);
@@ -563,7 +561,7 @@ fn native(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
     let mut b = block(idx, offset, len);
     b.jpeg_path = JpegPath::Native;
     b.sink_mode = SinkMode::Full;
-    b.spec.compression = Compression::Jpeg;
+    b.spec.encoding = BlockEncoding::Jpeg;
     b
 }
 
@@ -736,7 +734,7 @@ fn sixteen_coalesced_deflate_blocks_fit_inside_two_mib_worker_with_bounded_peak(
         b.spec.width = W;
         b.spec.height = H;
         b.spec.sample_type = SampleType::Uint16;
-        b.spec.compression = Compression::Deflate;
+        b.spec.encoding = BlockEncoding::Deflate;
         b.spec.byte_order = ByteOrder::Little;
         b.sink_mode = SinkMode::Window { rows: WINDOW };
         expected.insert(b.key, pixels);
@@ -880,4 +878,33 @@ fn out_of_order_descriptors_do_not_deadlock_on_boundary_crossing_chunks() {
     assert_eq!(seen[&late.key], wire[10..20]);
     assert_eq!(w.reserved(), 0);
     assert!(!w.has_fetch(d.fetch));
+}
+
+#[test]
+fn legacy_descriptor_wire_parity() {
+    // Version 1 header and one full-sink record. Only the codec tag varies.
+    let mut golden = [
+        82, 71, 70, 68, 1, 0, 1, 0, 12, 0, 0, 0, 1, 0, 0, 0, 0, 0, 32, 0, 23, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 64, 0, 32, 0, 0, 0, 0, 0, 64, 0, 4, 101, 116, 97, 103, 23, 0, 0, 0, 7, 0, 0, 0, 17,
+        0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 32, 0, 0, 0, 255, 255, 255, 255, 4, 0, 0, 0,
+        8, 0, 0, 0, 3, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0,
+    ];
+    for (encoding, tag) in [
+        (BlockEncoding::Raw, 1u16),
+        (BlockEncoding::Lzw, 5),
+        (BlockEncoding::Jpeg, 7),
+        (BlockEncoding::Deflate, 8),
+        (BlockEncoding::Zstd, 50000),
+    ] {
+        let mut b = block(17, 1u64 << 54, 32);
+        b.sink_mode = SinkMode::Full;
+        b.spec.encoding = encoding;
+        assert!(b.spec.caps().worker);
+        golden[89..91].copy_from_slice(&tag.to_le_bytes());
+        let d = desc(vec![b]);
+        assert_eq!(d.encode().unwrap(), golden);
+        let parsed = FetchDescriptor::decode(&golden).unwrap();
+        assert_eq!(parsed.blocks[0].spec.encoding, encoding);
+        assert_eq!(parsed.encode().unwrap(), golden);
+    }
 }

@@ -13,7 +13,7 @@ use raw::UncompressedDecoder;
 use zstd::ZstdDecoder;
 pub use zstd::{zstd_frame_window, zstd_scratch_bytes};
 
-use cogzilla_codec::{Compression, Predictor};
+use crate::{BlockEncoding, SampleEncoding};
 use cogzilla_raster::SampleType;
 
 use crate::sink::RowSink;
@@ -94,12 +94,11 @@ impl StreamBlockDecoder {
 
     /// Validate that `spec` and `mode` are supported without allocating decoder buffers.
     pub fn validate_mode(spec: BlockSpec, mode: SinkMode) -> Result<(), FormatError> {
-        if matches!(mode, SinkMode::Window { .. }) && matches!(spec.compression, Compression::Jpeg)
-        {
+        if matches!(mode, SinkMode::Window { .. }) && !spec.caps().row_window {
             return Err(FormatError::InvalidWindow);
         }
         if spec.packed_mask()
-            && (mode != SinkMode::Full || spec.predictor != Predictor::None || spec.width == 0)
+            && (mode != SinkMode::Full || spec.predictor != SampleEncoding::None || spec.width == 0)
         {
             return Err(FormatError::InvalidWindow);
         }
@@ -117,33 +116,26 @@ impl StreamBlockDecoder {
             return Err(FormatError::BlockTooLarge);
         }
         let unsupported = || FormatError::UnsupportedCodec {
-            compression: spec.compression,
+            compression: spec.encoding,
             predictor: spec.predictor,
             sample_type: spec.sample_type,
         };
         if !crate::sink::supports_predictor(spec.predictor, spec.sample_type) {
             return Err(unsupported());
         }
-        if spec.zarr_codec.is_some() {
-            if mode != SinkMode::Full {
-                return Err(FormatError::InvalidWindow);
+        match spec.encoding {
+            BlockEncoding::Unsupported(_) => return Err(unsupported()),
+            BlockEncoding::Jpeg
+                if spec.sample_type != SampleType::Uint8
+                    || !matches!(spec.samples_per_pixel(), 1 | 3 | 4)
+                    || spec.predictor != SampleEncoding::None =>
+            {
+                return Err(unsupported());
             }
-        } else {
-            match spec.compression {
-                Compression::None
-                | Compression::Deflate
-                | Compression::Zstd
-                | Compression::Lzw => {}
-                Compression::Jpeg => {
-                    if spec.sample_type != SampleType::Uint8
-                        || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
-                        || spec.predictor != Predictor::None
-                    {
-                        return Err(unsupported());
-                    }
-                }
-                _ => return Err(unsupported()),
+            BlockEncoding::Chunk(_) if spec.predictor != SampleEncoding::None => {
+                return Err(unsupported());
             }
+            _ => {}
         }
         Ok(())
     }
@@ -156,17 +148,14 @@ impl StreamBlockDecoder {
     ) -> Result<Self, FormatError> {
         Self::validate_mode(spec, mode)?;
         let sink = RowSink::new(spec, buf, mode)?;
-        let codec = if let Some(chunk) = spec.zarr_codec {
-            Codec::Zarr(Box::new(zarr::ZarrDecoder::new(chunk)?))
-        } else {
-            match spec.compression {
-                Compression::None => Codec::Uncompressed(UncompressedDecoder),
-                Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
-                Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
-                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::Idle),
-                Compression::Jpeg => Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables)),
-                _ => unreachable!("validated by validate_mode"),
-            }
+        let codec = match spec.encoding {
+            BlockEncoding::Chunk(params) => Codec::Zarr(Box::new(zarr::ZarrDecoder::new(params)?)),
+            BlockEncoding::Raw => Codec::Uncompressed(UncompressedDecoder),
+            BlockEncoding::Deflate => Codec::Deflate(DeflateDecoder::new()),
+            BlockEncoding::Zstd => Codec::Zstd(ZstdDecoder::new()),
+            BlockEncoding::Lzw => Codec::Lzw(LzwBlockDecoder::Idle),
+            BlockEncoding::Jpeg => Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables)),
+            BlockEncoding::Unsupported(_) => unreachable!("validated by validate_mode"),
         };
         Ok(Self {
             sink,
@@ -179,8 +168,7 @@ impl StreamBlockDecoder {
     /// `>= spec.height`, decodes the whole block. JPEG blocks decode whole tiles at
     /// `finish` and ignore the horizon.
     pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
-        if !self.sink.spec().packed_mask() && !matches!(self.codec, Codec::Jpeg(_) | Codec::Zarr(_))
-        {
+        if self.sink.spec().caps().early_stop {
             debug_assert_eq!(
                 self.sink.written(),
                 0,
@@ -396,7 +384,7 @@ impl StreamBlockDecoder {
     pub fn watermark(&self) -> u32 {
         let spec = self.sink.spec();
         if self.state != Lifecycle::Finished
-            && (spec.packed_mask() || spec.zarr_codec.is_some_and(|c| c.has_crc32c()))
+            && (spec.packed_mask() || spec.caps().verify_before_publish)
         {
             return 0;
         }

@@ -3,9 +3,9 @@ use crate::{
     IfdChoice, InputBinding, PlanError, ResolvedBinding, SourceGrids, crs_from_geo_keys,
     source_grids,
 };
-use cogzilla_codec::Compression;
-use rg_format::{CogIndex, IfdMeta};
+
 use rg_core::{Rect, SourceId, TileCoord};
+use rg_format::{CogIndex, IfdMeta};
 use std::collections::BTreeMap;
 
 /// Pixel-edge coordinates in the primary IFD. The rectangle excludes TIFF padding.
@@ -120,10 +120,9 @@ pub fn resolve_cached_grid(
             band: input.band,
             ifd: idx as u16,
         });
-        row_streaming &= matches!(
-            ifd.compression,
-            Compression::None | Compression::Deflate | Compression::Lzw | Compression::Zstd
-        );
+        row_streaming &= rg_format::BlockSpec::from_ifd(ifd, 0, None)
+            .caps()
+            .publish_rows;
     }
     Ok(NativeLevel {
         bindings,

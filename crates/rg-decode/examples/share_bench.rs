@@ -1,9 +1,9 @@
 //! cargo run --release -p rg-decode --example share_bench
 //! One GET per iteration. Transport includes index construction and settlement.
 //! Worker timing covers ingestion, export and EOF after descriptor admission.
-use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{BlockKey, ByteOrder, FetchId, ObjectId, SampleType, SourceId};
 use rg_decode::{BlockDescriptor, DecodeWorker, Event, FetchDescriptor, JpegPath, STAGING_BYTES};
+use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
 use rg_format::{BlockSpec, SinkMode};
 use rg_transport::{CoalescedBlock, Fetch, FetchOwner, FetchTable, ResponseMeta};
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
@@ -29,13 +29,11 @@ fn block(i: usize) -> BlockDescriptor {
             height: 64,
             sample_type: SampleType::Uint8,
             layout: rg_format::SampleLayout::Interleaved { spp: 1 },
-            zarr_codec: None,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
+            band_layout: BandLayout::Together,
+            encoding: BlockEncoding::Raw,
+            predictor: SampleEncoding::None,
             byte_order: ByteOrder::Little,
-            photometric: 1,
+            interpretation: rg_format::SampleInterpretation::Gray,
             nodata: None,
         },
         sink_mode: SinkMode::Full,

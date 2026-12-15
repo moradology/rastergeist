@@ -16,7 +16,7 @@ pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
 #[cfg(feature = "zarr")]
 pub use zarr::{VirtualArrayLayout, VirtualChunkRef, ZarrIndex};
 
-pub use block::{BlockSpec, SampleLayout};
+pub use block::*;
 pub use codec::{
     JpegInfo, MAX_DECODED_TILE_BYTES, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff,
     splice_jpeg_tables, zstd_frame_window, zstd_scratch_bytes,
@@ -32,13 +32,12 @@ pub use sink::{DecodedBlock, SinkMode, undo_float_predictor, undo_horizontal_pre
 use cogzilla_raster::SampleType;
 use thiserror::Error;
 
+#[cfg(feature = "metadata")]
+pub use cog::{CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation};
+#[cfg(feature = "metadata")]
 pub use cogzilla_codec::{
     ByteOrder as TiffByteOrder, Compression, Compression as TiffCompression, MaskBlockLayout,
     PlanarConfig, Predictor, Predictor as TiffPredictor,
-};
-#[cfg(feature = "metadata")]
-pub use cog::{
-    CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
 };
 
 /// Fixed dictionary and pending phrase storage for incremental TIFF LZW.
@@ -92,8 +91,8 @@ pub enum FormatError {
         "unsupported streaming codec configuration: compression={compression:?}, predictor={predictor:?}, sample_type={sample_type:?}"
     )]
     UnsupportedCodec {
-        compression: Compression,
-        predictor: Predictor,
+        compression: BlockEncoding,
+        predictor: SampleEncoding,
         sample_type: SampleType,
     },
     #[error("truncated compressed block: decoded {decoded_rows}/{expected_rows} rows")]

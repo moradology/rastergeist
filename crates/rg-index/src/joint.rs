@@ -103,7 +103,7 @@ pub fn index_program(
                             bytes: d.row_bytes(row),
                             sample_type: d.spec.sample_type,
                             byte_order: d.spec.byte_order,
-                            samples_per_pixel: d.spec.samples_per_pixel,
+                            samples_per_pixel: d.spec.samples_per_pixel(),
                             band_offset,
                             nodata,
                         },
