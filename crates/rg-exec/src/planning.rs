@@ -338,13 +338,17 @@ impl Engine {
                     let mut planner = match stage.staged.take() {
                         Some(StagedView::Mosaic(planner)) => planner,
                         _ if paged => {
-                            match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
-                                Ok(planner) => planner.with_scene_range(
-                                    q.overview
-                                        .as_ref()
-                                        .map_or(*admitted_from..usize::MAX, |c| c.range.clone()),
-                                ),
-                                Err(e) => break 'step Err(e),
+                            if let Some(c) = &q.overview {
+                                rg_mosaic::MosaicPlanner::paged_batch(
+                                    c.batch().to_vec(),
+                                    *camera,
+                                    false,
+                                )
+                            } else {
+                                match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
+                                    Ok(planner) => planner.with_min_scene(*admitted_from),
+                                    Err(e) => break 'step Err(e),
+                                }
                             }
                         }
                         _ => match rg_mosaic::MosaicPlanner::new(
@@ -397,16 +401,20 @@ impl Engine {
                         self.native_stats.observe_view(&layout.view);
                         if let Some(rendered) = q.rendered.as_mut() {
                             rendered.levels.resize_with(scenes.len(), Vec::new);
-                            let range = q
-                                .overview
-                                .as_ref()
-                                .map_or(0..scenes.len(), |c| c.range.clone());
-                            for i in range {
+                            let resolve = |i: usize| {
+                                if rendered.groups[i].is_empty() {
+                                    return;
+                                }
                                 rendered.levels[i] = series::at_render_level(
                                     self.sources.indices(),
                                     &scenes[i].inputs,
                                     layout.resolved.get(&i).copied(),
                                 );
+                            };
+                            if let Some(c) = &q.overview {
+                                c.batch().iter().copied().for_each(resolve);
+                            } else {
+                                (0..scenes.len()).for_each(resolve);
                             }
                         }
                         if paged {
@@ -416,14 +424,14 @@ impl Engine {
                             if let Some(c) = &q.overview {
                                 limits.ephemeral = true;
                                 limits.cap =
-                                    limits.cap.min(limits.fixed.saturating_add(c.scratch_cap));
+                                    limits.cap.min(limits.fixed.saturating_add(c.scratch_cap()));
                             }
                             let geometry_confirmed = self.cfg.dynamic_coverage
                                 && layout.kind == rg_core::CompositeKind::FirstValid
-                                && scenes
+                                && planner
+                                    .meshes()
                                     .iter()
-                                    .skip(*admitted_from)
-                                    .flat_map(|s| &s.inputs)
+                                    .flat_map(|(id, _)| &scenes[*id].inputs)
                                     .all(|b| self.sources.geometry_confirmed(b.source));
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
@@ -525,7 +533,9 @@ impl Engine {
                                     );
                                 *strategy = if wide {
                                     MosaicStrategy::Overview {
-                                        scratch_cap: overview::SCRATCH,
+                                        // Fixed bytes can change at OverviewBegin. Let the live
+                                        // device limit alone bound automatic singletons.
+                                        scratch_cap: u64::MAX,
                                         max_batch_scenes: 16,
                                     }
                                 } else {
@@ -538,10 +548,11 @@ impl Engine {
                                     *retry = *strategy;
                                 }
                                 if wide {
-                                    have.clear();
-                                    let mut cursor = overview::Cursor::new(&stage.target)
-                                        .expect("eligible mosaic");
-                                    cursor.begin_pending = true;
+                                    let fitted =
+                                        planner.meshes().iter().map(|(id, _)| *id).collect();
+                                    let cursor =
+                                        overview::Cursor::new(&mut stage.target, Some(fitted))
+                                            .expect("eligible mosaic");
                                     q.overview = Some(cursor);
                                     if let Some(rendered) = &mut q.rendered {
                                         rendered.overview = true;
@@ -797,10 +808,16 @@ impl Engine {
                         )?
                     };
                     let mut confirmed = BTreeSet::new();
-                    let geometry_confirmed = scenes
-                        .iter()
-                        .flat_map(|s| &s.inputs)
-                        .all(|b| self.sources.geometry_confirmed(b.source));
+                    let confirmed_scene = |scene: &MosaicScene| {
+                        scene
+                            .inputs
+                            .iter()
+                            .all(|b| self.sources.geometry_confirmed(b.source))
+                    };
+                    let geometry_confirmed = match &q.overview {
+                        Some(c) => c.batch().iter().all(|&id| confirmed_scene(&scenes[id])),
+                        None => scenes.iter().all(confirmed_scene),
+                    };
                     let witness =
                         crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
                             first_valid: layout.kind == rg_core::CompositeKind::FirstValid,
@@ -1810,7 +1827,7 @@ impl Engine {
         };
         let scenes = match target {
             Target::Mosaic { scenes, .. } => scenes,
-            _ => Vec::new(),
+            _ => Default::default(),
         };
         let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
         self.native_stats.frontier_installed = frontier.is_some();

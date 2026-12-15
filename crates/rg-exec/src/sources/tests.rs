@@ -221,6 +221,12 @@ fn byte_pressure_protects_active_and_inflight_sources() {
     );
     assert!(e.has_source_metadata(other));
     assert!(!e.sources.is_parsing(ID));
+    assert_eq!(
+        e.install_snapshot(ID, [(0, TIFF.to_vec())], None, SIZE, IndexOrigin::Probed),
+        InstallStatus::Rejected
+    );
+    assert!(!e.has_source_metadata(ID));
+    assert!(e.has_source_metadata(other));
 }
 
 #[test]

@@ -590,3 +590,29 @@ fn zarr_blosc_crc32c_outer_and_inner_and_corruption_rejection() {
     bad_filters["dimension_separator"] = json!(123);
     assert!(ZarrIndex::parse(bad_filters.to_string().as_bytes()).is_err());
 }
+
+#[test]
+fn eight_mib_blosc_block_decodes_without_a_second_output_allocation() {
+    let spec = parse(&json!({
+        "zarr_format": 2, "shape": [2048, 4096], "chunks": [2048, 4096],
+        "dtype": "|u1", "order": "C", "filters": null, "fill_value": 0,
+        "compressor": {"id":"blosc", "cname":"zstd", "clevel":1, "shuffle":0}
+    }))
+    .block_spec(0, 0, None)
+    .unwrap();
+    let data = vec![42; 8 << 20];
+    let chunk = build_blosc_chunk(&data, 1, data.len(), 4, 0, false);
+    for fragment in [chunk.len(), 7] {
+        let mut dec = StreamBlockDecoder::new(spec).unwrap();
+        let mut peak = 0;
+        for part in chunk.chunks(fragment) {
+            dec.push_bytes(part).unwrap();
+            peak = peak.max(dec.blosc_heap_bytes());
+        }
+        assert_eq!(dec.finish().unwrap().buf, data);
+        assert!(
+            peak < 1 << 20,
+            "additional decoder heap peaked at {peak} bytes"
+        );
+    }
+}

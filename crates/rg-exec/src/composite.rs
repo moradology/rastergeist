@@ -625,7 +625,7 @@ impl Engine {
             .collect();
         let program = QueryProgram::Composite { value, op };
         let target = Target::Composite {
-            scenes,
+            scenes: scenes.into(),
             camera,
             force_viewport,
             analytics,

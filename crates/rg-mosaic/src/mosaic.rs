@@ -1518,9 +1518,22 @@ impl MosaicPlanner {
         camera: Camera3857,
         analytics: bool,
     ) -> Result<Self, PlanError> {
-        let mut remaining = visible_indices(scenes, camera, CompositeKind::FirstValid)?;
+        let ids = Self::paged_indices(scenes, camera)?;
+        Ok(Self::paged_batch(ids, camera, analytics))
+    }
+
+    /// Unique intersecting bindings in canonical painter order.
+    pub fn paged_indices(
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+    ) -> Result<Vec<usize>, PlanError> {
+        visible_indices(scenes, camera, CompositeKind::FirstValid)
+    }
+
+    /// Plan a slice of `paged_indices` against the same immutable scene stack.
+    pub fn paged_batch(mut remaining: Vec<usize>, camera: Camera3857, analytics: bool) -> Self {
         remaining.reverse();
-        Ok(Self {
+        Self {
             camera,
             meshes: Vec::new(),
             analytics,
@@ -1529,7 +1542,7 @@ impl MosaicPlanner {
                 remaining,
                 layout: assemble(Vec::new(), CompositeKind::FirstValid),
             },
-        })
+        }
     }
 
     /// Restrict planning to scenes with painter index `>= min_scene_idx` while

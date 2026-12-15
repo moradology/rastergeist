@@ -15,7 +15,7 @@ pub enum MosaicStrategy {
     },
 }
 
-pub(crate) const SCRATCH: u64 = 48 << 20;
+const SCRATCH: u64 = 48 << 20;
 
 // Leave 1/8 of available device memory for transitions and pool slack.
 // Re-enter native only below 75% of the entry threshold.
@@ -120,16 +120,19 @@ pub(crate) fn exceeds_native_budget(
 
 pub(crate) struct Cursor {
     target: Box<Target>,
-    pub range: std::ops::Range<usize>,
-    pub scratch_cap: u64,
+    visible: Vec<usize>,
+    range: std::ops::Range<usize>,
+    scratch_cap: u64,
+    automatic: bool,
     limit: usize,
     pub seq: u32,
     pub waiting: bool,
     pub begin_pending: bool,
+    pub delivered: bool,
 }
 
 impl Cursor {
-    pub fn new(target: &Target) -> Option<Self> {
+    pub fn new(target: &mut Target, fitted: Option<Vec<usize>>) -> Option<Self> {
         let Target::Mosaic {
             strategy:
                 MosaicStrategy::Overview {
@@ -139,22 +142,52 @@ impl Cursor {
             analytics: false,
             projection: None,
             scenes,
+            camera,
+            pixels,
+            have,
             ..
         } = target
         else {
             return None;
         };
-        let end = scenes.len();
+        let automatic = fitted.is_some();
+        let visible = match fitted {
+            Some(ids) => ids,
+            // Invalid envelopes still take the ordinary fallible planner path.
+            None => rg_mosaic::MosaicPlanner::paged_indices(scenes, *camera).ok()?,
+        };
+        // Scratch starts empty. Never carry a native texture map into batch clones.
+        have.clear();
+        pixels.opaque.clear();
+        let scratch_cap = *scratch_cap;
+        let end = visible.len();
         let limit = (*max_batch_scenes).clamp(1, 16);
         Some(Self {
             target: Box::new(target.clone()),
+            visible,
+            delivered: false,
             range: end.saturating_sub(limit)..end,
-            scratch_cap: *scratch_cap,
+            scratch_cap,
             limit,
             seq: 1,
             waiting: false,
-            begin_pending: false,
+            automatic,
+            begin_pending: automatic,
         })
+    }
+
+    pub fn scratch_cap(&self) -> u64 {
+        // Auto shrinks ordinary batches first. Only a singleton may exceed the
+        // switching threshold, and the live device cap still applies.
+        if self.automatic && self.range.len() > 1 {
+            SCRATCH
+        } else {
+            self.scratch_cap
+        }
+    }
+
+    pub fn batch(&self) -> &[usize] {
+        &self.visible[self.range.clone()]
     }
 
     fn stage(&self) -> PlanStage {
@@ -190,7 +223,7 @@ impl Engine {
     }
 
     pub fn acknowledge_overview(&mut self, id: QueryId, seq: u32) -> bool {
-        let Some(q) = self.query.as_mut().filter(|q| q.id == id) else {
+        let Some(q) = self.query.as_mut().filter(|q| q.id == id && !q.is_failed()) else {
             return false;
         };
         let Some(c) = q.overview.as_mut().filter(|c| c.waiting && c.seq == seq) else {

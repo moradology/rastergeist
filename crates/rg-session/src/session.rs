@@ -245,6 +245,8 @@ impl Session {
             let origin = IndexOrigin::Pack {
                 pack_rev: pack.pack_rev(),
             };
+            let mut installer = self.engine.pack_installer();
+            let mut admitted = Vec::new();
             for page in pack.pages() {
                 for entry in page.entries() {
                     let mut install = || {
@@ -280,10 +282,8 @@ impl Session {
                                 let url = entry.url.split(['?', '#']).next()?;
                                 let base = url.strip_suffix(key)?.strip_suffix('/')?;
                                 let id = self.registry.pack_source(base);
-                                self.engine.declare_zarr_url(id, base);
-                                return self
-                                    .engine
-                                    .offer_zarr_document(id, key, json.to_vec(), validator, trust)
+                                return installer
+                                    .document(id, base, key, json.to_vec(), validator, trust)
                                     .then_some(InstallStatus::Installed);
                             }
                             3 => {
@@ -293,9 +293,8 @@ impl Session {
                                 if ranges.next().is_some() {
                                     return None;
                                 }
-                                return self
-                                    .engine
-                                    .offer_zarr_shard_snapshot(
+                                return installer
+                                    .shard(
                                         entry.url,
                                         entry.object_size,
                                         off,
@@ -310,7 +309,7 @@ impl Session {
                         }
                         let snapshot = sections.snapshot?;
                         let id = self.registry.pack_source(entry.url);
-                        let status = self.engine.install_pack_snapshot(
+                        let status = installer.install(
                             id,
                             snapshot.chunks().map(|(off, b)| (off, b.to_vec())),
                             validator,
@@ -318,17 +317,20 @@ impl Session {
                             origin,
                             modified,
                             trust,
+                            sections.stats,
                         );
-                        if status != InstallStatus::Rejected
-                            && let Some(stats) = sections.stats
-                            && let Ok(table) =
-                                rg_format::stats::BlockStatsTable::parse(stats.to_vec())
-                        {
-                            self.engine.attach_stats(id, table);
+                        if status != InstallStatus::Rejected {
+                            admitted.push((entries.len(), id));
                         }
                         Some(status)
                     };
                     entries.push(install().unwrap_or(InstallStatus::Rejected));
+                }
+            }
+            // A later entry in this pack may have displaced an earlier one.
+            for (i, id) in admitted {
+                if !installer.retained(id) {
+                    entries[i] = InstallStatus::Rejected;
                 }
             }
         }
