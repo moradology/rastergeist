@@ -8,7 +8,7 @@ import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
-import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, rectsMeet } from "./gl/coverage.js";
+import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, overviewView, rectsMeet } from "./gl/coverage.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
@@ -2801,12 +2801,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   let firstEmitMs = null;
   // `firstEmitMs` is the engine's first emit: it precedes any draw and may be rows the camera
   // does not show (issue #60). `firstPaintMs` is the first presented frame holding this run's
-  // pixels inside the camera. What the run has uploaded is kept (bounded) until that frame or
+  // pixels inside the camera. What the run has uploaded is kept until that frame or
   // the run's end, so a camera that looks away before the frame and comes back still counts:
   // `paintStrips` for native strips, `paintRects` for patches (composite and map screen patches
   // as EPSG:3857 rectangles, window patches as canvas pixels).
   let firstPaintMs = null;
-  const paintStrips = new StripCoverage(), paintRects = [];
+  // Overview strips are bounded by the current scratch batch. Keep every tile
+  // until its coverage is transferred to paintRects and the batch is released.
+  const paintStrips = new StripCoverage(overview ? Infinity : undefined), paintRects = [];
   const georeferenced = isMap || Boolean(msg.composite);
   // Only the current run reports, while it streams or after its `done` (a render that completes
   // before its frame). A cancelled, retiring, failed or superseded run never does.
@@ -2817,14 +2819,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     keepNewest(paintRects, georeferenced ? gridRect(bounds, width, height, rect) : [x, y, x + w, y + h]);
   };
   const paintVisible = () => {
-    const camera = curBounds;
-    // Completed batches release their strip geometry. Their image remains visible
-    // over the previous publication, even between manifest installations.
-    if (overview && run.hasSamples && camera && (!native.overview || native.overview.seq > 1)) {
-      const shift = drawnCopy(bounds, (camera[0] + camera[2]) / 2);
-      return rectsMeet(bounds, [camera[0] - shift, camera[1], camera[2] - shift, camera[3]]);
-    }
-    if (paintRects.length) {
+    const camera = overview && curBounds ? overviewView(bounds, curBounds) : curBounds;
+    if (overview) {
+      if (!camera) return false;
+      if (paintRects.some(rect => rectsMeet(rect, camera))) return true;
+      // A later live batch may be the first to reach the camera.
+    } else if (paintRects.length) {
       if (!georeferenced) return paintRects.some((rect) => rectsMeet(rect, [0, 0, canvas.width, canvas.height]));
       if (!camera) return false;
       // A composite is drawn once, at the world copy nearest the camera; screen patches never wrap.
@@ -3039,6 +3039,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       } else if (code === POLL.overviewBegin) {
         if (strategy !== "auto" || overview || rec.query !== qid) throw Error("Unexpected overview begin");
         overview = true;
+        paintStrips.limit = Infinity;
         if (upgrading) updateStyle(style());
         native.beginOverview(qid, bounds, width, height, sampled);
         syncFixedGpuBytes();
@@ -3047,6 +3048,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const expected = reportedFixed + native.bytes;
         if (expected !== rec.gpuBytes) throw Error(`Overview residency mismatch ${rec.gpuBytes} vs ${expected}`);
         slice.measure(() => {
+          // Pool IDs can be reused. Resolve this batch's ready rows against its
+          // own mesh before compositeOverview releases the manifest and pools.
+          if (paintStrips.size) {
+            const region = boundsRegion(bounds);
+            for (const desc of paintStrips.runs()) native.stripVisible(desc, region, paintRects);
+            paintStrips.clear();
+          }
           native.compositeOverview(qid, rec.seq, rec.last);
           // The final ack makes Rust inspection visible. Read back and publish
           // first so a GL failure leaves both sides on the previous image.

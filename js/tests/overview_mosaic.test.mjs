@@ -8,6 +8,7 @@ async function render(base) {
   const mod = (p) => import(new URL(p, base));
   const { NativeRenderer, GpuLedger, createTexture } = await mod("../host/gl_native.js");
   const { drawGrid, sampleSize } = await mod("../host/gl/viewport_stats.js");
+  const { WORLD } = await mod("../geo/mercator.js");
   const { boundsRegion } = await mod("../host/gl/coverage.js");
   const { POLL } = await mod("../host/abi.js");
   const { compileFormula } = await mod("../host/expr.js");
@@ -198,6 +199,28 @@ async function render(base) {
               check(!rec.last && partial > 0, "no live partial strip in batch " + batches);
               read(true);
               const live = data.slice();
+              if (batches === 1) {
+                // Zoom out from a narrower build across a world boundary. The live
+                // scene spans both sides of its right edge, as does the old image.
+                let left = width, right = 0;
+                live.forEach((v, i) => {
+                  if (v !== background) {
+                    left = Math.min(left, i % width);
+                    right = Math.max(right, i % width);
+                  }
+                });
+                const edge = Math.floor((left + right) / 2);
+                check(left < edge && edge < right, "preview must straddle edge");
+                const original = r.overview.bounds;
+                const [l, b, e, t] = bounds;
+                r.overview.bounds = [l, b, l + (e - l) * edge / width, t];
+                r.draw([l + WORLD, b, e + WORLD, t], width, height, false, true);
+                gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer));
+                check(!gl.isEnabled(gl.SCISSOR_TEST), "preview leaked scissor");
+                check(data.every((v, i) => i % width < edge || v === prior), "preview escaped build");
+                check(data.some((v, i) => i % width < edge && v !== prior && v !== background), "missing clipped preview");
+                r.overview.bounds = original;
+              }
               read();
               let fresh = 0, conflicts = 0, retained = 0;
               for (let i = 0; i < data.length; i++) {
@@ -216,7 +239,19 @@ async function render(base) {
               locked = data.slice();
               partial = 0;
             }
-            r.compositeOverview(q, rec.seq, rec.last);
+            if (progressive && batches === 2) {
+              const direct = r.drawDirect;
+              r.maxTaps = 1;
+              let taps;
+              r.drawDirect = function (...args) {
+                if (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === this.overview.image.fbo) taps = this.maxTaps;
+                return direct.apply(this, args);
+              };
+              r.compositeOverview(q, rec.seq, rec.last);
+              delete r.drawDirect;
+              check(taps === 24 && r.maxTaps === 1, "permanent draw must isolate adaptive taps");
+              r.maxTaps = 24;
+            } else r.compositeOverview(q, rec.seq, rec.last);
             if (progressive && batches <= 2) {
               read();
               check(data.every((v, i) => v === locked[i]), "batch flickered on completion");

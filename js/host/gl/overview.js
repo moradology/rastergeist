@@ -3,7 +3,8 @@
 import { withDrawTarget, withReadFbo, withPackState } from "./gl_scope.js";
 import { drawGrid, sampleSize } from "./viewport_stats.js";
 import { BG, program } from "./programs.js";
-import { WORLD } from "../../geo/mercator.js";
+import { TAP_LEVELS } from "../quality.js";
+import { drawnCopy, overviewView } from "./coverage.js";
 
 export class Overview {
   beginOverview(query, bounds, width, height, sampled = false) {
@@ -51,11 +52,18 @@ export class Overview {
       throw Error("Invalid overview batch");
     const { image, bounds, width, height, sample } = build;
     this.rawPass?.beginFrame();
-    withDrawTarget(gl, image.fbo, () =>
-      this.drawDirect(bounds, width, height, false, performance.now(), true, { accumulate: true }),
-    );
-    if (sample && this.drawsPaged) {
-      withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true));
+    // Accumulated pixels survive idle quality recovery. Only previews may adapt.
+    const liveTaps = this.maxTaps;
+    try {
+      this.maxTaps = TAP_LEVELS[0];
+      withDrawTarget(gl, image.fbo, () =>
+        this.drawDirect(bounds, width, height, false, performance.now(), true, { accumulate: true }),
+      );
+      if (sample && this.drawsPaged) {
+        withDrawTarget(gl, sample.fbo, () => drawGrid(this, bounds, sample.width, sample.height, true));
+      }
+    } finally {
+      this.maxTaps = liveTaps;
     }
     if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error("Overview batch draw failed");
     this.releasePaged();
@@ -117,7 +125,13 @@ export class Overview {
     if (paint) {
       if (publishedOverview) this.drawOverviewImage(publishedOverview, publishedOverview.bounds, bounds);
       if (overview && !overview.complete && this.drawsPaged) {
-        this.drawDirect(bounds, width, height, false, performance.now(), true, { preview: true });
+        const clip = overviewView(overview.bounds, bounds);
+        if (clip) {
+          const shift = drawnCopy(overview.bounds, (bounds[0] + bounds[2]) / 2);
+          clip[0] += shift;
+          clip[2] += shift;
+          this.drawDirect(bounds, width, height, false, performance.now(), true, { preview: true, clip });
+        }
       }
       // Completed batches have priority over every fragment in the live batch.
       if (overview) this.drawOverviewImage(overview.image, overview.bounds, bounds);
@@ -128,7 +142,7 @@ export class Overview {
 
   drawOverviewImage(image, [x0, y0, x1, y1], [l, b, r, t]) {
     const gl = this.gl;
-    const copy = WORLD * Math.round((l + r - (x0 + x1)) / (2 * WORLD));
+    const copy = drawnCopy([x0, y0, x1, y1], (l + r) / 2);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     const p = (this.overviewPass ??= program(

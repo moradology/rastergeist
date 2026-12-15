@@ -471,6 +471,24 @@ test("sampled standalone worker automatically batches a wide stack", { skip }, a
   assert.equal(counters.pagedLedger.resident, 0);
 });
 
+test("completed overview batches only report firstPaint over uploaded coverage", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  h.g.uploadCost = 2;
+  const scenes = [1, 2].map(i => ({ url: `https://test.invalid/${i}.tif` }));
+  await firstUpload(h, query(compileFormula, { type: "nativeMosaic3857", scenes, viewportId: 1,
+    viewportStats: "sampled", bounds: [1000, 1936, 1200, 2000], overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url),
+    slowMo: "paced", paceWatchdogMs: 60_000 }));
+  await h.send({ type: "camera", bounds: [1100, 1936, 1164, 2000] });
+  await h.until(() => h.count("done"));
+  h.frame();
+  assert.equal(h.count("nativeView"), 2);
+  assert.equal(paintsOf(h, 1).length, 0);
+  await h.send({ type: "camera", bounds: [1000, 1936, 1064, 2000] });
+  h.frame();
+  assert.equal(paintsOf(h, 1).length, 1);
+});
+
 test("overview firstPaint arrives during the first batch on cold and replacement views", { skip }, async t => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
   const h = await worker(t);
