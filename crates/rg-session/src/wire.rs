@@ -434,7 +434,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
     })
 }
 
-#[cfg(feature = "zonal-stats")]
+#[cfg(any(feature = "zonal-stats", feature = "contours"))]
 mod analysis;
 fn decode_submit(r: &mut Rd) -> R<Submit> {
     Ok(match r.u32()? {
@@ -586,7 +586,7 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
                 }
             }
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         13 => analysis::decode(r)?,
         9 => Submit::Probe {
             sources: r.words()?,
@@ -1265,7 +1265,7 @@ fn encode_submit_body(w: &mut Wr, s: &Submit) {
                 .u32(*level)
                 .bytes(ir);
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         Submit::Analysis {
             bindings,
             ir,
@@ -1363,7 +1363,7 @@ fn kind_code(kind: RunKind) -> u32 {
     match kind {
         RunKind::Render => 0,
         RunKind::Probe => 1,
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         RunKind::Analysis => 2,
     }
 }

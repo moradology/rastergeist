@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) enum Target {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis(Arc<analysis::AnalysisRequest>),
     Composite {
         scenes: Arc<[MosaicScene]>,
@@ -263,7 +263,7 @@ impl ReplayRequest {
 
 /// Per-run reductions. Replay creates a fresh accumulator from the target.
 pub(crate) enum Analytics {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis(Box<analysis::Analysis>),
     /// No histogram requested.
     None,
@@ -287,7 +287,7 @@ impl Analytics {
                 partials.insert(unit, hist);
             }
             Self::None => *self = Self::Window(BTreeMap::from([(unit, hist)])),
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Self::Analysis(_) => unreachable!(),
             Self::Native(_) => unreachable!("native analytics record per tile strips"),
         }
@@ -521,7 +521,7 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     pub(crate) analysis_bytes: usize,
     /// Issued local spans inherited at submission. Keep this plan's own
     /// admission waves independent of the order their responses arrive in.
@@ -573,7 +573,7 @@ pub(crate) struct ActiveQuery {
 impl ActiveQuery {
     pub(crate) fn charged(&self) -> usize {
         let bytes = self.accumulators.charged() + self.codec_headers.charged;
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let bytes = bytes + self.analysis_bytes;
         bytes
     }
@@ -1426,7 +1426,7 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Target::Analysis(_) => true,
             Target::Window { .. }
             | Target::Composite { .. }
@@ -1448,7 +1448,7 @@ impl Engine {
         }
         let is_probe = matches!(target, Target::Probe);
         let is_view = !is_probe && !matches!(target, Target::PointSeries { .. });
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let is_view = is_view && !matches!(target, Target::Analysis(_));
         let mut rendered = None;
         if is_view {
@@ -1548,7 +1548,7 @@ impl Engine {
             .collect();
         self.completed_probe = Vec::new();
         self.query = Some(ActiveQuery {
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             analysis_bytes: 0,
             inherited_spans,
             rendered,
@@ -1715,12 +1715,12 @@ impl Engine {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(run) = q.phase.run_mut() else { break };
                 let plan = &run.plan;
-                let limit = if let Admission::Underlay { end } = run.admission
-                    && run.resolved_coarse() < end
-                {
-                    end
-                } else {
-                    plan.units.len()
+                // A vector band advances only once every patch has been evaluated.
+                let limit = match (&run.analytics, run.admission) {
+                    #[cfg(feature = "contours")]
+                    (Analytics::Analysis(a), _) => a.admission_limit(plan.units.len()),
+                    (_, Admission::Underlay { end }) if run.resolved_coarse() < end => end,
+                    _ => plan.units.len(),
                 };
                 run.units.settle_low(limit);
                 if run.units.low() >= limit {

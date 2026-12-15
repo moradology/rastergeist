@@ -14,6 +14,8 @@
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
 // fragment stays pinned in the engine until the engine is freed.
 
+import {mercator3857ToLonLat} from "../geo/mercator.js";
+
 export const ABI_VERSION = 6;
 export const POLL = {
   analysisDone: 24,
@@ -103,10 +105,23 @@ export const SUBMIT = {
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
   nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
   nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
-  analysis: (w, a) => w.u32(13).pairs(a.bindings).bytes(a.ir)
-    .u32(0).u32(a.ifd).u32(0).u32(a.crs).u32(a.weighting)
+  analysis: (w, a) => {
+    w.u32(13).pairs(a.bindings).bytes(a.ir);
+    if (a.operation && a.operation !== "zonal") {
+      const tag = ["zonal","contours","isobands","polygonize"].indexOf(a.operation);
+      if (tag < 1) throw new RangeError("Unknown vector operation");
+      const levels = a.levels ?? a.breaks ?? [];
+      w.u32(1).f64s(a.bounds).u32(a.width).u32(a.height).u32(a.resample)
+        .u32(tag).u32(levels.length).f64s(levels);
+      return a.output === "mvt"
+        ? w.u32(1).str(a.layer ?? (tag === 3 ? "classes" : a.operation))
+          .f64s(a.tileBounds ?? a.bounds).u32(a.extent ?? 4096).u32(a.buffer ?? 64)
+        : w.u32(0);
+    }
+    return w.u32(0).u32(a.ifd).u32(0).u32(a.crs).u32(a.weighting)
     .words(a.polygonEnds).words(a.ringEnds).u32(a.coordinates.length).f64s(a.coordinates)
-    .u32(a.quantiles.length).f64s(a.quantiles),
+    .u32(a.quantiles.length).f64s(a.quantiles);
+  },
   pointSeries: (w,a) => w.u32(11).pairs(a.bindings).optWords(a.counts).u32(a.nScenes)
     .f64(a.x).f64(a.y).u32(a.level).bytes(a.ir),
   composite: (w,a) => {
@@ -169,6 +184,65 @@ export function decodeSeries(view, at = 0) {
   });
 }
 
+// Counts and cumulative end offsets precede packed EPSG:3857 XY pairs.
+// Each feature groups every part of one threshold, interval or class.
+function decodeGeometry(dv) {
+  const invalid = () => { throw new RangeError("Invalid analysis geometry"); };
+  let pos = 88;
+  const word = () => { pos += 4; return dv.getUint32(pos - 4, true); };
+  const number = () => {
+    pos += 8;
+    const n = dv.getFloat64(pos - 8, true);
+    if (!Number.isFinite(n)) invalid();
+    return n;
+  };
+  const tag = word(), count = word(), parts = word(), rings = word(), points = word();
+  if (tag < 1 || tag > 3 || count > parts || parts > rings || rings > points || points > 250000 ||
+      pos + count * (tag === 2 ? 16 : 8) + (count + parts + rings) * 4 + points * 16 !== dv.byteLength) invalid();
+  const properties = Array.from({length:count}, () => {
+    if (tag === 1) return {level:number()};
+    if (tag === 2) return {lower:number(),upper:number()};
+    const value = Number(dv.getBigInt64(pos, true));
+    pos += 8;
+    if (!Number.isSafeInteger(value)) throw new RangeError("Class exceeds safe JS integer range");
+    return {class:value};
+  });
+  const offsets = (size, total) => {
+    let prev = 0;
+    const ends = Array.from({length:size}, () => {
+      const end = word();
+      if (end <= prev || end > total) invalid();
+      return prev = end;
+    });
+    if (prev !== total) invalid();
+    return ends;
+  };
+  const featureEnds = offsets(count, parts), partEnds = offsets(parts, rings), ringEnds = offsets(rings, points);
+  let part = 0, ring = 0, point = 0;
+  const features = properties.map((props, i) => {
+    const coordinates = [];
+    while (part < featureEnds[i]) {
+      const paths = [];
+      while (ring < partEnds[part]) {
+        const line = [];
+        while (point < ringEnds[ring]) {
+          line.push(mercator3857ToLonLat(number(), number()));
+          point++;
+        }
+        if (line.length < (tag === 1 ? 2 : 4)) invalid();
+        paths.push(line);
+        ring++;
+      }
+      if (tag === 1 && paths.length !== 1) invalid();
+      coordinates.push(tag === 1 ? paths[0] : paths);
+      part++;
+    }
+    const type = tag === 1 ? "MultiLineString" : "MultiPolygon";
+    return {type:"Feature", id:i+1, properties:props, geometry:{type, coordinates}};
+  });
+  return {type:"FeatureCollection", features};
+}
+
 /** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
 export function decodePoll(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -185,7 +259,18 @@ export function decodePoll(u8) {
   switch (code) {
     case POLL.analysisDone: {
       const bytes = u32(68);
-      if (u32(64) !== 0 || bytes < 80 || bytes > 80 + 8 * 65536 || bytes % 8 || dv.getUint32(8, true) !== bytes + 72 ||
+      const kind = u32(64);
+      if (kind === 1 || kind === 2) {
+        const padded = Math.ceil(bytes / 8) * 8;
+        if (!bytes || bytes > 16 * 1024 * 1024 || dv.getUint32(8,true) !== padded + 72 ||
+            dv.byteLength !== padded + 88 || u8.subarray(88 + bytes).some(Boolean)) throw new RangeError("Invalid vector record");
+        rec.stats = counters();
+        // Never transfer a view into WASM memory.
+        rec.result = kind === 2 ? new Uint8Array(u8.subarray(88, 88 + bytes))
+          : decodeGeometry(new DataView(u8.buffer, u8.byteOffset, 88 + bytes));
+        break;
+      }
+      if (kind !== 0 || bytes < 80 || bytes > 80 + 8 * 65536 || bytes % 8 || dv.getUint32(8, true) !== bytes + 72 ||
           dv.byteLength !== bytes + 88) throw new RangeError("Invalid zonal statistics record");
       rec.stats = counters();
       const field = i => {
@@ -305,6 +390,7 @@ export class Abi {
   }
 
   get memory() { return this.x.memory; }
+  get supportsContours() { return Boolean(this.x.rg_analysis_features?.() & 2); }
   get supportsZonalStats() { return Boolean(this.x.rg_analysis_features?.() & 1); }
   get supportsResidentLane() { return typeof this.x.rg_resident_lane === "function"; }
 

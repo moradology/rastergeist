@@ -31,7 +31,15 @@ async function setup(t, tiff = fixture) {
     return new Response(tiff.subarray(+start,end),{status:206,headers:{"Content-Range":`bytes ${start}-${end-1}/${tiff.length}`}});
   });
   const worker={postMessage(data){void self.onmessage({data});},terminate(){}};
-  globalThis.self={location:workerUrl,postMessage(data){events.push(data);worker.onmessage?.({data});}};
+  globalThis.self={location:workerUrl,postMessage(data,transfer){
+    if (data.type==="analysisResult" && data.result instanceof Uint8Array) {
+      assert.equal(transfer.length,1);
+      assert.equal(transfer[0],data.result.buffer);
+      data=structuredClone(data,{transfer});
+    }
+    events.push(data);
+    worker.onmessage?.({data});
+  }};
   globalThis.requestAnimationFrame=()=>1;
   await import(`${workerUrl}?analysis=${encodeURIComponent(t.name)}`);
   const client=new RastergeistClient({workerFactory:()=>worker});
@@ -130,4 +138,71 @@ test("a deferred native filter upgrade cannot supersede a later analysis", async
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(events.filter(e=>e.type==="done").length, 1);
   await finish();
+});
+
+const vector = {inputs:opts.inputs, bounds:[0,0,128,128], width:128, height:128};
+test("vector queries stitch a derived ramp across strips and tiles and reuse cached blocks", async t => {
+  const {client,requests,events,driver} = await setup(t,buildRegisteredTiff128(x=>x));
+  assert.equal(client.supportsContours,true);
+  const before = [driver.uploads,driver.segments,driver.draws];
+  const line = await client.contours({...vector,formula:"b0 * 2",levels:[127]});
+  assert.equal(line.features.length,1);
+  const f = line.features[0];
+  assert.deepEqual(f.properties,{level:127});
+  assert.equal(f.geometry.type,"MultiLineString");
+  assert.equal(f.geometry.coordinates.length,1);
+  const points = f.geometry.coordinates[0];
+  assert.equal(points.length,128);
+  for (const [x] of points) assert.ok(Math.abs(x - 64*180/Math.PI/6378137)<1e-12);
+  const ys = points.map(([,y])=>Math.asinh(Math.tan(y*Math.PI/180))*6378137);
+  assert.ok(Math.abs(Math.min(...ys)-0.5)<1e-7 && Math.abs(Math.max(...ys)-127.5)<1e-7);
+  const cold = requests.length;
+  const bands = await client.isobands({...vector,breaks:[31.5,95.5]});
+  assert.deepEqual(bands.features[0].properties,{lower:31.5,upper:95.5});
+  assert.equal(bands.features[0].geometry.coordinates.length,1);
+  const mvt = await client.contours({...vector,levels:[63.5],output:"mvt",layer:"height"});
+  assert.ok(mvt instanceof Uint8Array);
+  assert.equal(mvt.byteLength,mvt.buffer.byteLength);
+  assert.equal(requests.length,cold);
+  assert.equal(events.filter(e=>e.type==="analysisResult").at(-1).httpGets,0);
+  assert.deepEqual([driver.uploads,driver.segments,driver.draws],before);
+});
+
+test("polygonize preserves negative classes and a nodata hole, rejects fractional classes", async t=>{
+  const {client}=await setup(t,buildRegisteredTiff128((x,y)=>x===64&&y===64?255:3,"u8",255));
+  const classes=await client.polygonize({...vector,formula:"b0 - 5"});
+  assert.deepEqual(classes.features.map(f=>f.properties),[{class:-2}]);
+  const [rings]=classes.features[0].geometry.coordinates;
+  assert.equal(rings.length,2);
+  assert.deepEqual(rings.map(r=>r.length),[5,5]);
+  await assert.rejects(client.polygonize({...vector,formula:"b0 / 2"}),/integer/);
+  await assert.rejects(client.polygonize({...vector,resample:"bilinear"}),/nearest/);
+  await assert.rejects(client.contours({...vector,levels:[1,1]}),/increasing/);
+  await assert.rejects(client.isobands({...vector,breaks:[1]}),/breaks/);
+  const ac=new AbortController();
+  const pending=client.contours({...vector,inputs:[{url:"https://example.org/hold.tif"}],levels:[1],signal:ac.signal});
+  ac.abort();
+  await assert.rejects(pending,{name:"AbortError"});
+});
+
+test("demo fixture supports all overlay modes and warm MVT downloads", async t=>{
+  const seam=await readFile(new URL("../demo/fixtures/seam_3857.tif",import.meta.url));
+  const {client,events}=await setup(t,seam);
+  const grid={inputs:opts.inputs,bounds:[1000,1936,1064,2000],width:64,height:64};
+  const breaks=Array.from({length:9},(_,i)=>i*32);
+  for (const [method,options] of [["contours",{levels:breaks.slice(1,-1)}],
+      ["isobands",{breaks}],["polygonize",{formula:"where(b0 < 128, 0, 1)"}]]) {
+    const collection=await client[method]({...grid,...options});
+    assert.ok(collection.features.length>0);
+    const bytes=await client[method]({...grid,...options,output:"mvt"});
+    assert.ok(bytes instanceof Uint8Array && bytes[0]===26);
+    assert.equal(events.filter(e=>e.type==="analysisResult").at(-1).httpGets,0);
+  }
+});
+
+test("unsafe integer classes reject GeoJSON promptly and remain signed i64 in MVT",async t=>{
+  const {client}=await setup(t,buildRegisteredTiff128(()=>2**54,"f32"));
+  await assert.rejects(client.polygonize({...vector,timeoutMs:2000}),/safe JS integer/);
+  const bytes=await client.polygonize({...vector,output:"mvt"});
+  assert.ok(bytes instanceof Uint8Array && bytes.length);
 });

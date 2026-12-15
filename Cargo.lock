@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "isoline"
 version = "0.1.1"
-source = "git+https://github.com/moradology/isoline?rev=df5e72d#df5e72db9586d4bf0bfce363a328e7e2a12ab6d5"
+source = "git+https://github.com/moradology/isoline?rev=d7580c2#d7580c2cf58dc2573a7d1009e2fee467d98f6c48"
 
 [[package]]
 name = "itoa"

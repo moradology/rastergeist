@@ -2501,10 +2501,16 @@ fn oversized_zones_leave_active_query_running() {
         let Submit::Analysis { operation, .. } = &mut sub else {
             unreachable!()
         };
-        let AnalysisOp::Zonal(spec) = &mut *operation;
+        #[allow(irrefutable_let_patterns)]
+        let AnalysisOp::Zonal(spec) = &mut *operation else {
+            panic!("expected zonal analysis")
+        };
         spec.geometry = ZoneGeometry::Polygon(vec![vec![[0., 0.]; vertices]; rings]);
         assert!(operation.validate().is_ok());
-        let AnalysisOp::Zonal(spec) = operation;
+        #[allow(irrefutable_let_patterns)]
+        let AnalysisOp::Zonal(spec) = operation else {
+            panic!("expected zonal analysis")
+        };
         let ZoneGeometry::Polygon(poly) = &mut spec.geometry else {
             unreachable!()
         };
@@ -2587,4 +2593,58 @@ fn analyses_preserve_displayed_sketch_and_bound_their_own_history() {
     assert!(s.run(analyses[0]).is_none());
     assert_eq!(s.outcome(analyses[1]), Some(Outcome::Done));
     led.assert_exactly_once();
+}
+
+#[cfg(feature = "contours")]
+#[test]
+fn vector_wire_round_trip_and_terminal_padding() {
+    use rg_exec::analysis::*;
+    for operation in [
+        VectorOp::Contours(vec![0.5]),
+        VectorOp::Isobands(vec![0., 1.]),
+        VectorOp::Polygonize,
+    ] {
+        let grid = VectorGrid {
+            bounds: [0., 0., 32., 32.],
+            width: 32,
+            height: 32,
+            resample: rg_kernel::ResampleMode::Nearest,
+        };
+        let cmd = Cmd::Submit(Submit::Analysis {
+            bindings: vec![(1, 0)],
+            ir: BAND0_IR.to_vec(),
+            grid: AnalysisGrid::WebMercator(grid),
+            operation: AnalysisOp::Vector(VectorSpec {
+                operation,
+                output: VectorOutput::Mvt {
+                    layer: "test".into(),
+                    tile_bbox: [1., 1., 31., 31.],
+                    extent: 512,
+                    buffer: 8,
+                },
+            }),
+        });
+        let bytes = encode_cmd(&cmd);
+        for n in 0..bytes.len() {
+            assert!(decode_cmd(&bytes[..n]).is_err());
+        }
+        assert_eq!(encode_cmd(&decode_cmd(&bytes).unwrap()), bytes);
+    }
+    for n in 1..=8 {
+        let rec = PollRecord {
+            tag: PollTag::AnalysisDone,
+            query: 1,
+            payload: Payload::AnalysisDone {
+                counters: [0; 8],
+                kind: 2,
+                data: vec![1; n],
+            },
+        };
+        let mut bytes = rec.encode();
+        assert_eq!(PollRecord::decode(&bytes).unwrap().0, rec);
+        if n < 8 {
+            *bytes.last_mut().unwrap() = 7;
+            assert!(PollRecord::decode(&bytes).is_err());
+        }
+    }
 }

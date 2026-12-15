@@ -208,8 +208,14 @@ impl Engine {
                 };
                 let cache_valid = q.residency_gen == self.residency.generation();
                 match run.analytics {
-                    #[cfg(feature = "zonal-stats")]
-                    Analytics::Analysis(port) => q.stats.analysis = Some(Box::new(port.finish())),
+                    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
+                    Analytics::Analysis(port) => match port.finish() {
+                        Ok(result) => q.stats.analysis = Some(Box::new(result)),
+                        Err(err) => {
+                            self.apply_exit(QueryExit::Failed, None);
+                            return Some(Action::Failed { query: q.id, err });
+                        }
+                    },
                     Analytics::Native(native) => {
                         let mut merged = TileAnalytics {
                             histogram,

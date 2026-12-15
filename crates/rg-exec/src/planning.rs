@@ -283,7 +283,7 @@ impl Engine {
         {
             return StepOutcome::Failed(PlanError::NativeRendererDisabled);
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let mut analysis = None;
         let mut native_hist: Option<NativeHistogram> = None;
         let mut series_slots = Vec::new();
@@ -1651,7 +1651,7 @@ impl Engine {
                     Some(p)
                 })
             }
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Target::Analysis(request) => request
                 .plan(
                     &self.sources,
@@ -1705,7 +1705,7 @@ impl Engine {
                     self.arena.budget(),
                 )?;
                 let budget = self.arena.budget();
-                #[cfg(feature = "zonal-stats")]
+                #[cfg(any(feature = "zonal-stats", feature = "contours"))]
                 let budget = budget - analysis.as_ref().map_or(0, |(_, bytes)| *bytes);
                 let mut sim = plan.simulate_min(budget)?;
                 sim.pruned = report;
@@ -1748,7 +1748,7 @@ impl Engine {
                 return StepOutcome::Failed(e);
             }
         };
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let stretch = stretch.filter(|_| analysis.is_none());
         if let Some(stretch) = stretch {
             let action = Action::ProvisionalStretch {
@@ -1849,7 +1849,7 @@ impl Engine {
             _ => Default::default(),
         };
         let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let (analytics, analysis_bytes) = match analysis {
             Some((port, bytes)) => (Analytics::Analysis(port), bytes),
             None => (analytics, 0),
@@ -1918,7 +1918,7 @@ impl Engine {
             q.stats.resolved_ifd = ifd;
             published = blob;
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         if analysis_bytes > 0 {
             if !self.evict_for(analysis_bytes, 0, &BTreeSet::new()) {
                 return StepOutcome::Failed(PlanError::BudgetInfeasible {

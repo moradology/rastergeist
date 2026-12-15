@@ -7,6 +7,77 @@ fallback without `wasm-opt`. To check an existing artifact, pass its path
 as the only argument. Both measurements use bytes, with `gzip -9nc` for
 the compressed stream to omit the filename and timestamp.
 
+## Optional vector analysis (#197)
+
+The `contours` feature uses [moradology/isoline at `d7580c2`](https://github.com/moradology/isoline/tree/d7580c2)
+directly.
+
+The original comparison used PR 1 at `616358f` on the same machine with Rust 1.100.1,
+Binaryen 134, Apple gzip 487.40.2 and the locked SIMD `wasm-release` build.
+Both deltas compare the optimized modules from that run with the PR 1 display build.
+
+| Features | Raw bytes | Raw delta | gzip-9 bytes | gzip-9 delta |
+|---|---:|---:|---:|---:|
+| Default | 3,391,982 | 0 | 1,252,421 | 0 |
+| `zonal-stats` | 3,494,502 | +102,520 | 1,293,107 | +40,686 |
+| `contours` | 3,695,601 | +303,619 | 1,364,824 | +112,403 |
+| `zonal-stats,contours` | 3,793,353 | +401,371 | 1,402,108 | +149,687 |
+
+The default module and the PR 1 display module in that run shared the SHA-256 hash
+`d69f087669fc113cba06a70f91037772bdf56b6ba0738b7472ee35dc3801fd68`.
+All four passed SIMD verification. The optional capability mask is respectively
+0 (export absent), 1, 2 and 3. Pages ships the first and last rows.
+
+```sh
+./scripts/build-pages.sh
+./scripts/build-wasm.sh /tmp/rg-contours.wasm contours
+./scripts/build-wasm.sh /tmp/rg-zonal.wasm zonal-stats
+./scripts/check-wasm-size.sh dist/wasm/rg_wasm.wasm
+for file in dist/wasm/*.wasm /tmp/rg-contours.wasm /tmp/rg-zonal.wasm; do
+  python3 scripts/verify_simd.py "$file"
+  wc -c < "$file"
+  gzip -9nc < "$file" | wc -c
+done
+node --test js/tests/{analysis_abi,analysis_worker,client_api,worker_run_state}.test.mjs
+cargo test --offline -p rg-kernel --test streaming
+cargo test --offline -p rg-exec --features contours --test vector_bench -- --nocapture
+cargo test --offline --release -p rg-exec --features contours --test vector_bench -- --ignored --nocapture
+```
+
+The non-ignored regression measures peak heap growth for a 1024×1024
+tiled U8 source without overviews sampled onto a 16×16 grid with 16 bindings.
+It checks nearest and bilinear contours against a reference grid and limits
+growth to 6 MiB including planning, decoded blocks and geometry.
+
+The benchmark reports kernel timings in microseconds. It generates the input
+before measuring, then times the first 16 rows, all rows including stitching,
+and separate MVT encoding. Geometry bytes are calculated from the packed
+wire layout. The heap meter estimates graph plus geometry growth above the
+sliding raster window. The scratch column includes the executor band.
+Only the separate engine replay includes planning, decode, scalar evaluation,
+the largest poll and warm requests.
+
+| 20-level ramp | Raster scratch | Peak graph + geometry | Geometry bytes | MVT bytes | Cold / warm GETs |
+|---|---:|---:|---:|---:|---:|
+| 256² | 21,248 | 1,073,052 | 82,340 | 10,865 | 2 / 0 |
+| 512² | 42,496 | 2,138,268 | 164,260 | 21,106 | 4 / 0 |
+| 1024² | 84,992 | 4,268,700 | 328,100 | 41,586 | 8 / 0 |
+
+The 1024² 100-level terrain hit the vertex limit. All tested checkerboards
+hit the edge limit. The largest observed checkerboard heap increase
+was about 121 MB (256² with 100 levels). The decoded arena counter excludes this topology memory.
+A limit error discards the partial result.
+
+The six `bench_mosaic_first_paint.mjs` fixtures matched PR 1 on emitted
+pixel bytes, fetch ranges, final counters, histograms and sketch summaries.
+`bench_native_frame.mjs --json` produced identical GL counts. Paired timing
+measurements on a loaded machine were inconclusive, including same-build
+controls. In a 301-pair repeat, the upper bounds from `paired_ci.mjs`
+were +1.32% for time to NativeView and +0.41% for planning on audit4,
++3.12% for strip ingestion and +2.02% for the full remote-strip pipeline
+(two workers, 128 KiB slabs). Timing cannot establish a 2% bound across
+all four metrics.
+
 ## Optional zonal statistics (#82)
 
 Measured on the same machine with Rust 1.100.1, Binaryen 134 and Apple
@@ -22,7 +93,8 @@ Its compressed size decreased by 17 bytes.
 | Increment over default | +102,837 | +40,535 |
 
 The display budget applies to `rg_wasm.wasm`. An analysis-enabled client
-downloads `rg_analysis.wasm` in its place. Reproduce both measurements with
+downloads `rg_analysis.wasm` in its place. To reproduce these historical
+measurements at the revision above, run
 
 ```sh
 ./scripts/build-pages.sh

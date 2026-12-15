@@ -1598,6 +1598,10 @@ test("zonalStats checks capabilities, aborts, times out and ignores late results
   await assert.rejects(pending,/disposed/);
   const disabled = await readyClient();
   await assert.rejects(disabled.client.zonalStats(opts),/WASM lacks zonal-stats/);
+  assert.equal(disabled.client.supportsContours, false);
+  for (const name of ["contours", "isobands", "polygonize"]) {
+    await assert.rejects(disabled.client[name](opts), /WASM lacks contours/);
+  }
   assert.equal(disabled.worker.count("analysis"),0);
   disabled.client.dispose();
 });

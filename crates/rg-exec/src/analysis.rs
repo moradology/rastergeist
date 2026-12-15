@@ -1,7 +1,13 @@
 //! Non-display scalar reductions. Only the immutable request survives replay.
 use super::*;
+#[cfg(feature = "contours")]
+mod vector;
+#[cfg(feature = "zonal-stats")]
 use rg_kernel::zonal::{Affine2D, CellAreas, Grid, GridKind, PolygonMask, StripZonalPort, Window};
+#[cfg(feature = "zonal-stats")]
 pub use rg_kernel::zonal::{Weighting, ZoneGeometry};
+#[cfg(feature = "contours")]
+pub use vector::*;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisSpec {
@@ -13,14 +19,21 @@ pub struct AnalysisSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub enum AnalysisGrid {
+    #[cfg(feature = "contours")]
+    WebMercator(VectorGrid),
+    #[cfg(feature = "zonal-stats")]
     Source { ifd: u16 },
 }
 
 #[derive(Debug, Clone)]
 pub enum AnalysisOp {
+    #[cfg(feature = "contours")]
+    Vector(VectorSpec),
+    #[cfg(feature = "zonal-stats")]
     Zonal(ZonalSpec),
 }
 
+#[cfg(feature = "zonal-stats")]
 #[derive(Debug, Clone, Copy)]
 pub enum GeometryCrs {
     Source,
@@ -28,6 +41,7 @@ pub enum GeometryCrs {
     WebMercator,
 }
 
+#[cfg(feature = "zonal-stats")]
 #[derive(Debug, Clone)]
 pub struct ZonalSpec {
     pub geometry: ZoneGeometry,
@@ -38,9 +52,13 @@ pub struct ZonalSpec {
 
 #[derive(Debug, Clone)]
 pub enum AnalysisResult {
+    #[cfg(feature = "contours")]
+    Vector(VectorResult),
+    #[cfg(feature = "zonal-stats")]
     Zonal(ZonalResult),
 }
 
+#[cfg(feature = "zonal-stats")]
 #[derive(Debug, Clone)]
 pub struct ZonalResult {
     pub min: Option<f64>,
@@ -64,6 +82,9 @@ pub(crate) struct AnalysisRequest {
 }
 
 pub(crate) enum Analysis {
+    #[cfg(feature = "contours")]
+    Vector(VectorPort),
+    #[cfg(feature = "zonal-stats")]
     Zonal {
         port: StripZonalPort,
         origin: [u32; 2],
@@ -75,7 +96,18 @@ pub const MAX_QUANTILES: usize = 65_536;
 
 impl AnalysisOp {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let Self::Zonal(s) = self;
+        match self {
+            #[cfg(feature = "contours")]
+            Self::Vector(s) => s.validate(),
+            #[cfg(feature = "zonal-stats")]
+            Self::Zonal(s) => s.validate(),
+        }
+    }
+}
+#[cfg(feature = "zonal-stats")]
+impl ZonalSpec {
+    fn validate(&self) -> Result<(), &'static str> {
+        let s = self;
         let polys = match &s.geometry {
             ZoneGeometry::Polygon(p) => std::slice::from_ref(p),
             ZoneGeometry::MultiPolygon(ps) => ps.as_slice(),
@@ -106,12 +138,18 @@ impl AnalysisOp {
 
 impl Engine {
     pub fn submit_analysis(&mut self, spec: AnalysisSpec) -> QueryId {
-        let AnalysisGrid::Source { ifd } = spec.grid;
-        let inputs = spec
-            .inputs
-            .into_iter()
-            .map(|b| InputBinding::fixed(b.source, ifd, b.band))
-            .collect();
+        let (inputs, resample) = match spec.grid {
+            #[cfg(feature = "contours")]
+            AnalysisGrid::WebMercator(g) => (spec.inputs, g.resample),
+            #[cfg(feature = "zonal-stats")]
+            AnalysisGrid::Source { ifd } => (
+                spec.inputs
+                    .into_iter()
+                    .map(|b| InputBinding::fixed(b.source, ifd, b.band))
+                    .collect(),
+                ResampleMode::Nearest,
+            ),
+        };
         self.start_query(
             inputs,
             QueryProgram::Scalar(spec.program),
@@ -120,7 +158,7 @@ impl Engine {
                 ramp: None,
                 histogram: None,
             },
-            ResampleMode::Nearest,
+            resample,
             Target::Analysis(std::sync::Arc::new(AnalysisRequest {
                 grid: spec.grid,
                 operation: spec.operation,
@@ -134,11 +172,37 @@ impl AnalysisRequest {
         &self,
         sources: &sources::SourceTable,
         inputs: &[InputBinding],
+        _rows: u32,
+        budget: usize,
+    ) -> Result<(Plan, Box<Analysis>, usize), PlanError> {
+        match (self.grid, &self.operation) {
+            #[cfg(feature = "contours")]
+            (AnalysisGrid::WebMercator(grid), AnalysisOp::Vector(spec)) => {
+                VectorPort::plan(grid, spec, sources, inputs, budget)
+            }
+            #[cfg(feature = "zonal-stats")]
+            (AnalysisGrid::Source { ifd }, AnalysisOp::Zonal(spec)) => {
+                self.plan_zonal(ifd, spec, sources, inputs, _rows, budget)
+            }
+            #[cfg(all(feature = "contours", feature = "zonal-stats"))]
+            _ => Err(PlanError::GridMismatch {
+                source_id: inputs.first().ok_or(PlanError::NoInputs)?.source,
+                primary_ifd: 0,
+                reason: "invalid analysis grid",
+            }),
+        }
+    }
+
+    #[cfg(feature = "zonal-stats")]
+    fn plan_zonal(
+        &self,
+        ifd: u16,
+        spec: &ZonalSpec,
+        sources: &sources::SourceTable,
+        inputs: &[InputBinding],
         rows: u32,
         budget: usize,
     ) -> Result<(Plan, Box<Analysis>, usize), PlanError> {
-        let AnalysisGrid::Source { ifd } = self.grid;
-        let AnalysisOp::Zonal(spec) = &self.operation;
         let bindings = inputs
             .iter()
             .map(InputBinding::resolved)
@@ -277,6 +341,9 @@ impl AnalysisRequest {
 impl Analysis {
     pub(crate) fn push(&mut self, rect: Rect, values: &[f32]) -> Result<(), ExecError> {
         match self {
+            #[cfg(feature = "contours")]
+            Self::Vector(p) => p.push(rect, values),
+            #[cfg(feature = "zonal-stats")]
             Self::Zonal { port, origin, .. } => {
                 let w = Window::new(
                     (origin[0] + rect.x0) as usize,
@@ -291,8 +358,11 @@ impl Analysis {
         }
     }
 
-    pub(crate) fn finish(self) -> AnalysisResult {
-        match self {
+    pub(crate) fn finish(self) -> Result<AnalysisResult, ExecError> {
+        Ok(match self {
+            #[cfg(feature = "contours")]
+            Self::Vector(p) => AnalysisResult::Vector(p.finish()?),
+            #[cfg(feature = "zonal-stats")]
             Self::Zonal {
                 port, quantiles, ..
             } => {
@@ -311,9 +381,9 @@ impl Analysis {
                     quantiles: quantiles.into_iter().map(|q| s.quantile(q)).collect(),
                 })
             }
-        }
+        })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "zonal-stats"))]
 mod tests;

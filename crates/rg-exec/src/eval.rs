@@ -123,12 +123,12 @@ impl Engine {
             } => Some((pool, sample_type)),
             _ => None,
         };
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         let analyzing = matches!(run.analytics, Analytics::Analysis(_));
         let mut strip = tile
             .filter(|_| !histogram_only)
             .map(|_| self.take_strip_buf(out_size));
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         if analyzing {
             strip = Some(self.take_strip_buf(out_size));
         }
@@ -310,17 +310,19 @@ impl Engine {
                     warps,
                     unit.output_rect,
                     q.resample,
+                    #[cfg(feature = "contours")]
+                    analyzing,
                     &mut self.warp_u_scratch,
                     &mut self.warp_v_scratch,
                     &mut self.native_stats,
                     |y, views, alpha| {
                         let row = &mut out[y * w * bpp..(y + 1) * w * bpp];
                         evaluate(views, 0, row);
-                        if q.output.format == PixelFormat::Rgba8
-                            && let Some(a) = alpha
-                        {
+                        if let (PixelFormat::Rgba8, Some(a)) = (q.output.format, alpha) {
                             rg_kernel::apply_opacity(row, a);
                         }
+                        #[cfg(feature = "contours")]
+                        analysis::mask_transparent(analyzing, row, alpha);
                     },
                 );
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
@@ -561,7 +563,7 @@ impl Engine {
                         if q.output.format == PixelFormat::Rgba8 {
                             apply_row_opacity(&windows, &mut opacity, dst);
                         }
-                        #[cfg(feature = "zonal-stats")]
+                        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
                         if analyzing {
                             for alpha in windows.iter().filter_map(|w| w.alpha.as_deref()) {
                                 for (px, &a) in dst.chunks_exact_mut(4).zip(alpha) {
@@ -616,7 +618,7 @@ impl Engine {
         };
 
         self.complete_unit(unit_pos, deps_keys);
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         if let Analytics::Analysis(port) = &mut self.query.as_mut()?.phase.run_mut()?.analytics {
             let mut data = strip.expect("aligned analysis output");
             let result = port.push(out_rect, data.f32_values());
@@ -774,6 +776,33 @@ impl InputWindow {
         }
     }
 
+    fn read_point(
+        &mut self,
+        blocks: &BlockStore,
+        deps: &[rg_plan::BlockDep],
+        src: Rect,
+        u: f32,
+        v: f32,
+    ) {
+        // One neighbor on either side covers all bilinear taps.
+        // Slide inward at edges to retain the kernel's edge clamping.
+        let win = &mut self.samples;
+        let (sw, sh) = (win.width as u32, win.height as u32);
+        let dx = (u as u32).saturating_sub(1).min(src.width() - sw);
+        let dy = (v as u32).saturating_sub(1).min(src.height() - sh);
+        win.src_x0 = dx as i32;
+        win.src_y0 = dy as i32;
+        win.valid.fill(0);
+        if let Some(alpha) = &mut self.alpha {
+            alpha.fill(0.);
+        }
+        let (sx, sy) = (src.x0 + dx, src.y0 + dy);
+        let taps = Rect::new(sx, sy, sx + sw, sy + sh);
+        for dep in deps {
+            self.read(blocks, dep, taps);
+        }
+    }
+
     // register_input emits each tile's value first, then its mask and alpha.
     // Sparse tiles have no entries and retain the initial zero validity.
     fn read(&mut self, blocks: &BlockStore, dep: &rg_plan::BlockDep, rect: Rect) {
@@ -886,27 +915,37 @@ pub(super) fn warped_rows(
     warps: &[rg_plan::UnitInputWarp],
     rect: Rect,
     resample: ResampleMode,
+    #[cfg(feature = "contours")] vector: bool,
     u_scratch: &mut Vec<f32>,
     v_scratch: &mut Vec<f32>,
     stats: &mut NativeStats,
     mut visit: impl FnMut(usize, &[RowView<'_>], Option<&[f32]>),
 ) {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
-    // Reprojected path: assemble halo-padded SourceWindow per input, compute
-    // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
-    // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
+    // Keep dense patches on the bulk path. Without overviews even one
+    // vector row can span the entire source (e.g. a rotated grid).
+    #[cfg(not(feature = "contours"))]
+    let vector = false;
+    // At most four taps per output pixel, even for bilinear interpolation.
+    let point_sample = |src: Rect| vector && src.area() > 4 * rect.area();
     let mut windows: Vec<_> = warps
         .iter()
         .map(|warp| {
+            let src = warp.src_rect;
+            let limit = if point_sample(src) { 3 } else { u32::MAX };
             InputWindow::new(
-                warp.src_rect.width() as usize,
-                warp.src_rect.height() as usize,
+                src.width().min(limit) as usize,
+                src.height().min(limit) as usize,
             )
         })
         .collect();
     for dep in deps {
         let i = usize::from(dep.input_idx);
-        windows[i].read(blocks, dep, warps[i].src_rect);
+        if !point_sample(warps[i].src_rect) {
+            windows[i].read(blocks, dep, warps[i].src_rect);
+        } else if matches!(dep.role, rg_plan::DepRole::Alpha { .. }) && windows[i].alpha.is_none() {
+            windows[i].alpha = Some(vec![0.; windows[i].samples.values.len()]);
+        }
     }
 
     // Compute on-the-fly (u, v) grids for this patch (`w * h` pixels), once per
@@ -961,18 +1000,32 @@ pub(super) fn warped_rows(
         let row_off = local_y * w;
         for i in 0..warps.len() {
             let base = uv_slot[i] * patch_px + row_off;
-            windows[i].samples.resample_with_alpha(
-                resample,
-                &u_scratch[base..base + w],
-                &v_scratch[base..base + w],
-                &mut resampled_f[i],
-                &mut resampled_m[i],
-                windows[i]
-                    .alpha
-                    .as_deref()
-                    .map(|a| (a, alpha_row.as_mut_slice())),
-            );
-            if windows[i].alpha.is_some() {
+            let src = warps[i].src_rect;
+            let window = &mut windows[i];
+            let u = &u_scratch[base..base + w];
+            let v = &v_scratch[base..base + w];
+            let mut sample = |window: &InputWindow, x: usize, end: usize| {
+                window.samples.resample_with_alpha(
+                    resample,
+                    &u[x..end],
+                    &v[x..end],
+                    &mut resampled_f[i][x..end],
+                    &mut resampled_m[i][x..end],
+                    window.alpha.as_deref().map(|a| (a, &mut alpha_row[x..end])),
+                );
+            };
+            if point_sample(src) {
+                // Reprojected planning registers tiles in input order.
+                let start = deps.partition_point(|d| usize::from(d.input_idx) < i);
+                let end = deps.partition_point(|d| usize::from(d.input_idx) <= i);
+                for x in 0..w {
+                    window.read_point(blocks, &deps[start..end], src, u[x], v[x]);
+                    sample(window, x, x + 1);
+                }
+            } else {
+                sample(window, 0, w);
+            }
+            if window.alpha.is_some() {
                 for (a, &b) in opacity.as_mut().unwrap().iter_mut().zip(&alpha_row) {
                     *a = f32::min(*a, b);
                 }

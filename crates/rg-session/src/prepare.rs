@@ -25,7 +25,7 @@ pub(crate) struct Ctx {
 
 /// A validated submission, ready for exactly one `Engine::submit_*` call.
 pub(crate) enum Prepared {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis(Box<rg_exec::analysis::AnalysisSpec>),
     Window(Box<QuerySpec>),
     Rgb {
@@ -700,7 +700,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 histogram: ctx.native_histogram,
             })
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         Submit::Analysis {
             bindings: pairs,
             ir,
@@ -715,6 +715,20 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 return Err("invalid analysis input count".into());
             }
             operation.validate()?;
+            #[cfg(feature = "contours")]
+            match (&operation, grid) {
+                (
+                    rg_exec::analysis::AnalysisOp::Vector(s),
+                    rg_exec::analysis::AnalysisGrid::WebMercator(g),
+                ) => s.validate_grid(g)?,
+                #[cfg(feature = "zonal-stats")]
+                (
+                    rg_exec::analysis::AnalysisOp::Zonal(_),
+                    rg_exec::analysis::AnalysisGrid::Source { .. },
+                ) => {}
+                #[cfg(feature = "zonal-stats")]
+                _ => return Err("invalid analysis grid".into()),
+            }
             Ok(Prepared::Analysis(Box::new(
                 rg_exec::analysis::AnalysisSpec {
                     inputs: bindings(&pairs)?,

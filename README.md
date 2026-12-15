@@ -101,6 +101,59 @@ It checks that the moments-only fold allocates nothing after warmup and
 reports sketch allocations separately. The arena peak comes from a separate
 engine run with uncompressed tiles and the same polygon.
 
+## Contours, isobands and classes
+
+The same client initialized with `{analysis: true}` can extract GeoJSON
+overlays or MVT 2.1 bytes. Check `client.supportsContours` after initialization.
+The Pages build includes both analysis features. Open `analysis.html` for
+the MapLibre preview, interval controls and MVT download.
+
+```js
+const grid = {
+  inputs: [{url: demUrl}],
+  bounds, // [minX, minY, maxX, maxY] in EPSG:3857 metres
+  width: 512, height: 512, signal: controller.signal,
+};
+const lines = await client.contours({...grid, levels: [100, 200, 300]});
+map.getSource("analysis").setData(lines);
+
+const tile = await client.isobands({
+  ...grid, breaks: [0, 100, 200, 300], output: "mvt", layer: "elevation",
+});
+const classes = await client.polygonize({
+  ...grid, formula: "where(b0 < 200, 0, 1)",
+});
+```
+
+- All three methods accept the same calibrated inputs, expression, cancellation,
+  revision and timeout options as `zonalStats`. Each query selects source
+  overviews automatically. The default resampling is nearest. Lines and
+  isobands also support `resample: "bilinear"`.
+- Pixel centers define the lines and half-open bands. Supply 1–256 levels or
+  2–256 breaks in strictly increasing order, all finite. Polygonization uses
+  cell edges, four-connected integer classes and nearest sampling. Invalid
+  samples leave gaps. Class values are evaluated as F32 before conversion to
+  signed 64-bit integers. GeoJSON rejects unsafe JavaScript integers.
+- The default result is a longitude/latitude FeatureCollection with one
+  MultiLineString per nonempty level or one MultiPolygon per nonempty
+  interval or class. Properties are `level`, `lower` and `upper`, or `class`.
+- `output: "mvt"` returns a transferable Uint8Array. The default layer is
+  `contours`, `isobands` or `classes`, with extent 4096 and buffer 64.
+  Supply `tileBounds` to clip to a tile inside a larger sampling grid.
+  For adjacent tiles, include a shared sampling halo on the same pixel grid.
+- Maximum side length is 4096 pixels. The minimum is 2 for lines and bands
+  and 1 for classes. The executor admits one 16-row band at a time, with
+  at most four additional F32 rows and three validity rows. These buffers
+  use 83 bytes per column. Each warped input uses at most 1,024 source
+  samples per patch, switching to a reusable 3×3 window for larger
+  footprints, including downsampling without overviews. The patch plan,
+  decoded block cache and topology are separate. Each extraction caps
+  intermediate edges at 500,000 and output vertices at 250,000. MVT output
+  is limited to 16 MiB. Reduce the grid or threshold count on limit errors.
+
+See [build sizes and verification](docs/wasm-size.md#optional-vector-analysis-197).
+Row streaming uses [moradology/isoline at `d7580c2`](https://github.com/moradology/isoline/tree/d7580c2).
+
 ## MapLibre GL JS Custom Layer
 
 `rastergeist/maplibre` (`js/maplibre/rastergeist-layer.js`, types in `rastergeist-layer.d.ts`) is a MapLibre GL JS
