@@ -96,7 +96,7 @@ impl StripData {
         Self(words, byte_len)
     }
 
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     pub(crate) fn f32_values(&mut self) -> &[f32] {
         debug_assert_eq!(self.1 % 4, 0);
         #[cfg(target_endian = "big")]

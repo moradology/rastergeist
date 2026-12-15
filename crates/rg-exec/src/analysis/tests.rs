@@ -84,7 +84,10 @@ fn finish(e: &mut Engine, bytes: &[u8]) -> (ZonalResult, QueryStats) {
             Action::Yield | Action::Cancel { .. } => (),
             Action::Done { mut stats, .. } => {
                 assert_eq!(stats.units_emitted, 0);
-                let AnalysisResult::Zonal(result) = *stats.analysis.take().unwrap();
+                #[allow(irrefutable_let_patterns)]
+                let AnalysisResult::Zonal(result) = *stats.analysis.take().unwrap() else {
+                    panic!("expected zonal analysis")
+                };
                 return (result, stats);
             }
             a => panic!("unexpected analysis action {a:?}"),
@@ -155,7 +158,10 @@ fn zonal_disjoint() {
 #[test]
 fn zonal_hole_and_multipolygon() {
     let (mut e, data, mut s) = four(99.);
-    let AnalysisOp::Zonal(op) = &mut s.operation;
+    #[allow(irrefutable_let_patterns)]
+    let AnalysisOp::Zonal(op) = &mut s.operation else {
+        panic!("expected zonal analysis")
+    };
     op.geometry = ZoneGeometry::MultiPolygon(vec![
         vec![ring(10., 10., 5., 5.), ring(11., 11., 2., 2.)],
         vec![ring(64., 63., 1., 1.)],
@@ -238,7 +244,10 @@ fn zonal_geographic_high_latitude() {
         [1.65, 78.],
         [8., 71.15],
     ]);
-    let AnalysisOp::Zonal(op) = &s.operation;
+    #[allow(irrefutable_let_patterns)]
+    let AnalysisOp::Zonal(op) = &s.operation else {
+        panic!("expected zonal analysis")
+    };
     let grid = Grid::from_bbox(bounds, 32, 32, GridKind::Geographic).unwrap();
     let mask = PolygonMask::from_geometry(&op.geometry)
         .unwrap()
@@ -335,8 +344,7 @@ fn zonal_preserves_inspection() {
     assert_eq!(e.inspect_point_3857(63.5, 64.5).unwrap().value, 4.);
 }
 
-#[test]
-fn zonal_internal_mask() {
+fn masked_pair() -> rg_format::IfdMeta {
     use rg_format::{Compression, MaskBlockLayout, MaskIfdMeta, Predictor};
     let mut ifd = pair().offsets_and_counts(vec![1], vec![2]).build();
     ifd.mask_ifd = Some(Box::new(MaskIfdMeta {
@@ -360,7 +368,12 @@ fn zonal_internal_mask() {
         tile_offsets: Box::new([3]),
         tile_byte_counts: Box::new([1]),
     }));
-    let mut e = engine(ifd, 3857, 99.);
+    ifd
+}
+
+#[test]
+fn zonal_internal_mask() {
+    let mut e = engine(masked_pair(), 3857, 99.);
     e.submit_analysis(spec(ring(0., 0., 2., 1.)));
     let z = finish(&mut e, &[0, 10, 90, 128]).0;
     assert_eq!((z.sum, z.masked_pixels, z.valid_percent), (10., 1., 50.));
@@ -443,4 +456,140 @@ fn zonal_alpha_matches_inspection_rounding() {
     e.submit_analysis(spec(ring(0., 0., 2., 1.)));
     let z = finish(&mut e, &data).0;
     assert_eq!((z.sum, z.masked_pixels), (10., 1.));
+}
+
+#[cfg(feature = "contours")]
+#[test]
+fn vector_reverse_arrivals_mask_and_warm_repeat() {
+    use rg_kernel::contour::Features;
+    let (mut e, mut data, mut s) = four(255.);
+    let mut pixels = Vec::new();
+    for y in 0..128 {
+        for x in 0..128 {
+            let tile = y / 64 * 2 + x / 64;
+            let sample = if x == 64 && y == 64 { 255 } else { x as u8 };
+            data[1 + 5000 * tile + (y % 64) * 64 + x % 64] = sample;
+            pixels.push(if sample == 255 {
+                f32::NAN
+            } else {
+                sample as f32
+            });
+        }
+    }
+    let bounds = [0., 0., 128., 128.];
+    let reference = rg_kernel::ScalarGrid::from_bbox(
+        bounds,
+        128,
+        128,
+        &pixels,
+        rg_kernel::GridLayout::PixelCenters,
+        None,
+    )
+    .unwrap()
+    .isobands(&[32., 96.])
+    .unwrap();
+    s.grid = AnalysisGrid::WebMercator(VectorGrid {
+        bounds,
+        width: 128,
+        height: 128,
+        resample: ResampleMode::Nearest,
+    });
+    s.operation = AnalysisOp::Vector(VectorSpec {
+        operation: VectorOp::Isobands(vec![32., 96.]),
+        output: VectorOutput::Geometry,
+    });
+    for warm in [false, true] {
+        e.submit_analysis(s.clone());
+        let mut pending = Vec::new();
+        let mut gets = 0;
+        for _ in 0..500 {
+            let a = e.poll(WorkBudget(512));
+            e.assert_arena_accounting();
+            assert!(e.unreleased_frags.is_empty());
+            match a {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
+                    pending.push((id, offset, len));
+                    gets += 1;
+                }
+                Action::Idle => {
+                    // Both columns are in flight. No lower band may pass them.
+                    assert_eq!(pending.len(), 2);
+                    while let Some((id, off, len)) = pending.pop() {
+                        supply(&mut e, &data, id, off, len);
+                    }
+                }
+                Action::Yield => (),
+                Action::Done { stats, .. } => {
+                    assert_eq!(stats.units_emitted, 0);
+                    let AnalysisResult::Vector(VectorResult::Geometry(Features::Isobands(bands))) =
+                        *stats.analysis.unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(bands, reference);
+                    assert_eq!(gets, if warm { 0 } else { 4 });
+                    if warm {
+                        return;
+                    }
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    panic!("vector query did not complete")
+}
+
+#[cfg(feature = "contours")]
+#[test]
+fn vector_internal_mask_and_transparent_alpha() {
+    use rg_kernel::contour::Features;
+    let alpha = |tag| {
+        pair()
+            .bands(2)
+            .extra_samples(vec![tag])
+            .offsets_and_counts(vec![1], vec![4])
+            .build()
+    };
+    for (ifd, data) in [
+        (masked_pair(), vec![0, 10, 90, 128]),
+        (alpha(1), vec![0, 10, 255, 90, 0]),
+        (alpha(2), vec![0, 10, 255, 90, 0]),
+    ] {
+        let mut e = engine(ifd, 3857, 99.);
+        let mut s = spec(ring(0., 0., 2., 1.));
+        s.grid = AnalysisGrid::WebMercator(VectorGrid {
+            bounds: [0., 0., 2., 1.],
+            width: 2,
+            height: 1,
+            resample: ResampleMode::Nearest,
+        });
+        s.operation = AnalysisOp::Vector(VectorSpec {
+            operation: VectorOp::Polygonize,
+            output: VectorOutput::Geometry,
+        });
+        e.submit_analysis(s);
+        loop {
+            match e.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => supply(&mut e, &data, id, offset, len),
+                Action::Yield => (),
+                Action::Done { stats, .. } => {
+                    let AnalysisResult::Vector(VectorResult::Geometry(Features::Classes(v))) =
+                        *stats.analysis.unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(v.len(), 1);
+                    assert_eq!(v[0].class, 10);
+                    assert!(v[0].polygons[0].exterior.iter().all(|p| p[0] <= 1.));
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 }

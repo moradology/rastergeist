@@ -11,6 +11,7 @@ pub use isoline::{
         self, DEFAULT_BUFFER, DEFAULT_EXTENT, Layer, MvtError, Value as MvtValue, WorldLayer,
         encode_tile, encode_tile_into,
     },
+    rows::{Features, Operation as VectorOp, Rows},
 };
 
 /// Node placement convention for contour and isoband extraction.

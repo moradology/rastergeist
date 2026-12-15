@@ -8,7 +8,7 @@ use rg_format::CogIndex;
 pub enum RunKind {
     Render,
     Probe,
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis,
 }
 
@@ -174,7 +174,7 @@ pub enum Event {
 /// only marshals bytes.
 #[derive(Debug, Clone)]
 pub enum Submit {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis {
         bindings: Vec<(u32, u32)>,
         ir: Vec<u8>,
@@ -327,7 +327,7 @@ impl Submit {
     pub fn kind(&self) -> RunKind {
         match self {
             Self::Probe { .. } => RunKind::Probe,
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Self::Analysis { .. } => RunKind::Analysis,
             _ => RunKind::Render,
         }

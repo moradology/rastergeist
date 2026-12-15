@@ -212,14 +212,14 @@ pub extern "C" fn rg_poll(
     if len > out.len() || len > i32::MAX as usize {
         return ERR_OUT_TOO_SMALL;
     }
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     {
         h.session
             .poll(WorkBudget(0))
             .encode_into(out)
             .map_or(ERR_OUT_TOO_SMALL, |n| n as i32)
     }
-    #[cfg(not(feature = "zonal-stats"))]
+    #[cfg(not(any(feature = "zonal-stats", feature = "contours")))]
     {
         write_out(out, &h.session.poll(WorkBudget(0)).encode())
     }
@@ -1024,9 +1024,9 @@ mod tests {
     }
 }
 
-/// Optional ABI 6 extensions. Bit zero enables polygon zonal statistics.
-#[cfg(feature = "zonal-stats")]
+/// Optional ABI 6 extensions. Bit 0 enables zonal statistics, bit 1 vector extraction.
+#[cfg(any(feature = "zonal-stats", feature = "contours"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_analysis_features() -> u32 {
-    1
+    u32::from(cfg!(feature = "zonal-stats")) | (u32::from(cfg!(feature = "contours")) << 1)
 }

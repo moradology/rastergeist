@@ -2,23 +2,38 @@
 use super::*;
 use rg_exec::analysis::*;
 
+fn limit(r: &Rd, max: u32) -> R<()> {
+    if Rd(r.0).u32()? > max {
+        return err("analysis list too long");
+    }
+    Ok(())
+}
+
 pub(super) fn decode(r: &mut Rd) -> R<Submit> {
     // Bound all auxiliary allocations before decoding variable-length lists.
     if r.0.len() > 32 * 1024 * 1024 {
         return err("analysis command too large");
     }
-    let limit = |r: &Rd, max| {
-        if Rd(r.0).u32()? > max {
-            return err("analysis list too long");
-        }
-        Ok(())
-    };
     limit(r, crate::limits::MAX_BINDINGS)?;
     let bindings = r.pairs()?;
     let ir = r.bytes()?;
-    if r.u32()? != 0 {
-        return err("unsupported analysis grid");
-    }
+    let (grid, operation) = match r.u32()? {
+        #[cfg(feature = "zonal-stats")]
+        0 => decode_zonal(r)?,
+        #[cfg(feature = "contours")]
+        1 => decode_vector(r)?,
+        _ => return err("unsupported analysis grid"),
+    };
+    Ok(Submit::Analysis {
+        bindings,
+        ir,
+        grid,
+        operation,
+    })
+}
+
+#[cfg(feature = "zonal-stats")]
+fn decode_zonal(r: &mut Rd) -> R<(AnalysisGrid, AnalysisOp)> {
     let grid = AnalysisGrid::Source { ifd: r.short()? };
     if r.u32()? != 0 {
         return err("unsupported analysis operation");
@@ -86,17 +101,97 @@ pub(super) fn decode(r: &mut Rd) -> R<Submit> {
         weighting,
         quantiles,
     });
-    Ok(Submit::Analysis {
-        bindings,
-        ir,
-        grid,
-        operation,
-    })
+    Ok((grid, operation))
+}
+
+#[cfg(feature = "contours")]
+fn decode_vector(r: &mut Rd) -> R<(AnalysisGrid, AnalysisOp)> {
+    use rg_kernel::ResampleMode;
+    let g = VectorGrid {
+        bounds: r.bounds()?,
+        width: r.u32()?,
+        height: r.u32()?,
+        resample: match r.u32()? {
+            0 => ResampleMode::Nearest,
+            1 => ResampleMode::Bilinear,
+            _ => return err("invalid vector resampling"),
+        },
+    };
+    let tag = r.u32()?;
+    limit(r, MAX_LEVELS as u32)?;
+    let levels = r.items(8, |r| r.f64())?;
+    let operation = match tag {
+        1 => VectorOp::Contours(levels),
+        2 => VectorOp::Isobands(levels),
+        3 if levels.is_empty() => VectorOp::Polygonize,
+        _ => return err("invalid vector operation"),
+    };
+    let output = match r.u32()? {
+        0 => VectorOutput::Geometry,
+        1 => {
+            limit(r, 256)?;
+            VectorOutput::Mvt {
+                layer: r.str()?,
+                tile_bbox: r.bounds()?,
+                extent: r.u32()?,
+                buffer: r.u32()?,
+            }
+        }
+        _ => return err("invalid vector output"),
+    };
+    Ok((
+        AnalysisGrid::WebMercator(g),
+        AnalysisOp::Vector(VectorSpec { operation, output }),
+    ))
 }
 
 pub(super) fn encode(w: &mut Wr, grid: AnalysisGrid, op: &AnalysisOp) {
-    let AnalysisGrid::Source { ifd } = grid;
-    let AnalysisOp::Zonal(s) = op;
+    match (grid, op) {
+        #[cfg(feature = "zonal-stats")]
+        (AnalysisGrid::Source { ifd }, AnalysisOp::Zonal(s)) => encode_zonal(w, ifd, s),
+        #[cfg(feature = "contours")]
+        (AnalysisGrid::WebMercator(g), AnalysisOp::Vector(s)) => {
+            w.u32(1)
+                .bounds(g.bounds)
+                .u32(g.width)
+                .u32(g.height)
+                .u32(u32::from(g.resample == rg_kernel::ResampleMode::Bilinear));
+            let (tag, levels) = match &s.operation {
+                VectorOp::Contours(v) => (1, v.as_slice()),
+                VectorOp::Isobands(v) => (2, v.as_slice()),
+                VectorOp::Polygonize => (3, &[][..]),
+            };
+            w.u32(tag).u32(levels.len() as u32);
+            for &z in levels {
+                w.f64(z);
+            }
+            match &s.output {
+                VectorOutput::Geometry => {
+                    w.u32(0);
+                }
+                VectorOutput::Mvt {
+                    layer,
+                    tile_bbox,
+                    extent,
+                    buffer,
+                } => {
+                    w.u32(1)
+                        .bytes(layer.as_bytes())
+                        .bounds(*tile_bbox)
+                        .u32(*extent)
+                        .u32(*buffer);
+                }
+            }
+        }
+        #[cfg(all(feature = "zonal-stats", feature = "contours"))]
+        _ => {
+            w.u32(u32::MAX);
+        }
+    }
+}
+
+#[cfg(feature = "zonal-stats")]
+fn encode_zonal(w: &mut Wr, ifd: u16, s: &ZonalSpec) {
     w.u32(0)
         .u32(ifd.into())
         .u32(0)

@@ -24,7 +24,7 @@ use rg_plan::{
 };
 use thiserror::Error;
 
-#[cfg(feature = "zonal-stats")]
+#[cfg(any(feature = "zonal-stats", feature = "contours"))]
 pub mod analysis;
 pub mod composite;
 pub use composite::{AnalyticsScope, CompositeOp};
@@ -115,7 +115,7 @@ use rg_transport::{
 
 #[derive(Debug, Error)]
 pub enum ExecError {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     #[error("analysis: {0}")]
     Analysis(String),
     #[error("decode protocol: {0}")]
@@ -249,7 +249,7 @@ pub struct DecodePaths {
 /// Telemetry counters proving overlap, coalescing efficiency, and bounded memory.
 #[derive(Clone, Default)]
 pub struct QueryStats {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     pub analysis: Option<Box<analysis::AnalysisResult>>,
     pub analytics_scope: Option<AnalyticsScope>,
     /// Canonically ordered terminal records of a point-series query.

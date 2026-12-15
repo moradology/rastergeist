@@ -386,7 +386,7 @@ impl Session {
                 continue;
             }
             let history = match run.kind {
-                #[cfg(feature = "zonal-stats")]
+                #[cfg(any(feature = "zonal-stats", feature = "contours"))]
                 RunKind::Analysis => 1,
                 _ => 0,
             };
@@ -584,7 +584,7 @@ impl Session {
                 values,
                 keys,
             ),
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Prepared::Analysis(spec) => e.submit_analysis(*spec),
             Prepared::Probe(sources) => e.submit_probe(&sources),
         };
@@ -1396,11 +1396,11 @@ impl Session {
             self.held = Some(self.advance(budget));
             self.held_incarnation = self.engine.run_incarnation();
         }
-        #[cfg(feature = "zonal-stats")]
+        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
         {
             self.held.as_ref().map_or(0, PollRecord::encoded_len)
         }
-        #[cfg(not(feature = "zonal-stats"))]
+        #[cfg(not(any(feature = "zonal-stats", feature = "contours")))]
         {
             self.held.as_ref().map_or(0, |r| r.encode().len())
         }
@@ -1684,9 +1684,9 @@ impl Session {
                     return self.stale_terminal_yield();
                 }
                 let summary = summarize(&stats);
-                #[cfg(feature = "zonal-stats")]
+                #[cfg(any(feature = "zonal-stats", feature = "contours"))]
                 let mut stats = stats;
-                #[cfg(feature = "zonal-stats")]
+                #[cfg(any(feature = "zonal-stats", feature = "contours"))]
                 if let Some(result) = stats.analysis.take() {
                     self.finish(query, RunOutcome::Done(Box::new(stats)));
                     return PollRecord::analysis(query, summary.counters, *result);

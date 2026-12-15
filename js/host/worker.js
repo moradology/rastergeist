@@ -1668,7 +1668,11 @@ function analyze(msg) {
   clearReplanTimer();
   const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message});
   try {
-    if (!abi?.supportsZonalStats || msg.operation !== "zonal") throw Error("Unsupported analysis: WASM lacks zonal-stats");
+    if (msg.operation === "zonal") {
+      if (!abi?.supportsZonalStats) throw Error("Unsupported analysis: WASM lacks zonal-stats");
+    } else if (!abi?.supportsContours || !["contours","isobands","polygonize"].includes(msg.operation)) {
+      throw Error("Unsupported vector analysis: WASM lacks contours");
+    }
     if (contextOf().name !== "active") throw Error("WebGL context lost");
     const {inputs, irBytes} = msg;
     const sources = inputs.map(i => i.url);
@@ -1680,7 +1684,11 @@ function analyze(msg) {
       kind:"analysis", cacheOffSources, fail,
       submit: () => abi.submit("analysis", {...msg, bindings, ir}),
       end(run, state, record, bytesFetched, httpGets) {
-        if (state === "done") self.postMessage({type:"analysisResult", seq:msg.seq, result:record.result, bytesFetched, httpGets});
+        if (state === "done") {
+          const {result} = record;
+          self.postMessage({type:"analysisResult", seq:msg.seq, result, bytesFetched, httpGets},
+            result instanceof Uint8Array ? [result.buffer] : []);
+        }
         else fail(run.error ?? (run.message || `Analysis ${state}`));
       },
     });
@@ -1705,11 +1713,13 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
     end(run, state, completed, bytesMeta, httpGets);
   };
   started?.();
+  // Bound the number of cells between opportunities to handle cancellation.
+  const work = kind === "analysis" && msg.operation !== "zonal" ? 65536 : 1_000_000;
   const pump = () => {
     if (!run.active) return;
     try {
       while (true) {
-        const rec = abi.poll(1_000_000);
+        const rec = abi.poll(work);
         const code = rec.code;
         if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
         if (code === 0) break;
@@ -1758,8 +1768,11 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
       }
     } catch (err) {
       if (run.live) {
-        run.error = err.message; // reported by the Cancelled terminal
+        run.error = err.message;
         retire("abort");
+        // A decoder error after consuming AnalysisDone leaves no session
+        // terminal for cancelActive to deliver.
+        if (kind === "analysis" && run.live) run.to("failed", {message:err.message});
       } else fail(err.message);
     }
   };
@@ -1963,7 +1976,7 @@ function restoreContext(restoring) {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats},
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours},
     ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }

@@ -608,6 +608,7 @@ export class RastergeistClient {
     this.lastRenderOpts = null;
     this._seriesIr = null;
     this._supportsZonalStats = false;
+    this._supportsContours = false;
     this.lastStyle = {};
     // The latest render, as one record (replaced on every submit; see `_beginRender`):
     //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
@@ -645,6 +646,7 @@ export class RastergeistClient {
   /** Latest worker WebGL context state ("active", "lost", "restoring", "failed"), or null before any report. */
   get contextState() { return this._contextState; }
   /** Whether the initialized worker supports polygon statistics. */
+  get supportsContours() { return this._supportsContours; }
   get supportsZonalStats() { return this._supportsZonalStats; }
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
@@ -790,6 +792,7 @@ export class RastergeistClient {
     if (this._decodeBridge.handle(m,this._worker)) return;
     if (m.type === "ready") {
       this._supportsZonalStats = m.capabilities?.zonalStats === true;
+      this._supportsContours = m.capabilities?.contours === true;
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
       // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()
@@ -1495,12 +1498,19 @@ export class RastergeistClient {
   }
 
   /** Exact polygon coverage on the source grid. Supersedes the current worker query. */
-  async zonalStats(opts) {
+  zonalStats(opts) { return this._analysis("zonal", opts); }
+  contours(opts) { return this._analysis("contours", opts); }
+  isobands(opts) { return this._analysis("isobands", opts); }
+  polygonize(opts) { return this._analysis("polygonize", opts); }
+
+  async _analysis(operation, opts) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
-    if (!this.supportsZonalStats) throw new Error("Unsupported zonalStats: WASM lacks zonal-stats. Initialize with { analysis: true }");
+    const zonal = operation === "zonal";
+    if (!zonal && !this.supportsContours) throw new Error(`Unsupported ${operation}: WASM lacks contours. Initialize with { analysis: true }`);
+    if (zonal && !this.supportsZonalStats) throw new Error("Unsupported zonalStats: WASM lacks zonal-stats. Initialize with { analysis: true }");
     const {signal, timeoutMs = 20000} = opts;
     signal?.throwIfAborted();
-    const msg = zonalRequest(opts);
+    const msg = zonal ? zonalRequest(opts) : vectorRequest(operation, opts);
     this.cancelPendingRender();
     this._lastKey = null;
     this._restyles = [];
@@ -1514,7 +1524,7 @@ export class RastergeistClient {
       };
       const abort = () => cancel(signal.reason);
       const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
-        ? setTimeout(() => cancel(new Error("zonalStats() timed out")), timeoutMs) : null;
+        ? setTimeout(() => cancel(new Error(`${zonal ? "zonalStats" : operation}() timed out`)), timeoutMs) : null;
       const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
@@ -1626,13 +1636,46 @@ export class RastergeistClient {
 }
 
 
+function analysisIR({inputs, formula, env, irBytes}) {
+  if (!Array.isArray(inputs) || !inputs.length || inputs.length > MAX_SOURCES ||
+      inputs.some(i => typeof i?.url !== "string" || !i.url || !Number.isInteger(i.band ?? 0) || i.band < 0 || i.band > 65535)) {
+    throw new TypeError("Invalid analysis inputs");
+  }
+  if (formula != null || irBytes == null) {
+    const bands = Object.fromEntries(inputs.map((_, i) => [`b${i}`, i]));
+    irBytes = compileFormula(formula ?? "b0", {...bands, ...env});
+  }
+  if (!(irBytes instanceof Uint8Array) || !irBytes.length) throw new TypeError("Expected expression IR bytes");
+  return irBytes;
+}
+
+function vectorRequest(operation, opts) {
+  const {inputs, sourceRevision, width, height, bounds, output = "geojson", tileBounds = bounds,
+    extent = 4096, buffer = 64, layer = operation === "polygonize" ? "classes" : operation,
+    resample = "nearest"} = opts;
+  const classes = operation === "polygonize";
+  const validBounds = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) &&
+    b[0] < b[2] && b[1] < b[3] && Number.isFinite(b[2]-b[0]) && Number.isFinite(b[3]-b[1]);
+  if (!validBounds(bounds) || ![width,height].every(n => Number.isInteger(n) && n >= (classes ? 1 : 2) && n <= 4096))
+    throw new RangeError("Invalid vector bounds or dimensions (max 4096 per side)");
+  if (resample !== "nearest" && (classes || resample !== "bilinear"))
+    throw new RangeError(classes ? "polygonize requires nearest sampling" : "Invalid resample mode");
+  if (!["mvt","geojson"].includes(output)) throw new RangeError("Invalid vector output");
+  if (output === "mvt" && (!validBounds(tileBounds) || typeof layer !== "string" || !layer ||
+      new TextEncoder().encode(layer).length > 256 || !Number.isInteger(extent) || extent < 1 ||
+      !Number.isInteger(buffer) || buffer < 0 || extent + buffer >= 2**30)) throw new RangeError("Invalid MVT options");
+  const levels = classes ? [] : operation === "contours" ? opts.levels : opts.breaks;
+  if (!Array.isArray(levels) || levels.length < (classes ? 0 : operation === "contours" ? 1 : 2) ||
+      levels.length > 256 || Array.from(levels).some((z,i) => !Number.isFinite(z) || (i && z <= levels[i-1])))
+    throw new RangeError("Expected finite strictly increasing levels or breaks (max 256)");
+  return {type:"analysis", operation, inputs, sourceRevision, irBytes:analysisIR(opts), width, height,
+    bounds, output, tileBounds, layer, extent, buffer, levels, resample:normalizeResample(resample)};
+}
+
 // Cumulative polygon ends count rings. Ring ends count XY pairs.
 function zonalRequest({inputs, geometry, geometryCrs = "EPSG:4326", weighting = "area",
     ifd = 0, quantiles = [], formula, env, irBytes, sourceRevision}) {
-  if (!Array.isArray(inputs) || !inputs.length || inputs.length > MAX_SOURCES ||
-      inputs.some(i => typeof i?.url !== "string" || !i.url || !Number.isInteger(i.band ?? 0) || i.band < 0 || i.band > 65535)) {
-    throw new TypeError("Invalid zonalStats inputs");
-  }
+  irBytes = analysisIR({inputs, formula, env, irBytes});
   const crs = ["source", "EPSG:4326", "EPSG:3857"].indexOf(geometryCrs);
   const weight = ["area", "coverage"].indexOf(weighting);
   if (crs < 0 || weight < 0 || !Number.isInteger(ifd) || ifd < 0 || ifd > 65535) {
@@ -1661,11 +1704,6 @@ function zonalRequest({inputs, geometry, geometryCrs = "EPSG:4326", weighting = 
     }
     polygonEnds.push(ringEnds.length);
   }
-  if (formula != null || irBytes == null) {
-    const bands = Object.fromEntries(inputs.map((_, i) => [`b${i}`, i]));
-    irBytes = compileFormula(formula ?? "b0", {...bands, ...env});
-  }
-  if (!(irBytes instanceof Uint8Array) || !irBytes.length) throw new TypeError("Expected expression IR bytes");
   return {type:"analysis", operation:"zonal", inputs, sourceRevision, irBytes, ifd, crs, weighting:weight,
     polygonEnds, ringEnds, coordinates, quantiles};
 }

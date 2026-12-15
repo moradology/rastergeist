@@ -50,7 +50,7 @@ cmaps = { git = "https://github.com/moradology/cmaps", rev = "98d1eba" }
 cog-header = { git = "https://github.com/moradology/cog-header", rev = "46525f1" }
 cogzilla-raster = "0.15"
 exactcover = { git = "https://github.com/moradology/exactcover", rev = "0b01f99", default-features = false }
-isoline = { git = "https://github.com/moradology/isoline", rev = "df5e72d" }
+isoline = { git = "https://github.com/moradology/isoline", rev = "d7580c2" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 rastermath = { git = "https://github.com/moradology/rastermath", rev = "ef1fcba" }
 cogzilla-tiff = { version = "0.15", default-features = false }
@@ -75,7 +75,7 @@ ruzstd = { path = "vendor/ruzstd" }
 pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 pure-proj-core = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
 pure-proj-sensor = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-isoline = { git = "https://github.com/moradology/isoline", rev = "df5e72d" }
+isoline = { git = "https://github.com/moradology/isoline", rev = "d7580c2" }
 
 [profile.release]
 opt-level = 3

@@ -37,7 +37,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     AnalysisDone,
     OverviewBegin,
     OverviewBatchReady,
@@ -68,7 +68,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Self::AnalysisDone => 24,
             Self::OverviewBegin => 23,
             Self::OverviewBatchReady => 22,
@@ -96,7 +96,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             24 => Self::AnalysisDone,
             23 => Self::OverviewBegin,
             22 => Self::OverviewBatchReady,
@@ -141,7 +141,7 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
-    #[cfg(feature = "zonal-stats")]
+    #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     AnalysisDone {
         counters: [u64; 8],
         kind: u32,
@@ -330,7 +330,7 @@ impl PollRecord {
     /// If this record terminates a run, the terminal it represents.
     pub fn terminal(&self, kind: RunKind) -> Option<Terminal> {
         let outcome = match (&self.tag, &self.payload) {
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             (PollTag::AnalysisDone, _) => Outcome::Done,
             (PollTag::Done, _) => Outcome::Done,
             (PollTag::Failed | PollTag::GridMismatch, Payload::Failed { message }) => {
@@ -362,7 +362,7 @@ impl PollRecord {
             Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Payload::AnalysisDone { data, .. } => 72 + data.len(),
             Payload::Done(d) => {
                 let extension = d.key_first != [0; 2];
@@ -514,7 +514,7 @@ impl PollRecord {
                 w.u64(*token);
                 w.u64(*len);
             }
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             Payload::AnalysisDone {
                 counters,
                 kind,
@@ -729,7 +729,7 @@ impl PollRecord {
                     decode_paths,
                 })
             }
-            #[cfg(feature = "zonal-stats")]
+            #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             PollTag::AnalysisDone => {
                 let mut counters = [0; 8];
                 for c in &mut counters {
@@ -737,12 +737,23 @@ impl PollRecord {
                 }
                 let kind = r.u32()?;
                 let n = r.u32()? as usize;
-                let max_bytes = 80 + 8 * rg_exec::analysis::MAX_QUANTILES;
-                if kind != 0 || !(80..=max_bytes).contains(&n) || !n.is_multiple_of(8) {
+                let valid = match kind {
+                    #[cfg(feature = "zonal-stats")]
+                    0 => {
+                        (80..=80 + 8 * rg_exec::analysis::MAX_QUANTILES).contains(&n)
+                            && n.is_multiple_of(8)
+                    }
+                    #[cfg(feature = "contours")]
+                    1 => (20..=rg_exec::analysis::MAX_VECTOR_BYTES).contains(&n),
+                    #[cfg(feature = "contours")]
+                    2 => (1..=rg_exec::analysis::MAX_VECTOR_BYTES).contains(&n),
+                    _ => false,
+                };
+                if !valid {
                     return Err(WireError::BadPayload);
                 }
                 let data = r.take(n)?.to_vec();
-                if r.at != body.len() {
+                if pad8(r.at) != body.len() || body[r.at..].iter().any(|&b| b != 0) {
                     return Err(WireError::BadPayload);
                 }
                 Payload::AnalysisDone {
@@ -769,40 +780,128 @@ impl PollRecord {
     }
 }
 
-#[cfg(feature = "zonal-stats")]
+#[cfg(any(feature = "zonal-stats", feature = "contours"))]
 impl PollRecord {
     pub(crate) fn analysis(
         query: QueryId,
         counters: [u64; 8],
         result: rg_exec::analysis::AnalysisResult,
     ) -> Self {
-        let rg_exec::analysis::AnalysisResult::Zonal(s) = result;
-        let mut data = Vec::with_capacity(80 + s.quantiles.len() * 8);
-        for value in [
-            s.min,
-            s.max,
-            s.mean,
-            s.std,
-            Some(s.sum),
-            Some(s.count),
-            s.area_m2,
-            Some(s.valid_pixels),
-            Some(s.masked_pixels),
-            Some(s.valid_percent),
-        ]
-        .into_iter()
-        .chain(s.quantiles)
-        {
-            data.extend_from_slice(&value.unwrap_or(f64::NAN).to_le_bytes());
-        }
+        use rg_exec::analysis::AnalysisResult;
+        let (kind, data) = match result {
+            #[cfg(feature = "contours")]
+            AnalysisResult::Vector(v) => vector_record(v),
+            #[cfg(feature = "zonal-stats")]
+            AnalysisResult::Zonal(s) => {
+                let mut data = Vec::with_capacity(80 + s.quantiles.len() * 8);
+                for value in [
+                    s.min,
+                    s.max,
+                    s.mean,
+                    s.std,
+                    Some(s.sum),
+                    Some(s.count),
+                    s.area_m2,
+                    Some(s.valid_pixels),
+                    Some(s.masked_pixels),
+                    Some(s.valid_percent),
+                ]
+                .into_iter()
+                .chain(s.quantiles)
+                {
+                    data.extend_from_slice(&value.unwrap_or(f64::NAN).to_le_bytes());
+                }
+                (0, data)
+            }
+        };
         Self {
             query: query.0,
             tag: PollTag::AnalysisDone,
             payload: Payload::AnalysisDone {
                 counters,
-                kind: 0,
+                kind,
                 data,
             },
         }
     }
+}
+
+/// Geometry payload: operation, counts, typed properties, three cumulative
+/// offsets and XY pairs. A line is one part with one path. MVT bypasses this.
+#[cfg(feature = "contours")]
+fn vector_record(v: rg_exec::analysis::VectorResult) -> (u32, Vec<u8>) {
+    use rg_exec::analysis::VectorResult;
+    use rg_kernel::contour::Features;
+    let features = match v {
+        VectorResult::Mvt(bytes) => return (2, bytes),
+        VectorResult::Geometry(g) => g,
+    };
+    let mut data = vec![0; 20];
+    let mut ends = Vec::new();
+    let mut parts = Vec::new();
+    let mut rings = Vec::new();
+    let mut xy = Vec::new();
+    let mut path = |line: Vec<[f64; 2]>| {
+        xy.extend(line);
+        rings.push(xy.len() as u32);
+        rings.len() as u32
+    };
+    let tag = match features {
+        Features::Contours(lines) => {
+            for line in lines {
+                data.extend(line.level.to_le_bytes());
+                for l in line.lines {
+                    parts.push(path(l));
+                }
+                ends.push(parts.len() as u32);
+            }
+            1u32
+        }
+        polygons => {
+            let mut add = |polys: Vec<rg_kernel::contour::Polygon>| {
+                for polygon in polys {
+                    let mut end = path(polygon.exterior);
+                    for hole in polygon.holes {
+                        end = path(hole);
+                    }
+                    parts.push(end);
+                }
+                ends.push(parts.len() as u32);
+            };
+            match polygons {
+                Features::Isobands(v) => {
+                    for f in v {
+                        data.extend(f.lower.to_le_bytes());
+                        data.extend(f.upper.to_le_bytes());
+                        add(f.polygons);
+                    }
+                    2
+                }
+                Features::Classes(v) => {
+                    for f in v {
+                        data.extend(f.class.to_le_bytes());
+                        add(f.polygons);
+                    }
+                    3
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    for (dst, n) in data[..20].chunks_exact_mut(4).zip([
+        tag,
+        ends.len() as u32,
+        parts.len() as u32,
+        rings.len() as u32,
+        xy.len() as u32,
+    ]) {
+        dst.copy_from_slice(&n.to_le_bytes());
+    }
+    for end in ends.into_iter().chain(parts).chain(rings) {
+        data.extend(end.to_le_bytes());
+    }
+    for n in xy.into_iter().flatten() {
+        data.extend(n.to_le_bytes());
+    }
+    (1, data)
 }

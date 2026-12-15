@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
 ./scripts/build-wasm.sh "$WASM"
 ANALYSIS="$(dirname "$WASM")/rg_analysis.wasm"
-./scripts/build-wasm.sh "$ANALYSIS" zonal-stats
+./scripts/build-wasm.sh "$ANALYSIS" zonal-stats,contours
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
@@ -64,6 +64,7 @@ w.write_text(ws)
 # Nested modules: every relative import of the shared Mercator math and the host/gl
 # submodules is cache-busted, and must exist (a renamed import fails the build here).
 for path, modules in [
+    (Path("dist/host/abi.js"), ["../geo/mercator.js"]),
     (Path("dist/host/gl_native.js"), ["./gl/overview.js", "../geo/mercator.js", "./gl/programs.js", "./gl/manifest_codec.js",
                                       "./gl/coverage.js", "./gl/pan_cache.js", "./gl/scene_geometry.js",
                                       "./gl/paged_view.js", "./gl/page_pool.js", "./gl/pass_context.js", "./gl/gl_scope.js"]),

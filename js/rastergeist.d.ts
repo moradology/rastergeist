@@ -213,6 +213,36 @@ export interface AnalysisOptions {
   timeoutMs?: number;
 }
 
+export interface VectorOptions extends AnalysisOptions {
+  /** EPSG:3857 pixel edges. */
+  bounds: Bounds3857;
+  width: number;
+  height: number;
+  resample?: "nearest" | "bilinear";
+  output?: "geojson" | "mvt";
+  /** MVT clipping bounds, defaulting to bounds. */
+  tileBounds?: Bounds3857;
+  layer?: string;
+  extent?: number;
+  buffer?: number;
+}
+export interface ContourOptions extends VectorOptions { levels: number[] }
+export interface IsobandOptions extends VectorOptions { breaks: number[] }
+export interface PolygonizeOptions extends VectorOptions { resample?: "nearest" }
+
+export interface VectorCollection<P, G extends "MultiLineString" | "MultiPolygon"> {
+  type: "FeatureCollection";
+  features: Array<{
+    type: "Feature";
+    id: number;
+    properties: P;
+    geometry: {type: G; coordinates: G extends "MultiLineString" ? number[][][] : number[][][][]};
+  }>;
+}
+export type ContourCollection = VectorCollection<{level: number}, "MultiLineString">;
+export type IsobandCollection = VectorCollection<{lower: number; upper: number}, "MultiPolygon">;
+export type ClassCollection = VectorCollection<{class: number}, "MultiPolygon">;
+
 export interface ZonalOptions extends AnalysisOptions {
   geometry: {type: "Polygon"; coordinates: number[][][]} | {type: "MultiPolygon"; coordinates: number[][][][]};
   geometryCrs?: "EPSG:4326" | "EPSG:3857" | "source";
@@ -570,6 +600,7 @@ export interface GpuProfile {
 }
 export interface Capabilities extends GpuProfile {
   zonalStats?: boolean;
+  contours?: boolean;
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
@@ -766,7 +797,7 @@ export interface RastergeistEventMap {
   progress: [ProgressMessage];
   firstPaint: [FirstPaintMessage];
   done: [DoneMessage];
-  analysisResult: [{ type: "analysisResult"; seq: number; result: ZonalStats; bytesFetched: number; httpGets: number }];
+  analysisResult: [{ type: "analysisResult"; seq: number; result: ZonalStats | ContourCollection | IsobandCollection | ClassCollection | Uint8Array; bytesFetched: number; httpGets: number }];
   /** The client's `mode` is already `"patches"` when this fires. */
   fallback: [FallbackMessage];
   error: [ErrorMessage];
@@ -971,6 +1002,16 @@ export declare class RastergeistClient {
   cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
+  readonly supportsContours: boolean;
+  contours(options: ContourOptions & {output: "mvt"}): Promise<Uint8Array>;
+  contours(options: ContourOptions & {output?: "geojson"}): Promise<ContourCollection>;
+  contours(options: ContourOptions): Promise<ContourCollection | Uint8Array>;
+  isobands(options: IsobandOptions & {output: "mvt"}): Promise<Uint8Array>;
+  isobands(options: IsobandOptions & {output?: "geojson"}): Promise<IsobandCollection>;
+  isobands(options: IsobandOptions): Promise<IsobandCollection | Uint8Array>;
+  polygonize(options: PolygonizeOptions & {output: "mvt"}): Promise<Uint8Array>;
+  polygonize(options: PolygonizeOptions & {output?: "geojson"}): Promise<ClassCollection>;
+  polygonize(options: PolygonizeOptions): Promise<ClassCollection | Uint8Array>;
   readonly supportsZonalStats: boolean;
   zonalStats(options: ZonalOptions): Promise<ZonalStats>;
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */

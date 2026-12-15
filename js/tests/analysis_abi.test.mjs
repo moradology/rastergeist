@@ -115,3 +115,106 @@ test("analysis terminal accepts 65536 quantiles and rejects one more", () => {
   assert.equal(decodePoll(record(65536)).result.quantiles.length, 65536);
   assert.throws(() => decodePoll(record(65537)), /Invalid zonal statistics record/);
 });
+
+test("vector grid and output validation before supersession", t=>{
+  const {abi,run}=engine(t);
+  assert.equal(abi.supportsContours,true);
+  const vector={operation:"contours",bounds:[0,0,128,128],width:128,height:128,levels:[63.5]};
+  const query=abi.submit("probe",{sources:[1]});
+  for (const bad of [{levels:[]},{levels:[NaN]},{levels:[2,1]},{width:4097},{height:0},
+    {operation:"isobands"},{output:"mvt",extent:0},{output:"mvt",layer:""},{resample:2}]) {
+    assert.throws(()=>abi.submit("analysis",{...args,...vector,...bad}));
+  }
+  assert.equal(abi.poll(1e6).query,query);
+  const raster=buildRegisteredTiff128(x=>x);
+  const r=engine(t).run(raster,vector);
+  assert.equal(r.result.features[0].geometry.coordinates[0].length,128);
+  const bytes=engine(t).run(raster,{...vector,output:"mvt"}).result;
+  assert.ok(bytes instanceof Uint8Array);
+});
+
+// Independent protobuf reader for the numeric MVT subset emitted here.
+function varints(bytes) {
+  let i=0;
+  const next=()=>{
+    let v=0, scale=1;
+    for (;;) {
+      assert.ok(i<bytes.length);
+      const b=bytes[i++];
+      v+=(b&127)*scale;
+      if (!(b&128)) return v;
+      scale*=128;
+    }
+  };
+  return {next, more:()=>i<bytes.length, take(n) {
+    assert.ok(i+n<=bytes.length);
+    i+=n;
+    return bytes.subarray(i-n,i);
+  }};
+}
+function fields(bytes) {
+  const r=varints(bytes), out={};
+  while (r.more()) {
+    const key=r.next(), wire=key&7;
+    assert.ok([0,1,2].includes(wire));
+    const value=wire===0?r.next():wire===2?r.take(r.next()):
+      new DataView(r.take(8).slice().buffer).getFloat64(0,true);
+    (out[key>>3]??=[]).push(value);
+  }
+  return out;
+}
+const zigzag=v=>(v&1)?-(v+1)/2:v/2;
+function tile(bytes, layer, extent=4096) {
+  const layers=fields(bytes)[3];
+  assert.equal(layers.length,1);
+  const l=fields(layers[0]), text=b=>new TextDecoder().decode(b);
+  assert.deepEqual([text(l[1][0]),l[15][0],l[5][0]],[layer,2,extent]);
+  const keys=l[3].map(text), values=l[4].map(b=>{
+    const v=fields(b);
+    return v[3]?.[0] ?? v[4]?.[0] ?? zigzag(v[6][0]);
+  });
+  return l[2].map(b=>{
+    const f=fields(b), tags=varints(f[2][0]), g=varints(f[4][0]);
+    const props={}, paths=[];
+    while (tags.more()) props[keys[tags.next()]]=values[tags.next()];
+    let x=0,y=0;
+    while (g.more()) {
+      const word=g.next(), op=word&7, n=word>>>3;
+      assert.ok(n>0 && [1,2,7].includes(op));
+      if (op===1) { assert.equal(n,1); paths.push([]); }
+      if (op===7) { assert.equal(n,1); paths.at(-1).push(paths.at(-1)[0]); continue; }
+      for(let j=0;j<n;j++) paths.at(-1).push([x+=zigzag(g.next()), y+=zigzag(g.next())]);
+    }
+    return {id:f[1][0], type:f[3][0], props, paths};
+  });
+}
+const area2=ring=>ring.slice(1).reduce((s,[x,y],i)=>s+ring[i][0]*y-ring[i][1]*x,0);
+
+test("MVT 2.1 lines and bands agree with native bytes and analytical tile coordinates",t=>{
+  const {run}=engine(t);
+  const grid={bounds:[0,0,2,2],width:2,height:2,output:"mvt",tileBounds:[0.5,0.5,1.5,1.5],buffer:0};
+  const raster=buildRegisteredTiff128(x=>10*x);
+  const lines={...grid,operation:"contours",levels:[5]};
+  const bytes=run(raster,lines).result;
+  assert.equal(Buffer.from(bytes).toString("hex"),"1a3678020a08636f6e746f75727312130801120200001802220909802080400a00ff3f1a056c6576656c2209190000000000001440288020");
+  assert.deepEqual(tile(bytes,"contours"),[{id:1,type:2,props:{level:5},paths:[[[2048,4096],[2048,0]]]}]);
+  const bands=run(raster,{...grid,operation:"isobands",breaks:[2,8]}).result;
+  assert.equal(Buffer.from(bands).toString("hex"),"1a5078020a0869736f62616e6473121b08011204000001011803220f09e60c001ab42600008040b326000f1a056c6f7765721a05757070657222091900000000000000402209190000000000002040288020");
+  assert.deepEqual(tile(bands,"isobands"),[{id:1,type:3,props:{lower:2,upper:8},
+    paths:[[[819,0],[3277,0],[3277,4096],[819,4096],[819,0]]]}]);
+  const clipped=run(raster,{...lines,layer:"halo",tileBounds:[0.75,0.75,1.25,1.25],extent:256,buffer:8}).result;
+  assert.deepEqual(tile(clipped,"halo",256)[0].paths,[[[128,264],[128,-8]]]);
+});
+
+test("MVT signed classes, hole ownership and Y-down winding",t=>{
+  const {run}=engine(t);
+  const raster=buildRegisteredTiff128((x,y)=>x===1&&y===126?255:2,"u8",255);
+  const bytes=run(raster,{operation:"polygonize",bounds:[0,0,4,4],width:4,height:4,
+    ir:compileFormula("b0 - 5",{b0:0}),output:"mvt",extent:4,buffer:0}).result;
+  const features=tile(bytes,"classes",4);
+  assert.equal(features.length,1);
+  const [{id,type,props,paths}]=features;
+  assert.deepEqual([id,type,props],[1,3,{class:-3}]);
+  assert.deepEqual(paths.map(area2),[32,-2]);
+  assert.ok(paths[1].every(([x,y])=>x>=1&&x<=2&&y>=2&&y<=3));
+});
