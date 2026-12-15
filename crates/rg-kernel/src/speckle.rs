@@ -182,8 +182,7 @@ fn exact_sum_finish(partials: &[f64]) -> f64 {
         hi = x + y;
         let lo = y - (hi - x);
         if lo != 0.0 {
-            if n > 0
-                && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
+            if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
             {
                 let y2 = lo * 2.0;
                 let x2 = hi + y2;
@@ -255,7 +254,8 @@ fn direct_window_moments_1d_with_buf(window: &[f32], partials: &mut Vec<f64>) ->
 /// Compute exact direct-window [`LocalMoments`] for a 2D `(2r+1) × (2r+1)` window centered at
 /// `(center_x, center_y)` in `plane` (row stride `padded_w`), using Shewchuk exact summation.
 ///
-/// Non-finite samples are ignored.
+/// Non-finite samples are ignored. Returns empty (`count = 0`, `NaN`) if the window lies outside
+/// `plane` or `padded_w == 0`.
 pub fn direct_window_moments_2d(
     plane: &[f32],
     padded_w: usize,
@@ -263,6 +263,49 @@ pub fn direct_window_moments_2d(
     center_y: usize,
     radius: Radius,
 ) -> LocalMoments {
+    let r = radius.get();
+    if padded_w == 0 || center_x < r || center_y < r {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    }
+    let Some(x1) = center_x.checked_add(r) else {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    };
+    let Some(y1) = center_y.checked_add(r) else {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    };
+    if x1 >= padded_w {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    }
+    let Some(max_idx) = y1.checked_mul(padded_w).and_then(|o| o.checked_add(x1)) else {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    };
+    if max_idx >= plane.len() {
+        return LocalMoments {
+            count: 0,
+            mean: f64::NAN,
+            variance: f64::NAN,
+        };
+    }
     let mut partials = Vec::new();
     direct_window_moments_2d_with_buf(plane, padded_w, center_x, center_y, radius, &mut partials)
 }
@@ -325,8 +368,11 @@ fn direct_window_moments_2d_with_buf(
 /// With equivalent number of looks `L = looks.get()`, speckle variance factor `C_u^2 = 1 / L`:
 /// - If `center` is non-finite or `moments` is invalid/empty, returns `f64::NAN`.
 /// - If `variance <= mean^2 / L` (homogeneous / constant), weight is `0` and returns `mean`.
-/// - Otherwise `weight = ((variance - mean^2 / L) / variance).clamp(0.0, 1.0)`:
-///   returns `center` if `weight >= 1.0`, else `mean + weight * (center - mean)`.
+/// - Otherwise `q = (mean^2 / L) / variance` (`w = 1 - q`):
+///   - When `q == 0.0`, returns `center`.
+///   - When `q < 0.5` (`w > 0.5`), uses the complementary form `center + q * (mean - center)`
+///     to preserve small residuals when `w` approaches `1`.
+///   - Otherwise uses `mean + ((variance - sigma_u2) / variance) * (center - mean)`.
 #[inline]
 pub fn lee_sample_f64(center: f64, moments: LocalMoments, looks: Looks) -> f64 {
     if !center.is_finite()
@@ -342,10 +388,13 @@ pub fn lee_sample_f64(center: f64, moments: LocalMoments, looks: Looks) -> f64 {
     if var <= sigma_u2 || var == 0.0 {
         return mu;
     }
-    let weight = ((var - sigma_u2) / var).clamp(0.0, 1.0);
-    if weight >= 1.0 {
+    let q = sigma_u2 / var;
+    if q == 0.0 {
         center
+    } else if q < 0.5 {
+        center + q * (mu - center)
     } else {
+        let weight = ((var - sigma_u2) / var).clamp(0.0, 1.0);
         mu + weight * (center - mu)
     }
 }
@@ -395,20 +444,7 @@ pub fn gamma_map_sample_f64(center: f64, moments: LocalMoments, looks: Looks) ->
 
     if mu > 0.0 && center >= 0.0 {
         let alpha = (1.0 + cu2) / (ci2 - cu2);
-        let b = alpha - l - 1.0;
-        let mu_b = mu * b;
-        let disc = (mu_b * mu_b + 4.0 * alpha * l * mu * center).max(0.0);
-        let sqrt_disc = disc.sqrt();
-        if b >= 0.0 {
-            (mu_b + sqrt_disc) / (2.0 * alpha)
-        } else {
-            let denom = sqrt_disc - mu_b;
-            if denom > 0.0 {
-                (2.0 * l * mu * center) / denom
-            } else {
-                mu
-            }
-        }
+        gamma_map_hetero_root(center, mu, alpha, l)
     } else {
         lee_sample_f64(center, moments, looks)
     }
@@ -429,6 +465,16 @@ struct RollingAcc {
     sq_err: f64,
 }
 
+/// Conservative uncertainty interval around rolling-window [`LocalMoments`].
+#[derive(Debug, Clone, Copy)]
+struct MomentsInterval {
+    moments: LocalMoments,
+    mean_lo: f64,
+    mean_hi: f64,
+    var_lo: f64,
+    var_hi: f64,
+}
+
 impl RollingAcc {
     #[inline]
     fn add_sample(&mut self, v: f32) {
@@ -445,8 +491,8 @@ impl RollingAcc {
             neumaier_add(&mut self.sum, &mut self.sum_c, x);
             self.sum_abs += ax;
             neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, x2);
-            self.err += f64::EPSILON * ax;
-            self.sq_err += f64::EPSILON * x2;
+            self.err += f64::EPSILON * (self.sum.abs() + ax);
+            self.sq_err += f64::EPSILON * (self.sum_sq.abs() + x2);
         }
     }
 
@@ -465,8 +511,8 @@ impl RollingAcc {
             neumaier_add(&mut self.sum, &mut self.sum_c, -x);
             self.sum_abs = (self.sum_abs - ax).max(0.0);
             neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, -x2);
-            self.err += f64::EPSILON * ax;
-            self.sq_err += f64::EPSILON * x2;
+            self.err += f64::EPSILON * (self.sum.abs() + ax);
+            self.sq_err += f64::EPSILON * (self.sum_sq.abs() + x2);
         }
     }
 
@@ -493,8 +539,8 @@ impl RollingAcc {
         self.sum_abs += sum_abs;
         neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, sum_sq);
         neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, sum_sq_c);
-        self.err += err + f64::EPSILON * sum_abs;
-        self.sq_err += sq_err + f64::EPSILON * (sum_sq + sum_sq_c).abs();
+        self.err += err + f64::EPSILON * (self.sum.abs() + sum_abs);
+        self.sq_err += sq_err + f64::EPSILON * (self.sum_sq.abs() + (sum_sq + sum_sq_c).abs());
     }
 
     #[inline]
@@ -520,21 +566,28 @@ impl RollingAcc {
         self.sum_abs = (self.sum_abs - sum_abs).max(0.0);
         neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, -sum_sq);
         neumaier_add(&mut self.sum_sq, &mut self.sum_sq_c, -sum_sq_c);
-        self.err += err + f64::EPSILON * sum_abs;
-        self.sq_err += sq_err + f64::EPSILON * (sum_sq + sum_sq_c).abs();
+        self.err += err + f64::EPSILON * (self.sum.abs() + sum_abs);
+        self.sq_err += sq_err + f64::EPSILON * (self.sum_sq.abs() + (sum_sq + sum_sq_c).abs());
     }
 
-    /// Attempt to extract well-conditioned [`LocalMoments`] from rolling state.
+    /// Attempt to extract well-conditioned [`MomentsInterval`] from rolling state.
     ///
     /// Returns `None` whenever any cancellation, sign-mixing, non-finite, negative-variance, or
     /// accumulated error condition requires exact direct-window recomputation.
     #[inline]
-    fn try_moments(&self) -> Option<LocalMoments> {
+    fn try_moments_interval(&self) -> Option<MomentsInterval> {
         if self.count == 0 {
-            return Some(LocalMoments {
+            let m = LocalMoments {
                 count: 0,
                 mean: f64::NAN,
                 variance: f64::NAN,
+            };
+            return Some(MomentsInterval {
+                moments: m,
+                mean_lo: f64::NAN,
+                mean_hi: f64::NAN,
+                var_lo: f64::NAN,
+                var_hi: f64::NAN,
             });
         }
         // Mixed-sign windows always take exact direct-window fallback to guarantee bit-exact
@@ -583,37 +636,194 @@ impl RollingAcc {
             return None;
         }
 
-        Some(LocalMoments {
-            count: self.count,
-            mean,
-            variance: raw_var,
+        let s_err = self.err + 4.0 * f64::EPSILON * (abs_s + self.sum_abs);
+        let mean_err = s_err / n + 2.0 * f64::EPSILON * mean.abs();
+        let mean_lo = mean - mean_err;
+        let mean_hi = mean + mean_err;
+
+        let s_sq_err = self.sq_err + 4.0 * f64::EPSILON * s_sq.abs();
+        let e_x2_err = s_sq_err / n + 2.0 * f64::EPSILON * e_x2.abs();
+
+        let m_abs_lo = if mean_lo <= 0.0 && mean_hi >= 0.0 {
+            0.0
+        } else {
+            mean_lo.abs().min(mean_hi.abs())
+        };
+        let m_abs_hi = mean_lo.abs().max(mean_hi.abs());
+        let mean_sq_lo = m_abs_lo * m_abs_lo * (1.0 - 2.0 * f64::EPSILON);
+        let mean_sq_hi = m_abs_hi * m_abs_hi * (1.0 + 2.0 * f64::EPSILON);
+
+        let var_lo = ((e_x2 - e_x2_err) - mean_sq_hi - 4.0 * f64::EPSILON * e_x2).max(0.0);
+        let var_hi = (e_x2 + e_x2_err) - mean_sq_lo + 4.0 * f64::EPSILON * e_x2;
+        if !(mean_lo.is_finite() && mean_hi.is_finite() && var_lo.is_finite() && var_hi.is_finite())
+        {
+            return None;
+        }
+
+        Some(MomentsInterval {
+            moments: LocalMoments {
+                count: self.count,
+                mean,
+                variance: raw_var,
+            },
+            mean_lo,
+            mean_hi,
+            var_lo,
+            var_hi,
         })
+    }
+
+    #[inline]
+    fn try_moments(&self) -> Option<LocalMoments> {
+        self.try_moments_interval().map(|iv| iv.moments)
     }
 }
 
-/// Returns `true` if `y` is close enough to an `f32` halfway rounding boundary that a small
-/// `f64` rolling difference could flip the rounded `f32` LSB across tile/strip partitions.
+/// Attempt to evaluate Lee on a rolling [`MomentsInterval`] with guaranteed `f32` bit-exactness.
+///
+/// Returns `Some(val_f32)` only when the conservative output interval `[out_lo, out_hi]` does not
+/// straddle the homogeneous threshold and rounds to a single unique `f32` bit pattern.
 #[inline]
-fn near_f32_midpoint(y: f64) -> bool {
-    if !y.is_finite() || y == 0.0 {
-        return false;
+fn try_lee_fast_f32(center: f64, iv: MomentsInterval, looks: Looks) -> Option<f32> {
+    if iv.moments.count == 0 {
+        return Some(f32::NAN);
     }
-    let yf = y as f32;
-    if !yf.is_finite() {
-        return true;
-    }
-    let diff = (y - f64::from(yf)).abs();
-    // Distance from y to the nearest f32 is at most 0.5 ULP; flag if within 1e-6 of that midpoint.
-    let next = if y >= f64::from(yf) {
-        yf.next_up()
+    let m_abs_lo = if iv.mean_lo <= 0.0 && iv.mean_hi >= 0.0 {
+        0.0
     } else {
-        yf.next_down()
+        iv.mean_lo.abs().min(iv.mean_hi.abs())
     };
-    if !next.is_finite() {
-        return true;
+    let m_abs_hi = iv.mean_lo.abs().max(iv.mean_hi.abs());
+    let l = looks.get();
+    let sigma_u2_lo = (m_abs_lo * m_abs_lo / l) * (1.0 - 4.0 * f64::EPSILON);
+    let sigma_u2_hi = (m_abs_hi * m_abs_hi / l) * (1.0 + 4.0 * f64::EPSILON);
+
+    let (out_lo, out_hi) = if iv.var_hi <= sigma_u2_lo {
+        // Strictly homogeneous: output = mean.
+        (iv.mean_lo, iv.mean_hi)
+    } else if iv.var_lo > sigma_u2_hi && iv.var_lo > 0.0 {
+        // Strictly active: q = sigma_u2 / var in [q_lo, q_hi] subset [0, 1).
+        let q_lo = ((sigma_u2_lo / iv.var_hi) * (1.0 - 4.0 * f64::EPSILON)).clamp(0.0, 1.0);
+        let q_hi = ((sigma_u2_hi / iv.var_lo) * (1.0 + 4.0 * f64::EPSILON)).clamp(0.0, 1.0);
+        if q_hi >= 1.0 {
+            return None;
+        }
+        // Bilinear in (q, mu): extrema lie at the 4 corners of [q_lo, q_hi] x [mean_lo, mean_hi].
+        let eval_corner = |q: f64, mu: f64| -> f64 {
+            if q < 0.5 {
+                center + q * (mu - center)
+            } else {
+                mu + (1.0 - q) * (center - mu)
+            }
+        };
+        let c0 = eval_corner(q_lo, iv.mean_lo);
+        let c1 = eval_corner(q_lo, iv.mean_hi);
+        let c2 = eval_corner(q_hi, iv.mean_lo);
+        let c3 = eval_corner(q_hi, iv.mean_hi);
+        let lo = c0.min(c1).min(c2).min(c3);
+        let hi = c0.max(c1).max(c2).max(c3);
+        let scale = lo.abs().max(hi.abs()).max(center.abs()).max(m_abs_hi);
+        let margin = 16.0 * f64::EPSILON * scale;
+        (lo - margin, hi + margin)
+    } else {
+        // Straddles var == sigma_u2 threshold or var_lo == 0: fall back to exact.
+        return None;
+    };
+
+    if !(out_lo.is_finite() && out_hi.is_finite()) {
+        return None;
     }
-    let half_ulp = 0.5 * (f64::from(next) - f64::from(yf)).abs();
-    half_ulp > 0.0 && (half_ulp - diff).abs() <= 1e-6 * half_ulp
+    let f_lo = out_lo as f32;
+    let f_hi = out_hi as f32;
+    if f_lo.to_bits() == f_hi.to_bits() {
+        Some(f_lo)
+    } else {
+        None
+    }
+}
+
+/// Evaluate the positive-intensity Gamma-MAP heterogeneous root for `(center, mu, alpha, l)`.
+#[inline]
+fn gamma_map_hetero_root(center: f64, mu: f64, alpha: f64, l: f64) -> f64 {
+    let b = alpha - l - 1.0;
+    let mu_b = mu * b;
+    let disc = (mu_b * mu_b + 4.0 * alpha * l * mu * center).max(0.0);
+    let sqrt_disc = disc.sqrt();
+    if b >= 0.0 {
+        (mu_b + sqrt_disc) / (2.0 * alpha)
+    } else {
+        let denom = sqrt_disc - mu_b;
+        if denom > 0.0 {
+            (2.0 * l * mu * center) / denom
+        } else {
+            mu
+        }
+    }
+}
+
+/// Attempt to evaluate Gamma-MAP on a rolling [`MomentsInterval`] with guaranteed `f32`
+/// bit-exactness and zero threshold misclassification.
+#[inline]
+fn try_gamma_map_fast_f32(center: f64, iv: MomentsInterval, looks: Looks) -> Option<f32> {
+    if iv.moments.count == 0 {
+        return Some(f32::NAN);
+    }
+    // Require strictly positive mean/variance interval and non-negative center on the fast path.
+    if iv.mean_lo <= 0.0 || iv.var_lo <= 0.0 || center < 0.0 {
+        return None;
+    }
+    let l = looks.get();
+    let cu2 = 1.0 / l;
+    let cmax2 = 2.0 / l;
+
+    let ci_sq_lo = (iv.var_lo / (iv.mean_hi * iv.mean_hi)) * (1.0 - 4.0 * f64::EPSILON);
+    let ci_sq_hi = (iv.var_hi / (iv.mean_lo * iv.mean_lo)) * (1.0 + 4.0 * f64::EPSILON);
+
+    if ci_sq_hi < cu2 {
+        // Strictly homogeneous: output = mean.
+        let f_lo = iv.mean_lo as f32;
+        let f_hi = iv.mean_hi as f32;
+        if f_lo.to_bits() == f_hi.to_bits() {
+            return Some(f_lo);
+        }
+        return None;
+    }
+    if ci_sq_lo > cmax2 {
+        // Strictly strong target: output = center (exact, zero moment sensitivity).
+        return Some(center as f32);
+    }
+    if ci_sq_lo <= cu2 || ci_sq_hi >= cmax2 {
+        // Uncertainty interval overlaps cu2 (1/L) or cmax2 (2/L): must use exact moments.
+        return None;
+    }
+
+    // Strictly heterogeneous: cu2 < ci_sq_lo <= ci_sq_hi < cmax2.
+    let alpha_lo = ((1.0 + cu2) / (ci_sq_hi - cu2)) * (1.0 - 4.0 * f64::EPSILON);
+    let alpha_hi = ((1.0 + cu2) / (ci_sq_lo - cu2)) * (1.0 + 4.0 * f64::EPSILON);
+    if !(alpha_lo.is_finite() && alpha_hi.is_finite() && alpha_lo > 0.0) {
+        return None;
+    }
+
+    let c0 = gamma_map_hetero_root(center, iv.mean_lo, alpha_lo, l);
+    let c1 = gamma_map_hetero_root(center, iv.mean_lo, alpha_hi, l);
+    let c2 = gamma_map_hetero_root(center, iv.mean_hi, alpha_lo, l);
+    let c3 = gamma_map_hetero_root(center, iv.mean_hi, alpha_hi, l);
+    let lo = c0.min(c1).min(c2).min(c3);
+    let hi = c0.max(c1).max(c2).max(c3);
+    let scale = lo.abs().max(hi.abs()).max(center.abs()).max(iv.mean_hi);
+    let margin = 16.0 * f64::EPSILON * scale;
+    let out_lo = lo - margin;
+    let out_hi = hi + margin;
+    if !(out_lo.is_finite() && out_hi.is_finite()) {
+        return None;
+    }
+    let f_lo = out_lo as f32;
+    let f_hi = out_hi as f32;
+    if f_lo.to_bits() == f_hi.to_bits() {
+        Some(f_lo)
+    } else {
+        None
+    }
 }
 
 /// Evaluate 1D rolling-window [`LocalMoments`] with window width `2 * radius + 1`.
@@ -757,8 +967,8 @@ fn rebuild_columns(
                 neumaier_add(&mut sum, &mut sum_c, xf);
                 sum_abs += ax;
                 neumaier_add(&mut sum_sq, &mut sum_sq_c, x2);
-                err += f64::EPSILON * ax;
-                sq_err += f64::EPSILON * x2;
+                err += f64::EPSILON * (sum.abs() + ax);
+                sq_err += f64::EPSILON * (sum_sq.abs() + x2);
             }
         }
         scratch.col_count[x] = count;
@@ -798,9 +1008,13 @@ fn slide_columns(
             }
             neumaier_add(&mut scratch.col_sum[x], &mut scratch.col_sum_c[x], -xf);
             scratch.col_sum_abs[x] = (scratch.col_sum_abs[x] - ax).max(0.0);
-            neumaier_add(&mut scratch.col_sum_sq[x], &mut scratch.col_sum_sq_c[x], -x2);
-            scratch.col_err[x] += f64::EPSILON * ax;
-            scratch.col_sq_err[x] += f64::EPSILON * x2;
+            neumaier_add(
+                &mut scratch.col_sum_sq[x],
+                &mut scratch.col_sum_sq_c[x],
+                -x2,
+            );
+            scratch.col_err[x] += f64::EPSILON * (scratch.col_sum[x].abs() + ax);
+            scratch.col_sq_err[x] += f64::EPSILON * (scratch.col_sum_sq[x].abs() + x2);
         }
         let vi = plane[in_base + x];
         if vi.is_finite() {
@@ -816,8 +1030,8 @@ fn slide_columns(
             neumaier_add(&mut scratch.col_sum[x], &mut scratch.col_sum_c[x], xf);
             scratch.col_sum_abs[x] += ax;
             neumaier_add(&mut scratch.col_sum_sq[x], &mut scratch.col_sum_sq_c[x], x2);
-            scratch.col_err[x] += f64::EPSILON * ax;
-            scratch.col_sq_err[x] += f64::EPSILON * x2;
+            scratch.col_err[x] += f64::EPSILON * (scratch.col_sum[x].abs() + ax);
+            scratch.col_sq_err[x] += f64::EPSILON * (scratch.col_sum_sq[x].abs() + x2);
         }
     }
 }
@@ -843,7 +1057,7 @@ fn rebuild_horiz(scratch: &SpeckleScratch, ox: usize, diameter: usize) -> Rollin
     acc
 }
 
-/// Core 2D separable rolling-window driver invoking `emit(out_idx, center, moments, was_fast)`.
+/// Core 2D separable rolling-window driver invoking `emit(out_idx, cx, cy, center, &h_acc, ...)`.
 fn drive_rolling_2d<F>(
     plane: &[f32],
     padded_w: usize,
@@ -852,7 +1066,7 @@ fn drive_rolling_2d<F>(
     scratch: &mut SpeckleScratch,
     mut emit: F,
 ) where
-    F: FnMut(usize, f32, LocalMoments, bool, &mut Vec<f64>, &mut RollingStats),
+    F: FnMut(usize, usize, usize, f32, &RollingAcc, &mut Vec<f64>, &mut RollingStats),
 {
     if out_size.is_empty() {
         return;
@@ -922,30 +1136,12 @@ fn drive_rolling_2d<F>(
 
             let cx = ox + r;
             let center = plane[cy * padded_w + cx];
-            scratch.stats.total_windows += 1;
-            let (moments, was_fast) = if let Some(m) = h_acc.try_moments() {
-                scratch.stats.fast_path_windows += 1;
-                (m, true)
-            } else {
-                scratch.stats.fallback_windows += 1;
-                (
-                    direct_window_moments_2d_with_buf(
-                        plane,
-                        padded_w,
-                        cx,
-                        cy,
-                        radius,
-                        &mut scratch.exact_partials,
-                    ),
-                    false,
-                )
-            };
-
             emit(
                 out_row + ox,
+                cx,
+                cy,
                 center,
-                moments,
-                was_fast,
+                &h_acc,
                 &mut scratch.exact_partials,
                 &mut scratch.stats,
             );
@@ -969,8 +1165,15 @@ pub fn eval_local_moments_with_scratch(
         out_size,
         radius,
         scratch,
-        |idx, _center, moments, _was_fast, _partials, _stats| {
-            out[idx] = moments;
+        |idx, cx, cy, _center, h_acc, partials, stats| {
+            stats.total_windows += 1;
+            out[idx] = if let Some(m) = h_acc.try_moments() {
+                stats.fast_path_windows += 1;
+                m
+            } else {
+                stats.fallback_windows += 1;
+                direct_window_moments_2d_with_buf(plane, padded_w, cx, cy, radius, partials)
+            };
         },
     );
     Ok(())
@@ -988,36 +1191,30 @@ pub fn eval_lee_with_scratch(
     out: &mut [f32],
 ) -> Result<(), EvalError> {
     let out_size = validate_2d(plane, padded_w, padded_h, radius, out.len())?;
-    let r = radius.get();
-    let out_w = out_size.width;
     drive_rolling_2d(
         plane,
         padded_w,
         out_size,
         radius,
         scratch,
-        |idx, center, moments, was_fast, partials, stats| {
+        |idx, cx, cy, center, h_acc, partials, stats| {
             if !center.is_finite() {
                 out[idx] = f32::NAN;
                 return;
             }
-            let mut val = lee_sample_f64(f64::from(center), moments, looks);
-            if was_fast && near_f32_midpoint(val) {
-                let oy = idx / out_w;
-                let ox = idx % out_w;
-                let exact = direct_window_moments_2d_with_buf(
-                    plane,
-                    padded_w,
-                    ox + r,
-                    oy + r,
-                    radius,
-                    partials,
-                );
-                stats.fast_path_windows -= 1;
-                stats.fallback_windows += 1;
-                val = lee_sample_f64(f64::from(center), exact, looks);
+            stats.total_windows += 1;
+            let c = f64::from(center);
+            if let Some(iv) = h_acc.try_moments_interval()
+                && let Some(val_f32) = try_lee_fast_f32(c, iv, looks)
+            {
+                stats.fast_path_windows += 1;
+                out[idx] = val_f32;
+                return;
             }
-            out[idx] = val as f32;
+            stats.fallback_windows += 1;
+            let exact =
+                direct_window_moments_2d_with_buf(plane, padded_w, cx, cy, radius, partials);
+            out[idx] = lee_sample_f64(c, exact, looks) as f32;
         },
     );
     Ok(())
@@ -1048,36 +1245,30 @@ pub fn eval_gamma_map_with_scratch(
     out: &mut [f32],
 ) -> Result<(), EvalError> {
     let out_size = validate_2d(plane, padded_w, padded_h, radius, out.len())?;
-    let r = radius.get();
-    let out_w = out_size.width;
     drive_rolling_2d(
         plane,
         padded_w,
         out_size,
         radius,
         scratch,
-        |idx, center, moments, was_fast, partials, stats| {
+        |idx, cx, cy, center, h_acc, partials, stats| {
             if !center.is_finite() {
                 out[idx] = f32::NAN;
                 return;
             }
-            let mut val = gamma_map_sample_f64(f64::from(center), moments, looks);
-            if was_fast && near_f32_midpoint(val) {
-                let oy = idx / out_w;
-                let ox = idx % out_w;
-                let exact = direct_window_moments_2d_with_buf(
-                    plane,
-                    padded_w,
-                    ox + r,
-                    oy + r,
-                    radius,
-                    partials,
-                );
-                stats.fast_path_windows -= 1;
-                stats.fallback_windows += 1;
-                val = gamma_map_sample_f64(f64::from(center), exact, looks);
+            stats.total_windows += 1;
+            let c = f64::from(center);
+            if let Some(iv) = h_acc.try_moments_interval()
+                && let Some(val_f32) = try_gamma_map_fast_f32(c, iv, looks)
+            {
+                stats.fast_path_windows += 1;
+                out[idx] = val_f32;
+                return;
             }
-            out[idx] = val as f32;
+            stats.fallback_windows += 1;
+            let exact =
+                direct_window_moments_2d_with_buf(plane, padded_w, cx, cy, radius, partials);
+            out[idx] = gamma_map_sample_f64(c, exact, looks) as f32;
         },
     );
     Ok(())
@@ -1148,5 +1339,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn direct_window_moments_2d_guards_invalid_bounds_without_panicking() {
+        let r = Radius::new(1).unwrap();
+        let plane = [1.0f32; 9];
+        for (pw, cx, cy) in [
+            (0, 1, 1),
+            (3, 0, 1),
+            (3, 1, 0),
+            (3, 2, 1),
+            (3, 1, 2),
+            (3, usize::MAX, 1),
+            (3, 1, usize::MAX),
+        ] {
+            let m = direct_window_moments_2d(&plane, pw, cx, cy, r);
+            assert_eq!(m.count, 0);
+            assert!(m.mean.is_nan());
+            assert!(m.variance.is_nan());
+        }
+    }
+
+    #[test]
+    fn invalid_center_skips_exact_fallback_work() {
+        let h = 2.0_f32.powi(80);
+        // Mixed-sign window that would normally trigger fallback, but center is NaN.
+        let plane = [h, -h, 3.0, h, f32::NAN, 3.0, h, -h, 3.0];
+        let r = Radius::new(1).unwrap();
+        let looks = Looks::new(4.0).unwrap();
+        let mut out = [0.0f32; 1];
+        let mut scratch = SpeckleScratch::new();
+        eval_lee_with_scratch(&plane, 3, 3, r, looks, &mut scratch, &mut out).unwrap();
+        assert!(out[0].is_nan());
+        assert_eq!(scratch.stats().fallback_windows, 0);
+        assert_eq!(scratch.stats().total_windows, 0);
+
+        eval_gamma_map_with_scratch(&plane, 3, 3, r, looks, &mut scratch, &mut out).unwrap();
+        assert!(out[0].is_nan());
+        assert_eq!(scratch.stats().fallback_windows, 0);
+        assert_eq!(scratch.stats().total_windows, 0);
     }
 }

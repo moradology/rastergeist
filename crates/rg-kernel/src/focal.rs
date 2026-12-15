@@ -8,11 +8,11 @@
 
 use rg_core::Summary;
 
+use rastermath::math_fast::{fast_atan_f32, fast_atan2_f32};
 pub use rastermath::{
     BufferRole, EvalError, Gradient, PlaneScratch, PlaneSize, Radius, SpatialOp, SpatialProgram,
     WindowStat,
 };
-use rastermath::math_fast::{fast_atan2_f32, fast_atan_f32};
 
 /// Per-axis physical pixel spacing in meters for geodesic DEM terrain derivatives.
 ///
@@ -169,7 +169,8 @@ pub fn eval_slope_aspect(
     slope_rad_out: &mut [f32],
     aspect_rad_out: &mut [f32],
 ) -> Result<(), EvalError> {
-    let out_size = SpatialOp::Gradient(Gradient::Dx).output_size(PlaneSize::new(padded_w, padded_h))?;
+    let out_size =
+        SpatialOp::Gradient(Gradient::Dx).output_size(PlaneSize::new(padded_w, padded_h))?;
     let out_len = out_size.len().ok_or(EvalError::DimensionOverflow)?;
 
     // Reuse output slices to hold raw pixel-unit Sobel gx / gy without temporary allocation.
@@ -242,7 +243,8 @@ pub fn eval_slope_aspect_per_row(
     slope_rad_out: &mut [f32],
     aspect_rad_out: &mut [f32],
 ) -> Result<(), EvalError> {
-    let out_size = SpatialOp::Gradient(Gradient::Dx).output_size(PlaneSize::new(padded_w, padded_h))?;
+    let out_size =
+        SpatialOp::Gradient(Gradient::Dx).output_size(PlaneSize::new(padded_w, padded_h))?;
     let _out_len = out_size.len().ok_or(EvalError::DimensionOverflow)?;
     if row_spacings.len() != out_size.height {
         return Err(EvalError::BufferLen {
@@ -277,11 +279,23 @@ pub fn eval_slope_aspect_per_row(
         let inv_dx = 1.0 / spacing.dx_m;
         let inv_dy = 1.0 / spacing.dy_m;
         let row_off = y * out_w;
+        let dem_row0 = y * padded_w;
+        let dem_row1 = (y + 1) * padded_w;
+        let dem_row2 = (y + 2) * padded_w;
         for x in 0..out_w {
             let i = row_off + x;
             let gx = slope_rad_out[i];
             let gy = aspect_rad_out[i];
-            if gx.is_nan() || gy.is_nan() {
+            let window_finite = dem[dem_row0 + x].is_finite()
+                && dem[dem_row0 + x + 1].is_finite()
+                && dem[dem_row0 + x + 2].is_finite()
+                && dem[dem_row1 + x].is_finite()
+                && dem[dem_row1 + x + 1].is_finite()
+                && dem[dem_row1 + x + 2].is_finite()
+                && dem[dem_row2 + x].is_finite()
+                && dem[dem_row2 + x + 1].is_finite()
+                && dem[dem_row2 + x + 2].is_finite();
+            if !window_finite || !gx.is_finite() || !gy.is_finite() {
                 slope_rad_out[i] = f32::NAN;
                 aspect_rad_out[i] = f32::NAN;
                 continue;
@@ -327,15 +341,21 @@ mod tests {
         let high = [10_000.0f32; 9];
         let mut out_mean = [0.0f32; 1];
         let mut out_std = [0.0f32; 1];
-        mean_op.eval_with_scratch(&high, 3, 3, &mut scratch, &mut out_mean).unwrap();
-        std_op.eval_with_scratch(&high, 3, 3, &mut scratch, &mut out_std).unwrap();
+        mean_op
+            .eval_with_scratch(&high, 3, 3, &mut scratch, &mut out_mean)
+            .unwrap();
+        std_op
+            .eval_with_scratch(&high, 3, 3, &mut scratch, &mut out_std)
+            .unwrap();
         assert_eq!(out_mean[0], 10_000.0);
         assert_eq!(out_std[0], 0.0);
 
         // Mixed-sign extreme cancellation in a 3x3 window: [+1e20, -1e20, 3, -3, 9, 0, 0, 0, 0]
         // Exact sum is 9.0 across 9 samples -> exact mean is 1.0.
         let cancel = [1e20_f32, -1e20_f32, 3.0, -3.0, 9.0, 0.0, 0.0, 0.0, 0.0];
-        mean_op.eval_with_scratch(&cancel, 3, 3, &mut scratch, &mut out_mean).unwrap();
+        mean_op
+            .eval_with_scratch(&cancel, 3, 3, &mut scratch, &mut out_mean)
+            .unwrap();
         assert!(
             (out_mean[0] - 1.0).abs() < 1e-5,
             "expected mean 1.0 under cancellation, got {}",
@@ -346,7 +366,8 @@ mod tests {
     #[test]
     fn sloped_geographic_dem_at_40n_respects_per_axis_spacing() {
         // Issue #63 criterion 1: sloped geographic DEM at 40°N where dx_m != dy_m by cos(40°).
-        let spacing = TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, 40.0).unwrap();
+        let spacing =
+            TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, 40.0).unwrap();
         assert!(
             (spacing.dx_m() / spacing.dy_m() - 40.0_f32.to_radians().cos()).abs() < 1e-5,
             "dx_m/dy_m should match cos(40°)"
@@ -410,7 +431,8 @@ mod tests {
         }
 
         let mut full_out = vec![0.0f32; full_out_w * out_h];
-        op.eval(&full_src, padded_w, padded_h, &mut full_out).unwrap();
+        op.eval(&full_src, padded_w, padded_h, &mut full_out)
+            .unwrap();
 
         // Extract left and right halo-padded tiles (each (tile_w + 2*halo) x (out_h + 2*halo)).
         let sub_pw = tile_w + 2 * halo;
@@ -426,7 +448,8 @@ mod tests {
         let mut left_out = vec![0.0f32; tile_w * out_h];
         let mut right_out = vec![0.0f32; tile_w * out_h];
         op.eval(&left_src, sub_pw, padded_h, &mut left_out).unwrap();
-        op.eval(&right_src, sub_pw, padded_h, &mut right_out).unwrap();
+        op.eval(&right_src, sub_pw, padded_h, &mut right_out)
+            .unwrap();
 
         for y in 0..out_h {
             assert_eq!(
@@ -582,7 +605,8 @@ mod tests {
         let mut full_dem = vec![0.0f32; pw * ph];
         for y in 0..ph {
             for x in 0..pw {
-                full_dem[y * pw + x] = (x as f32 * 0.7).sin() * 20.0 + (y as f32 * 0.4).cos() * 15.0;
+                full_dem[y * pw + x] =
+                    (x as f32 * 0.7).sin() * 20.0 + (y as f32 * 0.4).cos() * 15.0;
             }
         }
         let mut full_slope = vec![0.0f32; full_w * out_h];
@@ -697,7 +721,9 @@ mod stencil_tests {
         let lats = [10.0, 30.0, 45.0, 60.0];
         let spacings: Vec<TerrainSpacing> = lats
             .iter()
-            .map(|&lat| TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, lat).unwrap())
+            .map(|&lat| {
+                TerrainSpacing::from_degrees_at_lat(1.0 / 3600.0, 1.0 / 3600.0, lat).unwrap()
+            })
             .collect();
         eval_slope_aspect_per_row(
             &dem,
@@ -735,6 +761,59 @@ mod stencil_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn slope_aspect_per_row_rejects_infinite_center_and_edge_neighbors() {
+        let sp = TerrainSpacing::isotropic(10.0).unwrap();
+        let mut scratch = PlaneScratch::new();
+        let mut slope = [0.0f32; 1];
+        let mut aspect = [0.0f32; 1];
+
+        // +Inf at center pixel (1, 1)
+        let inf_center = [1.0, 2.0, 3.0, 4.0, f32::INFINITY, 6.0, 7.0, 8.0, 9.0];
+        eval_slope_aspect_per_row(
+            &inf_center,
+            3,
+            3,
+            &[sp],
+            &mut scratch,
+            &mut slope,
+            &mut aspect,
+        )
+        .unwrap();
+        assert!(slope[0].is_nan(), "expected NaN slope for +Inf center");
+        assert!(aspect[0].is_nan(), "expected NaN aspect for +Inf center");
+
+        // +Inf at edge neighbor (0, 1)
+        let inf_edge = [1.0, f32::INFINITY, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        eval_slope_aspect_per_row(
+            &inf_edge,
+            3,
+            3,
+            &[sp],
+            &mut scratch,
+            &mut slope,
+            &mut aspect,
+        )
+        .unwrap();
+        assert!(slope[0].is_nan(), "expected NaN slope for +Inf edge");
+        assert!(aspect[0].is_nan(), "expected NaN aspect for +Inf edge");
+
+        // -Inf at corner neighbor (2, 2)
+        let neg_inf_corner = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, f32::NEG_INFINITY];
+        eval_slope_aspect_per_row(
+            &neg_inf_corner,
+            3,
+            3,
+            &[sp],
+            &mut scratch,
+            &mut slope,
+            &mut aspect,
+        )
+        .unwrap();
+        assert!(slope[0].is_nan(), "expected NaN slope for -Inf corner");
+        assert!(aspect[0].is_nan(), "expected NaN aspect for -Inf corner");
     }
 
     #[test]

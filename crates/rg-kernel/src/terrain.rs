@@ -121,11 +121,67 @@ pub fn eval_tri(
     Ok(())
 }
 
+/// Exact floating-point summation using Shewchuk's adaptive non-overlapping expansion
+/// with half-to-even rounding (order-independent and immune to mixed-sign cancellation).
+#[inline]
+fn exact_sum_add(partials: &mut Vec<f64>, mut x: f64) {
+    let mut i = 0usize;
+    let len = partials.len();
+    for j in 0..len {
+        let mut y = partials[j];
+        if x.abs() < y.abs() {
+            core::mem::swap(&mut x, &mut y);
+        }
+        let hi = x + y;
+        let lo = y - (hi - x);
+        if lo != 0.0 {
+            partials[i] = lo;
+            i += 1;
+        }
+        x = hi;
+    }
+    partials.truncate(i);
+    if x != 0.0 {
+        partials.push(x);
+    }
+}
+
+#[inline]
+fn exact_sum_finish(partials: &[f64]) -> f64 {
+    let mut n = partials.len();
+    if n == 0 {
+        return 0.0;
+    }
+    n -= 1;
+    let mut hi = partials[n];
+    while n > 0 {
+        n -= 1;
+        let x = hi;
+        let y = partials[n];
+        hi = x + y;
+        let lo = y - (hi - x);
+        if lo != 0.0 {
+            if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
+            {
+                let y2 = lo * 2.0;
+                let x2 = hi + y2;
+                let yr = x2 - hi;
+                if y2 == yr {
+                    hi = x2;
+                }
+            }
+            break;
+        }
+    }
+    hi
+}
+
 /// Evaluate Topographic Position Index (TPI) over an `r`-pixel halo-padded DEM plane.
 ///
 /// For each interior pixel, computes `center - mean(neighbors)` over the `(2r + 1)^2 - 1`
-/// neighbors (excluding the center) in `f64`. Any non-finite sample in the `(2r + 1) × (2r + 1)`
-/// neighborhood yields `f32::NAN`.
+/// neighbors (excluding the center) in `f64`, falling back to Shewchuk exact expansion summation
+/// when mixed-sign differences exhibit cancellation. Any non-finite sample in the
+/// `(2r + 1) × (2r + 1)` neighborhood yields `f32::NAN`.
 pub fn eval_tpi(
     dem: &[f32],
     padded_w: usize,
@@ -139,6 +195,7 @@ pub fn eval_tpi(
     let out_h = out_size.height;
     let diameter = 2 * r + 1;
     let neighbor_count = (diameter * diameter - 1) as f64;
+    let mut exact_partials = Vec::new();
 
     for oy in 0..out_h {
         let cy = oy + r;
@@ -153,6 +210,7 @@ pub fn eval_tpi(
             }
             let c = f64::from(center);
             let mut sum_diff = 0.0_f64;
+            let mut sum_abs = 0.0_f64;
             let mut valid = true;
 
             'window: for wy in oy..oy + diameter {
@@ -166,15 +224,34 @@ pub fn eval_tpi(
                         valid = false;
                         break 'window;
                     }
-                    sum_diff += c - f64::from(v);
+                    let d = c - f64::from(v);
+                    sum_diff += d;
+                    sum_abs += d.abs();
                 }
             }
 
-            out[out_row + ox] = if valid {
-                (sum_diff / neighbor_count) as f32
-            } else {
-                f32::NAN
-            };
+            if !valid {
+                out[out_row + ox] = f32::NAN;
+                continue;
+            }
+
+            // Fall back to Shewchuk exact summation whenever signed differences cancel.
+            if sum_abs > 0.0 && sum_diff.abs() < 1e-4 * sum_abs {
+                exact_partials.clear();
+                for wy in oy..oy + diameter {
+                    let row_off = wy * padded_w;
+                    for wx in ox..ox + diameter {
+                        if wy == cy && wx == cx {
+                            continue;
+                        }
+                        let v = dem[row_off + wx];
+                        exact_sum_add(&mut exact_partials, c - f64::from(v));
+                    }
+                }
+                sum_diff = exact_sum_finish(&exact_partials);
+            }
+
+            out[out_row + ox] = (sum_diff / neighbor_count) as f32;
         }
     }
 
@@ -270,7 +347,11 @@ mod tests {
                         }
                     }
                 }
-                out[oy * ow + ox] = if valid { sum_sq.sqrt() as f32 } else { f32::NAN };
+                out[oy * ow + ox] = if valid {
+                    sum_sq.sqrt() as f32
+                } else {
+                    f32::NAN
+                };
             }
         }
         out
@@ -475,5 +556,16 @@ mod tests {
             })
         ));
         assert_eq!(sentinel, [-99.0; 4]);
+    }
+
+    #[test]
+    fn tpi_preserves_residual_under_mixed_sign_cancellation() {
+        let h = 2.0_f32.powi(80);
+        // [[2^80, 1, -2^80], [0, 0, 0], [0, 0, 0]]:
+        // center = 0, neighbors sum = 1 -> TPI = 0 - 1/8 = -0.125 exact.
+        let dem = [h, 1.0, -h, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut out = [0.0f32; 1];
+        eval_tpi(&dem, 3, 3, Radius::new(1).unwrap(), &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), (-0.125_f32).to_bits());
     }
 }

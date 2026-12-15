@@ -49,8 +49,7 @@ fn oracle_exact_sum(values: &[f64]) -> f64 {
         hi = x + y;
         let lo = y - (hi - x);
         if lo != 0.0 {
-            if n > 0
-                && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
+            if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
             {
                 let y2 = lo * 2.0;
                 let x2 = hi + y2;
@@ -98,13 +97,7 @@ fn oracle_moments_slice(samples: &[f32]) -> OracleMoments {
     }
 }
 
-fn oracle_moments_2d(
-    plane: &[f32],
-    pw: usize,
-    cx: usize,
-    cy: usize,
-    r: usize,
-) -> OracleMoments {
+fn oracle_moments_2d(plane: &[f32], pw: usize, cx: usize, cy: usize, r: usize) -> OracleMoments {
     let mut vals = Vec::with_capacity((2 * r + 1) * (2 * r + 1));
     for y in (cy - r)..=(cy + r) {
         for x in (cx - r)..=(cx + r) {
@@ -124,10 +117,13 @@ fn oracle_lee(center: f64, m: OracleMoments, looks: f64) -> f64 {
     if var <= sigma_u2 || var == 0.0 {
         return mu;
     }
-    let w = ((var - sigma_u2) / var).clamp(0.0, 1.0);
-    if w >= 1.0 {
+    let q = sigma_u2 / var;
+    if q == 0.0 {
         center
+    } else if q < 0.5 {
+        center + q * (mu - center)
     } else {
+        let w = ((var - sigma_u2) / var).clamp(0.0, 1.0);
         mu + w * (center - mu)
     }
 }
@@ -338,7 +334,10 @@ fn mixed_sign_1d_window3_exact_cancellation_parity() {
 
         assert_eq!(actual_lee.to_bits(), expected_lee.to_bits());
         assert_eq!(actual_gamma.to_bits(), expected_gamma.to_bits());
-        assert_eq!((actual_lee as f32).to_bits(), (expected_lee as f32).to_bits());
+        assert_eq!(
+            (actual_lee as f32).to_bits(),
+            (expected_lee as f32).to_bits()
+        );
         assert_eq!(
             (actual_gamma as f32).to_bits(),
             (expected_gamma as f32).to_bits()
@@ -355,11 +354,7 @@ fn mixed_sign_1d_window3_exact_cancellation_parity() {
 #[test]
 fn mixed_sign_2d_3x3_exact_cancellation_parity() {
     let h = 2.0_f32.powi(80);
-    let image = [
-        h, -h, 3.0, -3.0,
-        h, -h, 3.0, -3.0,
-        h, -h, 3.0, -3.0,
-    ];
+    let image = [h, -h, 3.0, -3.0, h, -h, 3.0, -3.0, h, -h, 3.0, -3.0];
     let r = Radius::new(1).unwrap();
     let looks = Looks::new(4.0).unwrap();
 
@@ -382,10 +377,7 @@ fn mixed_sign_2d_3x3_exact_cancellation_parity() {
         moments[0].variance
     );
     assert_eq!(moments[1].count, 9);
-    assert_eq!(
-        moments[1].mean.to_bits(),
-        (-f64::from(h) / 3.0).to_bits()
-    );
+    assert_eq!(moments[1].mean.to_bits(), (-f64::from(h) / 3.0).to_bits());
 }
 
 #[test]
@@ -428,11 +420,7 @@ fn shifted_transposed_and_reversed_mixed_sign_windows_match_oracle_bit_for_bit()
 
     // Pure mixed-sign shifted, transposed, and reversed 4x5 plane: every window exact f64 bits.
     let pure_mixed = [
-        h, -h, 3.0, -3.0,
-        -h, h, -3.0, 3.0,
-        h, -h, 3.0, -3.0,
-        -h, h, -3.0, 3.0,
-        h, -h, 3.0, -3.0,
+        h, -h, 3.0, -3.0, -h, h, -3.0, 3.0, h, -h, 3.0, -3.0, -h, h, -3.0, 3.0, h, -h, 3.0, -3.0,
     ];
     let _ = assert_oracle_parity_2d(&pure_mixed, 4, 5, r, looks, true);
     let mut pure_rev = pure_mixed;
@@ -453,11 +441,7 @@ fn positive_intensity_exercises_every_lee_and_gamma_map_branch_and_fast_path() {
     let r = Radius::new(1).unwrap();
 
     // 1. Homogeneous: var / mean^2 <= 0.25 -> both Lee and Gamma-MAP return mean.
-    let homo = [
-        10.0, 10.5, 9.5,
-        10.2, 11.0, 9.8,
-        10.1, 9.9, 10.0,
-    ];
+    let homo = [10.0, 10.5, 9.5, 10.2, 11.0, 9.8, 10.1, 9.9, 10.0];
     let m_homo = oracle_moments_slice(&homo);
     assert!(m_homo.variance / (m_homo.mean * m_homo.mean) < 0.25);
 
@@ -465,11 +449,7 @@ fn positive_intensity_exercises_every_lee_and_gamma_map_branch_and_fast_path() {
     // alpha = (1 + 0.25) / (Ci^2 - 0.25) >= 5 => Ci^2 <= 0.50. Wait: at Ci^2 = 0.30,
     // alpha = 1.25 / 0.05 = 25 => B = 20 > 0!
     // Mean = 10, need std ≈ sqrt(0.30) * 10 ≈ 5.477.
-    let het_b_pos = [
-        4.5, 4.5, 4.5,
-        4.5, 10.0, 15.5,
-        15.5, 15.5, 15.5,
-    ];
+    let het_b_pos = [4.5, 4.5, 4.5, 4.5, 10.0, 15.5, 15.5, 15.5, 15.5];
     let m_b_pos = oracle_moments_slice(&het_b_pos);
     let ci2_pos = m_b_pos.variance / (m_b_pos.mean * m_b_pos.mean);
     assert!(ci2_pos > 0.25 && ci2_pos < 0.50, "ci2_pos={ci2_pos}");
@@ -481,20 +461,12 @@ fn positive_intensity_exercises_every_lee_and_gamma_map_branch_and_fast_path() {
     // so B -> 0+. With L = 0.5 (Cu^2 = 2, Cmax^2 = 4), still alpha >= L + 1 on (Cu^2, Cmax^2).
     // Test both L=4 and L=1 across heterogeneous and strong-target branches!
     // 4. Strong target: Ci^2 >= 0.50 -> Gamma-MAP returns center, Lee returns high-weight blend.
-    let target = [
-        1.0, 1.0, 1.0,
-        1.0, 50.0, 1.0,
-        1.0, 1.0, 1.0,
-    ];
+    let target = [1.0, 1.0, 1.0, 1.0, 50.0, 1.0, 1.0, 1.0, 1.0];
     let m_target = oracle_moments_slice(&target);
     assert!(m_target.variance / (m_target.mean * m_target.mean) >= 0.50);
 
     let mut scratch = SpeckleScratch::new();
-    for (name, patch) in [
-        ("homo", &homo),
-        ("het", &het_b_pos),
-        ("target", &target),
-    ] {
+    for (name, patch) in [("homo", &homo), ("het", &het_b_pos), ("target", &target)] {
         let mut lee_out = [0.0f32; 1];
         let mut gamma_out = [0.0f32; 1];
         eval_lee_with_scratch(patch, 3, 3, r, looks, &mut scratch, &mut lee_out).unwrap();
@@ -557,11 +529,31 @@ fn invalid_centers_and_neighbors_follow_sar_validity_policy() {
 
     // 5x5 plane with NaN center, +/-inf center, and isolated neighbor NaNs.
     let mut plane = [
-        10.0, 20.0, 30.0, 40.0, 50.0,
-        15.0, f32::NAN, 35.0, f32::INFINITY, 55.0,
-        20.0, 25.0, 40.0, 45.0, 60.0,
-        25.0, f32::NEG_INFINITY, 45.0, 50.0, 65.0,
-        30.0, 35.0, 50.0, 55.0, 70.0,
+        10.0,
+        20.0,
+        30.0,
+        40.0,
+        50.0,
+        15.0,
+        f32::NAN,
+        35.0,
+        f32::INFINITY,
+        55.0,
+        20.0,
+        25.0,
+        40.0,
+        45.0,
+        60.0,
+        25.0,
+        f32::NEG_INFINITY,
+        45.0,
+        50.0,
+        65.0,
+        30.0,
+        35.0,
+        50.0,
+        55.0,
+        70.0,
     ];
     let _ = assert_oracle_parity_2d(&plane, 5, 5, r, looks, false);
 
@@ -658,8 +650,16 @@ fn tall_stream_exercises_rebasing_fast_path_and_zero_tile_seams() {
     let strip_plane = &plane[split_y * pw..(split_y + strip_ph) * pw];
     let mut strip_lee = vec![0.0f32; out_w * strip_h];
     let mut strip_gamma = vec![0.0f32; out_w * strip_h];
-    eval_lee_with_scratch(strip_plane, pw, strip_ph, r, looks, &mut scratch, &mut strip_lee)
-        .unwrap();
+    eval_lee_with_scratch(
+        strip_plane,
+        pw,
+        strip_ph,
+        r,
+        looks,
+        &mut scratch,
+        &mut strip_lee,
+    )
+    .unwrap();
     eval_gamma_map_with_scratch(
         strip_plane,
         pw,
@@ -681,4 +681,142 @@ fn tall_stream_exercises_rebasing_fast_path_and_zero_tile_seams() {
         &gamma_out[split_y * out_w..(split_y + strip_h) * out_w],
         "Gamma-MAP strip partition seam mismatch"
     );
+}
+
+#[test]
+fn gamma_map_threshold_and_lee_midpoint_are_exact_and_prefix_partition_invariant() {
+    let r = Radius::new(1).unwrap();
+
+    // P1 #1 reproducer: Gamma-MAP right on Cmax^2 = 2/L with looks = 3.
+    // Exact direct ci_sq = 2/3 >= cmax_sq -> output must be center = 8.0,
+    // both standalone and after sliding past a 1e6 prefix row.
+    let looks_g = Looks::new(3.0).unwrap();
+    let gamma_patch: [f32; 9] = [0.0, 0.0, 0.0, 2.0, 8.0, 8.0, 9.0, 9.0, 9.0];
+    let mut gamma_standalone = [0.0f32; 1];
+    let mut scratch = SpeckleScratch::new();
+    eval_gamma_map_with_scratch(
+        &gamma_patch,
+        3,
+        3,
+        r,
+        looks_g,
+        &mut scratch,
+        &mut gamma_standalone,
+    )
+    .unwrap();
+    let expected_gamma =
+        oracle_gamma_map(8.0, oracle_moments_slice(&gamma_patch), looks_g.get()) as f32;
+    assert_eq!(expected_gamma.to_bits(), 8.0_f32.to_bits());
+    assert_eq!(
+        gamma_standalone[0].to_bits(),
+        expected_gamma.to_bits(),
+        "Gamma-MAP standalone threshold mismatch"
+    );
+    assert!(
+        scratch.stats().fallback_windows >= 1,
+        "Gamma-MAP threshold window must fall back to exact moments"
+    );
+
+    // Prepend a 1e6 prefix row (4x3 plane -> 2 output rows; row 1 is the exact gamma_patch).
+    let mut gamma_prefixed = vec![1e6_f32; 3];
+    gamma_prefixed.extend_from_slice(&gamma_patch);
+    let mut gamma_pref_out = [0.0f32; 2];
+    eval_gamma_map_with_scratch(
+        &gamma_prefixed,
+        3,
+        4,
+        r,
+        looks_g,
+        &mut scratch,
+        &mut gamma_pref_out,
+    )
+    .unwrap();
+    assert_eq!(
+        gamma_pref_out[1].to_bits(),
+        gamma_standalone[0].to_bits(),
+        "Gamma-MAP 1e6 prefix-row partition seam mismatch"
+    );
+
+    // P1 #2 reproducer: Lee near f32 rounding midpoint with 8 neighbors = 263, center = 273.
+    let looks_l = Looks::new(7143.0403453164545).unwrap();
+    let lee_patch: [f32; 9] = [
+        263.0, 263.0, 263.0, 263.0, 273.0, 263.0, 263.0, 263.0, 263.0,
+    ];
+    let mut lee_standalone = [0.0f32; 1];
+    scratch.reset_stats();
+    eval_lee_with_scratch(
+        &lee_patch,
+        3,
+        3,
+        r,
+        looks_l,
+        &mut scratch,
+        &mut lee_standalone,
+    )
+    .unwrap();
+    let expected_lee = oracle_lee(273.0, oracle_moments_slice(&lee_patch), looks_l.get()) as f32;
+    assert_eq!(
+        lee_standalone[0].to_bits(),
+        expected_lee.to_bits(),
+        "Lee standalone midpoint mismatch: actual={}, expected={expected_lee}",
+        lee_standalone[0]
+    );
+
+    // Prepend a 1e6 prefix row to force rolling subtraction drift before lee_patch.
+    let mut lee_prefixed = vec![1e6_f32; 3];
+    lee_prefixed.extend_from_slice(&lee_patch);
+    let mut lee_pref_out = [0.0f32; 2];
+    eval_lee_with_scratch(
+        &lee_prefixed,
+        3,
+        4,
+        r,
+        looks_l,
+        &mut scratch,
+        &mut lee_pref_out,
+    )
+    .unwrap();
+    assert_eq!(
+        lee_pref_out[1].to_bits(),
+        lee_standalone[0].to_bits(),
+        "Lee 1e6 prefix-row partition seam mismatch: prefixed={}, standalone={}",
+        lee_pref_out[1],
+        lee_standalone[0]
+    );
+}
+
+#[test]
+fn lee_preserves_small_residual_when_weight_approaches_one() {
+    // P2 #5 reproducer: 8 unit neighbors, center = 0, looks = 1e18.
+    // Exact: mean = 8/9, var = 8/81, q = (mean^2 / looks) / var = 8e-18,
+    // output = 0 + q * (8/9) = 64/9 * 1e-18 ≈ 7.111111111111111e-18 (must not collapse to 0).
+    let patch: [f32; 9] = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let looks = Looks::new(1e18).unwrap();
+    let r = Radius::new(1).unwrap();
+
+    let m = oracle_moments_slice(&patch);
+    let expected_f64 = oracle_lee(0.0, m, looks.get());
+    let actual_f64 = lee_sample_f64(
+        0.0,
+        LocalMoments {
+            count: m.count,
+            mean: m.mean,
+            variance: m.variance,
+        },
+        looks,
+    );
+    assert!(
+        (actual_f64 - 64.0 / 9.0 * 1e-18).abs() < 1e-30,
+        "expected ~7.11e-18, got {actual_f64}"
+    );
+    assert_eq!(actual_f64.to_bits(), expected_f64.to_bits());
+
+    let mut out = [0.0f32; 1];
+    let mut scratch = SpeckleScratch::new();
+    eval_lee_with_scratch(&patch, 3, 3, r, looks, &mut scratch, &mut out).unwrap();
+    assert!(
+        out[0] > 0.0,
+        "f32 Lee output must preserve ~7.11e-18 residual"
+    );
+    assert_eq!(out[0].to_bits(), (expected_f64 as f32).to_bits());
 }
