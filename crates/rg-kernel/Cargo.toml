@@ -9,6 +9,7 @@ license.workspace = true
 default = ["zonal-stats", "contours"]
 zonal-stats = ["dep:exactcover"]
 contours = ["dep:isoline"]
+stencils = []
 
 [dependencies]
 cmaps.workspace = true
