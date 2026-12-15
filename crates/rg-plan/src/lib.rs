@@ -26,6 +26,10 @@ pub mod predict;
 pub use point_series::{PointCompanion, SeriesLevel, SeriesSlot};
 pub mod prune;
 pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
+#[cfg(feature = "stencils")]
+mod stencil;
+#[cfg(feature = "stencils")]
+pub use stencil::{StencilInput, StencilOutput, StencilUnit, estimate_stencil_scratch_bytes};
 mod wanted;
 mod warp;
 pub use native::NativeRowPlanner;
@@ -36,6 +40,8 @@ pub use rg_georef::{
     IfdChoice, InputBinding, NativeLevel, NativeTileMode, NativeTileSpec, PlanError,
     ResolvedBinding, resolve_common_grid, select_overview, source_point_to_pixel,
 };
+#[cfg(feature = "stencils")]
+pub use rg_georef::{PixelSpacing, SpacingError, SpacingModel, resolve_spacing};
 
 /// Optional target grid for CRS reprojection / arbitrary affine warps.
 #[derive(Debug, Clone)]
@@ -173,6 +179,9 @@ pub enum UnitKind {
         fill: rg_expr::Prune,
         inner: Box<UnitKind>,
     },
+    /// Halo-expanded spatial stencil unit (aligned window or native tile strip).
+    #[cfg(feature = "stencils")]
+    Stencil(Box<StencilUnit>),
 }
 
 impl UnitKind {
@@ -209,21 +218,52 @@ impl PlannedUnit {
         }
     }
 
+    #[cfg(feature = "stencils")]
+    pub fn is_stencil(&self) -> bool {
+        matches!(self.output_kind(), UnitKind::Stencil(_))
+    }
+
+    #[cfg(feature = "stencils")]
+    pub fn stencil_unit(&self) -> Option<&StencilUnit> {
+        match self.output_kind() {
+            UnitKind::Stencil(unit) => Some(unit),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "stencils")]
+    pub fn stencil_scratch_bytes(&self) -> usize {
+        self.stencil_unit().map_or(0, |u| u.scratch_bytes)
+    }
+
     pub fn native_tile(&self) -> Option<NativeTileSpec> {
         match self.output_kind() {
             UnitKind::Native { tile, .. } => Some(*tile),
+            #[cfg(feature = "stencils")]
+            UnitKind::Stencil(unit) => match unit.output {
+                StencilOutput::Native { tile, .. } => Some(tile),
+                StencilOutput::Aligned => None,
+            },
             _ => None,
         }
     }
 
     pub fn histogram_only(&self) -> bool {
-        matches!(
-            self.output_kind(),
+        match self.output_kind() {
             UnitKind::Native {
                 output: NativeOutput::HistogramOnly,
                 ..
-            }
-        )
+            } => true,
+            #[cfg(feature = "stencils")]
+            UnitKind::Stencil(unit) => matches!(
+                unit.output,
+                StencilOutput::Native {
+                    output: NativeOutput::HistogramOnly,
+                    ..
+                }
+            ),
+            _ => false,
+        }
     }
 
     pub fn output_bytes(&self, format: PixelFormat) -> usize {
@@ -232,8 +272,18 @@ impl PlannedUnit {
             ..
         } = self.kind
         {
-            self.output_rect.area() as usize * sample_type.bytes_per_sample()
-        } else if self.histogram_only() || matches!(self.kind, UnitKind::Accumulate { .. }) {
+            return self.output_rect.area() as usize * sample_type.bytes_per_sample();
+        }
+        #[cfg(feature = "stencils")]
+        if let UnitKind::Stencil(unit) = self.output_kind()
+            && let StencilOutput::Native {
+                output: NativeOutput::Band { sample_type, .. },
+                ..
+            } = unit.output
+        {
+            return self.output_rect.area() as usize * sample_type.bytes_per_sample();
+        }
+        if self.histogram_only() || matches!(self.kind, UnitKind::Accumulate { .. }) {
             0
         } else {
             self.output_rect.area() as usize * format.bytes_per_pixel()
@@ -622,6 +672,7 @@ fn decoded_bytes(spec: BlockSpec) -> u128 {
         * spec.bytes_per_sample() as u128
 }
 
+#[cfg(not(feature = "stencils"))]
 fn check_footprint(
     block_bytes: u128,
     rect: Rect,
@@ -976,21 +1027,66 @@ impl PlanBuilder {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<(), PlanError> {
-        let histogram_only = matches!(
-            kind,
-            UnitKind::Native {
-                output: NativeOutput::HistogramOnly,
-                ..
+        #[cfg(feature = "stencils")]
+        {
+            let output_bytes: u128 = match &kind {
+                UnitKind::Native {
+                    output: NativeOutput::Band { sample_type, .. },
+                    ..
+                } => u128::from(output_rect.area()) * sample_type.bytes_per_sample() as u128,
+                UnitKind::Stencil(unit) => match unit.output {
+                    StencilOutput::Native {
+                        output: NativeOutput::Band { sample_type, .. },
+                        ..
+                    } => u128::from(output_rect.area()) * sample_type.bytes_per_sample() as u128,
+                    StencilOutput::Native {
+                        output: NativeOutput::HistogramOnly,
+                        ..
+                    } => 0,
+                    _ => u128::from(output_rect.area()) * format.bytes_per_pixel() as u128,
+                },
+                UnitKind::Native {
+                    output: NativeOutput::HistogramOnly,
+                    ..
+                }
+                | UnitKind::Accumulate { .. } => 0,
+                _ => u128::from(output_rect.area()) * format.bytes_per_pixel() as u128,
+            };
+            let scratch_bytes = match &kind {
+                UnitKind::Stencil(unit) => unit.scratch_bytes as u128,
+                _ => 0,
+            };
+            let needed = self
+                .unit_block_bytes
+                .saturating_add(scratch_bytes)
+                .saturating_add(output_bytes);
+            if needed > arena_budget as u128 {
+                return Err(PlanError::BudgetInfeasible {
+                    needed: usize::try_from(needed).unwrap_or(usize::MAX),
+                    budget: arena_budget,
+                });
             }
-        );
-        check_footprint(
-            self.unit_block_bytes,
-            output_rect,
-            (!histogram_only).then_some(format),
-            arena_budget,
-        )?;
-        self.close_unit(output_rect, kind);
-        Ok(())
+            self.close_unit(output_rect, kind);
+            Ok(())
+        }
+        #[cfg(not(feature = "stencils"))]
+        {
+            let histogram_only = matches!(
+                kind,
+                UnitKind::Native {
+                    output: NativeOutput::HistogramOnly,
+                    ..
+                }
+            );
+            check_footprint(
+                self.unit_block_bytes,
+                output_rect,
+                (!histogram_only).then_some(format),
+                arena_budget,
+            )?;
+            self.close_unit(output_rect, kind);
+            Ok(())
+        }
     }
 
     fn close_unit(&mut self, output_rect: Rect, kind: UnitKind) {
@@ -1394,6 +1490,20 @@ impl Plan {
         let mut fetched_once: BTreeSet<BlockKey> = BTreeSet::new();
 
         for unit in &self.units {
+            #[cfg(feature = "stencils")]
+            let (unit_scratch, unit_budget) = {
+                let scratch = unit.stencil_scratch_bytes();
+                if scratch > budget_bytes {
+                    return Err(PlanError::BudgetInfeasible {
+                        needed: scratch,
+                        budget: budget_bytes,
+                    });
+                }
+                (scratch, budget_bytes - scratch)
+            };
+            #[cfg(not(feature = "stencils"))]
+            let unit_budget = budget_bytes;
+
             let needed = unit.block_keys();
             for &key in &needed {
                 if resident.contains_key(&key) {
@@ -1403,7 +1513,7 @@ impl Plan {
                     .spec
                     .total_decoded_bytes()
                     .map_err(|_| overflow())?;
-                while size > budget_bytes.saturating_sub(resident_bytes) {
+                while size > unit_budget.saturating_sub(resident_bytes) {
                     let victim = resident
                         .keys()
                         .filter(|k| !needed.contains(k))
@@ -1416,11 +1526,43 @@ impl Plan {
                         resident_bytes -= sz;
                     }
                 }
+                #[cfg(feature = "stencils")]
+                if unit.is_stencil()
+                    && resident_bytes
+                        .checked_add(size)
+                        .is_none_or(|t| t > unit_budget)
+                {
+                    return Err(PlanError::BudgetInfeasible {
+                        needed: resident_bytes
+                            .saturating_add(size)
+                            .saturating_add(unit_scratch),
+                        budget: budget_bytes,
+                    });
+                }
                 resident.insert(key, size);
                 resident_bytes = resident_bytes.checked_add(size).ok_or_else(overflow)?;
                 peak_decoded_bytes = peak_decoded_bytes.max(resident_bytes);
                 if !fetched_once.insert(key) {
                     fetches += 1;
+                }
+            }
+            #[cfg(feature = "stencils")]
+            if unit.is_stencil() {
+                while resident_bytes > unit_budget {
+                    let victim = resident
+                        .keys()
+                        .filter(|k| !needed.contains(k))
+                        .max_by_key(|k| self.next_use_after(**k, unit.order_idx))
+                        .copied();
+                    let Some(v) = victim else {
+                        return Err(PlanError::BudgetInfeasible {
+                            needed: resident_bytes.saturating_add(unit_scratch),
+                            budget: budget_bytes,
+                        });
+                    };
+                    if let Some(sz) = resident.remove(&v) {
+                        resident_bytes -= sz;
+                    }
                 }
             }
             for &key in &needed {

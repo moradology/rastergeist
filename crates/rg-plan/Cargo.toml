@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+stencils = ["rg-expr/stencils", "rg-georef/stencils"]
+
 [dependencies]
 rg-core.workspace = true
 rg-format.workspace = true

@@ -11,6 +11,8 @@ mod grid;
 mod native;
 mod overview;
 mod point;
+#[cfg(feature = "stencils")]
+mod spacing;
 pub use crs::{crs_from_geo_keys, pure_affine};
 pub use point::{PointBlock, PointRead, point_block};
 
@@ -27,3 +29,5 @@ pub use native::{
     resolve_common_grid,
 };
 pub use overview::{overview_levels, select_overview};
+#[cfg(feature = "stencils")]
+pub use spacing::{PixelSpacing, SpacingError, SpacingModel, resolve_spacing};

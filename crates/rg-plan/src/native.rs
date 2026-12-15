@@ -165,6 +165,110 @@ impl<'a> NativeRowPlanner<'a> {
     pub fn finish(self) -> Plan {
         self.plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native)
     }
+
+    /// Append halo-expanded stencil row units for `tile` evaluated over `inputs`.
+    /// `Skip` adds nothing.
+    #[cfg(feature = "stencils")]
+    pub fn push_stencil(
+        &mut self,
+        inputs: &'a [InputBinding],
+        program: &rg_expr::SpatialProgram,
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+    ) -> Result<(), PlanError> {
+        self.push_stencil_output(inputs, program, tile, mode, NativeOutput::Display)
+    }
+
+    /// Append halo-expanded stencil row units for `tile` with explicit display routing.
+    #[cfg(feature = "stencils")]
+    pub fn push_stencil_output(
+        &mut self,
+        inputs: &'a [InputBinding],
+        program: &rg_expr::SpatialProgram,
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+        display: NativeOutput,
+    ) -> Result<(), PlanError> {
+        if mode == NativeTileMode::Skip {
+            return Ok(());
+        }
+        if inputs.len() < usize::from(program.num_inputs()) || inputs.len() > 256 {
+            return Err(PlanError::InvalidNativeTile(
+                "stencil input count does not match spatial program",
+            ));
+        }
+        let level = match self.levels.entry((inputs, tile.primary_ifd)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                for input in inputs {
+                    if let Entry::Vacant(g) = self.grids.entry(input.source) {
+                        let cog = self
+                            .sources
+                            .get(&input.source)
+                            .ok_or(PlanError::MissingSource(input.source))?;
+                        g.insert(SourceGrids::new(cog));
+                    }
+                }
+                e.insert(resolve_cached_grid(&self.grids, inputs, tile.primary_ifd)?)
+            }
+        };
+        let primary = level.bindings[0];
+        let ifd = self.sources[&primary.source].level(primary.ifd).unwrap();
+        if tile.tx >= ifd.tiles_across || tile.ty >= ifd.tiles_down {
+            return Err(PlanError::InvalidNativeTile("coordinates outside IFD"));
+        }
+        let rect = NativeTileSpec::physical(ifd, tile.tx, tile.ty);
+        if tile.valid_rect != rect || rect.is_empty() {
+            return Err(PlanError::InvalidNativeTile(
+                "valid_rect differs from physical tile extent",
+            ));
+        }
+        let (sources, band_rows, format, arena) =
+            (self.sources, self.band_rows, self.format, self.arena_budget);
+        let plan = &mut self.plan;
+        plan.begin();
+        let result = (|| {
+            let mut append = |y0: u32, y1: u32, output: NativeOutput| {
+                plan.append_stencil_tile_rows(
+                    sources,
+                    &level.bindings,
+                    program,
+                    Rect::new(rect.x0, y0, rect.x1, y1),
+                    (rect.x0, rect.y0),
+                    band_rows,
+                    format,
+                    arena,
+                    crate::StencilOutput::Native { tile, output },
+                )
+            };
+            match mode {
+                NativeTileMode::Skip => Ok(()),
+                NativeTileMode::Display => append(rect.y0, rect.y1, display),
+                NativeTileMode::HistogramOnly => {
+                    append(rect.y0, rect.y1, NativeOutput::HistogramOnly)
+                }
+                NativeTileMode::Resume {
+                    rows,
+                    histogram_prefix,
+                } => {
+                    let height = rect.height();
+                    if rows == 0 || height <= 1 {
+                        return append(rect.y0, rect.y1, display);
+                    }
+                    let split = rect.y0 + rows.min(height - 1);
+                    if histogram_prefix {
+                        append(rect.y0, split, NativeOutput::HistogramOnly)?;
+                    }
+                    append(split, rect.y1, display)
+                }
+            }
+        })();
+        match result {
+            Ok(()) => self.plan.commit(),
+            Err(_) => self.plan.rollback(),
+        }
+        result
+    }
 }
 
 impl Plan {
@@ -218,6 +322,68 @@ impl Plan {
                 ));
             }
             planner.push(inputs, tile, select(&tile))?;
+        }
+        Ok(planner.finish())
+    }
+
+    /// Build a halo-expanded native stencil plan across all requested tiles and levels.
+    #[cfg(feature = "stencils")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_native_stencil_rows(
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        program: &rg_expr::SpatialProgram,
+        tiles: &[NativeTileSpec],
+        have: &[TileCoord],
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+    ) -> Result<Self, PlanError> {
+        let resident: BTreeSet<_> = have.iter().copied().collect();
+        Self::build_selected_native_stencil_rows(
+            sources,
+            inputs,
+            program,
+            tiles,
+            band_rows,
+            format,
+            arena_budget,
+            |t| {
+                if resident.contains(&t.coord()) {
+                    NativeTileMode::Skip
+                } else {
+                    NativeTileMode::Display
+                }
+            },
+        )
+    }
+
+    /// Build a halo-expanded native stencil plan with per-tile mode selection.
+    #[cfg(feature = "stencils")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_selected_native_stencil_rows(
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        program: &rg_expr::SpatialProgram,
+        tiles: &[NativeTileSpec],
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+        select: impl Fn(&NativeTileSpec) -> NativeTileMode,
+    ) -> Result<Self, PlanError> {
+        if inputs.is_empty() {
+            return Err(PlanError::NoInputs);
+        }
+        let mut planner = NativeRowPlanner::new(sources, band_rows, format, arena_budget);
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for &tile in tiles {
+            if !ids.insert(tile.tile_id) || !keys.insert(tile.coord()) {
+                return Err(PlanError::InvalidNativeTile(
+                    "duplicate tile ID or coordinates",
+                ));
+            }
+            planner.push_stencil(inputs, program, tile, select(&tile))?;
         }
         Ok(planner.finish())
     }
