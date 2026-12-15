@@ -604,6 +604,12 @@ pub extern "C" fn rg_source_parent(h: *const EngineHandle, source: u32) -> u32 {
         .map_or(0, |s| s.0)
 }
 
+/// Whether this range is for source discovery rather than block data.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_is_metadata(h: *mut EngineHandle, id: u64) -> i32 {
+    i32::from(hnd(h).is_some_and(|h| h.session.fetch_is_metadata(FetchId(id))))
+}
+
 /// Current transport priority, including promotion and release of shared prefixes.
 /// -1 means the engine already discarded the GET, 0 normal, 1 speculative.
 #[unsafe(no_mangle)]

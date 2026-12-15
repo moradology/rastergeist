@@ -1,4 +1,5 @@
 import test from "node:test";
+import { overviewScale, sceneLimit } from "../stac/admission.js";
 import { wideFixture } from "./stac_wide_fixture.mjs";
 import assert from "node:assert/strict";
 
@@ -752,9 +753,26 @@ test("fillViewport retains both 2.86 px seam fillers and reports missing strips 
   assert.equal(full.footprintCoverage, 1);
 });
 
+const wideResources = {
+  budget: 512 << 20, width: 1440, height: 900, bands: 2, sampleBytes: 2,
+  scale: overviewScale(2000, 4500000),
+};
+test("auto admission responds to zoom, format, memory and measured mapped cost", () => {
+  const limit = overrides => sceneLimit({ ...wideResources, ...overrides }, STAC_MAX_MOSAIC_SCENES);
+  assert.equal(limit({}), 256);
+  const small = limit({ budget: 128 << 20 });
+  assert.ok(small > 0 && small < 170);
+  assert.ok(limit({ budget: 128 << 20, bands: 3 }) < small);
+  assert.ok(limit({ budget: 128 << 20, sampleBytes: 1 }) > small);
+  assert.ok(limit({ scale: overviewScale(120, 4500000) }) < small);
+  assert.ok(limit({ measured: 4 << 20 }) < 170);
+  assert.equal(limit({ measured: 1 << 20 }), 256);
+});
+
 for (const count of [170, 256]) {
   test(`fillViewport covers all four UTM zones with ${count} indispensable scenes`, () => {
     const { items, bbox, options } = wideFixture(count);
+    options.filter.maxScenes = sceneLimit(wideResources, STAC_MAX_MOSAIC_SCENES);
     const catalog = new LazyStacCatalog();
     catalog.addItems(items);
     const built = catalog.buildVisibleMosaic(bboxTo3857(bbox), options);

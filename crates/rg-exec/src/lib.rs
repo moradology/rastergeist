@@ -901,6 +901,11 @@ impl Engine {
             self.ledger_residency = true;
         }
     }
+    /// Classify the live request before transport or cache lookup begins.
+    pub fn fetch_is_metadata(&self, id: FetchId) -> bool {
+        self.fetches.get(&id).is_some_and(Fetch::is_metadata)
+    }
+
     pub fn band_pool_stats(&self) -> impl Iterator<Item = PagePoolStats> + '_ {
         self.residency.band_stats()
     }

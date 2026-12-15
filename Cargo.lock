@@ -684,7 +684,7 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.1"
-source = "git+https://github.com/moradology/tifflzw?rev=0820a42#0820a4267205f1e535600ab8c6336bae0599abc6"
+source = "git+https://github.com/moradology/tifflzw?rev=7a37550#7a37550dfed7abfc0c1101feed5180734428c7e5"
 
 [[package]]
 name = "twox-hash"

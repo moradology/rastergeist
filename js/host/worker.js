@@ -1090,6 +1090,10 @@ function configureDecoders() {
     lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
     consume:async (m, route, fresh) => {
       const id = m.fetchId;
+      if (m.type === "resumeGet") {
+        route.onHttpGet?.();
+        return;
+      }
       const fromL2 = m.transportSource === "l2";
       if (!fromL2 && (m.type === "headers" || m.type === "end") && !route.httpCounted) {
         route.httpCounted = true;
@@ -2766,7 +2770,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     if (surface.name === "active") run.framePresented();
   };
   let totalBytesIn = 0;
-  let httpGets = 0;
+  let httpGets = 0, headerGets = 0;
   let fragsEmitted = 0;
   const fetchedUrls = new Set();
   let lastProgressPost = 0;
@@ -2809,7 +2813,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         elapsedMs: now - t0,
         bytesIn: totalBytesIn,
         fragsEmitted,
-        httpGets,
+        httpGets, headerGets,
         arenaPeak: abi.arena().peak,
         proof: liveCounters(),
         stripBytes,
@@ -2998,7 +3002,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             firstEmitMs,
             firstPaintMs,
             bytesIn: totalBytesIn,
-            httpGets,
+            httpGets, headerGets,
             fragsEmitted,
             arenaUsed: abi.arena().used,
             arenaPeak: abi.arena().peak,
@@ -3097,7 +3101,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           // Null while the frame showing the first visible rows is still to come (`firstPaint`).
           firstPaintMs,
           totalBytesIn,
-          httpGets,
+          httpGets, headerGets,
           fetchedUrls: [...fetchedUrls],
           fragsEmitted,
           stats,
@@ -3126,7 +3130,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 
   function issueFetch(rec) {
     const url = abi.sourceUrl(rec.source);
+    const metadata = wasm.rg_fetch_is_metadata(abi.handle, rec.fetchId) === 1;
     const onHttpGet = rec.class !== "speculative" ? () => {
+      if (metadata) headerGets++;
       httpGets++;
       totals.httpGets++;
       fetchedUrls.add(url);
@@ -3353,7 +3359,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       }
     }
     const started = performance.now();
-    onHttpGet?.();
+    if (!head) onHttpGet?.();
     // Chromium can serialize same-URL ranges behind its HTTP cache entry.
     // Keep the validator-aware L2 policy independent of the browser cache.
     const bypassHttpCache = !head || noStore;
@@ -3424,6 +3430,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       read: reader => deadline(reader.read(), idleMs, "body", href.href, expire),
       resume(suffix) {
         transfer.measure = false;
+        onHttpGet?.();
         return deadline(request(suffix), headerMs, "headers", href.href, expire);
       },
       changed: meta => {

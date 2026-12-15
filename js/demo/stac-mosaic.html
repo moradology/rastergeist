@@ -41,7 +41,12 @@
       padding: 14px; display: flex; flex-direction: column; gap: 10px;
       box-shadow: 0 12px 40px rgba(0,0,0,0.55);
     }
-    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    #crsBadge, #stackSummary, #buildInfo, .card {
+      min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+    }
+    #crsBadge { flex-shrink: 1; border-radius: 7px; }
+    #buildInfo { color: var(--muted); font: 0.7rem ui-monospace, monospace; }
     .hdr h1 { margin: 0; font-size: 1.02rem; letter-spacing: -0.02em; }
     .badge {
       font-size: 0.65rem; padding: 2px 7px; border-radius: 999px;
@@ -244,7 +249,7 @@
           <label for="autoFetchOnPan">Auto-fetch STAC on Pan (lazy global)</label>
         </div>
         <div class="check-row">
-          <input type="checkbox" id="showMesh" checked />
+          <input type="checkbox" id="showMesh" />
           <label for="showMesh">Show Native Mesh &amp; Tile Labels</label>
         </div>
       </div>
@@ -299,10 +304,11 @@
         <button id="resetBtn" class="secondary" style="width:auto; white-space:nowrap;">Reset</button>
       </div>
 
+      <div id="buildInfo"></div>
       <div class="metrics">
-        <div class="card"><div class="k">HTTP GETs</div><div class="v" id="mGets">—</div></div>
+        <div class="card"><div class="k">COG GETs · foreground</div><div class="v delta" id="mGets">—</div></div>
         <div class="card"><div class="k">TTFP / Total</div><div class="v green" id="mTime">—</div></div>
-        <div class="card"><div class="k">Visible / Resident</div><div class="v accent" id="mTiles">—</div></div>
+        <div class="card"><div class="k">Tiles · pages · GPU</div><div class="v accent delta" id="mTiles">—</div></div>
         <div class="card"><div class="k">STAC Cache</div><div class="v amber" id="mStac">0 req · 0 items</div></div>
         <div class="card" title="Coverage in the latest STAC lookup"><div class="k">STAC cells</div><div class="v amber delta" id="mCells">—</div><div class="session" id="mCellsTotal">Session · 0 saved</div></div>
         <div class="card" title="Resident tiles reused and lower tiles hidden in the latest view"><div class="k">Tiles skipped</div><div class="v accent delta" id="mSkipped">—</div><div class="session" id="mSkippedTotal">Session · 0 skipped</div></div>
@@ -362,7 +368,8 @@
     import {
       RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
     } from "./rastergeist.js";
-    import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog, isAbortError, isTimeoutError } from "./stac/mosaic.js";
+    import { overviewScale, sceneLimit } from "./stac/admission.js";
+    import { MAX_MOSAIC_SCENES, EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog, isAbortError, isTimeoutError } from "./stac/mosaic.js";
     import {
       StacViewportController, createFrameBatcher, createStyleKeeper, declutterLabels,
     } from "./stac/viewport-controller.js";
@@ -466,6 +473,17 @@
     const client = new RastergeistClient();
     // Set by the worker capability probe. Lower tiers retain their existing GPU limits.
     let gpuMiB = 32;
+    const buildSha = "local";
+    const costs = new Map();
+    const costKey = () => [activeMode().key, overviewScale(cam.res, cam.cy), viewW, viewH].join("/");
+    function autoLimit() {
+      const mode = activeMode();
+      return sceneLimit({
+        budget: gpuMiB * 2 ** 20, width: viewW, height: viewH,
+        bands: mode.assets.length, sampleBytes: mode.key === "visual" ? 1 : 2,
+        scale: overviewScale(cam.res, cam.cy), measured: costs.get(costKey()),
+      }, MAX_MOSAIC_SCENES);
+    }
     let labels = [];
     let currentMosaic = null;
     let acceptedMosaic = null; // { renderId, mosaic, modeKey, rgb, gamma, expr } bound to the last render accepted by client.requestRender()
@@ -584,8 +602,7 @@
         sortBy: $("sortBy").value,
         dedupeByGridCode: $("dedupeGrid").checked,
         fillViewport: filling(),
-        // Leave room for the claim surface and overlapping two-band scenes (~2.65 MiB/scene root minimum).
-        maxScenes: filling() ? Math.floor(gpuMiB / 3) : Number($("maxScenes").value),
+        maxScenes: filling() ? autoLimit() : Number($("maxScenes").value),
         requiredAssets,
         requireCogHttps: true,
       };
@@ -729,6 +746,8 @@
     function resetProgress() {
       lastProgress = null;
       lastDone = null;
+      $("buildInfo").textContent = `Build ${buildSha} · render ${frameCleared ? "—" : client.renderId}`;
+      for (const id of ["mGets", "mTime", "mTiles"]) $(id).textContent = "—";
       showStats(null);
       showTileSavings(null);
     }
@@ -758,9 +777,6 @@
       resetProgress();
       labels = [];
       overlayFrame.request();
-      $("mGets").textContent = "—";
-      $("mTime").textContent = "—";
-      $("mTiles").textContent = "—";
     }
     /** HUD events of a blanked or superseded render must not overwrite the current state. */
     const isStale = (m) => frameCleared || (m?.viewportId !== undefined && m.viewportId !== client.renderId);
@@ -825,6 +841,7 @@
           acceptedMosaic = {
             renderId: result.renderId ?? client.renderId,
             mosaic,
+            costKey: filling() ? costKey() : null,
             modeKey: mode?.key ?? activeMode().key,
             rgb,
             gamma: rgb ? (opts?.gamma ?? mode?.gamma ?? 1.0) : undefined,
@@ -994,7 +1011,7 @@
       }, delayMs);
     }
     function pushCamera(moving = false) {
-      drawOverlay();
+      if ($("showMesh").checked) drawOverlay();
       if (singleViewport) {
         const covered = positionViewport();
         if (moving && covered) return;
@@ -1274,12 +1291,25 @@
       $("mSkipped").textContent = `${currentSkips - hidden} reused · ${hidden} hidden`;
       $("mSkippedTotal").textContent = `Session · ${(previousSkips + currentSkips).toLocaleString()} skipped`;
     }
-    const showTiles = (p) => {
+    const bytes = n => Number.isFinite(n) ? fmtBytes(n) : "—";
+    function showTiles(p) {
       if (!p) return;
-      const resident = p.paged?.usedPages ?? p.pagedLedger?.resident ?? p.resident ?? 0;
-      $("mTiles").textContent = `${p.visible} / ${resident} (${fmtBytes(p.gpuBytes)})`;
+      const ledger = p.pagedLedger;
+      const resident = ledger?.resident ?? p.paged?.usedPages ?? "—";
+      $("mTiles").textContent = `${p.visible ?? "—"} planned tiles · ${ledger?.mapped ?? "—"} mapped pages · ` +
+        `${resident} resident pages (${bytes(p.paged?.residentBytes)}) · ` +
+        `${bytes(p.gpuBytes)} allocated / ${bytes(p.gpuBudgetBytes)} budget`;
       showTileSavings(p);
-    };
+    }
+
+    function showTraffic(m) {
+      const { httpGets, headerGets, proof } = m;
+      const split = Number.isFinite(headerGets) && Number.isFinite(httpGets)
+        ? ` · ${headerGets} header · ${httpGets - headerGets} payload` : "";
+      const cache = proof?.l2Hits == null ? "" :
+        ` · session L2: ${proof.l2Hits} hits (${bytes(proof.l2BytesServed)})`;
+      $("mGets").textContent = `${httpGets ?? "—"} GETs` + split + cache;
+    }
 
     // TTFP is `firstPaintMs`: the first frame showing this render's rows inside the viewport.
     // (`firstEmitMs`, the worker's first emit, precedes any draw and may be off-screen rows.)
@@ -1300,7 +1330,7 @@
       if (!m) return;
       showTiles(m.proof);
       showTiming(m);
-      $("mGets").textContent = `${m.httpGets} GETs`;
+      showTraffic(m);
       setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})` +
         (controller.searching ? " · querying STAC for this viewport…" : ""));
     });
@@ -1318,7 +1348,7 @@
         }
       }
       labels = frameCleared ? [] : next; // a blanked frame shows no tile labels
-      overlayFrame.request();
+      if ($("showMesh").checked) overlayFrame.request();
     });
     client.on("view", (m) => {
       if (!isStale(m)) showTiles(m.proof);
@@ -1345,16 +1375,19 @@
       clearAlert("render");
       showTiles(m.proof);
       const s = m.stats;
-      const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
-      const scenes = (acceptedMosaic?.renderId === client.renderId ? acceptedMosaic.mosaic : currentMosaic)?.scenes.length ?? 0;
+      const accepted = acceptedMosaic?.renderId === client.renderId ? acceptedMosaic : null;
+      const mapped = m.proof?.paged?.mappedBytes;
+      const ledger = m.proof?.pagedLedger;
+      // Learn only from completed auto renders. Parked pages and unused
+      // capacity do not represent the working set of this scene stack.
+      if (accepted?.costKey && mapped > 0 && accepted.mosaic.scenes.length) {
+        const demand = mapped * (1 + (ledger?.truncated ?? 0) / Math.max(1, ledger?.mapped ?? 1));
+        if (costs.size >= 32) costs.delete(costs.keys().next().value);
+        costs.set(accepted.costKey, (demand + (ledger?.pageTableBytes ?? 0)) / accepted.mosaic.scenes.length);
+      }
       showTiming(m, true);
-      $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
-      // Warm: decoded from the block cache (units emitted) or every tile already GPU-resident.
-      const text = !isWarm
-        ? `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`
-        : s.unitsEmitted > 0
-          ? `Done — WARM CACHE HIT (0 HTTP GETs, ${scenes} scenes)`
-          : `Done — all tiles GPU-resident (0 HTTP GETs, ${scenes} scenes)`;
+      showTraffic(m);
+      const text = `Done — ${bytes(s.bytesBlocks)} block data · ${bytes(s.bytesMeta)} metadata · ${m.httpGets ?? "—"} foreground GETs`;
       lastDone = { renderId: client.renderId, text };
       setStatus(controller.searching ? `${text} · querying STAC for this viewport…` : text);
     });
