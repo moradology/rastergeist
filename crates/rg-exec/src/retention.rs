@@ -173,7 +173,12 @@ impl Engine {
             self.clear_pending_manifests();
             self.residency.rollback();
         }
-        self.settle_residency();
+        if self.query.as_ref().is_some_and(|q| q.overview.is_some()) {
+            // Aborted scratch never becomes warm native residency.
+            self.residency.clear();
+        } else {
+            self.settle_residency();
+        }
         let Some(mut q) = self.query.take() else {
             if !matches!(exit, QueryExit::Superseded | QueryExit::Completed) {
                 self.apply_exit(exit, None);
@@ -332,7 +337,9 @@ impl Engine {
                     .iter()
                     .filter(|(_, f)| {
                         f.is_metadata()
-                            && !(keep_parsing.as_ref().is_some_and(|k| k.contains(&f.source()))
+                            && !(keep_parsing
+                                .as_ref()
+                                .is_some_and(|k| k.contains(&f.source()))
                                 && f.phase.is_issued()
                                 && f.object == rg_core::ObjectId::ROOT)
                     })
@@ -886,7 +893,10 @@ mod tests {
                 "budget smaller than live reservations"
             ))
         ));
-        assert_eq!((e.arena.used(), e.arena.budget(), e.cfg.arena_bytes), before);
+        assert_eq!(
+            (e.arena.used(), e.arena.budget(), e.cfg.arena_bytes),
+            before
+        );
         assert!(e.blocks.contains_key(&live));
         e.assert_arena_accounting();
     }

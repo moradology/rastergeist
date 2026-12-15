@@ -169,3 +169,48 @@ Tests: `js/tests/paged_manifest.test.mjs` (codec and executor),
 `js/tests/paged_sampling.test.mjs` (SwiftShader oracles: seams, atlas, row frontier, absent
 vs nodata, draw calls, end to end), `js/tests/worker_paged.test.mjs` (byte lockstep,
 context loss), `crates/rg-sim/src/page_pool_tests.rs` (ledger against a simulated host).
+
+## Opt-in overview mosaics
+
+Use `overview: true` on a standalone, unpitched first-valid RGB mosaic. For
+a scalar mosaic, also request sampled viewport statistics. Native rendering
+remains the default and handles exact histograms, relay rendering, projected
+views and statistical composites.
+
+```js
+client.render({
+  ...mosaicOptions,
+  viewportStats: "sampled",
+  overview: { scratchCap: 48 * 1024 * 1024, maxBatchScenes: 16 },
+});
+```
+
+The example shows the defaults. The scene limit is 1 through 16. Scratch
+includes mesh buffers, page tables and texture arrays. Rust also checks
+the device cap after fixed allocations. It fits the camera's wanted pages
+in descending contiguous ranges of original painter indices. If a trial
+overflows, Rust halves the range before delivering any commands. A single
+scene that still cannot fit fails the query.
+
+The submit flag starts one query. Each ordinary v4 manifest and its strips
+are followed by poll tag 22, carrying the query ID, sequence number starting
+at one, last-batch flag and Rust GPU byte count. The worker checks the byte
+count, composites the complete batch, releases its pools, and acknowledges
+the same query and sequence with command 76. Only then can Rust plan the
+next range. A stale acknowledgement fails. Done publishes the new image.
+
+The worker keeps one RGBA8 display texture and D24S8 stencil while building.
+A warm replacement keeps the previous RGBA8 texture visible until Done.
+A cold start can show each completed batch. An independent small claim grid
+records sampled values with footprint precedence, including covered nodata.
+It is read once on publication. Restyling replays the query. GPU inspection
+is unavailable after source pages are released. Exact inspection uses the
+decoded cache and reports no result when an upper covering row is missing.
+
+Run `node --test js/tests/overview_mosaic.test.mjs` after building the Pages
+bundle. The test drives WASM with generated 128 × 128 U16 GeoTIFFs in four
+UTM zones, uses 256-pixel pages, and renders at 1440 × 900. It compares
+each pixel with a CPU first-valid reduction of individual native WebGL
+draws and checks the independent sampled grids byte for byte. Reported peaks
+include the drawable and replacement surfaces. They measure explicit WebGL
+allocations through the ledger, excluding browser and driver internals.

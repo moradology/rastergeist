@@ -139,7 +139,10 @@ export class PagedView {
     }
     const gen = this._installGen = (this._installGen | 0) + 1;
     this._setAvailability(RENDERER_STATE.INSTALLING);
-    this.releaseViewportComposite();
+    if (!this.overview) {
+      this.releasePublishedOverview();
+      this.releaseViewportComposite();
+    }
     if (bytes.length >= 32 && new DataView(bytes.buffer, bytes.byteOffset, 32).getUint32(8, true) & V4_FLAG_COMPOSITE) {
       this.sceneKeys = null;
     }
@@ -279,13 +282,13 @@ export class PagedView {
       completed = true;
     } catch (error) {
       if (this._installGen === gen && !this.disposed) {
-        this.clear();
+        if (this.overview) this.cancelOverview(); else this.clear();
         this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
       }
       throw error;
     } finally {
       if (!completed && this._installGen === gen && !this.disposed && this.availability === RENDERER_STATE.INSTALLING) {
-        this.clear();
+        if (this.overview) this.cancelOverview(); else this.clear();
         this._setAvailability(RENDERER_STATE.RESIDENCY_LOST);
       }
     }
@@ -485,13 +488,15 @@ export class PagedView {
     gl.uniform4iv(pass.u_level_window, scene.uniforms.window);
   }
 
-  beginClaims(target) {
+  beginClaims(target, clear = true) {
     const gl = this.gl;
     this.frame.claimTarget = target;
     gl.enable(gl.STENCIL_TEST);
     gl.stencilMask(0xff);
-    gl.clearStencil(0);
-    gl.clear(gl.STENCIL_BUFFER_BIT);
+    if (clear) {
+      gl.clearStencil(0);
+      gl.clear(gl.STENCIL_BUFFER_BIT);
+    }
     gl.stencilFunc(gl.EQUAL, 0, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
   }
@@ -553,7 +558,7 @@ export class PagedView {
 
   frameLabels() {
     const labels = [], bounds = this.drawBounds;
-    if (!bounds || !this.drawsPaged) return labels;
+    if (this.overview || !bounds || !this.drawsPaged) return labels;
     const emit = (scene, level, page, size) => {
       const center = [page.px, page.py].map((p, i) => {
         const lo = p * size, hi = Math.min(lo + size, level.dims[i]);

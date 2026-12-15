@@ -888,3 +888,85 @@ fn wave1_verifies_stale_offscreen_top_scene() {
 fn wave1_verifies_stale_unsupported_crs_before_plan_error() {
     stale_top_scene([228., 0., 244., 256.], 9999);
 }
+
+#[test]
+fn overview_shrinks_before_delivery_and_waits_for_upload_and_draw() {
+    let (camera, scenes, files) = build_scenes(17);
+    for raw in [false, true] {
+        let mut engine = paged_engine(raw);
+        engine.set_paged_native(true, 256);
+        engine.set_native_fixed_gpu_bytes(1 << 20);
+        let cap = 600 << 10;
+        let id = engine.submit_native_mosaic_with_strategy(
+            scenes.clone(),
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            BTreeMap::new(),
+            Default::default(),
+            false,
+            None,
+            MosaicStrategy::Overview {
+                scratch_cap: cap,
+                max_batch_scenes: 16,
+            },
+        );
+        let mut seen = Vec::new();
+        let mut batches = 0;
+        let mut held = None;
+        for _ in 0..10000 {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                    ..
+                } => deliver_fetch(&mut engine, &files, id, source, offset, len),
+                Action::GpuLayer(bytes) | Action::NativeView(bytes) => {
+                    let view = manifest_v4::decode(&bytes).unwrap();
+                    assert_eq!(view.flags & manifest_v4::FLAG_GPU_EXPR != 0, raw);
+                    assert!(view.scenes.len() < 16);
+                    seen.extend(view.scenes.iter().map(|s| s.index));
+                    assert!(engine.residency_gpu_bytes() <= (1 << 20) + cap);
+                }
+                Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                    if let Some(prev) = held.replace(token) {
+                        engine.release(prev);
+                    }
+                }
+                Action::Idle => {
+                    assert_eq!(engine.overview_ready(), None);
+                    engine.release(held.take().unwrap());
+                }
+                Action::Yield => {
+                    if let Some((seq, last, bytes)) = engine.overview_ready() {
+                        batches += 1;
+                        assert_eq!(seq, batches);
+                        assert_eq!(last, seen.len() == 17);
+                        assert_eq!(bytes, engine.residency_gpu_bytes());
+                        assert!(held.is_none());
+                        assert!(!engine.acknowledge_overview(QueryId(id.0 + 1), seq));
+                        assert!(!engine.acknowledge_overview(id, seq + 1));
+                        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Yield));
+                        assert!(engine.acknowledge_overview(id, seq));
+                        assert!(!engine.acknowledge_overview(id, seq));
+                        assert_eq!(engine.residency_gpu_bytes(), 1 << 20);
+                    }
+                }
+                Action::Done { .. } => {
+                    assert_eq!(seen, (0..17).rev().collect::<Vec<_>>());
+                    assert!(batches >= 3);
+                    // Point in overlap of scene 0 and 1. Expiring the upper
+                    // block must not change the reported owner to scene 0.
+                    assert_eq!(engine.inspect_point_3857(14., 128.).unwrap().scene, 1);
+                    engine.blocks.retain(|key, _| key.source != SourceId(101));
+                    assert!(engine.inspect_point_3857(14., 128.).is_none());
+                    assert_eq!(engine.inspect_point_3857(8., 128.).unwrap().scene, 0);
+                    break;
+                }
+                other => panic!("unexpected overview action {other:?}"),
+            }
+        }
+        assert!(engine.query.is_none(), "overview stalled");
+    }
+}

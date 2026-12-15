@@ -18,6 +18,7 @@
 //!   NativeStrip : tile_id,ifd,tx,ty,row_start,row_count,tile_w,tile_h,format:u32 0:u32
 //!                 | token:u64 | len:u64
 //!   NativeView  : len:u64
+//!   OverviewBatchReady : seq:u32 last:u32 gpu_bytes:u64
 //!   ResidentAnalytics : tile,first_row,rows,width:u32
 //!   SeriesSample: 1:u32 flags:u32 fields:[f64;8]
 //!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
@@ -35,6 +36,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    OverviewBatchReady,
     ReadCredit,
     SeriesSample,
     ProvisionalStretch,
@@ -62,6 +64,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::OverviewBatchReady => 22,
             Self::ReadCredit => 21,
             Self::SeriesSample => 20,
             Self::ProvisionalStretch => 19,
@@ -86,6 +89,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            22 => Self::OverviewBatchReady,
             21 => Self::ReadCredit,
             20 => Self::SeriesSample,
             19 => Self::ProvisionalStretch,
@@ -194,6 +198,11 @@ pub enum Payload {
     },
     /// `[tile, first row, rows, width]` of the requested texture rows.
     ResidentAnalytics([u32; 4]),
+    OverviewBatchReady {
+        seq: u32,
+        last: bool,
+        bytes: u64,
+    },
     PageAnalytics {
         request: [u32; 4],
         address: [u32; 4],
@@ -331,7 +340,7 @@ impl PollRecord {
             Payload::ReadCredit { .. } => 16,
             Payload::Fetch { .. } => 32,
             Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
-            Payload::ResidentAnalytics(_) => 16,
+            Payload::OverviewBatchReady { .. } | Payload::ResidentAnalytics(_) => 16,
             Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
@@ -437,6 +446,11 @@ impl PollRecord {
                 for v in request.iter().chain(address) {
                     w.u32(*v);
                 }
+            }
+            Payload::OverviewBatchReady { seq, last, bytes } => {
+                w.u32(*seq);
+                w.u32(u32::from(*last));
+                w.u64(*bytes);
             }
             Payload::ResidentAnalytics(request) => {
                 for v in request {
@@ -593,6 +607,11 @@ impl PollRecord {
             },
             PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
             PollTag::NativeView | PollTag::GpuLayer => Payload::NativeView { len: r.u64()? },
+            PollTag::OverviewBatchReady => Payload::OverviewBatchReady {
+                seq: r.u32()?,
+                last: r.u32()? != 0,
+                bytes: r.u64()?,
+            },
             PollTag::ResidentAnalytics => {
                 let request = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
                 if body.len() == 32 {

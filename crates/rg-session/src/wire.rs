@@ -15,7 +15,9 @@
 //! `nearest_filter`, bit 1 `resident_analytics`. Bit 2 includes the drawing buffer width
 //! and height (u32 each) and 16 column-major f64 Mercator-to-clip coefficients before
 //! the submit kind. Bit 4 appends the two lists of per-scene value and key program bytes
-//! to the options before the submit kind. See [`encode_cmd`] for variant layouts;
+//! to the options before the submit kind. Bit 5 appends overview scratch bytes (u64)
+//! and maximum batch scenes (u32). Command 76 acknowledges a query and sequence (two u32).
+//! See [`encode_cmd`] for variant layouts;
 //! it is the executable specification.
 //!
 //! # Events
@@ -241,7 +243,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
             let flags = r.u32()?;
-            if flags & !31 != 0 {
+            if flags & !63 != 0 {
                 return err("unknown submit flags");
             }
             let projection = if flags & 4 != 0 {
@@ -263,6 +265,14 @@ fn decode(r: &mut Rd) -> R<Cmd> {
                 (vec![], vec![])
             };
             let options = SubmitOptions {
+                mosaic_strategy: if flags & 32 != 0 {
+                    rg_exec::MosaicStrategy::Overview {
+                        scratch_cap: r.u64()?,
+                        max_batch_scenes: r.u32()? as usize,
+                    }
+                } else {
+                    Default::default()
+                },
                 scene_values,
                 scene_keys,
                 projection,
@@ -328,6 +338,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         37 => Cmd::SetNativeFixedGpuBytes(r.u64()?),
         38 => Cmd::SetNativeResidencyCap(r.u64()?),
         39 => Cmd::ClearNativeResidency,
+        76 => Cmd::OverviewAck(QueryId(r.u32()?), r.u32()?),
         40 => Cmd::SupplyResidentAnalytics {
             query: QueryId(r.u32()?),
             tile: r.u32()?,
@@ -680,6 +691,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::SetNativeResidencyCap(b) => {
             w.u32(38).u64(*b);
         }
+        Cmd::OverviewAck(q, s) => {
+            w.u32(76).u32(q.0).u32(*s);
+        }
         Cmd::ClearNativeResidency => {
             w.u32(39);
         }
@@ -989,7 +1003,8 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             | u32::from(o.resident_analytics) << 1
             | u32::from(o.projection.is_some()) << 2
             | u32::from(!o.lut_opaque) << 3
-            | u32::from(!o.scene_values.is_empty() || !o.scene_keys.is_empty()) << 4,
+            | u32::from(!o.scene_values.is_empty() || !o.scene_keys.is_empty()) << 4
+            | u32::from(o.mosaic_strategy != rg_exec::MosaicStrategy::Native) << 5,
     );
     if let Some(p) = o.projection {
         w.u32(p.viewport[0]).u32(p.viewport[1]);
@@ -1000,6 +1015,13 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
     if !o.scene_values.is_empty() || !o.scene_keys.is_empty() {
         w.programs(&o.scene_values);
         w.programs(&o.scene_keys);
+    }
+    if let rg_exec::MosaicStrategy::Overview {
+        scratch_cap,
+        max_batch_scenes,
+    } = o.mosaic_strategy
+    {
+        w.u64(scratch_cap).u32(max_batch_scenes as u32);
     }
     encode_submit_body(&mut w, s);
     w.0

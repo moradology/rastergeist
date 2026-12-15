@@ -7,7 +7,26 @@ fallback without `wasm-opt`. To check an existing artifact, pass its path
 as the only argument. Both measurements use bytes, with `gzip -9nc` for
 the compressed stream to omit the filename and timestamp.
 
-## Measurements and budget
+## Overview compositor size check
+
+The overview worktree produced the following byte counts with the same
+locked Cargo dependencies and toolchain throughout. The first row is the
+unmodified worktree supplied for the 9aa6872 comparison.
+
+| Artifact | Raw bytes | gzip-9 bytes |
+|---|---:|---:|
+| Before overview | 3,449,631 | 1,274,371 |
+| Overview with original Binaryen settings | 3,453,081 | 1,276,171 |
+| Overview with shipping settings | 3,438,574 | 1,269,233 |
+| Inclusive ceiling | 3,450,000 | 1,280,000 |
+
+The original settings added 3,450 raw bytes and 1,800 gzip-9 bytes for
+the feature. Lowering the one-caller inline limit from 256 to 192 and
+reordering functions after `-Os` kept both outputs within budget. This
+changes the optimization of the entire module. The size comparison does
+not establish a runtime performance improvement.
+
+## Earlier measurements and budget
 
 Measured with rustc 1.100.1 (20ddd0171), Binaryen 134 and Apple gzip
 487.40.2 on the same checkout and Cargo home. The build uses the locked

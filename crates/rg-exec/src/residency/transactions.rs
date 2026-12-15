@@ -4,9 +4,9 @@ use super::*;
 use crate::{
     QueryProgram, band_pool::BandScene, gpu_layer::Expression, manifest_v4::*, sources::SourceTable,
 };
-use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_core::QueryId;
 use rg_expr::Expr;
+use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_plan::Camera3857;
 
 const SOURCE: SourceId = SourceId(7);
@@ -210,7 +210,15 @@ impl Model {
                 levels,
             };
             self.l
-                .plan_bands(query, vec![scene], false, cap, camera.into(), CAP, true)?
+                .plan_bands(
+                    query,
+                    vec![scene],
+                    false,
+                    self.l.paged_limits(cap),
+                    camera.into(),
+                    CAP,
+                    true,
+                )?
                 .manifest
         } else {
             let group = self.l.group(&self.inputs);
@@ -818,6 +826,7 @@ fn failed_composite_plan_leaves_published_view_and_composite_state_untouched() {
     // The displayed view: an earlier composite over another source.
     let shown = vec![vec![InputBinding::fixed(SourceId(9), 0, 0)]];
     e.last_rendered = Some(crate::Rendered {
+        overview: false,
         groups: shown.clone(),
         program: QueryProgram::Scalar(program.clone()),
         levels: shown.clone(),
@@ -886,6 +895,7 @@ fn source_invalidation_empties_only_the_groups_that_reference_it() {
     let (mut e, _, program) = composite_engine(crate::Config::default().arena_bytes);
     let group = |s| vec![InputBinding::fixed(SourceId(s), 0, 0)];
     e.last_rendered = Some(crate::Rendered {
+        overview: false,
         groups: vec![group(1), group(2), group(3)],
         program: QueryProgram::Scalar(program),
         levels: vec![group(1), group(2), group(3)],
@@ -953,6 +963,7 @@ fn failed_calibrated_replacement_preserves_displayed_inspect_readout_and_cache()
     .unwrap();
     let old_key = Program::compile(&rg_expr::Expr::constant(1.)).unwrap();
     e.last_rendered = Some(crate::Rendered {
+        overview: false,
         groups: vec![inputs.clone()],
         program: QueryProgram::Composite {
             value: base.clone(),
@@ -1037,6 +1048,7 @@ fn packed_source_withheld_manifest_defers_rendered_publish_until_verified() {
         let program = Program::compile(&rg_expr::Expr::band(0)).unwrap();
         let shown = vec![vec![InputBinding::fixed(SourceId(99), 0, 0)]];
         e.last_rendered = Some(crate::Rendered {
+            overview: false,
             groups: shown.clone(),
             program: QueryProgram::Scalar(program.clone()),
             levels: shown.clone(),
@@ -1112,7 +1124,10 @@ fn packed_source_withheld_manifest_defers_rendered_publish_until_verified() {
             other => panic!("unexpected action after verification: {other:?}"),
         }
     }
-    assert!(saw_manifest, "withheld manifest should release once verified");
+    assert!(
+        saw_manifest,
+        "withheld manifest should release once verified"
+    );
     assert_eq!(e.active_query_id(), Some(q));
     assert_eq!(
         e.last_rendered.as_ref().unwrap().groups,

@@ -1,3 +1,4 @@
+import { Overview } from "./gl/overview.js";
 import { CAP, WORLD } from "../geo/mercator.js";
 import {
   I_ORIGIN_HI, I_ORIGIN_LO, BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MAX_LEVELS, MESH_OVERLAY_FS, PAGED_ADDRESSING_GLSL, PAGED_RGBA_FS,
@@ -188,12 +189,12 @@ export class NativeRenderer {
 
   /** Whether a frame has data to draw (a viewport composite or a paged scene). */
   get drawsData() {
-    return this.availability === RENDERER_STATE.INSTALLED && !this.stale &&
+    return Boolean(this.publishedOverview || this.overview) || this.availability === RENDERER_STATE.INSTALLED && !this.stale &&
       (Boolean(this.viewportComposite) || this.drawsPaged);
   }
 
   /** Whether the renderer holds anything the residency ledger counts: tiles, a page pool or a scene mesh. */
-  get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged || this.viewportComposite); }
+  get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged || this.viewportComposite || this.overview || this.publishedOverview); }
 
   /** True once after a failed Manifest v4 or context loss invalidated residency: the ledger must be cleared, not rolled back. */
   takeResidencyLost() {
@@ -292,7 +293,7 @@ export class NativeRenderer {
   commit(width, height) {
     if (this.disposed || this.installing) return;
     this.streaming = false;
-    if (this.viewportComposite) return;
+    if (this.viewportComposite || this.publishedOverview || this.overview) return;
     this.reservePan(width, height);
   }
 
@@ -300,6 +301,8 @@ export class NativeRenderer {
     if (this.disposed) return;
     this._installGen = (this._installGen | 0) + 1;
     this.streaming = false;
+    this.cancelOverview();
+    this.releasePublishedOverview();
     this.releaseViewportComposite();
     this.releasePan("clear");
     this.releaseDirectClaimTarget();
@@ -310,6 +313,7 @@ export class NativeRenderer {
   dispose() {
     if (this.disposed) return;
     this.clear();
+    if (this.overviewPass) this.gl.deleteProgram(this.overviewPass.p);
     if (this.viewportPass) this.gl.deleteProgram(this.viewportPass.p);
     this.viewportPass = null;
     if (this.rawPass) {
@@ -428,6 +432,7 @@ void main() {
   }
 
   lookup(x, y) {
+    if (this.overview || this.publishedOverview) return null;
     if (this.availability !== RENDERER_STATE.INSTALLED) return null;
     const grid = this.viewportComposite;
     if (!grid) return this._pagedLookup(x,y);
@@ -466,6 +471,10 @@ void main() {
     const paint = options?.paint !== false;
     this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
     this.rawPass?.beginFrame();
+    if ((this.publishedOverview || this.overview) && !this.gl.isContextLost()) {
+      this.syncDrawable();
+      return this.drawOverview(bounds, width, height, paint);
+    }
     if (this.disposed || this.installing) {
       this.frame.miss = this.availability;
       return this.finishFrame(this.availability, 0, bounds, false, false);
@@ -557,9 +566,13 @@ void main() {
   }
 
   ensureDirectClaimTarget(width, height) {
-    const gl = this.gl;
     if (this.directClaim?.width === width && this.directClaim?.height === height) return this.directClaim;
     this.releaseDirectClaimTarget();
+    return this.directClaim = this.createClaimTarget(width, height);
+  }
+
+  createClaimTarget(width, height) {
+    const gl = this.gl;
     const bytes = width * height * 8;
     this.fitPanBeforeAllocation(bytes);
     if (this.gpuBytes + bytes > this.byteCap) return null;
@@ -569,7 +582,7 @@ precision highp int;
 uniform sampler2D u_image;
 out vec4 color;
 void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_COPY_VS);
-    const target = this.directClaim = { width, height, bytes: 0 };
+    const target = { width, height, bytes: 0 };
     try {
       gl.activeTexture(gl.TEXTURE0);
       target.tex = this.texture(gl.RGBA8, width, height);
@@ -593,24 +606,27 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
       this.accountFixed(bytes);
       return target;
     } catch (error) {
-      this.releaseDirectClaimTarget();
+      this.destroyClaimTarget(target);
       throw error;
     }
   }
 
   releaseDirectClaimTarget() {
-    const target = this.directClaim;
+    this.destroyClaimTarget(this.directClaim);
+    this.directClaim = null;
+  }
+
+  destroyClaimTarget(target) {
     if (!target) return;
     const gl = this.gl;
     gl.deleteFramebuffer(target.fbo);
     gl.deleteRenderbuffer(target.stencil);
     gl.deleteTexture(target.tex);
-    this.directClaim = null;
     this.accountFixed(-target.bytes);
   }
 
   // Shade directly into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now, paint = true) {
+  drawDirect(bounds, width, height, showMesh, now, paint = true, accumulate = false) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -618,7 +634,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.clearColor(BG[0], BG[1], BG[2], 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!accumulate) gl.clear(gl.COLOR_BUFFER_BIT);
     // Include exactly the framebuffer pixel centers inside the display cap.
     const scale = height / (y1 - y0);
     const bottomEdge = Math.max(0, Math.min(height, Math.ceil((-CAP - y0) * scale - 0.5)));
@@ -631,7 +647,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     this.drawBounds = bounds;
     const needsClaim = paint && this.pagedView && this.mosaicClaims;
     const destination = needsClaim ? (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) ?? null) : null;
-    const directStencil = !needsClaim || this.hasDirectStencil(destination);
+    const directStencil = accumulate || !needsClaim || this.hasDirectStencil(destination);
     if (directStencil) this.releaseDirectClaimTarget();
 
     try {
@@ -681,7 +697,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
         }
         this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
         if (i === 0) this.passContext.setViewport(0, 0, width, height);
-        if (claim) this.beginClaims("direct");
+        if (claim) this.beginClaims(accumulate ? "overview" : "direct", !accumulate);
         try {
           if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
         } finally {
@@ -752,7 +768,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
 
 // The ./gl/ mixins' methods and accessors become NativeRenderer prototype members with
 // their own property descriptors, exactly as if declared in the class body above.
-for (const mixin of [PanCache, PagedView]) {
+for (const mixin of [PanCache, PagedView, Overview]) {
   for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(mixin.prototype))) {
     if (name === "constructor") continue;
     if (Object.hasOwn(NativeRenderer.prototype, name)) throw Error("NativeRenderer." + name + " is defined twice");

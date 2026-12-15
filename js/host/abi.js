@@ -18,7 +18,7 @@ export const ABI_VERSION = 6;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
-  residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
+  overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
 const OUT_CAP = 1 << 16;
@@ -172,6 +172,9 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.overviewBatchReady:
+      Object.assign(rec, {seq:u32(0), last:Boolean(u32(4)), gpuBytes:Number(u64(8))});
+      break;
     case POLL.readCredit:
       Object.assign(rec, {fetchId: u64(0), bytes: u32(8)});
       break;
@@ -521,17 +524,24 @@ export class Abi {
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true, sceneValues = [], sceneKeys = [] } = {}) {
+  submit(kind, args, { overview = null, histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true, sceneValues = [], sceneKeys = [] } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
       .bytes(palette ?? new Uint8Array(0))
-      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0));
+      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0) | (overview ? 32 : 0));
     if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
     if (sceneValues.length || sceneKeys.length) {
       for (const irs of [sceneValues,sceneKeys]) {w.u32(irs.length);for (const ir of irs) w.bytes(ir);}
     }
+    if (overview) {
+      const { scratchCap = 48 * 1024 * 1024, maxBatchScenes = 16 } = overview;
+      if (!Number.isSafeInteger(scratchCap) || scratchCap <= 0 || !Number.isInteger(maxBatchScenes) ||
+          maxBatchScenes <= 0 || maxBatchScenes > 16) throw new RangeError("Invalid overview limits");
+      w.u64(scratchCap).u32(maxBatchScenes);
+    }
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
   }
+  acknowledgeOverview(query, seq) { this.run(cmd(76).u32(query).u32(seq)); }
   cancelActive() { this.run(cmd(17)); }
   supersedeActive() { this.run(cmd(19)); }
 

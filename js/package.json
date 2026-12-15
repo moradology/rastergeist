@@ -65,6 +65,7 @@
     "host/gl_native.js",
     "host/gl/programs.js",
     "host/gl/stack.js",
+    "host/gl/overview.js",
     "host/gl/viewport_stats.js",
     "host/gl/expr_glsl.js",
     "host/gl/raw_pass.js",

@@ -431,6 +431,23 @@ impl Session {
             Ok(p) => p,
             Err(error) => return vec![Event::Rejected { error }],
         };
+        if let rg_exec::MosaicStrategy::Overview {
+            scratch_cap,
+            max_batch_scenes,
+        } = options.mosaic_strategy
+            && (scratch_cap == 0
+                || max_batch_scenes == 0
+                || options.projection.is_some()
+                || !matches!(
+                    &prepared,
+                    Prepared::Mosaic {
+                        histogram: None,
+                        ..
+                    }
+                ))
+        {
+            return vec![Event::Rejected{error:"overview requires an unprojected mosaic without exact analytics and positive limits".into()}];
+        }
         // RGB uses the existing length-prefixed scene value list in RGB order.
         // Validate every triplet before changing the active engine query.
         let mut scene_values = options.scene_values;
@@ -514,7 +531,7 @@ impl Session {
                 program,
                 resident,
                 histogram,
-            } => e.submit_native_mosaic_with_pixels(
+            } => e.submit_native_mosaic_with_strategy(
                 scenes,
                 display(camera),
                 program,
@@ -526,6 +543,7 @@ impl Session {
                 },
                 histogram.is_some(),
                 histogram,
+                options.mosaic_strategy,
             ),
             Prepared::PointSeries {
                 scenes,
@@ -792,6 +810,11 @@ impl Session {
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
                 return vec![Event::Reply(Reply::ManifestAck(ok))];
+            }
+            Cmd::OverviewAck(query, seq) => {
+                if !self.engine.acknowledge_overview(query, seq) {
+                    return rejected("stale overview batch".into());
+                }
             }
             Cmd::ClearNativeResidency => self.engine.clear_native_residency(),
             Cmd::SetTransport {
@@ -1311,8 +1334,8 @@ impl Session {
             return;
         };
         if let Payload::Fetch { id, .. }
-            | Payload::DecodeFetch { id, .. }
-            | Payload::ReadCredit { id, .. } = r.payload
+        | Payload::DecodeFetch { id, .. }
+        | Payload::ReadCredit { id, .. } = r.payload
             && !self.engine.has_fetch(FetchId(id))
         {
             self.held = None;
@@ -1325,7 +1348,9 @@ impl Session {
         let restarted = self.held_incarnation != self.engine.run_incarnation();
         let stale = match r.tag {
             PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
-            PollTag::NativeStrip | PollTag::NativeBandStrip => active != Some(q) || restarted,
+            PollTag::OverviewBatchReady | PollTag::NativeStrip | PollTag::NativeBandStrip => {
+                active != Some(q) || restarted
+            }
             // A finished or superseded query's pixels still belong to it (the host routes by
             // id); only a restart under the same id makes them pre-restart garbage.
             PollTag::Emit => restarted && active == Some(q),
@@ -1377,6 +1402,16 @@ impl Session {
         }
         self.decode_attachment = None;
         let action = self.engine.poll_held(budget);
+        if matches!(action, Action::Yield)
+            && budget.0 > 0
+            && let Some((seq, last, bytes)) = self.engine.overview_ready()
+        {
+            return PollRecord {
+                tag: PollTag::OverviewBatchReady,
+                query: self.query_hint(),
+                payload: Payload::OverviewBatchReady { seq, last, bytes },
+            };
+        }
         let gpu_layer = matches!(action, Action::GpuLayer(_));
         match action {
             Action::ProvisionalStretch {

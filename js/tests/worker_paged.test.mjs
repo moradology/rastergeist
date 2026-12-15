@@ -457,3 +457,34 @@ test("a screen patch counts as painted only where the camera shows it", { skip }
   assert.equal(paintsOf(h, 2).length, 1);
   assert.ok(paintsOf(h, 2)[0].firstPaintMs <= seen.elapsedMs + 16);
 });
+
+test("standalone overview releases scratch, restyles and replays after context loss", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 7 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 3 }, sources: scenes.map(s => s.url) });
+  const done = await h.render(opts);
+  assert.equal(h.count("nativeView"), 3);
+  assert.equal(done.sketch, null);
+  const first = await h.counters();
+  assertParity(h, first, "published overview");
+  assert.equal(first.pagedLedger.resident, 0);
+  assert.equal(first.panCacheBytes, 0);
+  await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 1, vmax: 200 } });
+  await h.until(() => h.count("done") === 2);
+  assert.equal(h.count("nativeView"), 6);
+  assertParity(h, await h.counters(), "restyled overview");
+
+  // Interrupt another replacement at its first manifest. Only the replay
+  // may report Done after restoration.
+  await h.send({ ...opts, viewportId: 3 });
+  await h.until(() => h.count("nativeView") > 6);
+  const interrupted = h.events.findLast(e => e.type === "nativeView").qid;
+  assert.equal(h.count("done"), 2);
+  h.lose();
+  h.restore();
+  await h.until(() => h.count("done") === 3);
+  assert.notEqual(h.events.findLast(e => e.type === "done").qid, interrupted);
+  assertParity(h, await h.counters(), "restored overview");
+});

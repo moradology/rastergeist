@@ -1148,6 +1148,9 @@ export class RastergeistClient {
       if (composite.op) msg.composite = composite;
     }
     if (scenes && !rgb && !msg.composite && opts.viewportStats === "sampled") msg.viewportStats = "sampled";
+    if (scenes && !msg.composite && opts.overview && (rgb || msg.viewportStats === "sampled")) {
+      msg.overview = opts.overview;
+    }
     if (scenes) msg.scenes = scenes;
     for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k) && !(scenes && k === "inputs")) msg[k] = opts[k];
     return { msg, mode, style };

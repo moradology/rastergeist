@@ -1534,12 +1534,17 @@ impl MosaicPlanner {
 
     /// Restrict planning to scenes with painter index `>= min_scene_idx` while
     /// preserving original scene indices (used for top-first progressive Wave 1).
-    pub fn with_min_scene(mut self, min_scene_idx: usize) -> Self {
-        if min_scene_idx > 0 {
+    pub fn with_min_scene(self, min_scene_idx: usize) -> Self {
+        self.with_scene_range(min_scene_idx..usize::MAX)
+    }
+
+    /// Retain original painter indices, including gaps for offscreen scenes.
+    pub fn with_scene_range(mut self, range: std::ops::Range<usize>) -> Self {
+        if range.start > 0 || range.end != usize::MAX {
             match &mut self.stage {
-                PlannerStage::Fit(fit) => fit.visible_ids.retain(|&id| id >= min_scene_idx),
+                PlannerStage::Fit(fit) => fit.visible_ids.retain(|&id| range.contains(&id)),
                 PlannerStage::Paged { remaining, .. } => {
-                    remaining.retain(|&id| id >= min_scene_idx);
+                    remaining.retain(|&id| range.contains(&id));
                 }
                 _ => {}
             }

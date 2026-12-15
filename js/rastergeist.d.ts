@@ -280,6 +280,9 @@ export interface RenderOptions extends StyleOptions {
   /** Standalone scalar mosaics only. Skip full analytics and emit sketch after
    * paint on a grid up to 256 px per side. done.sketch is null in this mode. */
   viewportStats?: "sampled";
+  /** Opt into bounded standalone mosaic batches for RGB or sampled scalar views.
+   * The default limits are 48 MiB of scratch and 16 scenes per batch. */
+  overview?: boolean | { scratchCap?: number; maxBatchScenes?: number };
   composite?: CompositeSpec;
   /** Defaults to the client's current mode. */
   mode?: RenderMode;

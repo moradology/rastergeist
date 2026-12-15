@@ -19,6 +19,7 @@ pub(crate) enum Target {
     },
     /// Painter-ordered scenes, each binding the expression slots independently.
     Mosaic {
+        strategy: MosaicStrategy,
         analytics: bool,
         camera: Camera3857,
         projection: Option<rg_plan::GroundProjection>,
@@ -555,6 +556,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) series_programs: Vec<Program>,
     pub(crate) is_view: bool,
     pub(crate) is_probe: bool,
+    pub(crate) overview: Option<overview::Cursor>,
     pub(crate) progressive: Option<ProgressiveMosaic>,
     pub(crate) phase: QueryPhase,
 }
@@ -1212,6 +1214,15 @@ impl Engine {
             return Ok(false);
         }
 
+        // A validator change after a claim cannot be replayed under the
+        // same surface. Fail closed so the host discards that generation.
+        if let Some(q) = &mut self.query
+            && q.overview.as_ref().is_some_and(|c| c.seq > 1)
+            && q.inputs.iter().any(|i| i.source == source)
+        {
+            q.fail(ExecError::DecodeProtocol("source changed during overview"));
+            return Ok(true);
+        }
         let consume_target = matches!(
             cause,
             ReplayCause::StalePack { .. } | ReplayCause::StaleZarrShard { .. }
@@ -1372,6 +1383,10 @@ impl Engine {
                 self.sources.packed(input.source) || self.zarr.contains(input.source)
             }))
         .then(|| target.clone());
+        let overview = overview::Cursor::new(&target);
+        if overview.is_some() {
+            self.residency.clear();
+        }
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
 
@@ -1428,6 +1443,7 @@ impl Engine {
             // of the displayed view stay until this query publishes its own
             // (see `publish_rendered`).
             rendered = Some(Rendered {
+                overview: overview.is_some(),
                 groups,
                 program: program.clone(),
                 levels: Vec::new(),
@@ -1511,6 +1527,7 @@ impl Engine {
             is_view,
             is_probe,
             residency_gen: self.residency.generation(),
+            overview,
             progressive: None,
             phase,
         });
@@ -1527,9 +1544,10 @@ impl Engine {
             .any(rg_transport::Fetch::is_background)
         {
             if !self.query.as_ref().is_some_and(|q| {
-                q.inputs
-                    .iter()
-                    .any(|i| self.sources.needs_identity(i.source))
+                q.overview.is_some()
+                    || q.inputs
+                        .iter()
+                        .any(|i| self.sources.needs_identity(i.source))
             }) && !self.sources.any_poll_needed()
                 && self
                     .query
@@ -2083,7 +2101,8 @@ impl Engine {
     pub(crate) fn stamp_coarse_coverage(&mut self) {
         let now = self.clock_ms;
         let Some(q) = self.query.as_mut() else { return };
-        if q.progressive.is_none()
+        if q.overview.is_none()
+            && q.progressive.is_none()
             && q.stats.timeline.coarse_coverage_ms.is_none()
             && q.phase.run().is_some_and(RunState::coarse_covered)
         {
@@ -2312,6 +2331,32 @@ impl Engine {
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        self.submit_native_mosaic_with_strategy(
+            scenes,
+            camera,
+            program,
+            have,
+            pixels,
+            analytics,
+            histogram,
+            MosaicStrategy::Native,
+        )
+    }
+
+    /// A standalone host may opt into bounded batches after discarding its
+    /// native pools. Exact analytics and projected views stay native.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_native_mosaic_with_strategy(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: impl Into<rg_plan::PageCamera>,
+        program: impl Into<QueryProgram>,
+        have: MosaicResidency,
+        pixels: rg_mosaic::ResidentPixels,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+        strategy: MosaicStrategy,
+    ) -> QueryId {
         let program = program.into();
         let rgba = program.scalar().is_none();
         let analytics = analytics && !rgba;
@@ -2341,6 +2386,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Mosaic {
+                strategy,
                 analytics,
                 projection: display.projection,
                 camera,
@@ -2451,7 +2497,8 @@ impl Engine {
         let Some(q) = self.query.as_ref() else {
             return;
         };
-        if q.progressive.is_some()
+        if q.overview.is_some()
+            || q.progressive.is_some()
             || (q.retrying_pack
                 && q.inputs
                     .iter()
@@ -2536,6 +2583,7 @@ impl Engine {
             unreachable!()
         };
         let wave1_target = Target::Mosaic {
+            strategy: MosaicStrategy::Native,
             analytics: *analytics,
             camera: *camera,
             projection: *projection,
@@ -2567,8 +2615,6 @@ impl Engine {
             hist.cache_tiles(&mut self.histogram_cache);
         }
         self.histogram_cache.release_leases();
-        self.reset_block_uses();
-        self.fetches.clear_head_start();
         let Some(q) = self.query.as_mut() else {
             return;
         };
@@ -2580,14 +2626,9 @@ impl Engine {
         let program = q.program.clone();
         let output = q.output.clone();
         self.adopt_ledger_residency(&inputs, &program, &output, &mut full_target);
-        let residency_gen = self.residency.generation();
-        let q = self.query.as_mut().expect("active query");
-        q.residency_gen = residency_gen;
-        q.physical_offsets.clear();
-        q.largest_admitted_output = 0;
         let mut stage = PlanStage::new(full_target);
         stage.deferred_scenes = Some(0);
-        q.phase = QueryPhase::Planning(stage);
+        self.next_mosaic_stage(stage);
     }
 
     /// Bring the ledger to the submitted layer and, when it owns residency,
