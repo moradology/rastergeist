@@ -308,8 +308,13 @@ impl Engine {
                 pixels,
                 projection,
                 admitted_from,
-                ..
+                strategy,
             } => {
+                if matches!(strategy, MosaicStrategy::Overview { .. })
+                    && !(self.ledger_residency && self.residency.is_paged())
+                {
+                    return StepOutcome::Failed(PlanError::NativeRendererDisabled);
+                }
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
                 let display = rg_plan::PageCamera {

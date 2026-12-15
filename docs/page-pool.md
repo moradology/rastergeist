@@ -197,10 +197,12 @@ are followed by poll tag 22, carrying the query ID, sequence number starting
 at one, last-batch flag and Rust GPU byte count. The worker checks the byte
 count, composites the complete batch, releases its pools, and acknowledges
 the same query and sequence with command 76. Only then can Rust plan the
-next range. A stale acknowledgement fails. Done publishes the new image.
+next range. A stale acknowledgement fails. On the final batch the worker
+reads the sample grid and publishes the image before acknowledging. If
+readback fails, the worker aborts without advancing Rust inspection.
 
 The worker keeps one RGBA8 display texture and D24S8 stencil while building.
-A warm replacement keeps the previous RGBA8 texture visible until Done.
+A warm replacement keeps the previous RGBA8 texture visible until publication.
 A cold start can show each completed batch. An independent small claim grid
 records sampled values with footprint precedence, including covered nodata.
 It is read once on publication. Restyling replays the query. GPU inspection

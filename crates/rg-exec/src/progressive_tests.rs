@@ -970,3 +970,80 @@ fn overview_shrinks_before_delivery_and_waits_for_upload_and_draw() {
         assert!(engine.query.is_none(), "overview stalled");
     }
 }
+
+fn first_overview_batch(engine: &mut Engine) -> Result<QueryId, ExecError> {
+    let (camera, scenes, files) = build_scenes(2);
+    let id = engine.submit_native_mosaic_with_strategy(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        BTreeMap::new(),
+        Default::default(),
+        false,
+        None,
+        MosaicStrategy::Overview {
+            scratch_cap: 4 << 20,
+            max_batch_scenes: 1,
+        },
+    );
+    for _ in 0..1000 {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+                ..
+            } => {
+                deliver_fetch(engine, &files, id, source, offset, len);
+            }
+            Action::Failed { err, .. } => return Err(err),
+            Action::NativeView(_) => {}
+            Action::NativeStrip { token, .. } => {
+                engine.release(token);
+            }
+            Action::Yield if engine.overview_ready().is_some() => return Ok(id),
+            Action::Yield => continue,
+            action => panic!("unexpected action {action:?}"),
+        }
+    }
+    panic!("first overview batch stalled");
+}
+
+#[test]
+fn overview_requires_paged_residency() {
+    for (ledger, paged) in [(false, false), (false, true), (true, false)] {
+        let mut engine = paged_engine(false);
+        engine.set_ledger_residency(ledger);
+        engine.set_paged_native(paged, 256);
+        assert!(matches!(
+            first_overview_batch(&mut engine),
+            Err(ExecError::Plan(PlanError::NativeRendererDisabled))
+        ));
+    }
+}
+
+#[test]
+fn overview_validator_change_after_first_batch_retires_source() {
+    let mut engine = paged_engine(false);
+    engine.set_paged_native(true, 256);
+    let id = first_overview_batch(&mut engine).unwrap();
+    assert!(engine.acknowledge_overview(id, 1));
+    let source = SourceId(101);
+    assert!(engine.sources.index(source).is_some());
+    assert!(engine.blocks.keys().any(|k| k.source == source));
+    let stale = engine.alloc_fetch_id();
+    engine.fetches.insert(stale, Fetch::metadata(source, 0..1));
+    assert!(
+        engine
+            .replay_active_query(ReplayCause::SpeculativeValidatorChanged { source })
+            .unwrap()
+    );
+    assert!(engine.sources.index(source).is_none());
+    assert!(engine.blocks.keys().all(|k| k.source != source));
+    assert!(!engine.fetches.contains_key(&stale));
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Failed { query, err: ExecError::DecodeProtocol("source changed during overview") } if query == id
+    ));
+}

@@ -169,7 +169,11 @@ async function render(base) {
               "accepted future ack",
             );
             r.compositeOverview(q, rec.seq, rec.last);
-            if (!rec.last)
+            if (rec.last) {
+              const sample = r.publishOverview(q);
+              if (grid) check(grid.every((v, i) => v === sample.bytes[i]), "warm replay changed samples");
+              grid ??= sample?.bytes;
+            } else
               check(
                 rejected(() => r.publishOverview(q)),
                 "early publication",
@@ -200,8 +204,6 @@ async function render(base) {
     const metrics = { uploaded, fetched, arena: stats.peakArenaBytes, firstBatchMs };
     if (overview) {
       check(last && expected === 0 && batches >= Math.ceil(count / batch), "premature completion");
-      const sample = r.publishOverview(q);
-      grid = sample?.bytes;
       read();
       oracle.set(data);
       metrics.coldMs = performance.now() - start;
@@ -212,7 +214,6 @@ async function render(base) {
       last = false;
       batches = 0;
       pump();
-      r.publishOverview(q);
       read();
       metrics.warmMs = performance.now() - warm;
       check(

@@ -63,7 +63,7 @@ export class Overview {
     build.complete = last;
   }
 
-  // Called only after Rust accepts the final acknowledgement and reports Done.
+  // Complete all fallible sample work before replacing the image and acknowledging Rust.
   publishOverview(query) {
     const build = this.overview,
       gl = this.gl;

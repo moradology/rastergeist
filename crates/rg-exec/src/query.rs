@@ -1214,13 +1214,28 @@ impl Engine {
             return Ok(false);
         }
 
-        // A validator change after a claim cannot be replayed under the
-        // same surface. Fail closed so the host discards that generation.
-        if let Some(q) = &mut self.query
+        // A claimed surface cannot be replayed, but the changed revision
+        // must still be retired before the next query can reuse its state.
+        if let Some(q) = &self.query
             && q.overview.as_ref().is_some_and(|c| c.seq > 1)
             && q.inputs.iter().any(|i| i.source == source)
         {
-            q.fail(ExecError::DecodeProtocol("source changed during overview"));
+            // Roll back any undelivered manifest before invalidation can
+            // cancel its owner and swallow the terminal failure.
+            self.clear_pending_manifests();
+            self.residency.rollback();
+            if let ReplayCause::SpeculativeStreamFailed { key, .. } = cause {
+                self.drop_failed_stream(key);
+            } else {
+                if !matches!(cause, ReplayCause::StaleZarrShard { .. }) {
+                    self.sources.remove(source);
+                }
+                self.invalidate_source_state(source);
+            }
+            self.query
+                .as_mut()
+                .expect("active overview")
+                .fail(ExecError::DecodeProtocol("source changed during overview"));
             return Ok(true);
         }
         let consume_target = matches!(

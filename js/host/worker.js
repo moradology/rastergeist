@@ -3035,7 +3035,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         if (!overview || rec.query !== qid || finalBatch) throw Error("Unexpected overview batch");
         const expected = reportedFixed + native.bytes;
         if (expected !== rec.gpuBytes) throw Error(`Overview residency mismatch ${rec.gpuBytes} vs ${expected}`);
-        slice.measure(() => native.compositeOverview(qid, rec.seq, rec.last));
+        slice.measure(() => {
+          native.compositeOverview(qid, rec.seq, rec.last);
+          // The final ack makes Rust inspection visible. Read back and publish
+          // first so a GL failure leaves both sides on the previous image.
+          if (rec.last) overviewGrid = native.publishOverview(qid);
+        });
         abi.acknowledgeOverview(qid, rec.seq);
         if (native.bytes || abi.pagePoolStats().gpuBytes !== reportedFixed) throw Error("Overview scratch not released");
         finalBatch = rec.last;
@@ -3162,10 +3167,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // read) runs while the run is still live, so a failure ends it Failed through the
         // pump's handler and the host hears an error, never a Done run with no `done` message.
         if (nativeMode) {
-          if (overview) {
-            if (!finalBatch || rec.query !== qid) throw Error("Incomplete overview");
-            overviewGrid = native.publishOverview(qid);
-          }
+          if (overview && (!finalBatch || rec.query !== qid)) throw Error("Incomplete overview");
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
           display.touch();
