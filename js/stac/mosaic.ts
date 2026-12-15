@@ -537,24 +537,23 @@ function sampleGrid(bounds: readonly [number, number, number, number], cells: nu
 
 /** Spread repeated gap searches across disconnected holes. A linear stride through row-major
  * cells can hit exactly the same few columns in every row. Keep the nearest squared distance
- * to any chosen point, then add the most isolated cell. Bounded by GAP_MAX_POINTS × grid size. */
-function spreadGapCells(holes: number[], nx: number): number[] {
-  if (holes.length <= GAP_MAX_POINTS) return holes;
-  const nearest = new Float64Array(holes.length).fill(Infinity);
-  const samples: number[] = [];
-  let cell = holes[0]!;
-  while (samples.length < GAP_MAX_POINTS) {
-    samples.push(cell);
-    const x = cell % nx;
-    const y = Math.floor(cell / nx);
+ * to any chosen point, then add the most isolated point. Cost is linear in points × budget. */
+function spreadGapPoints(points: [number, number][], budget: number): [number, number][] {
+  if (points.length <= budget) return points;
+  const nearest = new Float64Array(points.length).fill(Infinity);
+  const samples: [number, number][] = [];
+  let point = points[0]!;
+  while (samples.length < budget) {
+    samples.push(point);
+    const [x, y] = point;
     let farthest = 0;
-    for (let i = 0; i < holes.length; i++) {
-      const candidate = holes[i]!;
-      const d = (candidate % nx - x) ** 2 + (Math.floor(candidate / nx) - y) ** 2;
+    for (let i = 0; i < points.length; i++) {
+      const candidate = points[i]!;
+      const d = (candidate[0] - x) ** 2 + (candidate[1] - y) ** 2;
       nearest[i] = Math.min(nearest[i]!, d);
       if (nearest[i]! > farthest) {
         farthest = nearest[i]!;
-        cell = candidate;
+        point = candidate;
       }
     }
   }
@@ -3212,11 +3211,25 @@ export class LazyStacCatalog {
 
     const holes: number[] = [];
     for (let c = 0; c < covered.length; c++) if (!covered[c]) holes.push(c);
-    if (!holes.length && !gaps.rows.some(row => row.length)) return undefined;
+    const dx = (view[2] - view[0]) / grid.nx;
+    const dy = (view[3] - view[1]) / grid.ny;
+    const seams: [number, number][] = [];
+    // Match rasterize's half-open center test. Only sample intervals that
+    // the cell mask misses, ignoring roundoff along shared polygon edges.
+    for (const [row, intervals] of gaps.rows.entries()) {
+      for (let i = 0; i < intervals.length; i += 2) {
+        const a = intervals[i]!, b = intervals[i + 1]!;
+        if (b - a <= dx * 1e-6) continue;
+        if (Math.ceil((a - view[0]) / dx - 0.5) < Math.ceil((b - view[0]) / dx - 0.5)) continue;
+        seams.push([(a + b) / 2, view[1] + (row + 0.5) * dy]);
+      }
+    }
+    if (!holes.length && !seams.length) return undefined;
     const pageLimit = params.request.limit ?? this.limit;
     // In multi-pass mode, fragmented holes still intersect many distinct scenes. Shrink
     // more gradually to avoid serial round trips for small pages of overlapping imagery.
-    const fraction = holes.length / covered.length;
+    // Each missed interval can require a different scene even with no empty centers.
+    const fraction = Math.min(1, (holes.length + seams.length) / covered.length);
     const scaled = Math.ceil(pageLimit * (params.maxGapRequests > 1 ? Math.sqrt(fraction) : fraction ** GAP_LIMIT_EXPONENT));
     const limit = Math.min(
       pageLimit,
@@ -3235,24 +3248,18 @@ export class LazyStacCatalog {
     const targets = pass && west < east
       ? holes.filter(cell => pass % 2 ? cell % grid.nx >= mid : cell % grid.nx <= mid)
       : holes;
-    const coordinates = spreadGapCells(targets, grid.nx).map((cell) => {
-      const column = cell % grid.nx;
-      const row = (cell - column) / grid.nx;
-      return epsg3857ToLonLat(
-        view[0] + ((column + 0.5) * (view[2] - view[0])) / grid.nx,
-        view[1] + ((row + 0.5) * (view[3] - view[1])) / grid.ny,
-      );
-    });
-    if (!coordinates.length) {
-      // Only sub-cell seams remain. Query their actual interiors.
-      for (let row = 0; row < grid.ny && coordinates.length < GAP_MAX_POINTS; row++) {
-        const intervals = gaps.rows[row]!;
-        for (let i = 0; i < intervals.length && coordinates.length < GAP_MAX_POINTS; i += 2) {
-          coordinates.push(epsg3857ToLonLat((intervals[i]! + intervals[i + 1]!) / 2,
-            view[1] + ((row + 0.5) * (view[3] - view[1])) / grid.ny));
-        }
-      }
-    }
+    // Alternate seams independently so a large ocean hole cannot bias their split.
+    const center = (view[0] + view[2]) / 2;
+    const side = pass ? seams.filter(([x]) => pass % 2 ? x >= center : x < center) : seams;
+    const seamBudget = targets.length ? Math.floor(GAP_MAX_POINTS / 2) : GAP_MAX_POINTS;
+    const seamPoints = spreadGapPoints(side.length ? side : seams, seamBudget);
+    const cells = spreadGapPoints(
+      targets.map(cell => [cell % grid.nx, Math.floor(cell / grid.nx)]),
+      GAP_MAX_POINTS - seamPoints.length,
+    );
+    const coordinates = cells.map(([column, row]) =>
+      epsg3857ToLonLat(view[0] + (column + 0.5) * dx, view[1] + (row + 0.5) * dy));
+    for (const [x, y] of seamPoints) coordinates.push(epsg3857ToLonLat(x, y));
     const query =
       optical && Number.isFinite(target)
         ? { ...(params.request.query ?? {}), "eo:cloud_cover": { lte: target } }
