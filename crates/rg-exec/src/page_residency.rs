@@ -197,7 +197,7 @@ impl PagedLimits {
     }
 
     /// The pool and page table a fresh `POOL` would create for `layer`.
-    fn geometry(
+    pub(crate) fn geometry(
         &self,
         layer: &[LevelGeometry],
         format: impl Into<PoolFormat> + Copy,

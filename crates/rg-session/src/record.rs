@@ -10,7 +10,7 @@
 //! ```text
 //! header (16): tag:i32 | query:u32 | payload_len:u32 | 0:u32
 //! payload (payload_len bytes, already padded to 8):
-//!   Idle, Yield : empty
+//!   Idle, Yield, OverviewBegin : empty
 //!   Fetch       : id:u64 offset:u64 len:u64 source:u32 class:u32
 //!   ReadCredit  : id:u64 bytes:u32 0:u32
 //!   CancelFetch : id:u64
@@ -36,6 +36,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    OverviewBegin,
     OverviewBatchReady,
     ReadCredit,
     SeriesSample,
@@ -64,6 +65,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::OverviewBegin => 23,
             Self::OverviewBatchReady => 22,
             Self::ReadCredit => 21,
             Self::SeriesSample => 20,
@@ -89,6 +91,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            23 => Self::OverviewBegin,
             22 => Self::OverviewBatchReady,
             21 => Self::ReadCredit,
             20 => Self::SeriesSample,
@@ -563,7 +566,7 @@ impl PollRecord {
                 }
                 Payload::SeriesSample(sample)
             }
-            PollTag::Idle | PollTag::Yield => Payload::None,
+            PollTag::Idle | PollTag::Yield | PollTag::OverviewBegin => Payload::None,
             PollTag::ReadCredit => Payload::ReadCredit {
                 id: r.u64()?,
                 bytes: r.u32()?,

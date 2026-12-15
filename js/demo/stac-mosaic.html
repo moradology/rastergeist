@@ -368,7 +368,7 @@
     import {
       RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
     } from "./rastergeist.js";
-    import { overviewScale, sceneLimit } from "./stac/admission.js";
+    import { sceneLimit } from "./stac/admission.js";
     import { MAX_MOSAIC_SCENES, EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog, isAbortError, isTimeoutError } from "./stac/mosaic.js";
     import {
       StacViewportController, createFrameBatcher, createStyleKeeper, declutterLabels,
@@ -474,18 +474,8 @@
     // Set by the worker capability probe. Lower tiers retain their existing GPU limits.
     let gpuMiB = 32;
     const buildSha = "local";
-    const costs = new Map();
-    const costKey = () => [activeMode().key, overviewScale(cam.res, cam.cy), viewW, viewH].join("/");
-    // A failed stack should not constrain other locations at the same overview.
-    const retryKey = () => [costKey(), gpuMiB, ...getBounds()].join("/");
-    let budgetRetry = null;
     function autoLimit() {
-      const mode = activeMode();
-      return sceneLimit({
-        budget: gpuMiB * 2 ** 20, width: viewW, height: viewH,
-        bands: mode.assets.length,
-        scale: overviewScale(cam.res, cam.cy), measured: costs.get(costKey()),
-      }, budgetRetry?.key === retryKey() ? budgetRetry.limit : MAX_MOSAIC_SCENES);
+      return sceneLimit({ budget: gpuMiB * 2 ** 20, width: viewW, height: viewH }, MAX_MOSAIC_SCENES);
     }
     let labels = [];
     let currentMosaic = null;
@@ -848,8 +838,6 @@
           acceptedMosaic = {
             renderId: result.renderId ?? client.renderId,
             mosaic,
-            costKey: filling() ? costKey() : null,
-            retryKey: filling() ? retryKey() : null,
             modeKey: mode?.key ?? activeMode().key,
             rgb,
             gamma: rgb ? (opts?.gamma ?? mode?.gamma ?? 1.0) : undefined,
@@ -1245,7 +1233,7 @@
         }
         return;
       }
-      client.setStyle(style); // zero-GET GPU restyle for scalar
+      client.setStyle(style); // Published overviews replay the sampled query.
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
@@ -1402,16 +1390,6 @@
       clearAlert("render");
       showTiles(m.proof);
       const s = m.stats;
-      const accepted = acceptedMosaic?.renderId === client.renderId ? acceptedMosaic : null;
-      const mapped = m.proof?.paged?.mappedBytes;
-      const ledger = m.proof?.pagedLedger;
-      // Learn only from completed auto renders. Parked pages and unused
-      // capacity do not represent the working set of this scene stack.
-      if (accepted?.costKey && mapped > 0 && accepted.mosaic.scenes.length) {
-        const demand = mapped * (1 + (ledger?.truncated ?? 0) / Math.max(1, ledger?.mapped ?? 1));
-        if (costs.size >= 32) costs.delete(costs.keys().next().value);
-        costs.set(accepted.costKey, (demand + (ledger?.pageTableBytes ?? 0)) / accepted.mosaic.scenes.length);
-      }
       showTiming(m, true);
       showTraffic(m);
       const text = `Done — ${bytes(s.bytesBlocks)} block data · ${bytes(s.bytesMeta)} metadata · ${m.httpGets ?? "—"} foreground GETs`;
@@ -1438,16 +1416,6 @@
     client.on("error", (m) => {
       // A blanked or superseded render's failure is not about what is on screen.
       if (m.viewportId !== undefined && isStale(m)) return;
-      // Mosaics have no screen-patch fallback. If discovered IFDs need
-      // more than estimated, retry from the catalog with a shrinking cap.
-      const accepted = acceptedMosaic;
-      if (m.viewportId === client.renderId && accepted?.renderId === m.viewportId &&
-          filling() && accepted.retryKey === retryKey() && accepted.mosaic.scenes.length > 1 &&
-          m.message?.includes("no common IFD fits the native GPU budget")) {
-        budgetRetry = { key: accepted.retryKey, limit: Math.floor(accepted.mosaic.scenes.length / 2) };
-        submitMosaic(controller.build());
-        return;
-      }
       showRenderAlert((m.error !== undefined ? "Worker error: " : "Error: ") + m.message, m.viewportId);
     });
     client.on("renderError", (m) => {

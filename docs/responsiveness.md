@@ -391,8 +391,16 @@ Auto reuses matching cached scenes first. A truncated discovery can issue up
 to six targeted searches, recomputing holes after each page. The demo opts
 into desktop GPU and decoded cache ceilings of 512 MiB each. Lower device
 tiers retain their GPU limits and use a matching decoded cache ceiling.
-Scene counts are bounded by the device budget. The fixed limits retain the
-original request and rendering budgets.
+Auto selects up to 1,024 scenes for footprint coverage, subject to 4,096 total
+inputs. The catalog never infers a scene limit from the last resident batch.
+
+For standalone unprojected RGB and sampled first-valid mosaics, Rust prices
+the fitted viewport before allocating pools. It switches to overview above
+48 MiB or 7/8 of available GPU memory, whichever is smaller. After a published
+overview, native rendering resumes at 75% of that threshold. The decision
+holds for the query. An OverviewBegin record lets the worker reserve claim
+surfaces before Rust plans the first batch of at most 16 scenes and 48 MiB
+of scratch. Exact analytics, projected views and relay rendering stay native.
 
 ## Browser performance oracle
 

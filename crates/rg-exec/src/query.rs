@@ -2358,8 +2358,9 @@ impl Engine {
         )
     }
 
-    /// A standalone host may opt into bounded batches after discarding its
-    /// native pools. Exact analytics and projected views stay native.
+    /// Standalone hosts may select automatic batching and handle OverviewBegin,
+    /// or discard native pools up front for an explicit overview. Exact analytics
+    /// and projected views stay native.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_native_mosaic_with_strategy(
         &mut self,
@@ -2377,16 +2378,13 @@ impl Engine {
         let analytics = analytics && !rgba;
         let display = camera.into();
         let camera = display.camera;
-        let mut inputs: Vec<InputBinding> = Vec::new();
-        for input in scenes
+        let mut seen = BTreeSet::new();
+        let inputs = scenes
             .iter()
             .filter(|s| s.intersects(camera).unwrap_or(true))
             .flat_map(|s| s.inputs.iter().copied())
-        {
-            if !inputs.contains(&input) {
-                inputs.push(input);
-            }
-        }
+            .filter(|input| seen.insert(*input))
+            .collect();
         self.start_query(
             inputs,
             program,
@@ -2525,6 +2523,7 @@ impl Engine {
             camera,
             scenes,
             admitted_from: 0,
+            strategy: MosaicStrategy::Native,
             ..
         }) = &q.phase
         else {

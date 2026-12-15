@@ -18,7 +18,7 @@ export const ABI_VERSION = 6;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
-  overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
+  overviewBegin: 23, overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
 const OUT_CAP = 1 << 16;
@@ -527,12 +527,12 @@ export class Abi {
   submit(kind, args, { overview = null, histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true, sceneValues = [], sceneKeys = [] } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
       .bytes(palette ?? new Uint8Array(0))
-      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0) | (overview ? 32 : 0));
+      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0) | (overview === "auto" ? 64 : overview ? 32 : 0));
     if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
     if (sceneValues.length || sceneKeys.length) {
       for (const irs of [sceneValues,sceneKeys]) {w.u32(irs.length);for (const ir of irs) w.bytes(ir);}
     }
-    if (overview) {
+    if (overview && overview !== "auto") {
       const { scratchCap = 48 * 1024 * 1024, maxBatchScenes = 16 } = overview;
       if (!Number.isSafeInteger(scratchCap) || scratchCap <= 0 || !Number.isInteger(maxBatchScenes) ||
           maxBatchScenes <= 0 || maxBatchScenes > 16) throw new RangeError("Invalid overview limits");

@@ -1021,7 +1021,7 @@ fn page_runs(
 
 /// Minimum pool storage bytes required to hold `slots` under WebGL2
 /// atlas/layer rounding (matching `PoolGeometry::choose`).
-fn min_pool_bytes(
+pub(crate) fn min_pool_bytes(
     slots: u64,
     page_log2: u8,
     format: crate::page_pool::PoolFormat,

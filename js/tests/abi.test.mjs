@@ -49,9 +49,17 @@ test("limits come from the engine and the engine enforces them", (t) => {
   const abi = engine(t);
   const limits = abi.limits();
   assert.deepEqual(limits, {
-    maxScenes: 256, maxInputsPerScene: 256, maxMosaicInputs: 4096, maxBindings: 256, maxProbeSources: 256,
+    maxScenes: 1024, maxInputsPerScene: 256, maxMosaicInputs: 4096, maxBindings: 256, maxProbeSources: 256,
     mosaicMinDrawFraction: 8,
   });
+  const mosaic = nScenes => ({
+    bindings: Array.from({ length: nScenes * 3 }, (_, i) => [i + 1, 0]).flat(),
+    counts: Array(nScenes).fill(3), nScenes,
+    bounds: [0, 0, 1, 1], width: 1, height: 1, ir,
+  });
+  assert.ok(abi.submit("nativeMosaic", mosaic(1024), { overview: "auto" }));
+  assert.throws(() => abi.submit("nativeMosaic", mosaic(1025)), /invalid mosaic size/);
+  abi.cancelActive();
   const tooMany = limits.maxMosaicInputs + 1;
   assert.throws(() => abi.submit("nativeMosaic", {
     bindings: Array.from({ length: tooMany }, (_, i) => [1 + i, 0]).flat(),
@@ -142,7 +150,7 @@ test("unknown and malformed commands are refused without touching the engine", (
   assert.equal(send(new Uint8Array([0xee, 0, 0, 0])), -2);
   assert.equal(send(new Uint8Array([9, 0, 0, 0])), -2, "truncated ResolveSource");
   assert.equal(wasm.rg_command(0, abi.inPtr, 0, abi.outPtr, 256), -4);
-  assert.equal(abi.limits().maxScenes, 256);
+  assert.equal(abi.limits().maxScenes, 1024);
 });
 
 test("poll grows its buffer for an oversized record and never replays or loses it", (t) => {

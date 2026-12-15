@@ -1508,6 +1508,16 @@ impl Engine {
             return self.dispatch_only();
         }
 
+        // A warm submit may have advanced planning before the first poll.
+        // Never plan scratch until the host has received OverviewBegin.
+        if self
+            .query
+            .as_ref()
+            .and_then(|q| q.overview.as_ref())
+            .is_some_and(|c| c.begin_pending)
+        {
+            return Action::Yield;
+        }
         if let Some(action) = self.poll_codec_headers() {
             return action;
         }
@@ -1610,7 +1620,7 @@ impl Engine {
         let mut published = None;
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
-                StepOutcome::CodecHeaders => return Action::Yield,
+                StepOutcome::CodecHeaders | StepOutcome::OverviewBegin => return Action::Yield,
                 StepOutcome::Failed(PlanError::ResidencyOverflow { .. })
                     if self.shrink_overview() =>
                 {

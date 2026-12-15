@@ -170,12 +170,16 @@ Tests: `js/tests/paged_manifest.test.mjs` (codec and executor),
 vs nodata, draw calls, end to end), `js/tests/worker_paged.test.mjs` (byte lockstep,
 context loss), `crates/rg-sim/src/page_pool_tests.rs` (ledger against a simulated host).
 
-## Opt-in overview mosaics
+## Automatic overview mosaics
 
-Use `overview: true` on a standalone, unpitched first-valid RGB mosaic. For
-a scalar mosaic, also request sampled viewport statistics. Native rendering
-remains the default and handles exact histograms, relay rendering, projected
-views and statistical composites.
+Standalone unpitched first-valid RGB and sampled scalar mosaics use automatic
+selection. Submit flag bit 6 enables Rust to emit poll tag 23 (OverviewBegin)
+before the first manifest. The worker releases native pools and reports the
+new fixed surface cost before polling again. Exact histograms, relay rendering,
+projected views and statistical composites retain their existing paths.
+
+Use `overview: false` to force native or `overview: true` to force batching.
+Explicit limits also force batching.
 
 ```js
 client.render({

@@ -23,7 +23,18 @@ const server = createServer(async (req, res) => {
     const bytes = await readFile(name.endsWith(".wasm") ? wasm : resolve(roots[index], "js", html ? "demo/stac-mosaic.html" : name));
     res.setHeader("Content-Type", html ? "text/html" : name.endsWith(".wasm") ? "application/wasm" : "text/javascript");
     res.end(html ? bytes.toString().replace("</script>", `
+      let measurement;
+      client.on("done", m => {
+        if (m.viewportId !== client.renderId) return;
+        const proof = m.proof;
+        measurement = {
+          firstPaintMs: m.firstPaintMs, fetchedBytes: m.totalBytesIn, uploadedBytes: m.stripBytes,
+          peakArenaBytes: m.stats?.peakArenaBytes, sessionPeakGpuBytes: proof?.peakGpuBytes,
+          ledgerDiff: proof?.pagedLedger ? proof.pagedLedger.gpuBytes - proof.gpuBytes : null,
+        };
+      });
       window.probe = () => ({
+        measurement, footprintCoverage: currentMosaic?.footprintCoverage,
         seq: controller.seq, searching: controller.searching, bounds: getBounds(),
         rendered: client.lastRenderOpts?.bounds, complete: lastDone?.renderId === client.renderId,
         scenes: currentMosaic?.scenes.length, status: $("status").textContent,
@@ -105,7 +116,8 @@ async function trace(browser, index) {
       assert.ok(state.scenes > 0, "No scenes");
       const coverage = await gaps(page, png);
       assert.notEqual(coverage.uncovered, viewport.width * viewport.height, "Entire screenshot is clear");
-      const row = { index, n, step, ms, ...coverage, scenes: state.scenes, ...counts, bounds: state.bounds };
+      const row = { index, n, step, ms, ...coverage, scenes: state.scenes, ...counts, bounds: state.bounds,
+        footprintCoverage: state.footprintCoverage, ...state.measurement };
       rows.push(row);
       console.log(JSON.stringify(row));
     }

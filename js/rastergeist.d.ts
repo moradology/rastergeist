@@ -116,7 +116,7 @@ export declare function fitCamera(bounds: Bounds3857, width: number, height: num
 /**
  * Max source URLs (bands) per layer or mosaic scene. This is the client's UX cap. The engine's
  * hard caps live in one place, `rg-session`'s `limits` (read by the worker through
- * `Cmd::Limits`): 256 scenes per mosaic, 256 inputs per scene, 4096 inputs per mosaic. The UX
+ * `Cmd::Limits`): 1024 scenes per mosaic, 256 inputs per scene, 4096 inputs per mosaic. The UX
  * cap is deliberately tighter; it is never looser than the engine's.
  */
 export declare const MAX_SOURCES: 16;
@@ -226,7 +226,7 @@ export type MosaicScene =
   | (SourceInput & { bounds3857?: Bounds3857; id?: string; datetime?: string | null })
   | { inputs: SourceInput[]; prefetch?: false; cache?: "off"; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
-export declare const MAX_MOSAIC_SCENES: 256;
+export declare const MAX_MOSAIC_SCENES: 1024;
 /** Validate mosaic scenes into the worker's `{ inputs, id?, datetime?, bounds3857? }` records (throws `TypeError`). */
 export declare function normalizeMosaic(
   mosaic: MosaicScene[],
@@ -280,7 +280,8 @@ export interface RenderOptions extends StyleOptions {
   /** Standalone scalar mosaics only. Skip full analytics and emit sketch after
    * paint on a grid up to 256 px per side. done.sketch is null in this mode. */
   viewportStats?: "sampled";
-  /** Opt into bounded standalone mosaic batches for RGB or sampled scalar views.
+  /** Standalone RGB and sampled scalar mosaics switch automatically.
+   * Use false to force native, true or limits to force bounded batches.
    * The default limits are 48 MiB of scratch and 16 scenes per batch. */
   overview?: boolean | { scratchCap?: number; maxBatchScenes?: number };
   composite?: CompositeSpec;

@@ -2702,8 +2702,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const sampled = mosaic && !msg.composite && !isRgb && !relay && msg.viewportStats === "sampled";
   // Exact histograms require global ownership. Keep those and relay/pitched
   // views on their existing paths. Only this worker owns standalone surfaces.
-  const overview = nativeMode && mosaic && !msg.composite && !relay && !projection &&
-    (sampled || isRgb) && msg.overview ? msg.overview : null;
+  const strategy = nativeMode && mosaic && !msg.composite && !relay && !projection &&
+    (sampled || isRgb) ? msg.overview ?? "auto" : null;
+  let overview = Boolean(strategy && strategy !== "auto");
   if (overview) filterUpgrade = false;
   let overviewGrid = null, finalBatch = false;
   let qid = 0;
@@ -2711,7 +2712,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
       bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
       bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
-    }, {overview, projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
+    }, {overview: strategy, projection, nearestFilter: !native.bilinear, sceneValues: msg.sceneValues}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       }, { projection, nearestFilter: !native.bilinear })
@@ -2748,7 +2749,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { overview, histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
+      }, { overview: strategy, histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
         sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
@@ -3031,6 +3032,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           if (!words) throw new Error("Analytics readback failed");
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
+      } else if (code === POLL.overviewBegin) {
+        if (strategy !== "auto" || overview || rec.query !== qid) throw Error("Unexpected overview begin");
+        overview = true;
+        if (upgrading) updateStyle(style());
+        native.beginOverview(qid, bounds, width, height, sampled);
+        syncFixedGpuBytes();
       } else if (code === POLL.overviewBatchReady) {
         if (!overview || rec.query !== qid || finalBatch) throw Error("Unexpected overview batch");
         const expected = reportedFixed + native.bytes;

@@ -7,10 +7,115 @@ use super::*;
 pub enum MosaicStrategy {
     #[default]
     Native,
+    /// Standalone host supports an OverviewBegin barrier after discovery.
+    Auto,
     Overview {
         scratch_cap: u64,
         max_batch_scenes: usize,
     },
+}
+
+pub(crate) const SCRATCH: u64 = 48 << 20;
+
+// Leave 1/8 of available device memory for transitions and pool slack.
+// Re-enter native only below 75% of the entry threshold.
+fn threshold(available: u64, previous_overview: bool) -> u64 {
+    let enter = SCRATCH.min(available / 8 * 7);
+    if previous_overview {
+        enter * 3 / 4
+    } else {
+        enter
+    }
+}
+
+/// Price the fitted viewport, including filter donors and repeated worlds.
+/// Zoom reserves are optional capacity, not required working-set bytes.
+pub(crate) fn exceeds_native_budget(
+    meshes: &[(usize, rg_plan::SceneMesh)],
+    raw: Option<&[crate::band_pool::BandScene<'_>]>,
+    mut limits: crate::page_residency::PagedLimits,
+    display: rg_plan::PageCamera,
+    previous_overview: bool,
+    planning_budget: u64,
+) -> bool {
+    let mut remaining = threshold(limits.cap.saturating_sub(limits.fixed), previous_overview);
+    limits.band = raw.is_some();
+    // The evaluated route uses one shared pool and table for all scenes.
+    let mut slots = 0;
+    let shared = if raw.is_none() {
+        let levels: Vec<_> = meshes
+            .iter()
+            .flat_map(|(_, m)| m.levels.iter())
+            .map(|l| LevelGeometry {
+                dims: l.dims,
+                tile: l.tile,
+            })
+            .collect();
+        // Use the allocator's actual capacity after mesh reserve, pool slack
+        // and whole-layer rounding. The byte threshold alone can miss a shortfall.
+        let (pool, table) = limits.geometry(&levels, PoolFormat::R32ui);
+        slots = pool.map_or(0, |p| u64::from(p.slots()));
+        remaining = remaining.saturating_sub(table.bytes());
+        Some((limits.page_log2(&levels), table))
+    } else {
+        None
+    };
+    // Band views and the evaluated pass both visit the meshes front to back.
+    for (i, (_, mesh)) in meshes.iter().rev().enumerate() {
+        let view = raw.map(|views| &views[i]);
+        let (log2, table) = match view {
+            Some(v) => (
+                limits.page_log2(&v.levels),
+                limits.table_geometry(&v.levels),
+            ),
+            None => shared.expect("shared evaluated pool"),
+        };
+        let page = 1 << log2;
+        let wanted = rg_plan::wanted_pages(mesh, display, page, table.side(), 0).len() as u64;
+        let geometry = crate::residency::scene_geometry_bytes(
+            mesh.vertices.len() as u64,
+            mesh.indices.len() as u64,
+        );
+        let bytes = if let Some(v) = view {
+            let root = v.levels.last().map_or(1, |l| {
+                let [w, h] = l.dims.map(|n| n.div_ceil(page));
+                u64::from(w) * u64::from(h)
+            });
+            let demand = v
+                .expr
+                .inputs
+                .iter()
+                .map(|b| {
+                    table.bytes()
+                        + crate::band_pool::min_pool_bytes(
+                            wanted.max(root),
+                            log2,
+                            b.format,
+                            limits.max_texture,
+                            limits.max_layers,
+                        )
+                })
+                .sum::<u64>();
+            // The raw planner also divides its planning budget evenly among
+            // visible scenes. A large root can exhaust that share on its own.
+            if demand > planning_budget / meshes.len() as u64 {
+                return true;
+            }
+            demand
+        } else {
+            let pages = wanted.max(1);
+            let Some(left) = slots.checked_sub(pages) else {
+                return true;
+            };
+            slots = left;
+            pages * PoolGeometry::page_bytes(log2)
+        };
+        let Some(left) = remaining.checked_sub(geometry + bytes) else {
+            return true;
+        };
+        remaining = left;
+    }
+    false
 }
 
 pub(crate) struct Cursor {
@@ -20,6 +125,7 @@ pub(crate) struct Cursor {
     limit: usize,
     pub seq: u32,
     pub waiting: bool,
+    pub begin_pending: bool,
 }
 
 impl Cursor {
@@ -47,6 +153,7 @@ impl Cursor {
             limit,
             seq: 1,
             waiting: false,
+            begin_pending: false,
         })
     }
 
@@ -65,6 +172,15 @@ impl Engine {
         q.physical_offsets.clear();
         q.largest_admitted_output = 0;
         q.phase = QueryPhase::Planning(stage);
+    }
+
+    /// Let the host replace pools with claim targets and report fixed bytes
+    /// before the first scratch plan. Explicit overview hosts do this at submit.
+    pub fn take_overview_begin(&mut self) -> bool {
+        self.query
+            .as_mut()
+            .and_then(|q| q.overview.as_mut())
+            .is_some_and(|c| std::mem::take(&mut c.begin_pending))
     }
 
     pub fn overview_ready(&self) -> Option<(u32, bool, u64)> {

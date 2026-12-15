@@ -910,12 +910,16 @@ describe("native mosaic", () => {
     assert.throws(() => client.render({ ...scalar, mosaic, mode: "patches" }), /native mode/);
     assert.throws(() => client.render({ ...scalar, mosaic, type: "viewport3857" }), /requires render type/);
     assert.throws(() => client.render({ ...BASE, type: "nativeMosaic3857" }), /requires `mosaic`/);
-    assert.throws(() => client.render({ ...scalar, mosaic: [] }), /1\.\.256 scenes/);
+    assert.throws(() => client.render({ ...scalar, mosaic: [] }), /1\.\.1024 scenes/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ inputs: [] }] }), /scene 0/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ url: "a", bounds3857: [1, 0, 0, 1] }] }), /bounds3857/);
     assert.equal(worker.count("nativeMosaic3857"), 1);
-    assert.equal(MAX_MOSAIC_SCENES, 256);
-    assert.throws(() => normalizeMosaic(Array(257).fill("https://example.com/a.tif")), /1\.\.256/);
+    assert.equal(MAX_MOSAIC_SCENES, 1024);
+    client.render({ ...scalar, mosaic: Array(1024).fill(mosaic[0]), viewportStats: "sampled", overview: false });
+    const wide = worker.last("nativeMosaic3857");
+    assert.equal(wide.scenes.length, 1024);
+    assert.equal(wide.overview, false);
+    assert.throws(() => normalizeMosaic(Array(1025).fill("https://example.com/a.tif")), /1\.\.1024/);
   });
 
   test("mosaic inspection reports the drawn scene", async () => {
