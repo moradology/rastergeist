@@ -18,11 +18,11 @@ cargo bench --locked -p rg-plan --bench page_camera -- --json --warmup 5 --batch
 
 ### B. Release-WASM COG query replay (`bench_target_3857.mjs`)
 
-Replays the three local fixtures in `js/demo/fixtures/` (`seam_3857.tif`, `svalbard_deflate_3413.tif`, `landcover_nlcd_5070.tif`) through cold/warm renders, 80 px pan/return, 1.6x zoom/return/revisit, 20-request supersession, resident pixel inspection, 2 MiB GPU-budget constraint, and CPU-reprojected viewport queries:
+Replays the three local fixtures in `js/demo/fixtures/` (`seam_3857.tif`, `svalbard_deflate_3413.tif`, `landcover_nlcd_5070.tif`) through cold/warm renders, 80 px pan/return, 1.6x zoom/return/revisit, 20-request supersession, resident pixel inspection, 8 MiB GPU-budget constraint, and CPU-reprojected viewport queries:
 
 ```bash
 ./scripts/build-wasm.sh
-node js/tests/bench_target_3857.mjs --wasm target/wasm32-unknown-unknown/release/rg_wasm.wasm --runs 10 --json > wasm_3857.json
+node js/tests/bench_target_3857.mjs --wasm target/wasm32-unknown-unknown/release/rg_wasm.wasm --runs 16 --json > wasm_3857.json
 ```
 
 The script auto-resolves `dist/wasm/rg_wasm.wasm` or `target/wasm32-unknown-unknown/release/rg_wasm.wasm` when `--wasm` is omitted.
@@ -42,20 +42,21 @@ node --test js/tests/mosaic_first_paint.test.mjs
 # A/A control check (verifies exact fingerprints, zero alloc growth, no directional bias)
 python3 scripts/compare-target-grid.py --baseline base.json --candidate cand.json --aa
 
-# Strict candidate comparison (enforces median ratio <= 1.000, zero fingerprint/alloc/size regression)
+# Strict candidate comparison (enforces median ratio <= 1.000, zero fingerprint/alloc/size regression, and sign-test power)
 python3 scripts/compare-target-grid.py \
   --baseline base.json \
   --candidate cand.json \
   --baseline-wasm base.wasm \
   --candidate-wasm cand.wasm \
-  --max-raw-delta 0
+  --max-raw-delta 0 \
+  --require-identical-wasm
 ```
 
 ## 2. Deterministic Oracle Fingerprints
 
 Every benchmark emits a `rg-target-grid-bench-v1` JSON report containing both timing distributions and deterministic work/output fingerprints:
 
-- **`rg-mesh/target_3857`**: `resolved_ifd`, ordered tile coordinates `(ifd, tx, ty, level)`, `fine_tiles`, `underlay_tiles`, `mesh_cells`, `proj_points`, `max_err_micro_px`, 64-bit FNV-1a `vertex_index_hash`, `clip_mask_hash`, `clip_proj_points`, paged scene rect/levels/anchors hash, `paged_geometry_key`, and per-op heap `allocs_per_op`.
+- **`rg-mesh/target_3857`**: `resolved_ifd`, ordered tile coordinates `(ifd, tx, ty, level)`, `fine_tiles`, `underlay_tiles`, `mesh_cells`, `proj_points`, `max_err_micro_px`, 64-bit FNV-1a `vertex_index_hash`, `clip_mask_hash`, `clip_proj_points`, paged scene rect/levels/anchors hash, `paged_geometry_key`, independent analytics-enabled paged view tile/geometry/clip-mask hashes, and per-op heap `allocs_per_op`.
 - **`rg-plan/page_camera`**: `is_pitched`, `nearest`, `wanted_count`, per-level page counts, 64-bit FNV-1a `wanted_pages_hash` (ordered `(level, py, px)` + exact priority bits), `filter_reach_hash`, and per-op `allocs_per_op`.
 - **`js/bench_target_3857`**: SHA-256 `manifest_hash`, `manifest_bytes`, ordered range-request `fetch_hash`, `get_count`, `get_bytes`, `strips`, `polls`, `plan_polls`, `native_stats`, `resident_stats`, 32-bin `histogram`, `valid`/`invalid` counts, resident `inspect` values, `peak_arena_bytes`, and `peak_wasm_bytes`.
 

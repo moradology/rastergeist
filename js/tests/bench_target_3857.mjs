@@ -5,7 +5,7 @@
 // `target/wasm32-unknown-unknown/release/rg_wasm.wasm` (or explicit `--wasm`).
 //
 // Usage:
-//   node js/tests/bench_target_3857.mjs [--wasm path] [--runs 5] [--warmup 1] [--fixture name] [--json]
+//   node js/tests/bench_target_3857.mjs [--wasm path] [--runs 16] [--warmup 1] [--fixture name] [--json]
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -100,6 +100,18 @@ class SessionDriver {
   }
 
   dispose() {
+    if (this.scratch) {
+      this.wasm.rg_free(this.scratch, this.scratchCap);
+      this.scratch = 0;
+    }
+    if (this.abi.inPtr) {
+      this.wasm.rg_free(this.abi.inPtr, this.abi.inCap);
+      this.abi.inPtr = 0;
+    }
+    if (this.abi.outPtr) {
+      this.wasm.rg_free(this.abi.outPtr, this.abi.outCap);
+      this.abi.outPtr = 0;
+    }
     this.wasm.rg_engine_free(this.handle);
   }
 
@@ -398,8 +410,8 @@ function executeFixtureOnce(wasm, fixture, bytes, baseBounds) {
     nearest.dispose();
   }
 
-  // 3. Constrained GPU budget (2 MiB) on a fresh engine.
-  const constrained = new SessionDriver(wasm, bytes, { gpuBudget: 2 << 20 });
+  // 3. Constrained GPU budget (8 MiB: tightly constrained vs 192 MiB default while fitting coarsest IFD + fixed mesh/page-table overhead).
+  const constrained = new SessionDriver(wasm, bytes, { gpuBudget: 8 << 20 });
   try {
     steps.gpu_constrained = constrained.runNative(baseBounds, { nearestFilter: false });
   } finally {
@@ -417,7 +429,7 @@ function executeFixtureOnce(wasm, fixture, bytes, baseBounds) {
   return steps;
 }
 
-export async function runSuite({ wasmPath, runs = 5, warmup = 1, fixtureFilter = null } = {}) {
+export async function runSuite({ wasmPath, runs = 16, warmup = 1, fixtureFilter = null } = {}) {
   const resolved = resolveWasmPath(wasmPath);
   const wasmBytes = await readFile(resolved);
   const wasmMeta = {
@@ -426,22 +438,28 @@ export async function runSuite({ wasmPath, runs = 5, warmup = 1, fixtureFilter =
     gzip9_bytes: gzipSync(wasmBytes, { level: 9 }).byteLength,
     sha256: sha256Hex(wasmBytes),
   };
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-  const wasm = instance.exports;
+  const wasmModule = await WebAssembly.compile(wasmBytes);
+  const freshWasm = () => new WebAssembly.Instance(wasmModule, {}).exports;
+
+  const selectedFixtures = fixtureFilter
+    ? FIXTURES.filter((f) => f.name.includes(fixtureFilter))
+    : FIXTURES;
+  if (selectedFixtures.length === 0) {
+    throw new Error(`No fixtures matched --fixture ${JSON.stringify(fixtureFilter)}`);
+  }
 
   const cases = {};
-  for (const fixture of FIXTURES) {
-    if (fixtureFilter && !fixture.name.includes(fixtureFilter)) continue;
+  for (const fixture of selectedFixtures) {
     const bytes = await readFile(fixture.file);
-    const baseBounds = discoverBounds(wasm, bytes);
+    const baseBounds = discoverBounds(freshWasm(), bytes);
 
     for (let w = 0; w < warmup; w++) {
-      executeFixtureOnce(wasm, fixture, bytes, baseBounds);
+      executeFixtureOnce(freshWasm(), fixture, bytes, baseBounds);
     }
 
     const runsOut = [];
     for (let r = 0; r < runs; r++) {
-      runsOut.push(executeFixtureOnce(wasm, fixture, bytes, baseBounds));
+      runsOut.push(executeFixtureOnce(freshWasm(), fixture, bytes, baseBounds));
     }
 
     const stepNames = Object.keys(runsOut[0]);
@@ -488,7 +506,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   };
   const report = await runSuite({
     wasmPath: arg("--wasm", null),
-    runs: Number(arg("--runs", 5)),
+    runs: Number(arg("--runs", 16)),
     warmup: Number(arg("--warmup", 1)),
     fixtureFilter: arg("--fixture", null),
   });

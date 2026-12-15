@@ -11,7 +11,7 @@ use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_format::{PlanarConfig, SourceIndex};
 use rg_georef::InputBinding;
 use rg_mesh::{
-    Camera3857, ClipMask, DEFAULT_GPU_BYTES, MeshLevel, NativeView, SceneMesh,
+    Camera3857, ClipMask, DEFAULT_GPU_BYTES, MeshLevel, NativeView, SceneMesh, clip_masks,
     plan_native_view_with_residency, plan_paged_scene_with_masks,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -643,6 +643,10 @@ struct CaseReport {
     paged_resolved_ifd: u16,
     paged_proj_points: u64,
     paged_analytics_proj_points: u64,
+    paged_analytics_tile_coords: Vec<(u16, u32, u32, u32)>,
+    paged_analytics_mesh_cells: u32,
+    paged_analytics_vertex_index_hash: u64,
+    paged_analytics_clip_mask_hash: u64,
     paged_scene_rect: Option<[u32; 4]>,
     paged_level_ifds: Vec<u16>,
     paged_levels_hash: u64,
@@ -696,6 +700,20 @@ fn run_case(case: &Case, warmup: usize, batches: usize, batch_ms: u64) -> CaseRe
         plan_paged_scene_with_masks(&case.sources, &case.inputs, case.camera, true)
             .expect("plan_paged_scene_with_masks(true)");
     assert_eq!(paged_mesh, paged_analytics_mesh);
+    let paged_analytics_tile_coords: Vec<(u16, u32, u32, u32)> = paged_analytics_view
+        .tiles
+        .iter()
+        .map(|t| (t.tile.primary_ifd, t.tile.tx, t.tile.ty, t.level as u32))
+        .collect();
+    let paged_analytics_vertex_index_hash = hash_native_view_geometry(&paged_analytics_view);
+    let (paged_analytics_masks, _) = clip_masks(
+        &paged_analytics_view.tiles,
+        paged_analytics_view.resolved_ifd,
+        case.camera,
+        primary,
+    )
+    .expect("paged analytics clip_masks");
+    let paged_analytics_clip_mask_hash = hash_clip_masks(&paged_analytics_masks);
 
     let (paged_vertex_index_hash, paged_levels_hash, paged_geometry_key) =
         hash_scene_mesh(paged_mesh.as_ref());
@@ -760,10 +778,13 @@ fn run_case(case: &Case, warmup: usize, batches: usize, batch_ms: u64) -> CaseRe
     )
     .unwrap();
     let t_clip = measure(warmup, batches, batch_ms, || {
-        let mut v = base_view.clone();
-        let m = v
-            .clip_masks(black_box(case.camera), black_box(primary))
-            .unwrap();
+        let m = clip_masks(
+            black_box(&base_view.tiles),
+            black_box(base_view.resolved_ifd),
+            black_box(case.camera),
+            black_box(primary),
+        )
+        .unwrap();
         black_box(m);
     });
     ops.push(("clip_masks", t_clip));
@@ -784,6 +805,10 @@ fn run_case(case: &Case, warmup: usize, batches: usize, batch_ms: u64) -> CaseRe
         paged_resolved_ifd: paged_view.resolved_ifd,
         paged_proj_points: paged_view.proj_points,
         paged_analytics_proj_points: paged_analytics_view.proj_points,
+        paged_analytics_tile_coords,
+        paged_analytics_mesh_cells: paged_analytics_view.mesh_cells,
+        paged_analytics_vertex_index_hash,
+        paged_analytics_clip_mask_hash,
         paged_scene_rect,
         paged_level_ifds,
         paged_levels_hash,
@@ -846,6 +871,26 @@ fn print_json(reports: &[CaseReport], warmup: usize, batches: usize, batch_ms: u
         println!(
             "        \"paged_analytics_proj_points\": {},",
             r.paged_analytics_proj_points
+        );
+        print!("        \"paged_analytics_tile_coords\": [");
+        for (ti, &(ifd, tx, ty, lvl)) in r.paged_analytics_tile_coords.iter().enumerate() {
+            if ti > 0 {
+                print!(", ");
+            }
+            print!("[{ifd}, {tx}, {ty}, {lvl}]");
+        }
+        println!("],");
+        println!(
+            "        \"paged_analytics_mesh_cells\": {},",
+            r.paged_analytics_mesh_cells
+        );
+        println!(
+            "        \"paged_analytics_vertex_index_hash\": \"{:016x}\",",
+            r.paged_analytics_vertex_index_hash
+        );
+        println!(
+            "        \"paged_analytics_clip_mask_hash\": \"{:016x}\",",
+            r.paged_analytics_clip_mask_hash
         );
         match r.paged_scene_rect {
             Some([x0, y0, x1, y1]) => {
