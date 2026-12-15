@@ -1160,6 +1160,7 @@ test("retire() draining a multi-turn manifest install schedules a draw frame and
 const SUBMIT_OP = 16; // abi.submit
 const settle = async (h, pred, turns = 500) => {
   for (let i = 0; i < turns && !pred(); i++) await flush();
+  for (let i = 0; i < turns && !pred(); i++) await new Promise(r => setTimeout(r, 2));
   return pred();
 };
 const count = (h, type) => h.events.filter(e => e.type === type).length;

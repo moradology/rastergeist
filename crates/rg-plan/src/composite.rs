@@ -26,23 +26,32 @@ pub fn key_first_input_bound(
     }
 }
 
-// The adaptive projector processes independent 16 × 16 cells. Keeping these
-// boundaries preserves its exact interpolation, including partially covered edges.
+// Preserve the original 16 × 16 scratch reservation, including clipped patches.
 const CELL_EDGE: u32 = 16;
+
+/// Group adjacent columns in the same global chunk. pure-proj's cross-CRS
+/// Warp::visit_row projects all 64 points even for a partial chunk. Trading
+/// rows for columns gives 64 × 4 batches without growing the VM or scratch.
 pub fn composite_cells(rect: Rect) -> impl Iterator<Item = Rect> {
+    const CHUNK: u32 = 64;
+    let capacity = composite_cell_pixels(rect) as u32;
+    // A patch under four rows tall may not have room for even one full chunk.
+    let width = rect.width().min(capacity).clamp(1, CHUNK);
+    let height = (capacity / width).max(1);
     (rect.y0..rect.y1)
-        .step_by(CELL_EDGE as usize)
+        .step_by(height as usize)
         .flat_map(move |y| {
-            (rect.x0..rect.x1)
-                .step_by(CELL_EDGE as usize)
-                .map(move |x| {
-                    Rect::new(
-                        x,
-                        y,
-                        x.saturating_add(CELL_EDGE).min(rect.x1),
-                        y.saturating_add(CELL_EDGE).min(rect.y1),
-                    )
-                })
+            let mut x = rect.x0;
+            let bottom = y.saturating_add(height).min(rect.y1);
+            std::iter::from_fn(move || {
+                if x >= rect.x1 {
+                    return None;
+                }
+                let end = x.saturating_add(width.min(CHUNK - x % CHUNK)).min(rect.x1);
+                let cell = Rect::new(x, y, end, bottom);
+                x = end;
+                Some(cell)
+            })
         })
 }
 
@@ -1314,6 +1323,37 @@ impl Plan {
 mod tests {
     use super::*;
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    #[test]
+    fn composite_batches_cover_each_chunk_once_within_scratch() {
+        for rect in [
+            Rect::new(0, 0, 256, 16),
+            Rect::new(17, 5, 151, 24),
+            Rect::new(63, 1, 71, 6),
+            Rect::new(7, 0, 136, 3),
+            Rect::new(0, 0, 65, 1),
+        ] {
+            let mut hits = vec![0; rect.area() as usize];
+            let mut chunks = 0;
+            for cell in composite_cells(rect) {
+                assert!(cell.area() as usize <= composite_cell_pixels(rect));
+                assert_eq!(cell.x0 / 64, (cell.x1 - 1) / 64);
+                chunks += cell.height();
+                for y in cell.y0..cell.y1 {
+                    for x in cell.x0..cell.x1 {
+                        hits[((y - rect.y0) * rect.width() + x - rect.x0) as usize] += 1;
+                    }
+                }
+            }
+            assert!(hits.iter().all(|&n| n == 1));
+            if rect.height() >= 4 {
+                assert_eq!(
+                    chunks,
+                    (rect.x1.div_ceil(64) - rect.x0 / 64) * rect.height()
+                );
+            }
+        }
+    }
 
     fn level(n: u32) -> rg_format::IfdMeta {
         let scale = 64.0 / f64::from(n);
