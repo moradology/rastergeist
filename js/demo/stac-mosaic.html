@@ -1373,6 +1373,14 @@
       pushCamera();
       void controller.refresh();
     });
+    client.on("replayStarted", (m) => {
+      if (isStale(m)) return;
+      lastProgress = lastDone = null;
+      Object.assign(timing, { id: m.viewportId, paintMs: null, elapsedMs: 0, done: false });
+      $("mTime").textContent = "… / … ms";
+      showStats(null);
+      setStatus("Replaying mosaic…");
+    });
     client.on("firstPaint", (m) => {
       if (!isStale(m)) showTiming(m);
     });

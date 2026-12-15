@@ -328,6 +328,31 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.worker.of("cancelViewportStats").at(-1)?.viewportId, viewportId);
   });
 
+  test("Overview style ack never fabricates counters and failed replay clears the HUD", async () => {
+    const p = await boot();
+    const viewportId = p.client.renderId;
+    const emit = m => p.worker.emit({ viewportId, ...m });
+    emit({ type: "done", qid: 1, stats: {}, firstPaintMs: 12, elapsedMs: 80,
+      sketch: { valid: 2, p2: 1, p98: 3, bins: [] } });
+    assert.equal(p.$("autoStretchBtn").disabled, false);
+    let styled = 0;
+    p.client.on("styled", () => styled++);
+    emit({ type: "nativeStyled", applied: true, replaying: true });
+    assert.equal(styled, 0);
+    assert.doesNotMatch(p.status(), /undefined|Style updated/);
+    emit({ type: "replayStarted" });
+    assert.equal(p.$("mTime").textContent, "… / … ms");
+    assert.equal(p.client.sketch, null);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    emit({ type: "error", qid: 2, message: "failed replay" });
+    assert.match(p.$("statsLine").textContent, /Waiting/);
+    assert.equal(p.client.sketch, null);
+    assert.equal(p.$("autoStretchBtn").disabled, true);
+    emit({ type: "replayStarted" });
+    emit({ type: "firstPaint", qid: 3, firstPaintMs: 5 });
+    assert.equal(p.$("mTime").textContent, "5 / 0 ms");
+  });
+
   test("same-ID replay clears the sampled HUD and disables Auto until the replacement sample", async () => {
     const p = await boot();
     const viewportId = p.client.renderId;

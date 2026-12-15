@@ -33,7 +33,7 @@ async function render(base) {
   const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: true });
   check(caps.gpuExpr, "WebGL2 raw support required");
   const lut = Uint8Array.from({ length: 1024 }, (_, i) => [i >> 2, 255 - (i >> 2), 180, 255][i % 4]);
-  const data = new Uint32Array(width * height);
+
   const background = 0xff170f0b;
 
   // Place a real U16 TIFF around each STAC polygon in its own UTM zone.
@@ -53,7 +53,10 @@ async function render(base) {
     );
   }
 
-  async function run(count, batch, raw = true, rgb = false) {
+  async function run(count, batch, raw = true, rgb = false, height = 900) {
+    if (gl.canvas.height !== height) gl.canvas.height = height;
+    const data = new Uint32Array(width * height);
+    const tight = batch && height === 1146;
     const { items, bbox } = wideFixture(count, {
       seamWidthDegrees: count === 16 ? undefined : (24 * (count === 170 ? 1 : 3)) / width,
     });
@@ -64,7 +67,7 @@ async function render(base) {
     const files = items.flatMap((item, i) => Array.from({ length: bands }, (_, b) => file(item, i, b)));
     const session = new NativeSession(wasm, files, raw),
       { abi } = session;
-    const cap = (batch ? 96 : 512) * 2 ** 20;
+    const cap = (tight ? 32 : batch ? 96 : 512) * 2 ** 20;
     const r = new NativeRenderer(
       gl,
       (...a) => createTexture(gl, ...a),
@@ -319,6 +322,7 @@ async function render(base) {
       }
       q = submit();
       if (!auto) r.beginOverview(q, bounds, width, height, !rgb);
+      if (tight) check(!r.publishedOverview, "warm publication starved scratch");
       expected = count;
       last = false;
       batches = 0;
@@ -329,6 +333,14 @@ async function render(base) {
         data.every((v, i) => v === oracle[i]),
         "warm replay changed pixels",
       );
+      if (tight) {
+        const peak = r.peakGpuBytes;
+        check(peak <= cap, "32 MiB cap exceeded");
+        r.dispose();
+        session.dispose();
+        check(r.gpuBytes === width * height * 8, "tight renderer leak");
+        return { oracle, grid, peak, batches, ledgerDiff, ...metrics };
+      }
       const settled = r.gpuBytes;
       // A preview must leave the published texture intact for cancellation.
       q = submit();
@@ -399,7 +411,8 @@ async function render(base) {
     return { oracle, grid, peak, batches, ledgerDiff, ...metrics };
   }
   const results = [];
-  for (const [count, batch, raw, rgb] of [
+  for (const [count, batch, raw, rgb, height = 900] of [
+    [170, 16, true, false, 1146],
     [16, 1, true, false],
     [64, 7, false, false],
     [64, 3, true, true],
@@ -407,8 +420,8 @@ async function render(base) {
     [256, 16, true, false],
     [1024, "auto", true, false],
   ]) {
-    const native = await run(count, 0, raw, rgb);
-    const { oracle, grid, ...metrics } = await run(count, batch, raw, rgb);
+    const native = await run(count, 0, raw, rgb, height);
+    const { oracle, grid, ...metrics } = await run(count, batch, raw, rgb, height);
     if (!rgb)
       check(
         grid.length === native.grid.length && grid.every((v, i) => v === native.grid[i]),
@@ -420,7 +433,7 @@ async function render(base) {
       if (oracle[i] === background) uncovered++;
       if (oracle[i] !== native.oracle[i]) different++;
     }
-    results.push({ count, batch, raw, rgb, uncovered, different, nativePeak: native.peak, ...metrics });
+    results.push({ count, batch, raw, rgb, height, uncovered, different, nativePeak: native.peak, ...metrics });
   }
   return { results };
 }

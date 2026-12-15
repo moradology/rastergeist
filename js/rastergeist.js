@@ -274,8 +274,9 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
+const EVENTS = ["replayStarted", "ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
+  replayStarted: "replayStarted",
   ready: "ready",
   restored: "restored",
   quality: "quality",
@@ -301,8 +302,8 @@ const WORKER_EVENT = {
 // cancelled, cleared or never posted.
 const RENDER_CLOSED = new Set(["cancelled", "cleared", "queued"]);
 // Render-scoped reports a closed render must not surface (nor the `sketch` derived from them).
-const RENDER_FENCED = new Set(["progress", "firstPaint", "done", "provisionalStretch"]);
-const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
+const RENDER_FENCED = new Set(["replayStarted", "progress", "firstPaint", "done", "provisionalStretch"]);
+const RENDER_SCOPED = new Set(["replayStarted", "nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
 const DEFAULT_DISK_CACHE_BYTES = 256 * 1024 * 1024;
@@ -1006,6 +1007,13 @@ export class RastergeistClient {
     // `cancel()` (and a render that was never posted) fences everything the worker still
     // reports for it: a message posted before the worker saw the cancel must not follow it.
     if (RENDER_CLOSED.has(r.phase)) return false;
+    if (m.type === "replayStarted") {
+      r.phase = "live";
+      r.painted = false;
+      r.qid = undefined;
+      this._sketch = null;
+      return true;
+    }
     if (r.phase === "failed") {
       // Progress, firstPaint, or completion can only come from the worker replaying the render
       // (tab shown, context restored): it is live again.
@@ -1044,7 +1052,7 @@ export class RastergeistClient {
     const [sent] = i < 0 ? [] : this._restyles.splice(i, 1);
     const current = sent?.renderId === this._render.id;
     if (m.applied === true && current) this._restyleKey(sent.posted);
-    if (m.applied !== false) return true;
+    if (m.applied !== false) return !m.replaying;
     // Refused because the render fell back to patches: re-render with the new style. A newer
     // or pending render already carries it.
     if (current && this.mode === "patches" && this.lastRenderOpts && !this._pending) this.render(this.lastRenderOpts);
