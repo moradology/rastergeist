@@ -168,7 +168,7 @@ dependencies = [
 [[package]]
 name = "deltiff"
 version = "0.2.0"
-source = "git+https://github.com/moradology/deltiff?rev=d74f5d9#d74f5d923ddb56b3a3defaa0cd86c8876c2a1b90"
+source = "git+https://github.com/moradology/deltiff?rev=a0c54d3#a0c54d3dd919640c9608814c0a0f64a362ac13d7"
 
 [[package]]
 name = "exactcover"

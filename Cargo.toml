@@ -59,7 +59,7 @@ zune-jpeg = "0.4"
 
 # Minimal external deps
 blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "60c8e6f" }
-deltiff = { git = "https://github.com/moradology/deltiff", rev = "d74f5d9" }
+deltiff = { git = "https://github.com/moradology/deltiff", rev = "a0c54d3" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 parqour = { git = "https://github.com/moradology/parqour", rev = "5bf425f" }
 thiserror = "2"
@@ -125,8 +125,9 @@ opt-level = 3
 [profile.wasm-release.package.ruzstd]
 opt-level = 3
 
+# Keep both in-place and out-of-place Predictor 3 kernels within the WASM budget.
 [profile.wasm-release.package.deltiff]
-opt-level = 3
+opt-level = "s"
 
 # Decode events cross this ABI for every published slab.
 [profile.wasm-release.package.rg-wasm]

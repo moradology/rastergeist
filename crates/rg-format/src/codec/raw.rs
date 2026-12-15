@@ -8,10 +8,7 @@ impl BlockCodec for UncompressedDecoder {
     const TRAILING: Trailing = Trailing::Ignore;
 
     fn push(&mut self, input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        let spare = sink.spare();
-        let n = input.len().min(spare.len());
-        spare[..n].copy_from_slice(&input[..n]);
-        sink.commit(n)?;
+        sink.write_bytes(input)?;
         Ok(())
     }
 

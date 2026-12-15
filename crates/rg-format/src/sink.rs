@@ -72,10 +72,28 @@ pub fn undo_float_predictor(
     }
     let layout =
         deltiff::Layout::row(samples / spp, spp).map_err(|_| FormatError::BlockTooLarge)?;
-    deltiff::predictor3::ChunkyRowCodec::new(layout, float_width, deltiff_byte_order(byte_order))
+    let codec = deltiff::predictor3::ChunkyRowCodec::new(
+        layout,
+        float_width,
+        deltiff_byte_order(byte_order),
+    );
+    codec
         .decode_row_in_place(row, &mut scratch[..row.len()])
         .map_err(|_| FormatError::BlockTooLarge)?;
+    restore_cf64_order(&codec, row);
     Ok(())
+}
+
+// d74f5d9 reversed all 16 planes for little-endian CF64. a0c54d3 reverses
+// each f64 separately, so exchange the halves to retain our byte layout.
+fn restore_cf64_order(codec: &deltiff::predictor3::ChunkyRowCodec, bytes: &mut [u8]) {
+    if codec.float_width() == deltiff::FloatWidth::CF64
+        && codec.byte_order() == deltiff::ByteOrder::Little
+    {
+        for sample in bytes.chunks_exact_mut(16) {
+            sample.rotate_left(8);
+        }
+    }
 }
 
 /// Reverse TIFF Predictor=2 (horizontal differencing) in-place on a single decoded row.
@@ -420,6 +438,60 @@ impl RowSink {
         &mut self.buf[pos..end]
     }
 
+    /// Consume a contiguous prefix from a codec with separate input storage.
+    /// Only split rows need staging in the output before Predictor 3 reversal.
+    pub(crate) fn write_bytes(&mut self, input: &[u8]) -> Result<usize, FormatError> {
+        let float = matches!(self.predictor, PredictorState::Float { .. });
+        let stride = self.stride;
+        let written = self.written;
+        let dst = self.spare();
+        let n = input.len().min(dst.len());
+        let mut src = &input[..n];
+        if !float || n < stride {
+            dst[..n].copy_from_slice(src);
+            self.commit(n)?;
+            return Ok(n);
+        }
+
+        // Finish any row started by a previous chunk before decoding whole rows.
+        let partial = written % stride;
+        if partial != 0 {
+            let (head, rest) = src.split_at(stride - partial);
+            dst[..head.len()].copy_from_slice(head);
+            self.commit(head.len())?;
+            src = rest;
+        }
+        let count = src.len() / stride;
+        let (rows, tail) = src.split_at(count * stride);
+        let pos = self.written - self.base;
+        let (dst, pending) = self.buf[pos..pos + src.len()].split_at_mut(rows.len());
+        if let PredictorState::Float { codec, scratch } = &mut self.predictor {
+            match count {
+                0 => Ok(()),
+                1 => codec.decode_row_into(rows, dst, scratch),
+                _ => {
+                    let layout =
+                        deltiff::Layout::new(codec.width(), count, codec.samples_per_pixel())
+                            .map_err(|_| FormatError::BlockTooLarge)?;
+                    deltiff::predictor3::decode_chunky_into(
+                        rows,
+                        dst,
+                        layout,
+                        codec.float_width(),
+                        codec.byte_order(),
+                        scratch,
+                    )
+                }
+            }
+            .map_err(|_| FormatError::BlockTooLarge)?;
+            restore_cf64_order(codec, dst);
+        }
+        pending.copy_from_slice(tail);
+        self.written += src.len();
+        self.watermark += count as u32;
+        Ok(n)
+    }
+
     /// Accept `n` bytes written to `spare()`, reverse any rows they complete,
     /// and return the new watermark.
     pub(crate) fn commit(&mut self, n: usize) -> Result<u32, FormatError> {
@@ -452,6 +524,7 @@ impl RowSink {
                         codec
                             .decode_row_in_place(row, scratch)
                             .map_err(|_| FormatError::BlockTooLarge)?;
+                        restore_cf64_order(codec, row);
                     }
                 }
             }
