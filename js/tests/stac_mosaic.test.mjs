@@ -759,6 +759,11 @@ test("Auto checks drawable space independently of source residency", () => {
   assert.equal(sceneLimit({ ...wideResources, width: 4096, height: 1024 }, STAC_MAX_MOSAIC_SCENES), 0);
 });
 
+test("Auto reserves scratch but can evict a warm Overview on 32 MiB", () => {
+  assert.equal(sceneLimit({ ...wideResources, height: 1146 }, 1024), 1024);
+  assert.equal(sceneLimit({ ...wideResources, height: 1300 }, 1024), 0);
+});
+
 test("Auto rejects a high-DPR Overview claim that cannot coexist with the drawable", () => {
   const view = { width: 2304, height: 1440 };
   assert.equal(sceneLimit({ ...view, budget: 32 << 20 }, STAC_MAX_MOSAIC_SCENES), 0);

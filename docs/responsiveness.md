@@ -294,7 +294,9 @@ Rust's residency ledger assigns slots and table windows and emits ordered Manife
 
 **Default analytics.** Native-center masks identify the exact pixels needed for viewport reductions. Display occlusion never removes an outstanding analytics dependency. A standalone R32UI pool can supply resident words in bounded readback strips. Rust computes the sketch and histogram.
 
-**Sampled analytics.** The STAC demo sets `viewportStats: "sampled"` on standalone scalar mosaics. This omits native masks and reductions. The worker sends `done` with a null sketch, waits for the committed frame to paint and allows 100 ms for movement before sampling. One aspect-preserving grid covers the viewport, capped at 256 pixels per side and reduced further if GPU space is tight. One asynchronous readback transfers at most 256 KiB. Drawing the grid still costs up to one draw per scene.
+**Sampled analytics.** The STAC demo sets `viewportStats: "sampled"` on standalone scalar mosaics. Composites ignore this option and retain exact analytics in `done.sketch`. This includes calibrated first-valid scalar mosaics when per-scene calibration requires the derived-layer composite path.
+
+Eligible sampled mosaics omit native masks and reductions. The worker sends `done` with a null sketch, waits for the committed frame to paint and allows 100 ms for movement before summarizing the sample. One aspect-preserving grid covers the viewport, capped at 256 pixels per side and reduced further if GPU space is tight. One readback transfers at most 256 KiB. Resident views read asynchronously after paint. Overview accumulates the grid across batches and reads it at publication before releasing scratch. Cancellation skips subsequent grid draws and readback. A readback failure reports `statsError` after `done` and leaves the image available. Drawing the grid still costs up to one draw per scene.
 
 The `sketch` event reports `sampleWidth` and `sampleHeight`. Counts, extrema and linearly interpolated percentiles describe grid points inside scene footprints. Each point uses the finest resident texel of the topmost covering scene before display filtering and styling. Nodata there counts as invalid even when a lower scene shows through. Small features may fall between samples. Auto P2–P98 uses these percentiles and restyles reuse the grid values. Call `client.cancelViewportStats()` when a CSS gesture moves the image ahead of `setCamera`. The next render will submit even if the camera returns to the same bounds.
 
@@ -400,7 +402,10 @@ the fitted viewport before allocating pools. It switches to overview above
 overview, native rendering resumes at 75% of that threshold. The decision
 holds for the query. An OverviewBegin record lets the worker reserve claim
 surfaces before Rust plans the first batch of at most 16 scenes and 48 MiB
-of scratch. Exact analytics, projected views and relay rendering stay native.
+of scratch. Before discovery, admission reserves 4 MiB for the first batch.
+If keeping the previous image would consume that reserve, the renderer
+releases it before building the replacement. Actual page costs depend on
+the sources. Exact analytics, projected views and relay rendering stay native.
 
 ## Browser performance oracle
 

@@ -278,7 +278,9 @@ export interface InspectSeriesOptions {
 }
 export interface RenderOptions extends StyleOptions {
   /** Standalone scalar mosaics only. Skip full analytics and emit sketch after
-   * paint on a grid up to 256 px per side. done.sketch is null in this mode. */
+   * paint on a grid up to 256 px per side. done.sketch is null in this mode.
+   * Composites, including calibrated first-valid mosaics requiring per-scene
+   * programs, ignore this option and retain exact analytics on done. */
   viewportStats?: "sampled";
   /** Standalone RGB and sampled scalar mosaics switch automatically.
    * Use false to force native, true or limits to force bounded batches.
@@ -732,6 +734,8 @@ export interface RastergeistEventMap {
   renderError: [RenderErrorMessage];
   /** Payload is the label array itself; the raw worker message is the second argument. */
   labels: [TileLabel[], ManifestLabelsMessage];
+  /** A same-viewport replay started. Completion is reported by done. */
+  replayStarted: [{ type: "replayStarted"; viewportId: number }];
   styled: [StyledMessage];
   view: [ViewMessage];
   cancelled: [CancelledMessage];

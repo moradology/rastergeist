@@ -522,6 +522,8 @@ test("standalone overview releases scratch, restyles and replays after context l
   assert.equal(first.panCacheBytes, 0);
   await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 1, vmax: 200 } });
   await h.until(() => h.count("done") === 2);
+  assert.equal(h.events.find(e => e.type === "nativeStyled").replaying, true);
+  assert.equal(h.count("replayStarted"), 1);
   assert.equal(h.count("nativeView"), 6);
   assertParity(h, await h.counters(), "restyled overview");
 
@@ -538,7 +540,7 @@ test("standalone overview releases scratch, restyles and replays after context l
   assertParity(h, await h.counters(), "restored overview");
 });
 
-test("failed overview sample keeps the published image and its exact inspection", { skip }, async t => {
+test("optional sample failure publishes the replacement, image failure preserves it", { skip }, async t => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
   const h = await worker(t);
   const scenes = Array.from({ length: 2 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
@@ -561,13 +563,98 @@ test("failed overview sample keeps the published image and its exact inspection"
     gl.readPixels = readPixels;
     h.g.errors = 0x0502; // GL_INVALID_OPERATION
   };
-  await h.send({ ...opts, irBytes: compileFormula("b0+10", { b0: 0 }) });
+  const done = await h.render({ ...opts, viewportId: 2, irBytes: compileFormula("b0+10", { b0: 0 }) });
+  const failure = h.events.find(e => e.type === "statsError");
+  assert.match(failure.message, /Overview sample failed/);
+  assert.equal(failure.qid, done.qid);
+  assert.ok(h.events.indexOf(failure) > h.events.indexOf(done));
+  assert.ok(!h.textures().includes(image));
+  assert.equal(await inspect(2), 71);
+  const replacement = h.textures().find(tex => tex.w === opts.width && tex.h === opts.height);
+  const draw = gl.scissor;
+  gl.scissor = (...args) => {
+    if (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING)) throw Error("image draw failed");
+    draw(...args);
+  };
+  await h.send({ ...opts, viewportId: 3 });
   await h.until(() => h.errors().length > 0, { failing: true });
-  assert.match(h.errors()[0].message, /Overview sample failed/);
-  assert.equal(h.count("done"), 1);
-  assert.ok(h.textures().includes(image), "original display texture retained");
-  assert.equal(await inspect(2), 61);
+  assert.match(h.errors()[0].message, /image draw failed/);
+  assert.equal(h.count("done"), 2);
+  assert.ok(h.textures().includes(replacement));
+  assert.equal(await inspect(3), 71);
   const retained = await h.counters();
   assert.equal(retained.gpuBytes, first.gpuBytes);
   assertParity(h, retained, "failed replacement");
+});
+
+test("cancelled Overview stats skip readback and clear retires the publication", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 7 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    viewportId: 1, overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url) });
+  await h.send(opts);
+  await h.until(() => h.count("nativeView") > 0);
+  assert.equal(h.count("done"), 0);
+  const reads = h.g.calls.readPixels;
+  await h.send({ type: "cancelViewportStats", viewportId: 1 });
+  await h.until(() => h.count("done") === 1);
+  assert.equal(h.g.calls.readPixels, reads);
+  assert.equal(h.count("statsError"), 0);
+  const image = h.textures().find(tex => tex.w === opts.width && tex.h === opts.height);
+  assert.ok(image);
+  await h.send({ type: "cancel", clear: true });
+  h.frame();
+  assert.ok(!h.textures().includes(image));
+  await h.render({ ...opts, viewportId: 2 });
+  assertParity(h, await h.counters(), "after clear");
+});
+
+test("Overview display failure restores GL state and retries only once", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/one.tif" }];
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 1 }, sources: scenes.map(s => s.url) });
+  await h.render(opts);
+  const gl = h.g.gl;
+  gl.enable(gl.SCISSOR_TEST);
+  gl.drawArrays = () => { throw Error("display failed"); };
+  await h.send({ type: "camera", bounds: opts.bounds });
+  h.frame();
+  assert.equal(gl.isEnabled(gl.BLEND), false);
+  assert.equal(gl.isEnabled(gl.SCISSOR_TEST), true);
+  assert.equal(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), null);
+  assert.equal(h.count("renderError"), 1);
+  h.frame();
+  h.frame();
+  assert.equal(h.count("renderError"), 2);
+});
+
+test("a sliced Overview install failure redraws the previous publication", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  const scenes = Array.from({ length: 4 }, (_, i) => ({ url: `https://test.invalid/${i}.tif` }));
+  const opts = query(compileFormula, { type: "nativeMosaic3857", scenes, viewportStats: "sampled",
+    overview: { maxBatchScenes: 2 }, sources: scenes.map(s => s.url) });
+  await h.render(opts);
+  const image = h.textures().find(tex => tex.w === opts.width && tex.h === opts.height);
+  assert.ok(image);
+  const gl = h.g.gl, bufferData = gl.bufferData, draw = gl.drawArrays;
+  let meshes = 0, restored = false;
+  h.g.bufferCost = 20; // force a yield between scenes
+  gl.bufferData = (target, ...args) => {
+    if (target === gl.ELEMENT_ARRAY_BUFFER && ++meshes === 4) throw Error("install failed");
+    bufferData(target, ...args);
+  };
+  gl.drawArrays = (...args) => {
+    if (h.count("error") && gl.getParameter(gl.TEXTURE_BINDING_2D) === image) restored = true;
+    draw(...args);
+  };
+  await h.send({ ...opts, viewportId: 2 });
+  await h.until(() => h.count("error") > 0, { failing: true });
+  assert.match(h.errors()[0].message, /install failed/);
+  h.frame();
+  assert.ok(restored);
+  assert.equal(h.count("done"), 1);
 });

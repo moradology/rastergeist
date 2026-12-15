@@ -744,7 +744,7 @@ function resize(width, height) {
   syncFixedGpuBytes();
 }
 
-function requestDraw() {
+function requestDraw(retry = true) {
   if (relay) return; // The host schedules its own frames when relayed ops arrive.
   if (surface.name !== "active") return;
   const epoch = generation;
@@ -755,7 +755,8 @@ function requestDraw() {
       if (surface.name !== "active") return;
       drawFrame(epoch, requested);
     } catch (error) {
-      // Report and keep the frame loop and ingestion alive; the next frame retries.
+      // A final publication may have no more uploads to trigger another frame.
+      if (retry && (native?.overview || native?.publishedOverview)) requestDraw(false);
       self.postMessage({ type: "renderError", message: error?.message ?? String(error), generation });
     } finally {
       // A frame opportunity always releases upload backpressure (PaceGate).
@@ -1293,7 +1294,10 @@ function retire(kind, by = null) {
       // The finished tiles are drawable: they bring their plan's floor.
       finishManifestInstall(run);
     } catch {
-      if (!native?.publishedOverview) dropAllTiles("retire: interrupted install failed");
+      if (native?.publishedOverview) {
+        display.touch();
+        requestDraw();
+      } else dropAllTiles("retire: interrupted install failed");
     }
   }
   if (native?.overview) {
@@ -1720,6 +1724,7 @@ async function probe(msg) {
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
   cancelSample();
+  if (resubmit) self.postMessage({ type: "replayStarted", viewportId: msg.viewportId });
   try {
     msg = prepareRenderPrograms(msg);
   } catch (err) {
@@ -2187,6 +2192,7 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "cancelViewportStats") {
     cancelledSampleId = msg.viewportId;
+    if (native?.overview && current.viewportId === msg.viewportId) native.overview.sampleCancelled = true;
     cancelSample();
     return;
   }
@@ -2200,7 +2206,10 @@ self.onmessage = async (ev) => {
       // Blank the display and labels but keep resident tiles: the next
       // render of the same area is still warm (no refetch, no reupload).
       frameCleared = true;
-      if (isLocal()) native.releasePan("clear");
+      if (isLocal()) {
+        native.releasePan("clear");
+        native.releasePublishedOverview();
+      }
       clock.expireLabels();
       retractLabels();
       requestDraw();
@@ -2259,7 +2268,7 @@ self.onmessage = async (ev) => {
     }
     amendReplay(patch);
     if (native?.overview || native?.publishedOverview) {
-      reply(true);
+      reply(true, { replaying: true });
       void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
       return;
     }
@@ -2706,7 +2715,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     (sampled || isRgb) ? msg.overview ?? "auto" : null;
   let overview = Boolean(strategy && strategy !== "auto");
   if (overview) filterUpgrade = false;
-  let overviewGrid = null, finalBatch = false;
+  let overviewGrid = null, sampleError = null, finalBatch = false;
   let qid = 0;
   if (isRgb) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
@@ -2781,7 +2790,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   run.viewportId = msg.viewportId;
   if (overview) {
-    native.beginOverview(qid, bounds, width, height, sampled);
+    native.beginOverview(qid, bounds, width, height, sampled && msg.viewportId !== cancelledSampleId);
     syncFixedGpuBytes();
   }
   if (mosaic && !msg.composite) {
@@ -2951,6 +2960,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       try {
         step = run.job.next();
       } catch (error) {
+        // The installer can already have cancelled the build, so retire()
+        // alone cannot tell that the preserved buffer contains a preview.
+        if (overview) requestDraw();
         run.job = null; // a failed generator is closed; the pump reports the error
         throw error;
       } finally {
@@ -3041,7 +3053,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         overview = true;
         paintStrips.limit = Infinity;
         if (upgrading) updateStyle(style());
-        native.beginOverview(qid, bounds, width, height, sampled);
+        native.beginOverview(qid, bounds, width, height, sampled && msg.viewportId !== cancelledSampleId);
         syncFixedGpuBytes();
       } else if (code === POLL.overviewBatchReady) {
         if (!overview || rec.query !== qid || finalBatch) throw Error("Unexpected overview batch");
@@ -3056,9 +3068,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             paintStrips.clear();
           }
           native.compositeOverview(qid, rec.seq, rec.last);
-          // The final ack makes Rust inspection visible. Read back and publish
-          // first so a GL failure leaves both sides on the previous image.
-          if (rec.last) overviewGrid = native.publishOverview(qid);
+          // Only image publication gates the final ack and exact inspection.
+          if (rec.last) overviewGrid = native.publishOverview(qid, error => { sampleError = error; });
         });
         abi.acknowledgeOverview(qid, rec.seq);
         if (native.bytes || abi.pagePoolStats().gpuBytes !== reportedFixed) throw Error("Overview scratch not released");
@@ -3208,7 +3219,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // Deliver the last batch before completion, even when both occur in one pump turn.
         relay?.flush();
         run.to("done", { sketch }); // terminal poll record
-        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch, grid: overviewGrid ?? (sampled ? { bounds, width, height } : null) };
+        lastRender = { qid: rec.query, viewportId: msg.viewportId, sketch, grid: overview ? overviewGrid : (sampled ? { bounds, width, height } : null) };
         self.postMessage({
           type: "done", ...(relay && { epoch: relay.epoch }), sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
@@ -3222,6 +3233,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           stats,
           histogram,
         });
+        // The client accepts analytics only for the completed query.
+        if (sampleError) self.postMessage({ type: "statsError", viewportId: msg.viewportId,
+          qid: rec.query, message: sampleError.message });
         break;
       } else if (code === 4) {
         // More CPU work (a planning step or decoding) is ready. Keep going
