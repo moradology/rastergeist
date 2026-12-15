@@ -238,6 +238,34 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             revision: r.str()?,
             path: r.str()?,
         },
+        #[cfg(feature = "format-virtual-zarr")]
+        78 => Cmd::ResolveIcechunk {
+            url: r.str()?,
+            revision: r.str()?,
+            path: r.str()?,
+            ref_kind: r.u32()?,
+            ref_value: r.str()?,
+        },
+        #[cfg(feature = "format-virtual-zarr")]
+        79 => {
+            let fetch = FetchId(r.u64()?);
+            let meta = ResponseMeta {
+                status: r.short()?,
+                content_range_start: r.opt_u64()?,
+                content_range_end_inclusive: r.opt_u64()?,
+                content_length: r.opt_u64()?,
+                validator: if r.bool()? { Some(r.str()?) } else { None },
+                complete_length: r.opt_u64()?,
+            };
+            let etag = if r.bool()? { Some(r.str()?) } else { None };
+            let last_modified_secs = r.opt_u64()?;
+            Cmd::VirtualResponseHeaders {
+                fetch,
+                meta,
+                etag,
+                last_modified_secs,
+            }
+        }
         9 => Cmd::ResolveSource {
             url: r.str()?,
             revision: r.str()?,
@@ -806,6 +834,45 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
                 .bytes(url.as_bytes())
                 .bytes(revision.as_bytes())
                 .bytes(path.as_bytes());
+        }
+        #[cfg(feature = "format-virtual-zarr")]
+        Cmd::ResolveIcechunk {
+            url,
+            revision,
+            path,
+            ref_kind,
+            ref_value,
+        } => {
+            w.u32(78)
+                .bytes(url.as_bytes())
+                .bytes(revision.as_bytes())
+                .bytes(path.as_bytes())
+                .u32(*ref_kind)
+                .bytes(ref_value.as_bytes());
+        }
+        #[cfg(feature = "format-virtual-zarr")]
+        Cmd::VirtualResponseHeaders {
+            fetch,
+            meta,
+            etag,
+            last_modified_secs,
+        } => {
+            w.u32(79)
+                .u64(fetch.0)
+                .u32(meta.status.into())
+                .opt_u64(meta.content_range_start)
+                .opt_u64(meta.content_range_end_inclusive)
+                .opt_u64(meta.content_length)
+                .u32(u32::from(meta.validator.is_some()));
+            if let Some(v) = &meta.validator {
+                w.bytes(v.as_bytes());
+            }
+            w.opt_u64(meta.complete_length)
+                .u32(u32::from(etag.is_some()));
+            if let Some(e) = etag {
+                w.bytes(e.as_bytes());
+            }
+            w.opt_u64(*last_modified_secs);
         }
         Cmd::ResolveSource { url, revision } => {
             w.u32(9).bytes(url.as_bytes()).bytes(revision.as_bytes());

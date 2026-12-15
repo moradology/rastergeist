@@ -569,6 +569,7 @@ dependencies = [
  "rg-wasm",
  "ruzstd",
  "serde_json",
+ "zarr-virtual",
 ]
 
 [[package]]
@@ -711,8 +712,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "zarr-virtual"
-version = "0.1.1"
-source = "git+https://github.com/moradology/zarr-virtual?rev=77d0be1#77d0be11256cdd90b3d9f44953ba1b233f01fecf"
+version = "0.2.0"
+source = "git+https://github.com/moradology/zarr-virtual?rev=1e95d0d#1e95d0de2885b47c17705b9b0ba05f9991904ad2"
 dependencies = [
  "base64",
  "bytes",

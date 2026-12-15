@@ -77,7 +77,7 @@ export function rangeHeaders(start, end, validator, sendIfMatch = false) {
 }
 
 /** Fields used by the same Rust range contract on both sides of dispatch. */
-export function responseHeaders(response, fetchId, start, end) {
+export function responseHeaders(response, fetchId, start, end, { strictRange = false } = {}) {
   const h = response.headers;
   const raw = h.get("Content-Range");
   const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(raw ?? "");
@@ -88,7 +88,7 @@ export function responseHeaders(response, fetchId, start, end) {
       crEnd = unsigned(range[2]);
       completeLength = unsigned(range[3]);
       if (crStart > crEnd || crEnd >= completeLength) throw new Error("invalid Content-Range");
-    } else if (response.type === "cors" && raw === null && start != null && end != null) {
+    } else if (!strictRange && response.type === "cors" && raw === null && start != null && end != null) {
       // CORS may hide the header. Require the full requested body in this case.
       crStart = start;
       crEnd = end;
@@ -97,12 +97,13 @@ export function responseHeaders(response, fetchId, start, end) {
     }
   }
   const etag = h.get("ETag"), modified = Date.parse(h.get("Last-Modified") ?? "");
+  const lastModifiedSecs = Number.isFinite(modified) ? BigInt(Math.floor(modified / 1000)) : null;
   const validator = strongETag(etag) ? etag :
     Number.isFinite(modified) ? new Date(modified).toUTCString() : etag;
   return { fetchId, status: response.status,
     completeLength, crStart, crEnd,
     len: h.has("Content-Length") ? unsigned(h.get("Content-Length")) : null,
-    validator };
+    validator, etag, lastModifiedSecs };
 }
 
 // Both workers consume a chunk completely before requesting the next one.

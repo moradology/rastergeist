@@ -31,4 +31,5 @@ zarr-virtual = { workspace = true, optional = true }
 [dev-dependencies]
 serde_json = "1"
 weezl = "0.1"
+zarr-virtual = { workspace = true, features = ["__fixtures"] }
 zstd = { version = "0.13", default-features = false }

@@ -14,7 +14,15 @@ pub mod virtual_store;
 #[cfg(feature = "zarr")]
 pub use virtual_store::{VirtualArrayLayout, VirtualChunkRef};
 #[cfg(feature = "format-virtual-zarr")]
+pub mod icechunk;
+#[cfg(feature = "format-virtual-zarr")]
 pub mod kerchunk;
+#[cfg(feature = "format-virtual-zarr")]
+pub mod virtual_io;
+#[cfg(feature = "format-virtual-zarr")]
+pub mod virtual_policy;
+#[cfg(feature = "format-virtual-zarr")]
+pub mod virtual_reader;
 #[cfg(feature = "zarr")]
 pub mod probe;
 #[cfg(all(test, feature = "zarr"))]

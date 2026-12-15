@@ -59,6 +59,13 @@ pub enum VirtualChunkRef {
         uri: String,
         range: Option<Range<u64>>,
     },
+    /// External chunk with a manifest-pinned validator (ETag or Last-Modified bound).
+    #[cfg(feature = "format-virtual-zarr")]
+    ValidatedExternal {
+        uri: String,
+        range: Option<Range<u64>>,
+        validator: zarr_virtual::ChunkValidator,
+    },
     /// Chunk is absent (hole) and should be materialized from the array's fill value.
     Fill { value: Option<u64> },
 }
@@ -81,6 +88,16 @@ impl VirtualChunkRef {
             Some(ChunkLocation::External { uri, range }) => Ok(Self::External {
                 uri: uri.to_string(),
                 range: range.map(byte_range_to_std),
+            }),
+            #[cfg(feature = "format-virtual-zarr")]
+            Some(ChunkLocation::ValidatedExternal {
+                uri,
+                range,
+                validator,
+            }) => Ok(Self::ValidatedExternal {
+                uri: uri.to_string(),
+                range: range.map(byte_range_to_std),
+                validator,
             }),
             Some(_) => Err(FormatError::Zarr("unsupported virtual chunk location")),
         }
@@ -231,6 +248,7 @@ fn fill_from_json(
         return match version {
             ZarrVersion::V2 => Ok(None),
             ZarrVersion::V3 => Err(FormatError::Zarr("numeric array requires a fill value")),
+            _ => Err(FormatError::Zarr("unsupported Zarr version")),
         };
     };
     let n = if let Some(hex) = v.as_str().and_then(|s| s.strip_prefix("0x")) {
@@ -272,6 +290,7 @@ impl VirtualArrayLayout {
                 let codec = parse_v2_codec_specs(&meta.codecs, endian)?;
                 (sample_type, codec)
             }
+            _ => return Err(FormatError::Zarr("unsupported Zarr version")),
         };
         let chunk_grid: Vec<u32> = shape
             .iter()

@@ -939,11 +939,57 @@ impl Session {
             } => {
                 let id = self
                     .registry
-                    .source(&url, &format!("kerchunk:{}:{path}{revision}", path.len()));
+                    .virtual_source(crate::registry::VirtualSourceKey::kerchunk(
+                        url.clone(),
+                        path.clone(),
+                        revision,
+                    ));
                 self.engine.declare_reader(id, move || {
                     rg_format::probe::SourceProbe::Indexed(Box::new(
-                        rg_format::zarr::kerchunk::KerchunkProbe::new(path.clone()),
+                        rg_format::zarr::kerchunk::KerchunkProbe::new(url.clone(), path.clone()),
                     ))
+                });
+                return vec![Event::Reply(Reply::Source(id))];
+            }
+            #[cfg(feature = "format-virtual-zarr")]
+            Cmd::ResolveIcechunk {
+                url,
+                revision,
+                path,
+                ref_kind,
+                ref_value,
+            } => {
+                use rg_format::zarr::icechunk::{IcechunkProbe, IcechunkSelector};
+                let selector = match ref_kind {
+                    0 => {
+                        let name = if ref_value.is_empty() {
+                            "main".to_owned()
+                        } else {
+                            ref_value
+                        };
+                        IcechunkSelector::Branch(name)
+                    }
+                    1 => IcechunkSelector::Tag(ref_value),
+                    2 => IcechunkSelector::Snapshot(ref_value),
+                    _ => return rejected("invalid Icechunk ref_kind".to_owned()),
+                };
+                if selector.to_icechunk_ref().is_err() {
+                    return rejected("invalid Icechunk ref value".to_owned());
+                }
+                let id = self
+                    .registry
+                    .virtual_source(crate::registry::VirtualSourceKey::icechunk(
+                        url.clone(),
+                        path.clone(),
+                        &selector,
+                        revision,
+                    ));
+                self.engine.declare_reader(id, move || {
+                    rg_format::probe::SourceProbe::Indexed(Box::new(IcechunkProbe::new(
+                        url.clone(),
+                        path.clone(),
+                        selector.clone(),
+                    )))
                 });
                 return vec![Event::Reply(Reply::Source(id))];
             }
@@ -1187,6 +1233,22 @@ impl Session {
             }
             Cmd::ResponseHeaders { fetch, meta } => {
                 if let Err(e) = self.engine.response_begin(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            #[cfg(feature = "format-virtual-zarr")]
+            Cmd::VirtualResponseHeaders {
+                fetch,
+                meta,
+                etag,
+                last_modified_secs,
+            } => {
+                if let Err(e) = self.engine.virtual_response_begin(
+                    fetch,
+                    &meta,
+                    etag.as_deref(),
+                    last_modified_secs,
+                ) {
                     return rejected(e.to_string());
                 }
             }

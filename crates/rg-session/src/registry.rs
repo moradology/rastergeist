@@ -7,9 +7,59 @@ use std::collections::BTreeMap;
 
 use rg_core::SourceId;
 
+#[cfg(feature = "format-virtual-zarr")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VirtualSourceKind {
+    Kerchunk,
+    Icechunk,
+}
+
+#[cfg(feature = "format-virtual-zarr")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VirtualSourceKey {
+    pub url: String,
+    pub kind: VirtualSourceKind,
+    pub selection: String,
+    pub ref_kind: u8,
+    pub ref_value: String,
+    pub revision: String,
+}
+
+#[cfg(feature = "format-virtual-zarr")]
+impl VirtualSourceKey {
+    pub fn kerchunk(url: String, selection: String, revision: String) -> Self {
+        Self {
+            url,
+            kind: VirtualSourceKind::Kerchunk,
+            selection,
+            ref_kind: 0,
+            ref_value: String::new(),
+            revision,
+        }
+    }
+
+    pub fn icechunk(
+        url: String,
+        selection: String,
+        selector: &rg_format::zarr::icechunk::IcechunkSelector,
+        revision: String,
+    ) -> Self {
+        Self {
+            url,
+            kind: VirtualSourceKind::Icechunk,
+            selection,
+            ref_kind: selector.kind_code() as u8,
+            ref_value: selector.value().to_owned(),
+            revision,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Registry {
     sources: BTreeMap<(String, String), SourceId>,
+    #[cfg(feature = "format-virtual-zarr")]
+    virtual_sources: BTreeMap<VirtualSourceKey, SourceId>,
     urls: BTreeMap<u32, String>,
     /// IDs reserved by spatial pages, claimed by the first matching signed href.
     packed: BTreeMap<String, SourceId>,
@@ -36,6 +86,20 @@ impl Registry {
         self.sources
             .insert((url.to_owned(), revision.to_owned()), id);
         self.urls.insert(id.0, url.to_owned());
+        id
+    }
+
+    /// Typed identity for a virtual Zarr source (Kerchunk or Icechunk), kept completely
+    /// separate from ordinary `(url, revision)` and packed COG identities.
+    #[cfg(feature = "format-virtual-zarr")]
+    pub fn virtual_source(&mut self, key: VirtualSourceKey) -> SourceId {
+        if let Some(&id) = self.virtual_sources.get(&key) {
+            return id;
+        }
+        let id = SourceId(self.urls.len() as u32 + 1);
+        let url = key.url.clone();
+        self.virtual_sources.insert(key, id);
+        self.urls.insert(id.0, url);
         id
     }
 
@@ -160,4 +224,45 @@ fn file_relative_and_absolute_references_respect_owner_and_origin() {
     ] {
         assert!(r.resolve_object(source, bad).is_none());
     }
+}
+
+#[cfg(all(test, feature = "format-virtual-zarr"))]
+#[test]
+fn virtual_source_identities_are_typed_and_isolated() {
+    use rg_format::zarr::icechunk::IcechunkSelector;
+    let mut r = Registry::default();
+    let plain = r.source("https://data.test/repo/", "null");
+    let kc_a = r.virtual_source(VirtualSourceKey::kerchunk(
+        "https://data.test/repo/".into(),
+        "a".into(),
+        "null".into(),
+    ));
+    let kc_b = r.virtual_source(VirtualSourceKey::kerchunk(
+        "https://data.test/repo/".into(),
+        "b".into(),
+        "null".into(),
+    ));
+    let ic_main = r.virtual_source(VirtualSourceKey::icechunk(
+        "https://data.test/repo/".into(),
+        "a".into(),
+        &IcechunkSelector::Branch("main".into()),
+        "null".into(),
+    ));
+    let ic_main_again = r.virtual_source(VirtualSourceKey::icechunk(
+        "https://data.test/repo/".into(),
+        "a".into(),
+        &IcechunkSelector::default(),
+        "null".into(),
+    ));
+    let ic_tag = r.virtual_source(VirtualSourceKey::icechunk(
+        "https://data.test/repo/".into(),
+        "a".into(),
+        &IcechunkSelector::Tag("main".into()),
+        "null".into(),
+    ));
+    assert_eq!(ic_main, ic_main_again);
+    assert_ne!(plain, kc_a);
+    assert_ne!(kc_a, kc_b);
+    assert_ne!(kc_a, ic_main);
+    assert_ne!(ic_main, ic_tag);
 }

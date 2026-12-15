@@ -15,9 +15,22 @@ pub enum ProbeStep {
     Ready(Box<SourceIndex>),
 }
 
+/// Send bound for probe futures: `Send` on native targets and default builds;
+/// relaxed on `wasm32` when `format-virtual-zarr` is enabled because `zarr-virtual`
+/// futures use `MaybeSend`.
+#[cfg(not(all(target_arch = "wasm32", feature = "format-virtual-zarr")))]
+pub trait ProbeSend: Send {}
+#[cfg(not(all(target_arch = "wasm32", feature = "format-virtual-zarr")))]
+impl<T: Send + ?Sized> ProbeSend for T {}
+
+#[cfg(all(target_arch = "wasm32", feature = "format-virtual-zarr"))]
+pub trait ProbeSend {}
+#[cfg(all(target_arch = "wasm32", feature = "format-virtual-zarr"))]
+impl<T: ?Sized> ProbeSend for T {}
+
 /// Downstream readers may issue dependent waves of reads. A probe is cold-path
 /// state only. The resulting index has concrete, allocation-free block lookup.
-pub trait IndexedProbe: Send {
+pub trait IndexedProbe: ProbeSend {
     fn poll(&mut self) -> Result<ProbeStep, FormatError>;
     fn push(
         &mut self,
@@ -25,6 +38,14 @@ pub trait IndexedProbe: Send {
         response: ProbeResponse<'_>,
         bytes: Vec<u8>,
     ) -> Result<(), FormatError>;
+    #[cfg(feature = "format-virtual-zarr")]
+    fn allows_missing(&self, _request: ReadRequest) -> bool {
+        false
+    }
+    #[cfg(feature = "format-virtual-zarr")]
+    fn push_missing(&mut self, _request: ReadRequest) -> Result<(), FormatError> {
+        Err(FormatError::FailedBlock)
+    }
     fn retained_meta_bytes(&self) -> usize;
     fn object_uri(&self, _object: ObjectId) -> Option<rg_core::ObjectUri> {
         None
@@ -86,6 +107,20 @@ impl SourceProbe {
                 z.accept(r.object, bytes)
             }
             Self::Indexed(reader) => reader.push(r, response, bytes),
+            _ => Err(FormatError::FailedBlock),
+        }
+    }
+    #[cfg(feature = "format-virtual-zarr")]
+    pub fn allows_missing(&self, r: ReadRequest) -> bool {
+        match self {
+            Self::Indexed(reader) => reader.allows_missing(r),
+            _ => false,
+        }
+    }
+    #[cfg(feature = "format-virtual-zarr")]
+    pub fn push_missing(&mut self, r: ReadRequest) -> Result<(), FormatError> {
+        match self {
+            Self::Indexed(reader) => reader.push_missing(r),
             _ => Err(FormatError::FailedBlock),
         }
     }

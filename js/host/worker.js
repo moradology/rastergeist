@@ -56,6 +56,7 @@ function mosaicScenes(msg, maxScenes = limits.maxScenes) {
     inputs.push(...group.map((i) => ({
       url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision,
       sourceKind: i.sourceKind, selection: i.selection,
+      branch: i.branch, tag: i.tag, snapshot: i.snapshot,
       prefetch: scene.prefetch !== false && i.prefetch !== false,
       ...(scene.cache === "off" || i.cache === "off" ? { cache: "off" } : {}),
     })));
@@ -80,9 +81,20 @@ function sourceOwner(id) {
 const resolveSource = (url, revision, descriptor) => {
   const id = abi.resolveSource(url, revision, descriptor);
   const prev = sourceMeta.get(id);
+  const isVirtual = Boolean(descriptor?.sourceKind ?? prev?.virtual);
+  let virtualOrigin = prev?.virtualOrigin ?? null;
+  if (isVirtual && !virtualOrigin) {
+    const parsed = new URL(url, self.location.href);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+      throw new TypeError("Virtual Zarr source requires a clean HTTP(S) URL");
+    }
+    virtualOrigin = parsed.origin;
+  }
   sourceMeta.set(id, {
     revision: revision ?? null,
-    cacheOff: Boolean(prev?.cacheOff),
+    cacheOff: Boolean(prev?.cacheOff || isVirtual),
+    virtual: isVirtual,
+    virtualOrigin,
   });
   return id;
 };
@@ -3514,9 +3526,19 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const head = !whole && len === 0n;
     const meta = sourceMeta.get(sourceOwner(sourceId));
     const revision = meta?.revision ?? null;
-    const sourceCacheOff = Boolean(meta?.cacheOff);
+    const isVirtual = Boolean(meta?.virtual);
+    if (isVirtual) {
+      if ((href.protocol !== "http:" && href.protocol !== "https:") ||
+          href.username || href.password ||
+          (meta.virtualOrigin && href.origin !== meta.virtualOrigin) ||
+          /[\x00-\x1f\x7f\\]/.test(url)) {
+        cause = "Disallowed virtual Zarr target URL";
+        throw Error(cause);
+      }
+    }
+    const sourceCacheOff = Boolean(meta?.cacheOff || isVirtual);
     const reqValidator = abi.fetchValidator(fetchId);
-    const useL2 = !whole && !head && !bypassL2 && !sourceCacheOff && !noStore && diskCacheOptions.diskCache !== "off";
+    const useL2 = !whole && !head && !isVirtual && !bypassL2 && !sourceCacheOff && !noStore && diskCacheOptions.diskCache !== "off";
     if (useL2) {
       const hit = await byteCache.lookup({
         url: href.href,
@@ -3591,19 +3613,21 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
       headers,
       cache: bypassHttpCache ? "no-store" : "default",
+      ...(isVirtual ? { redirect: "error" } : {}),
       signal: ctrl.signal,
     });
     const last = offset + len - 1n;
     const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator,
       href.origin === self.location.origin));
     ticket = timings.track(href.href, started, performance.now());
-    const resp = await deadline(pending, headerMs, "headers", href.href, expire);
+    const diagUrl = isVirtual ? `${href.origin}${href.pathname}` : href.href;
+    const resp = await deadline(pending, headerMs, "headers", diagUrl, expire);
     if (ctrl.signal.aborted) return;
     const headersAt = performance.now();
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceOwner(sourceId), fetchId);
-    const headers = responseHeaders(resp, fetchId, offset, last);
+    const headers = responseHeaders(resp, fetchId, offset, last, { strictRange: isVirtual });
     // Fetch decodes the body, but Content-Length counts encoded bytes and CORS
     // can hide Content-Encoding. Bound Whole reads by the reader's limit.
     if (whole) headers.len = null;
@@ -3614,7 +3638,11 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       if (stale()) return;
     }
     try {
-      abi.responseHeaders(headers);
+      if (isVirtual && (abi.sourceCapabilities() & 8) === 8) {
+        abi.virtualResponseHeaders(headers);
+      } else {
+        abi.responseHeaders(headers);
+      }
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
       cause = whole ? "Whole object rejected: " + err.message : resp.status === 200

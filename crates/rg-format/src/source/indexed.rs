@@ -3,6 +3,43 @@ use super::*;
 use rg_core::{ObjectUri, ReadRequest};
 use std::sync::Arc;
 
+/// Manifest-pinned validator required on a virtual chunk response.
+#[cfg(feature = "format-virtual-zarr")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualValidator {
+    /// Required strong HTTP ETag.
+    Etag(Arc<str>),
+    /// Required Last-Modified upper bound (seconds since Unix epoch).
+    LastModified(u64),
+}
+
+/// Resumable directory resolution outcome for virtual stores that perform
+/// dependent metadata I/O (e.g. Icechunk lazy manifest loading).
+#[cfg(feature = "format-virtual-zarr")]
+pub enum DirectoryStep {
+    Need(Vec<ReadRequest>),
+    Ready(Vec<BlockAddress>),
+}
+
+/// Query-owned resumable resolution job for a deferred directory page.
+#[cfg(feature = "format-virtual-zarr")]
+pub trait DirectoryReadJob: crate::probe::ProbeSend {
+    fn poll(&mut self) -> Result<DirectoryStep, crate::FormatError>;
+    fn push(
+        &mut self,
+        request: ReadRequest,
+        response: crate::probe::ProbeResponse<'_>,
+        bytes: Vec<u8>,
+    ) -> Result<(), crate::FormatError>;
+    fn allows_missing(&self, _request: ReadRequest) -> bool {
+        false
+    }
+    fn push_missing(&mut self, _request: ReadRequest) -> Result<(), crate::FormatError> {
+        Err(crate::FormatError::FailedBlock)
+    }
+    fn retained_meta_bytes(&self) -> usize;
+}
+
 /// One batch per visible directory node. A result can name a dependent node.
 /// The reader owns stable object and payload IDs for the lifetime of this index.
 pub trait DirectoryReader: std::fmt::Debug + Send + Sync {
@@ -14,6 +51,18 @@ pub trait DirectoryReader: std::fmt::Debug + Send + Sync {
         blocks: &[u32],
         bytes: &[u8],
     ) -> Result<Vec<BlockAddress>, crate::FormatError>;
+    #[cfg(feature = "format-virtual-zarr")]
+    fn start_job(
+        &self,
+        _page: PageId,
+        _blocks: Vec<u32>,
+    ) -> Result<Option<Box<dyn DirectoryReadJob>>, crate::FormatError> {
+        Ok(None)
+    }
+    #[cfg(feature = "format-virtual-zarr")]
+    fn block_validator(&self, _block: u32) -> Option<VirtualValidator> {
+        None
+    }
     fn object_uri(&self, object: ObjectId) -> Option<ObjectUri>;
     fn payload(&self, _id: PayloadId) -> Option<Arc<[u8]>> {
         None
