@@ -6,6 +6,10 @@
 //! `<= 2 ULP` WASM SIMD128 transcendentals (`sin`, `cos`, `pow`, `exp`, `ln`, `log10`, `atan2`,
 //! etc.), `compile_named` / `eval_plane_from` band ergonomics, and `Program::nan_strict()`.
 //!
+//! For a shared byte mask, [`PointwiseProgram::eval_slices_masked`] writes into the
+//! caller's output without row scratch. Zero forces NaN, so this cannot encode
+//! separate per-band validity or the Frame VM's three states.
+//!
 //! # Division semantics note
 //!
 //! `rastermath`'s tile VM ([`Program`] / [`PointwiseProgram`]) maps near-zero denominators

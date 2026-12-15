@@ -189,6 +189,28 @@ impl GeoGrid {
         self.width == self.base_size[0] && self.height == self.base_size[1]
     }
 
+    /// Build both planning and execution warps from the unrounded reference grid.
+    pub fn warp(
+        &self,
+        src: &CrsModel,
+        dst: &CrsModel,
+        output: Affine2D,
+    ) -> Option<pure_proj::Warp> {
+        let mut warp = pure_proj::Warp::new(
+            src,
+            &crate::pure_affine(self.base_affine),
+            dst,
+            &crate::pure_affine(output),
+        )?;
+        if !self.is_unreduced() {
+            warp = warp.with_source_overview(self.base_size, [self.width, self.height])?;
+        }
+        if src.is_geographic() || src.is_web_mercator() {
+            warp = warp.with_periodic_source(self.base_size)?;
+        }
+        Some(warp)
+    }
+
     pub fn decimation(&self) -> f64 {
         let (x, y) = self.overview_to_base(1., 1.);
         x.max(y)
