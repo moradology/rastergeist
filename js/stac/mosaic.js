@@ -1,3 +1,4 @@
+import { MOSAIC_LIMITS, mosaicSceneBudget } from "./mosaic_limits.js";
 import { HeaderPackClient, discoverHeaderPack } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
@@ -1160,7 +1161,8 @@ export function buildStack(items, { order = "datetime", ...opts } = {}) {
  * The client applies one formula env to every scene, so scenes whose `raster:bands`
  * scale/offset differ from the reference scaling are excluded rather than mis-scaled (see
  * `BuiltMosaic.excluded`: the most common scaling for a footprint cover, else the top
- * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
+ * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most), and never more than
+ * `MOSAIC_LIMITS.maxMosaicInputs` total bindings (`binding-budget` exclusions).
  */
 export function buildRastergeistMosaic(items, opts = {}) {
     return buildMosaicWithMeta(items, opts, perCallMeta());
@@ -1170,9 +1172,12 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
     const requiredKeys = Array.from(new Set(specs.map((s) => s.asset)));
     const bandNames = opts.bandNames ?? {};
     const excluded = [];
+    // Fixed-width scenes: the engine's total binding ceiling bounds how many scenes fit.
+    const sceneCap = mosaicSceneBudget(specs.length, opts.filter?.maxScenes);
     const ordered = opts.filter
         ? orderStacItems(items, {
             ...opts.filter,
+            maxScenes: sceneCap,
             requiredAssets: opts.filter.requiredAssets
                 ? Array.from(new Set([...opts.filter.requiredAssets, ...requiredKeys]))
                 : requiredKeys,
@@ -1202,11 +1207,12 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
         else
             excluded.push({ id: c.id, reason: "band-scaling" });
     }
-    if (kept.length > MAX_MOSAIC_SCENES) {
-        for (const c of kept.slice(0, kept.length - MAX_MOSAIC_SCENES)) {
-            excluded.push({ id: c.id, reason: "scene-cap" });
-        }
-        kept = kept.slice(kept.length - MAX_MOSAIC_SCENES);
+    if (kept.length > sceneCap) {
+        const reason = sceneCap < MOSAIC_LIMITS.maxScenes && sceneCap < (opts.filter?.maxScenes ?? Infinity)
+            ? "binding-budget" : "scene-cap";
+        for (const c of kept.slice(0, kept.length - sceneCap))
+            excluded.push({ id: c.id, reason });
+        kept = kept.slice(kept.length - sceneCap);
     }
     const scenes = kept.map((c, painterOrder) => ({ ...c, painterOrder }));
     const mosaic = scenes.map((sc) => ({

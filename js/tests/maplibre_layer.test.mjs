@@ -1303,6 +1303,18 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.layer.onRemove(h.map, h.gl);
   });
 
+  test("setSource rejects an over-budget mosaic before discarding the old source (#271)", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const before = h.layer.getSource();
+    const posted = h.worker.posted.length;
+    const scene = { inputs: Array.from({ length: 8 }, (_, b) => ({ url: "https://example.test/a.tif", band: b })) };
+    assert.throws(() => h.layer.setSource({ mosaic: Array.from({ length: 513 }, () => scene), formula: "b0" }),
+      /Too many mosaic inputs/);
+    assert.deepEqual(h.layer.getSource(), before);
+    assert.equal(h.worker.posted.length, posted);
+  });
+
   test("webglcontextlost posts relaySuspend; setSource while lost waits for the restore", (t) => {
     const h = setup(t);
     h.layer.render(h.gl, h.cam.matrix);

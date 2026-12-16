@@ -161,7 +161,7 @@ export interface ClientMosaicScene {
 /** A STAC item the builder deliberately left out of the mosaic. */
 export interface ExcludedScene {
     id: string;
-    reason: "missing-asset" | "band-scaling" | "scene-cap";
+    reason: "missing-asset" | "band-scaling" | "scene-cap" | "binding-budget";
 }
 export interface FormulaBandBinding {
     idx: number;

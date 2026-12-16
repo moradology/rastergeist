@@ -1605,3 +1605,31 @@ test("zonalStats checks capabilities, aborts, times out and ignores late results
   assert.equal(disabled.worker.count("analysis"),0);
   disabled.client.dispose();
 });
+
+describe("aggregate mosaic binding limit (#271)", () => {
+  const scene = (n) => ({ inputs: Array.from({ length: n }, (_, b) => ({ url: "https://example.com/a.tif", band: b })) });
+  const over = (n, w) => Array.from({ length: n }, () => scene(w));
+  const MOSAIC = { formula: "b0", env: { b0: 0 }, bounds: [0, 0, 100, 100], width: 10, height: 10, vmin: 0, vmax: 1 };
+
+  test("render/requestRender throw synchronously without posting or retiring the active view", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    const posted = worker.posted.length;
+    for (const mosaic of [over(513, 8), over(257, 16)]) {
+      assert.throws(() => client.requestRender({ ...MOSAIC, mosaic }), /Too many mosaic inputs/);
+      assert.throws(() => client.render({ ...MOSAIC, mosaic }), /Too many mosaic inputs/);
+    }
+    assert.equal(worker.posted.length, posted);
+    assert.equal(client.requestRender(BASE).status, "deduped", "the active view is untouched");
+  });
+
+  test("scheduleRender resolves an error result and inspectSeries rejects", async () => {
+    const { client, worker } = await readyClient();
+    const result = await client.scheduleRender({ ...MOSAIC, mosaic: over(513, 8) }, 0);
+    assert.equal(result.status, "error");
+    assert.match(String(result.error?.message ?? result.error), /Too many mosaic inputs/);
+    const posted = worker.posted.length;
+    await assert.rejects(client.inspectSeries(1, 2, { scenes: over(257, 16) }), /Too many mosaic inputs/);
+    assert.equal(worker.posted.length, posted);
+  });
+});

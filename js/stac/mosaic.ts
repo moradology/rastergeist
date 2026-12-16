@@ -1,3 +1,4 @@
+import { MOSAIC_LIMITS, mosaicSceneBudget } from "./mosaic_limits.js";
 import { HeaderPackClient, discoverHeaderPack, type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
@@ -206,7 +207,7 @@ export interface ClientMosaicScene {
 /** A STAC item the builder deliberately left out of the mosaic. */
 export interface ExcludedScene {
   id: string;
-  reason: "missing-asset" | "band-scaling" | "scene-cap";
+  reason: "missing-asset" | "band-scaling" | "scene-cap" | "binding-budget";
 }
 
 export interface FormulaBandBinding {
@@ -1508,7 +1509,8 @@ export function buildStack(
  * The client applies one formula env to every scene, so scenes whose `raster:bands`
  * scale/offset differ from the reference scaling are excluded rather than mis-scaled (see
  * `BuiltMosaic.excluded`: the most common scaling for a footprint cover, else the top
- * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
+ * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most), and never more than `MOSAIC_LIMITS.maxMosaicInputs` total bindings
+ * (`binding-budget` exclusions).
  */
 export function buildRastergeistMosaic(
   items: readonly StacItem[],
@@ -1528,11 +1530,14 @@ function buildMosaicWithMeta(
   const bandNames = opts.bandNames ?? {};
   const excluded: ExcludedScene[] = [];
 
+  // Fixed-width scenes: the engine's total binding ceiling bounds how many scenes fit.
+  const sceneCap = mosaicSceneBudget(specs.length, opts.filter?.maxScenes);
   const ordered = opts.filter
     ? orderStacItems(
         items,
         {
           ...opts.filter,
+          maxScenes: sceneCap,
           requiredAssets: opts.filter.requiredAssets
             ? Array.from(new Set([...opts.filter.requiredAssets, ...requiredKeys]))
             : requiredKeys,
@@ -1566,11 +1571,11 @@ function buildMosaicWithMeta(
     if (sameScaling(c)) kept.push(c);
     else excluded.push({ id: c.id, reason: "band-scaling" });
   }
-  if (kept.length > MAX_MOSAIC_SCENES) {
-    for (const c of kept.slice(0, kept.length - MAX_MOSAIC_SCENES)) {
-      excluded.push({ id: c.id, reason: "scene-cap" });
-    }
-    kept = kept.slice(kept.length - MAX_MOSAIC_SCENES);
+  if (kept.length > sceneCap) {
+    const reason = sceneCap < MOSAIC_LIMITS.maxScenes && sceneCap < (opts.filter?.maxScenes ?? Infinity)
+      ? "binding-budget" : "scene-cap";
+    for (const c of kept.slice(0, kept.length - sceneCap)) excluded.push({ id: c.id, reason });
+    kept = kept.slice(kept.length - sceneCap);
   }
 
   const scenes: MosaicSceneSpec[] = kept.map((c, painterOrder) => ({ ...c, painterOrder }));

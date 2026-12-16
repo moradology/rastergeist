@@ -23,7 +23,7 @@ cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
 cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/byte_cache.js js/host/byte_cache_idb.js js/host/byte_cache_opfs.js js/host/byte_cache_crc32.js js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
 cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js js/host/gl/pixel_view.js js/host/gl/pass_context.js js/host/gl/gl_scope.js dist/host/gl/
-cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
+cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/mosaic_limits.js js/stac/mosaic_limits.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp "$WASM" "$ANALYSIS" dist/wasm/
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
@@ -90,7 +90,9 @@ for path, modules in [
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
     (Path("dist/maplibre/rastergeist-layer.js"), ["../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../host/gl/coverage.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/geoparquet.js"), ["./mosaic.js", "./header-pack.js"]),
-    (Path("dist/stac/mosaic.js"), ["../geo/mercator.js", "./header-pack.js"]),
+    (Path("dist/stac/mosaic.js"), ["../geo/mercator.js", "./header-pack.js", "./mosaic_limits.js"]),
+    (Path("dist/host/worker.js"), ["../stac/mosaic_limits.js"]),
+    (Path("dist/rastergeist.js"), ["./stac/mosaic_limits.js"]),
 ]:
     text = path.read_text()
     for module in modules:

@@ -35,6 +35,7 @@ import { DecodeWorkerBridge } from "./host/decode_pool.js";
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
 import { prefetchPolicy } from "./host/prefetch.js";
 import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
+import { MOSAIC_LIMITS, checkMosaicCounts } from "./stac/mosaic_limits.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay };
@@ -328,10 +329,11 @@ export const MAX_MOSAIC_SCENES = 1024;
  * or `{ inputs: [{ url, band?, revision? }], bounds3857? }`. Returns worker scene records.
  */
 export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
+  limit = Math.min(limit, MOSAIC_LIMITS.maxScenes); // a custom limit can only lower the ceiling
   if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > limit) {
     throw new TypeError(`\`mosaic\` must list 1..${limit} scenes (bottom first)`);
   }
-  return mosaic.map((scene, i) => {
+  const scenes = mosaic.map((scene, i) => {
     if (typeof scene === "string") scene = { url: scene };
     const inputs = scene?.inputs ?? (scene?.url !== undefined ? [scene] : null);
     if (!Array.isArray(inputs) || !inputs.length || inputs.length > MAX_SOURCES ||
@@ -362,6 +364,10 @@ export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
     }
     return out;
   });
+  // Explicit stacks are never truncated: the aggregate binding count is rejected up front.
+  try { checkMosaicCounts(scenes.map((sc) => sc.inputs.length), MOSAIC_LIMITS, limit); }
+  catch (e) { throw new RangeError(`\`mosaic\`: ${e.message}`); }
+  return scenes;
 }
 /** Planner operation and optional compiled per-pixel comparison key. */
 export function compositeOptions(spec, env = {}) {

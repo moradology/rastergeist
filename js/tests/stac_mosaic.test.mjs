@@ -784,3 +784,76 @@ for (const count of [170, 256, 1000, 1024]) {
     assert.equal(built.footprintCoverage, 1);
   });
 }
+
+// ---- aggregate binding limit (issue #271) ----
+import { MOSAIC_LIMITS, mosaicSceneBudget, checkMosaicCounts } from "../stac/mosaic_limits.js";
+
+function wideItem(i, width) {
+  const item = makeItem({ id: `W${String(i).padStart(4, "0")}`, gridCode: `G${i}` });
+  item.assets = {};
+  for (let b = 0; b < width; b++) {
+    item.assets[`a${b}`] = {
+      href: `https://example.com/W${i}/a${b}.tif`,
+      type: "image/tiff; application=geotiff; profile=cloud-optimized",
+      "raster:bands": [{ scale: 1, offset: 0 }],
+    };
+  }
+  return item;
+}
+const wideAssets = (n) => Array.from({ length: n }, (_, b) => `a${b}`);
+const total = (built) => built.mosaic.reduce((n, s) => n + s.inputs.length, 0);
+
+for (const [scenes, width, expected] of [[1024, 4, 1024], [512, 8, 512], [513, 8, 512], [257, 16, 256]]) {
+  test(`${scenes} scenes x ${width} bands keep ${expected} (unfiltered)`, () => {
+    const items = Array.from({ length: scenes }, (_, i) => wideItem(i, width));
+    const built = buildRastergeistMosaic(items, { assets: wideAssets(width) });
+    assert.equal(built.mosaic.length, expected);
+    assert.ok(total(built) <= MOSAIC_LIMITS.maxMosaicInputs);
+    assert.doesNotThrow(() => normalizeMosaic(built.mosaic));
+    // Top-priority scenes stay, in bottom-to-top painter order.
+    assert.deepEqual(built.scenes.map((s) => s.id), items.slice(scenes - expected).map((s) => s.id));
+    assert.deepEqual(built.scenes.map((s) => s.painterOrder), built.scenes.map((_, i) => i));
+    assert.equal(built.excluded.length, scenes - expected);
+    if (scenes > expected) {
+      assert.ok(built.excluded.every((e) => e.reason === (width === 4 ? "scene-cap" : "binding-budget")));
+    }
+    assert.ok(built.bounds3857 !== null);
+  });
+}
+
+test("filtered mosaics pass the binding budget into selection; a caller cap only lowers it", () => {
+  const items = Array.from({ length: 513 }, (_, i) => wideItem(i, 8));
+  const filtered = buildRastergeistMosaic(items, {
+    assets: wideAssets(8), filter: { dedupeByGridCode: false, sortBy: "datetime" },
+  });
+  assert.equal(filtered.mosaic.length, 512);
+  const lowered = buildRastergeistMosaic(items, { assets: wideAssets(8), filter: { dedupeByGridCode: false, maxScenes: 10 } });
+  assert.equal(lowered.mosaic.length, 10);
+  const raised = buildRastergeistMosaic(items, { assets: wideAssets(8), filter: { dedupeByGridCode: false, maxScenes: 5000 } });
+  assert.equal(raised.mosaic.length, 512);
+});
+
+test("over-wide scenes are rejected and the pure budget helper matches the ceilings", () => {
+  assert.throws(() => buildRastergeistMosaic([], { assets: wideAssets(MAX_SCENE_INPUTS + 1) }), RangeError);
+  assert.equal(mosaicSceneBudget(4), 1024);
+  assert.equal(mosaicSceneBudget(8), 512);
+  assert.equal(mosaicSceneBudget(16), 256);
+  assert.equal(mosaicSceneBudget(8, 100), 100);
+  assert.equal(mosaicSceneBudget(257), 0);
+});
+
+test("normalizeMosaic sums real inputs: mixed widths, repeated URLs, custom limit", () => {
+  const scene = (n, url = "https://e.com/a.tif") => ({ inputs: Array.from({ length: n }, (_, b) => ({ url, band: b })) });
+  const stack = (n, w) => Array.from({ length: n }, () => scene(w));
+  assert.doesNotThrow(() => normalizeMosaic(stack(1024, 4)));
+  assert.doesNotThrow(() => normalizeMosaic(stack(512, 8)));
+  assert.throws(() => normalizeMosaic(stack(513, 8)), /Too many mosaic inputs \(4104 > 4096\)/);
+  assert.throws(() => normalizeMosaic(stack(257, 16)), /4112 > 4096/);
+  // 4096 + 1 via mixed widths, same URL repeated.
+  assert.throws(() => normalizeMosaic([...stack(255, 16), scene(15), scene(2)]), /4097 > 4096/);
+  assert.doesNotThrow(() => normalizeMosaic([...stack(255, 16), scene(15), scene(1)]));
+  assert.throws(() => normalizeMosaic([scene(17)]), TypeError);
+  assert.throws(() => normalizeMosaic(stack(11, 1), 10), /1\.\.10 scenes/);
+  assert.throws(() => normalizeMosaic(stack(1025, 1), 5000), /1\.\.1024 scenes/);
+  assert.throws(() => checkMosaicCounts([257]), /more than 256/);
+});

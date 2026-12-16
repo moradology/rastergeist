@@ -102,6 +102,8 @@
     "stac/header-pack.js",
     "stac/header-pack.d.ts",
     "stac/mosaic.js",
+    "stac/mosaic_limits.js",
+    "stac/mosaic_limits.d.ts",
     "stac/mosaic.d.ts",
     "stac/viewport-controller.js",
     "stac/viewport-controller.d.ts",
