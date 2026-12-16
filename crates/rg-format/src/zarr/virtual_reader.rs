@@ -287,7 +287,7 @@ impl DirectoryReadJob for IcechunkReadJob {
 
     fn retained_meta_bytes(&self) -> usize {
         self.blocks.capacity() * size_of::<u32>()
-            + self.io.lock().map_or(0, |g| g.retained_bytes())
+            + self.io.lock().map_or(0, |g| g.transient_bytes())
     }
 }
 

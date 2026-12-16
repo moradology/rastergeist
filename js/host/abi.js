@@ -524,7 +524,13 @@ export class Abi {
     w.bool(etag != null);
     if (etag != null) w.str(etag);
     w.bool(lastModifiedSecs != null);
-    if (lastModifiedSecs != null) w.u64(BigInt(lastModifiedSecs));
+    if (lastModifiedSecs != null) {
+      const secs = BigInt(lastModifiedSecs);
+      if (secs < 0n || secs > 0xffffffffffffffffn) {
+        throw new RangeError("lastModifiedSecs must be an unsigned 64-bit integer");
+      }
+      w.u64(secs);
+    }
     this.run(w);
   }
   remoteProgress(id, cursor) { this.run(cmd(54).u64(id).u64(cursor)); }

@@ -143,14 +143,14 @@ impl Engine {
                     .ok_or(FormatError::FailedBlock)?;
                 drop(active.job);
                 self.install_resolved_addresses(source, page, active.keys, results)?;
-                self.sources.refresh_source_charge(source);
+                self.sources.set_active_job_bytes(source, 0);
                 Ok(Action::Yield)
             }
             rg_format::DirectoryStep::Need(reqs) => {
                 if reqs.iter().any(|r| !valid(*r)) {
                     return Err(FormatError::FailedBlock.into());
                 }
-                let next = {
+                let (next, job_bytes) = {
                     let q = self.query.as_mut().ok_or(FormatError::FailedBlock)?;
                     let active = q
                         .directory
@@ -158,14 +158,16 @@ impl Engine {
                         .get_mut(&(source, page))
                         .ok_or(FormatError::FailedBlock)?;
                     active.queued.extend(reqs);
-                    if active.inflight
+                    let next = if active.inflight
                         < rg_format::zarr::virtual_policy::MAX_CONCURRENT_METADATA_READS
                     {
                         active.queued.pop_front()
                     } else {
                         None
-                    }
+                    };
+                    (next, active.job.retained_meta_bytes() as u64)
                 };
+                self.sources.set_active_job_bytes(source, job_bytes);
                 if let Some(r) = next {
                     let action = self.issue_directory_read(
                         source,
@@ -220,6 +222,8 @@ impl Engine {
                     bytes.to_vec(),
                 )?;
                 active.poll_needed = true;
+                let job_bytes = active.job.retained_meta_bytes() as u64;
+                self.sources.set_active_job_bytes(source, job_bytes);
                 return Ok(());
             }
             Destination::Page(page) => page,

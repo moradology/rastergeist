@@ -26,10 +26,22 @@ pub struct VirtualSourceKey {
 }
 
 #[cfg(feature = "format-virtual-zarr")]
+fn canonicalize_virtual_url(url: &str) -> String {
+    let Some(origin) = rg_format::zarr::virtual_policy::parse_http_origin(url) else {
+        return url.to_owned();
+    };
+    let Some((_, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let tail_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    format!("{origin}{}", &rest[tail_idx..])
+}
+
+#[cfg(feature = "format-virtual-zarr")]
 impl VirtualSourceKey {
     pub fn kerchunk(url: String, selection: String, revision: String) -> Self {
         Self {
-            url,
+            url: canonicalize_virtual_url(&url),
             kind: VirtualSourceKind::Kerchunk,
             selection,
             ref_kind: 0,
@@ -45,7 +57,7 @@ impl VirtualSourceKey {
         revision: String,
     ) -> Self {
         Self {
-            url,
+            url: canonicalize_virtual_url(&url),
             kind: VirtualSourceKind::Icechunk,
             selection,
             ref_kind: selector.kind_code() as u8,
@@ -265,4 +277,18 @@ fn virtual_source_identities_are_typed_and_isolated() {
     assert_ne!(kc_a, kc_b);
     assert_ne!(kc_a, ic_main);
     assert_ne!(ic_main, ic_tag);
+
+    // Scheme/host casing and default ports canonicalize to the same SourceId while preserving query.
+    let upper = r.virtual_source(VirtualSourceKey::kerchunk(
+        "HTTPS://Example.COM:443/a.json?sig=1".into(),
+        "temp".into(),
+        "null".into(),
+    ));
+    let lower = r.virtual_source(VirtualSourceKey::kerchunk(
+        "https://example.com/a.json?sig=1".into(),
+        "temp".into(),
+        "null".into(),
+    ));
+    assert_eq!(upper, lower);
+    assert_eq!(r.url(upper), Some("https://example.com/a.json?sig=1"));
 }

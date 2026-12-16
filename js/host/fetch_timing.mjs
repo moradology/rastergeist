@@ -76,6 +76,45 @@ export function rangeHeaders(start, end, validator, sendIfMatch = false) {
   return headers;
 }
 
+const HTTP_MONTHS = {
+  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
+  Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
+};
+
+/**
+ * Strictly parse an RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, obsolete RFC 850, or asctime)
+ * into non-negative Unix seconds (`BigInt`), or `null` if invalid or pre-1970.
+ */
+export function parseHttpDateSecs(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  let year, month, day, hour, min, sec;
+  let m = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(s);
+  if (m) {
+    day = Number(m[1]); month = HTTP_MONTHS[m[2]]; year = Number(m[3]);
+    hour = Number(m[4]); min = Number(m[5]); sec = Number(m[6]);
+  } else if ((m = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(s))) {
+    day = Number(m[1]); month = HTTP_MONTHS[m[2]];
+    const yy = Number(m[3]);
+    year = yy >= 70 ? 1900 + yy : 2000 + yy;
+    hour = Number(m[4]); min = Number(m[5]); sec = Number(m[6]);
+  } else if ((m = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(s))) {
+    month = HTTP_MONTHS[m[1]]; day = Number(m[2].trim());
+    hour = Number(m[3]); min = Number(m[4]); sec = Number(m[5]); year = Number(m[6]);
+  } else {
+    return null;
+  }
+  if (hour > 23 || min > 59 || sec > 59 || day < 1 || day > 31) return null;
+  const ms = Date.UTC(year, month, day, hour, min, sec);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const d = new Date(ms);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month || d.getUTCDate() !== day) {
+    return null;
+  }
+  const secs = BigInt(Math.floor(ms / 1000));
+  return secs <= 0xffffffffffffffffn ? secs : null;
+}
+
 /** Fields used by the same Rust range contract on both sides of dispatch. */
 export function responseHeaders(response, fetchId, start, end, { strictRange = false } = {}) {
   const h = response.headers;
@@ -96,10 +135,10 @@ export function responseHeaders(response, fetchId, start, end, { strictRange = f
       throw new Error("missing or invalid Content-Range");
     }
   }
-  const etag = h.get("ETag"), modified = Date.parse(h.get("Last-Modified") ?? "");
-  const lastModifiedSecs = Number.isFinite(modified) ? BigInt(Math.floor(modified / 1000)) : null;
+  const etag = h.get("ETag");
+  const lastModifiedSecs = parseHttpDateSecs(h.get("Last-Modified"));
   const validator = strongETag(etag) ? etag :
-    Number.isFinite(modified) ? new Date(modified).toUTCString() : etag;
+    lastModifiedSecs != null ? new Date(Number(lastModifiedSecs) * 1000).toUTCString() : etag;
   return { fetchId, status: response.status,
     completeLength, crStart, crEnd,
     len: h.has("Content-Length") ? unsigned(h.get("Content-Length")) : null,

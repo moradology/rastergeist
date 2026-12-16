@@ -801,3 +801,146 @@ fn icechunk_v1_fallback_and_last_modified_validator_and_cancellation() {
     });
     assert!(net.run_query(&mut bad_engine, mk_query(), 17).is_err());
 }
+
+#[test]
+fn icechunk_cancellation_during_inflight_manifest_load_recovers_cleanly() {
+    let tile0: Vec<u16> = (0..64).map(|i| 40 + (i % 8)).collect();
+    let raw0: Vec<u8> = tile0.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let c0 = zstd_encode(&raw0);
+
+    let snap_id = [61u8; 12];
+    let man_id = [62u8; 12];
+    let node_id = [63u8; 8];
+    let chunk_id = [64u8; 12];
+    let snap_str = encode_crockford(&snap_id);
+    let man_str = encode_crockford(&man_id);
+    let chunk_str = encode_crockford(&chunk_id);
+
+    let zarr_json = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8, 8],
+        "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0,
+        "codecs": [
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "zstd", "configuration": {"level": 1}}
+        ],
+        "dimension_names": ["y", "x"]
+    })
+    .to_string()
+    .into_bytes();
+
+    let repo = build_icechunk_repo_v2_with(&IcechunkRepoV2Spec {
+        snaps: &[snap_id],
+        branches: &[("main", 0)],
+        tags: &[],
+        virtual_chunk_containers: None,
+    });
+    let snap = build_icechunk_snapshot_versioned(
+        2,
+        snap_id,
+        br#"{"zarr_format":3,"node_type":"group"}"#,
+        &[IcechunkArraySpec {
+            node_id,
+            path: "/temp".into(),
+            zarr_json,
+            shape: vec![(8, 1), (8, 1)],
+            dim_names: vec!["y".into(), "x".into()],
+            manifests: vec![(man_id, vec![(0, 1), (0, 1)])],
+        }],
+    );
+    let man = build_icechunk_manifest_versioned(
+        2,
+        man_id,
+        &[(node_id, &[IcechunkTestChunk::Native(vec![0, 0], chunk_id, 0, c0.len() as u64)])],
+        &IcechunkManifestExtras::default(),
+    );
+
+    let mut net = VirtualNet::default();
+    net.insert("repo", repo, Some("\"repo\""), None);
+    net.insert(format!("snapshots/{snap_str}"), snap, Some("\"snap\""), None);
+    net.insert(format!("manifests/{man_str}"), man, Some("\"man\""), None);
+    net.insert(format!("chunks/{chunk_str}"), c0, Some("\"c0\""), None);
+
+    let id = SourceId(14);
+    let mut engine = Engine::new(Config::default());
+    engine.declare_reader(id, || {
+        SourceProbe::Indexed(Box::new(IcechunkProbe::new(
+            "https://sim.test/cancel.icechunk/".into(),
+            "temp".into(),
+            IcechunkSelector::Branch("main".into()),
+        )))
+    });
+    let mk_query = || QuerySpec {
+        inputs: vec![InputBinding::fixed(id, 0, 0)],
+        window: Rect::new(0, 0, 8, 8),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    };
+
+    // Drive repo + snapshot to completion, then cancel right AFTER the manifest fetch is dispatched!
+    let q_cancel = engine.submit(mk_query());
+    let mut saw_manifest_fetch = false;
+    let mut manifest_fid = None;
+    for _ in 0..100 {
+        match engine.poll(WorkBudget(1 << 20)) {
+            Action::Fetch {
+                id: fid,
+                source,
+                object,
+                offset,
+                len,
+                ..
+            } => {
+                let (key, obj) = net.resolve_obj(&engine, source, object);
+                if key == format!("manifests/{man_str}") {
+                    saw_manifest_fetch = true;
+                    manifest_fid = Some(fid);
+                    break;
+                }
+                let obj = obj.cloned().unwrap();
+                let meta = rg_exec::ResponseMeta {
+                    status: 200,
+                    content_range_start: None,
+                    content_range_end_inclusive: None,
+                    content_length: None,
+                    validator: obj.etag.clone(),
+                    complete_length: None,
+                };
+                engine
+                    .virtual_response_begin(fid, &meta, obj.etag.as_deref(), obj.last_modified)
+                    .unwrap();
+                engine.ingest_bytes(fid, &obj.bytes).unwrap();
+                engine.fetch_end(fid, Ok(()));
+                let _ = (offset, len);
+            }
+            Action::Yield | Action::ProvisionalStretch { .. } => continue,
+            other => panic!("unexpected action before manifest fetch: {other:?}"),
+        }
+    }
+    assert!(saw_manifest_fetch, "expected manifest fetch to be dispatched");
+    engine.cancel(q_cancel);
+    let mut saw_cancel = false;
+    for _ in 0..10 {
+        match engine.poll(WorkBudget(1 << 20)) {
+            Action::Cancel { id: fid } if Some(fid) == manifest_fid => saw_cancel = true,
+            Action::Idle => break,
+            _ => {}
+        }
+    }
+    assert!(saw_cancel, "expected Cancel action for in-flight manifest fetch");
+
+    // Re-querying the same already-opened source must succeed cleanly with exact TIFF oracle parity!
+    let expected = tiff_u16_oracle(8, 8, 8, 8, &[tile0], Rect::new(0, 0, 8, 8));
+    let got = net.run_query(&mut engine, mk_query(), 17).unwrap();
+    assert_eq!(got, expected);
+}

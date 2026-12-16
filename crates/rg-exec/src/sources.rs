@@ -104,6 +104,8 @@ pub(crate) struct SourceTable {
     indices: BTreeMap<SourceId, SourceIndex>,
     readers: BTreeMap<SourceId, Box<dyn Fn() -> SourceProbe + Send + Sync>>,
     pub(super) children: BTreeMap<(SourceId, rg_core::ObjectId), (Option<String>, Option<u64>)>,
+    #[cfg(feature = "format-virtual-zarr")]
+    active_job_bytes: BTreeMap<SourceId, u64>,
 }
 
 impl SourceTable {
@@ -164,6 +166,9 @@ impl SourceTable {
                         .saturating_add(val.as_ref().map_or(0, String::capacity) as u64);
                 }
             }
+            if let Some(&job_bytes) = self.active_job_bytes.get(&id) {
+                bytes = bytes.saturating_add(job_bytes);
+            }
         }
         let record = self.cache.entry(id).or_default();
         self.bytes = self
@@ -204,6 +209,25 @@ impl SourceTable {
     pub(super) fn refresh_source_charge(&mut self, id: SourceId) {
         if self.cache.contains_key(&id) {
             self.charge(id);
+        }
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(super) fn set_active_job_bytes(&mut self, id: SourceId, bytes: u64) {
+        if bytes == 0 {
+            self.active_job_bytes.remove(&id);
+        } else {
+            self.active_job_bytes.insert(id, bytes);
+        }
+        self.refresh_source_charge(id);
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(super) fn clear_active_job_bytes(&mut self) {
+        let ids: Vec<SourceId> = self.active_job_bytes.keys().copied().collect();
+        self.active_job_bytes.clear();
+        for id in ids {
+            self.refresh_source_charge(id);
         }
     }
 
@@ -743,6 +767,8 @@ impl SourceTable {
 
     pub(super) fn remove(&mut self, id: SourceId) {
         self.children.retain(|(s, _), _| *s != id);
+        #[cfg(feature = "format-virtual-zarr")]
+        self.active_job_bytes.remove(&id);
         self.uncharge(id);
         self.entries.remove(&id);
         self.indices.remove(&id);

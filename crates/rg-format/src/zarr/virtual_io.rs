@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 use rg_core::{FetchMode, ObjectId, ObjectUri, ReadRequest};
 use zarr_virtual::{
@@ -103,11 +103,12 @@ impl RequestKey {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingRead {
     request: ReadRequest,
     optional: bool,
     exact_len: bool,
+    wakers: Vec<Waker>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +204,7 @@ impl StoreIo {
         bytes: Vec<u8>,
     ) -> Result<(), FormatError> {
         let key = RequestKey::from_request(request);
-        let Some(pending) = self.pending.remove(&key) else {
+        let Some(mut pending) = self.pending.remove(&key) else {
             return Err(FormatError::FailedBlock);
         };
         if pending.exact_len && bytes.len() as u64 != pending.request.len {
@@ -226,12 +227,15 @@ impl StoreIo {
         }
         self.retained_response_bytes = self.retained_response_bytes.saturating_add(byte_len);
         self.completed.insert(key, ReadOutcome::Found(res));
+        for waker in pending.wakers.drain(..) {
+            waker.wake();
+        }
         Ok(())
     }
 
     pub fn push_missing(&mut self, request: ReadRequest) -> Result<(), FormatError> {
         let key = RequestKey::from_request(request);
-        let Some(pending) = self.pending.remove(&key) else {
+        let Some(mut pending) = self.pending.remove(&key) else {
             return Err(FormatError::FailedBlock);
         };
         if !pending.optional {
@@ -239,14 +243,22 @@ impl StoreIo {
         }
         self.missing_cache.insert(key);
         self.completed.insert(key, ReadOutcome::Missing);
+        for waker in pending.wakers.drain(..) {
+            waker.wake();
+        }
         Ok(())
     }
 
-    pub fn retained_bytes(&self) -> usize {
+    /// Transient per-job broker bytes excluding the shared `ObjectTable` (avoids double-counting
+    /// when a ready `VirtualReader` already charges `ObjectTable`).
+    pub fn transient_bytes(&self) -> usize {
         self.retained_response_bytes
-            + self.objects.lock().map_or(0, |o| o.retained_bytes())
             + self.pending.len() * (size_of::<RequestKey>() + size_of::<PendingRead>())
             + self.queued.capacity() * size_of::<ReadRequest>()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.transient_bytes() + self.objects.lock().map_or(0, |o| o.retained_bytes())
     }
 
     fn poll_request(
@@ -254,29 +266,30 @@ impl StoreIo {
         request: ReadRequest,
         optional: bool,
         exact_len: bool,
+        waker: &Waker,
     ) -> Poll<Result<Option<GetResult>, ZvError>> {
         let key = RequestKey::from_request(request);
-        if let Some(outcome) = self.completed.remove(&key) {
+        if let Some(outcome) = self.completed.get(&key) {
             return Poll::Ready(Ok(match outcome {
-                ReadOutcome::Found(res) => {
-                    self.retained_response_bytes = self
-                        .retained_response_bytes
-                        .saturating_sub(res.bytes.len());
-                    Some(res)
-                }
+                ReadOutcome::Found(res) => Some(res.clone()),
                 ReadOutcome::Missing => None,
             }));
         }
         if optional && self.missing_cache.contains(&key) {
             return Poll::Ready(Ok(None));
         }
-        if !self.pending.contains_key(&key) {
+        if let Some(pending) = self.pending.get_mut(&key) {
+            if !pending.wakers.iter().any(|w| w.will_wake(waker)) {
+                pending.wakers.push(waker.clone());
+            }
+        } else {
             self.pending.insert(
                 key,
                 PendingRead {
                     request,
                     optional,
                     exact_len,
+                    wakers: vec![waker.clone()],
                 },
             );
             self.queued.push(request);
@@ -417,11 +430,11 @@ impl ProbeStore {
         exact_len: bool,
     ) -> Result<Option<GetResult>, ZvError> {
         let io = Arc::clone(&self.io);
-        poll_fn(move |_| {
+        poll_fn(move |cx| {
             let mut guard = io
                 .lock()
                 .map_err(|_| ZvError::new(ZvErrorKind::Backend, "store broker poisoned"))?;
-            guard.poll_request(request, optional, exact_len)
+            guard.poll_request(request, optional, exact_len, cx.waker())
         })
         .await
     }

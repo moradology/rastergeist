@@ -474,4 +474,101 @@ mod tests {
         );
         assert!(drive_probe(&mut probe_bad, &objects).is_err());
     }
+
+    #[test]
+    fn cold_icechunk_multi_chunk_read_with_repeated_and_concurrent_manifest_ids_wakes_cleanly() {
+        let snap_id = [51u8; 12];
+        let man_shared_id = [52u8; 12];
+        let man_other_id = [53u8; 12];
+        let node_id = [54u8; 8];
+        let chunk_a = [55u8; 12];
+        let chunk_b = [56u8; 12];
+        let snap_str = encode_crockford(&snap_id);
+        let man_shared_str = encode_crockford(&man_shared_id);
+        let man_other_str = encode_crockford(&man_other_id);
+
+        let repo = build_icechunk_repo_v2_with(&IcechunkRepoV2Spec {
+            snaps: &[snap_id],
+            branches: &[("main", 0)],
+            tags: &[],
+            virtual_chunk_containers: None,
+        });
+        // Two manifest_refs referencing the SAME manifest ID (different extents) plus a second
+        // manifest ID, all hit concurrently on a completely cold cache in one resolve_coords_batch!
+        let snap = build_icechunk_snapshot_versioned(
+            2,
+            snap_id,
+            br#"{"zarr_format":3,"node_type":"group"}"#,
+            &[IcechunkArraySpec {
+                node_id,
+                path: "/temp".into(),
+                zarr_json: zarr_v3_u16_json(),
+                shape: vec![(8, 2), (8, 2)],
+                dim_names: vec!["y".into(), "x".into()],
+                manifests: vec![
+                    (man_shared_id, vec![(0, 1), (0, 1)]),
+                    (man_shared_id, vec![(0, 1), (1, 2)]),
+                    (man_other_id, vec![(1, 2), (0, 2)]),
+                ],
+            }],
+        );
+        let man_shared = build_icechunk_manifest_versioned(
+            2,
+            man_shared_id,
+            &[(
+                node_id,
+                &[
+                    IcechunkTestChunk::Native(vec![0, 0], chunk_a, 0, 32),
+                    IcechunkTestChunk::Native(vec![0, 1], chunk_a, 32, 32),
+                ],
+            )],
+            &IcechunkManifestExtras::default(),
+        );
+        let man_other = build_icechunk_manifest_versioned(
+            2,
+            man_other_id,
+            &[(
+                node_id,
+                &[
+                    IcechunkTestChunk::Native(vec![1, 0], chunk_b, 0, 32),
+                    IcechunkTestChunk::Inline(vec![1, 1], vec![9; 32]),
+                ],
+            )],
+            &IcechunkManifestExtras::default(),
+        );
+
+        let mut objects = BTreeMap::new();
+        objects.insert("repo".into(), repo);
+        objects.insert(format!("snapshots/{snap_str}"), snap);
+        objects.insert(format!("manifests/{man_shared_str}"), man_shared);
+        objects.insert(format!("manifests/{man_other_str}"), man_other);
+
+        let mut probe = IcechunkProbe::new(
+            "https://data.example.com/multi.icechunk/".into(),
+            "temp".into(),
+            IcechunkSelector::Branch("main".into()),
+        );
+        let (idx, _) = drive_probe(&mut probe, &objects).unwrap();
+        let SourceIndex::Indexed(raster) = idx.as_ref() else {
+            panic!("expected IndexedRaster");
+        };
+        let reader = raster.reader().unwrap();
+
+        // Request ALL 4 blocks in one cold-cache job (hitting repeated `man_shared_id` + `man_other_id`
+        // concurrently inside `buffer_unordered`).
+        let (addrs, job_reqs) = drive_job(reader, vec![0, 1, 2, 3], &objects).unwrap();
+        assert_eq!(addrs.len(), 4);
+        assert!(matches!(addrs[0], BlockAddress::Range { offset: 0, len: 32, .. }));
+        assert!(matches!(addrs[1], BlockAddress::Range { offset: 32, len: 32, .. }));
+        assert!(matches!(addrs[2], BlockAddress::Range { offset: 0, len: 32, .. }));
+        assert!(matches!(addrs[3], BlockAddress::Inline { .. }));
+        // Repeated manifest ID must only be fetched ONCE!
+        assert_eq!(
+            job_reqs
+                .iter()
+                .filter(|k| *k == &format!("manifests/{man_shared_str}"))
+                .count(),
+            1
+        );
+    }
 }

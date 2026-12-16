@@ -369,6 +369,8 @@ impl Engine {
         if plan.reconcile_drain {
             self.limit_detached();
         }
+        #[cfg(feature = "format-virtual-zarr")]
+        self.sources.clear_active_job_bytes();
         if reason != QueryExit::Superseded {
             self.trim_source_cache();
         }
