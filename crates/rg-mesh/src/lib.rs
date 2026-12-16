@@ -23,6 +23,13 @@ mod scene;
 pub use scene::{
     SceneLevel, SceneMesh, plan_paged_scene, plan_paged_scene_with_masks, plan_scene_mesh,
 };
+#[cfg(feature = "pixel-grid")]
+mod pixel;
+#[cfg(feature = "pixel-grid")]
+pub use pixel::{
+    pixel_clip_mask, pixel_clip_masks, pixel_compatible_levels, plan_pixel_scene,
+    plan_pixel_scene_from_rank, plan_pixel_scene_with_budget,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {
@@ -885,5 +892,17 @@ mod tests {
         );
         assert!(!footprint.uncertain);
         assert!(!footprint.covered.is_empty());
+    }
+}
+
+impl From<Camera3857> for rg_georef::TargetCamera {
+    #[inline]
+    fn from(c: Camera3857) -> Self {
+        Self {
+            grid: rg_georef::TargetGrid::WebMercator3857,
+            bounds: c.bounds,
+            width: c.width,
+            height: c.height,
+        }
     }
 }

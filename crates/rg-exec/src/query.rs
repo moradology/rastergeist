@@ -39,6 +39,12 @@ pub(crate) enum Target {
         display: rg_plan::PageCamera,
         have: Vec<TileCoord>,
     },
+    #[cfg(feature = "pixel-grid")]
+    Pixel {
+        analytics: bool,
+        camera: rg_plan::PixelCamera,
+        have: Vec<TileCoord>,
+    },
     Window {
         window: Rect,
         reproj: Option<ReprojTarget>,
@@ -250,6 +256,8 @@ impl ReplayRequest {
     pub(crate) fn invalidate_source(&mut self, source: SourceId) {
         match &mut self.target {
             Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
+            #[cfg(feature = "pixel-grid")]
+            Target::Pixel { have, .. } => have.clear(),
             Target::Mosaic { have, pixels, .. } => {
                 have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
                 pixels
@@ -1467,6 +1475,8 @@ impl Engine {
             | Target::Mosaic { .. }
             | Target::PointSeries { .. }
             | Target::Probe => true,
+            #[cfg(feature = "pixel-grid")]
+            Target::Pixel { .. } => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles.iter().any(|t| !resident.contains(&t.coord()))
@@ -1498,9 +1508,15 @@ impl Engine {
                 target,
                 Target::Camera { .. } | Target::Mosaic { .. } | Target::Native { .. }
             );
+            #[cfg(feature = "pixel-grid")]
+            if matches!(target, Target::Pixel { .. }) {
+                self.prefetch.native = true;
+            }
             self.prefetch.combined_grid = false;
             self.prefetch.resident_delta = match &target {
                 Target::Native { have, .. } | Target::Camera { have, .. } => !have.is_empty(),
+                #[cfg(feature = "pixel-grid")]
+                Target::Pixel { have, .. } => !have.is_empty(),
                 Target::Mosaic { have, .. } => have.values().any(|s| !s.is_empty()),
                 _ => false,
             };
@@ -2762,6 +2778,11 @@ impl Engine {
                 self.residency
                     .select_layer(false, inputs, programs, stretch, rgba);
             }
+            #[cfg(feature = "pixel-grid")]
+            Target::Pixel { .. } => {
+                self.residency
+                    .select_layer(false, inputs, programs, stretch, rgba);
+            }
             Target::Mosaic { .. } => {
                 self.residency
                     .select_layer(true, inputs, programs, stretch, rgba);
@@ -2780,6 +2801,11 @@ impl Engine {
     ) {
         match target {
             Target::Camera { have, .. } => {
+                let group = residency.group(inputs);
+                *have = residency.have_single(group);
+            }
+            #[cfg(feature = "pixel-grid")]
+            Target::Pixel { have, .. } => {
                 let group = residency.group(inputs);
                 *have = residency.have_single(group);
             }
@@ -2827,6 +2853,121 @@ impl Engine {
             _ => return,
         }
         q.residency_gen = generation;
+    }
+
+    /// Statically dispatched target camera submission.
+    ///
+    /// Dispatches once at the submission boundary; existing Mercator callers
+    /// using [`Self::submit_native_camera`] never enter this dispatcher.
+    #[inline]
+    pub fn submit_target_camera(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: TargetCamera,
+        program: Program,
+        have: Vec<TileCoord>,
+    ) -> QueryId {
+        match camera.grid {
+            TargetGrid::WebMercator3857 => self.submit_native_camera(
+                inputs,
+                rg_plan::PageCamera::from(Camera3857 {
+                    bounds: camera.bounds,
+                    width: camera.width,
+                    height: camera.height,
+                }),
+                program,
+                have,
+            ),
+            #[cfg(feature = "pixel-grid")]
+            TargetGrid::PixelGrid2D => self.submit_pixel_camera(
+                inputs,
+                PixelCamera {
+                    bounds: camera.bounds,
+                    width: camera.width,
+                    height: camera.height,
+                },
+                program,
+                have,
+            ),
+            _ => unreachable!("unsupported TargetGrid variant"),
+        }
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    pub fn submit_pixel_camera(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: PixelCamera,
+        program: Program,
+        have: Vec<TileCoord>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Pixel {
+                analytics: false,
+                camera,
+                have,
+            },
+        )
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    pub fn submit_pixel_camera_with_sketch(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: PixelCamera,
+        program: Program,
+        have: Vec<TileCoord>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram,
+            },
+            ResampleMode::Nearest,
+            Target::Pixel {
+                analytics: true,
+                camera,
+                have,
+            },
+        )
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    pub fn submit_pixel_camera_rgb(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: PixelCamera,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+        have: Vec<TileCoord>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Rgb { programs, stretch },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Pixel {
+                analytics: false,
+                camera,
+                have,
+            },
+        )
     }
 }
 

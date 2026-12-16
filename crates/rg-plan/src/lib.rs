@@ -9,6 +9,11 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 
 use rg_format::{BlockAddress, BlockSpec, LocatedBlock, SourceIndex};
 
+#[cfg(feature = "pixel-grid")]
+pub use rg_mesh::{
+    pixel_clip_mask, pixel_clip_masks, pixel_compatible_levels, plan_pixel_scene,
+    plan_pixel_scene_from_rank, plan_pixel_scene_with_budget,
+};
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
     MeshTopology, MeshVertex, NativeView, SceneLevel, SceneMesh, TileMesh, plan_native_view,
@@ -21,6 +26,10 @@ pub use composite::{
     composite_cells, count_mask_block, internal_mask_block, key_first_input_bound, mask_block_key,
 };
 mod native;
+#[cfg(feature = "pixel-grid")]
+mod pixel;
+#[cfg(feature = "pixel-grid")]
+pub use pixel::{PixelPageDemand, pixel_wanted_pages};
 mod point_series;
 pub mod predict;
 pub use point_series::{PointCompanion, SeriesLevel, SeriesSlot};
@@ -36,9 +45,14 @@ pub use native::NativeRowPlanner;
 pub use wanted::{GroundProjection, LOD_BIAS, PageCamera, WantedPage, filter_reach, wanted_pages};
 // Georeferencing lives in `rg-georef`; re-exported so downstream crates keep their paths.
 use rg_georef::{GeoGrid, SourceGrids, overview_levels, source_grids};
+#[cfg(feature = "pixel-grid")]
+pub use rg_georef::{
+    PixelCamera, pixel_decimation, point_block_at_pixel, rescale_pixel, resolve_pixel_grid,
+};
 pub use rg_georef::{
     IfdChoice, InputBinding, NativeLevel, NativeTileMode, NativeTileSpec, PlanError,
-    ResolvedBinding, resolve_common_grid, select_overview, source_point_to_pixel,
+    ResolvedBinding, TargetCamera, TargetGrid, resolve_common_grid, select_overview,
+    source_point_to_pixel,
 };
 #[cfg(feature = "stencils")]
 pub use rg_georef::{PixelSpacing, SpacingError, SpacingModel, resolve_spacing};

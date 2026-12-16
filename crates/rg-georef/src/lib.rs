@@ -4,6 +4,7 @@
 
 mod binding;
 mod bounds3857;
+mod camera;
 mod crs;
 mod error;
 mod footprint;
@@ -13,7 +14,12 @@ mod overview;
 mod point;
 #[cfg(feature = "stencils")]
 mod spacing;
+#[cfg(feature = "pixel-grid")]
+pub use camera::PixelCamera;
+pub use camera::{TargetCamera, TargetGrid};
 pub use crs::{crs_from_geo_keys, pure_affine};
+#[cfg(feature = "pixel-grid")]
+pub use point::point_block_at_pixel;
 pub use point::{PointBlock, PointRead, point_block};
 
 pub use binding::{IfdChoice, InputBinding, ResolvedBinding};
@@ -23,7 +29,11 @@ pub use footprint::{
     Footprint, Point, Trace, ViewProjection, clip_segment, contains, corners, coverage_scale, mix,
     target_scale,
 };
+#[cfg(feature = "pixel-grid")]
+pub use grid::rescale_pixel;
 pub use grid::{GeoGrid, SourceGrids, nearest_world_x, source_grids, source_point_to_pixel};
+#[cfg(feature = "pixel-grid")]
+pub use native::{pixel_decimation, resolve_pixel_grid};
 pub use native::{
     NativeLevel, NativeTileMode, NativeTileSpec, equivalent_crs, resolve_cached_grid,
     resolve_common_grid,

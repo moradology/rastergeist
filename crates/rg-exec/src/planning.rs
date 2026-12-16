@@ -30,6 +30,16 @@ fn apply_stats(
     )
 }
 
+#[cfg(feature = "pixel-grid")]
+pub(crate) fn pixel_tile_mode(
+    tile: &NativeTileSpec,
+    complete: bool,
+    retained_rows: &BTreeMap<u32, u32>,
+    histogram: Option<&NativeHistogram>,
+) -> NativeTileMode {
+    camera_tile_mode(tile, complete, retained_rows, histogram)
+}
+
 /// Work for one camera or mosaic tile: `complete` textures are skipped (or
 /// evaluated for analytics unless the host supplies their words), and a
 /// partial texture whose prefix the host retained resumes after it.
@@ -277,9 +287,20 @@ impl Engine {
         let QueryPhase::Planning(stage) = &mut q.phase else {
             return IDLE;
         };
+        #[cfg(not(feature = "pixel-grid"))]
         if self.ledger_residency
             && !self.residency.is_paged()
             && matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. })
+        {
+            return StepOutcome::Failed(PlanError::NativeRendererDisabled);
+        }
+        #[cfg(feature = "pixel-grid")]
+        if self.ledger_residency
+            && !self.residency.is_paged()
+            && matches!(
+                stage.target,
+                Target::Camera { .. } | Target::Mosaic { .. } | Target::Pixel { .. }
+            )
         {
             return StepOutcome::Failed(PlanError::NativeRendererDisabled);
         }
@@ -299,6 +320,10 @@ impl Engine {
                 .any(|i| self.network.origin(i.source).is_some());
         q.prioritize_levels = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. })
             || adaptive && matches!(stage.target, Target::Native { .. });
+        #[cfg(feature = "pixel-grid")]
+        if matches!(stage.target, Target::Pixel { .. }) {
+            q.prioritize_levels = true;
+        }
         // Phase one stops after publishing geometry (`Ok(None)`).
         let mut residency_rollback = None;
         let mut composite_install: Option<CompositeInstall> = None;
@@ -1280,6 +1305,41 @@ impl Engine {
                     Ok(Some(plan))
                 })
             }
+            #[cfg(feature = "pixel-grid")]
+            Target::Pixel {
+                camera,
+                have,
+                analytics,
+            } => {
+                let mut ctx = crate::pixel::PixelPlanCtx {
+                    sources: self.sources.indices(),
+                    residency: &mut self.residency,
+                    native_stats: &mut self.native_stats,
+                    histogram_cache: &mut self.histogram_cache,
+                    native_gpu_bytes: self.native_gpu_bytes,
+                    ledger_residency: self.ledger_residency,
+                    page_readback: self.page_readback,
+                    streaming_band_rows: self.cfg.streaming_band_rows,
+                    arena_budget: self.arena.budget(),
+                };
+                crate::pixel::plan_pixel_target(
+                    &mut ctx,
+                    q.id,
+                    &q.inputs,
+                    &q.program,
+                    &q.output,
+                    q.rendered.as_mut().map(|r| &mut r.levels),
+                    *camera,
+                    have,
+                    *analytics,
+                    &mut stage.staged,
+                    &mut stage.retained_rows,
+                    &mut stage.paged,
+                    &mut manifest,
+                    &mut native_hist,
+                    &mut underlay_units,
+                )
+            }
             Target::Native {
                 tiles,
                 have,
@@ -1846,6 +1906,8 @@ impl Engine {
         // Planning-only inputs (`have`, camera) and attempt scratch die with
         // the stage; mosaic scenes and deferred pack actions move into RunState.
         let ordered = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. });
+        #[cfg(feature = "pixel-grid")]
+        let ordered = ordered || matches!(stage.target, Target::Pixel { .. });
         let QueryPhase::Planning(PlanStage {
             target,
             pack_actions,

@@ -55,6 +55,8 @@ mod cache;
 mod eval;
 mod occlusion;
 mod overview;
+#[cfg(feature = "pixel-grid")]
+mod pixel;
 mod planning;
 pub use overview::MosaicStrategy;
 mod query;
@@ -104,7 +106,9 @@ pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
 pub use rg_mosaic::{MOSAIC_MIN_DRAW_FRACTION, MosaicResidency, MosaicScene, ResidentPixels};
-pub use rg_plan::{Camera3857, NativeTileSpec};
+#[cfg(feature = "pixel-grid")]
+pub use rg_plan::PixelCamera;
+pub use rg_plan::{Camera3857, NativeTileSpec, TargetCamera, TargetGrid};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
     coalesce_block_ranges_where, optimize_block_ranges,

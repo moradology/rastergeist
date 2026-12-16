@@ -89,6 +89,14 @@ fn rescale(value: f64, from: u32, to: u32) -> f64 {
     }
 }
 
+/// Exact pixel-edge rescaling between a reference level of size `from` and a target level
+/// of size `to`, matching [`GeoGrid`]'s overview-to-base mapping without rounding decimation factors.
+#[cfg(feature = "pixel-grid")]
+#[inline]
+pub fn rescale_pixel(value: f64, from: u32, to: u32) -> f64 {
+    rescale(value, from, to)
+}
+
 impl GeoGrid {
     pub fn new(cog: &SourceIndex, idx: usize) -> Result<Self, &'static str> {
         if !matches!(cog.geo_keys().raster_type.unwrap_or(1), 1 | 2) {

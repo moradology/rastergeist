@@ -10,6 +10,7 @@ format-virtual-zarr = ["rg-format/format-virtual-zarr"]
 default = []
 zonal-stats = ["rg-kernel/zonal-stats"]
 contours = ["rg-kernel/contours"]
+pixel-grid = ["rg-georef/pixel-grid", "rg-plan/pixel-grid"]
 
 [dependencies]
 rg-decode.workspace = true
