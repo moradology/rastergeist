@@ -58,7 +58,7 @@ assert "new Worker(" not in sm, "stac-mosaic must drive the worker through raste
 assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-mosaic clears frames via the worker"
 w = Path("dist/host/worker.js")
 ws = w.read_text()
-for module in ["gl_native.js", "gl/viewport_stats.js", "gl/coverage.js", "fetch_timing.mjs", "byte_cache.js", "scheduler.js", "prefetch.js", "relay.js",
+for module in ["gl_native.js", "gl/pixel_view.js", "gl/viewport_stats.js", "gl/coverage.js", "fetch_timing.mjs", "byte_cache.js", "scheduler.js", "prefetch.js", "relay.js",
                "quality.js", "frame_clock.js", "patches.js", "abi.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
@@ -86,6 +86,7 @@ for path, modules in [
                                           "./page_pool.js", "./scene_geometry.js", "./coverage.js", "./raw_pass.js","./stack.js"]),
     (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js"]),
     (Path("dist/host/gl/coverage.js"), ["../../geo/mercator.js"]),
+    (Path("dist/host/gl/pixel_view.js"), ["../gl_native.js", "./programs.js"]),
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
     (Path("dist/maplibre/rastergeist-layer.js"), ["../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../host/gl/coverage.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/geoparquet.js"), ["./mosaic.js", "./header-pack.js"]),
