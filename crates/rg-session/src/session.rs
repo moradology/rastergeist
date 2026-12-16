@@ -561,6 +561,19 @@ impl Session {
                 stretch,
                 have,
             } => e.submit_native_camera_rgb(inputs, display(camera), programs, stretch, have),
+            #[cfg(feature = "pixel-grid")]
+            Prepared::PixelCamera {
+                inputs,
+                camera,
+                program,
+                have,
+                histogram,
+            } => match histogram {
+                Some(_) => {
+                    e.submit_pixel_camera_with_sketch(inputs, camera, program, have, histogram)
+                }
+                None => e.submit_pixel_camera(inputs, camera, program, have),
+            },
             Prepared::Mosaic {
                 scenes,
                 camera,
@@ -1222,6 +1235,15 @@ impl Session {
             }
             Cmd::Inspect { x, y } => {
                 let hit = self.engine.inspect_point_3857(x, y).map(|hit| Inspection {
+                    values: hit.to_array_ex(),
+                    scene: hit.scene,
+                    rgb: hit.rgb.is_some(),
+                });
+                return vec![Event::Inspected(hit)];
+            }
+            #[cfg(feature = "pixel-grid")]
+            Cmd::InspectPixel { u, v } => {
+                let hit = self.engine.inspect_point_pixel(u, v).map(|hit| Inspection {
                     values: hit.to_array_ex(),
                     scene: hit.scene,
                     rgb: hit.rgb.is_some(),

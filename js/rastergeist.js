@@ -304,7 +304,7 @@ const RENDER_CLOSED = new Set(["cancelled", "cleared", "queued"]);
 // Render-scoped reports a closed render must not surface (nor the `sketch` derived from them).
 const RENDER_FENCED = new Set(["replayStarted", "progress", "firstPaint", "done", "provisionalStretch"]);
 const RENDER_SCOPED = new Set(["replayStarted", "nativeView", "error", "done", "progress", "firstPaint", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
-const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
+const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "pixelGrid2D", "viewport3857", "xyzTile", "run"];
 const DISK_CACHE_MODES = ["auto", "opfs", "idb", "off"];
 const DEFAULT_DISK_CACHE_BYTES = 256 * 1024 * 1024;
 function normalizeDiskCache(mode) {
@@ -617,6 +617,7 @@ export class RastergeistClient {
     this._supportsZonalStats = false;
     this._supportsContours = false;
     this._supportsStencils = false;
+    this._supportsPixelGrid = false;
     this.lastStyle = {};
     // The latest render, as one record (replaced on every submit; see `_beginRender`):
     //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
@@ -657,6 +658,8 @@ export class RastergeistClient {
   get supportsContours() { return this._supportsContours; }
   get supportsZonalStats() { return this._supportsZonalStats; }
   get supportsStencils() { return this._supportsStencils; }
+  /** Whether the initialized worker supports PixelGrid2D rendering and inspection. */
+  get supportsPixelGrid() { return this._supportsPixelGrid; }
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
 
@@ -803,6 +806,7 @@ export class RastergeistClient {
       this._supportsZonalStats = m.capabilities?.zonalStats === true;
       this._supportsContours = m.capabilities?.contours === true;
       this._supportsStencils = m.capabilities?.stencils === true;
+      this._supportsPixelGrid = m.capabilities?.pixelGrid === true;
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
       // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()
@@ -890,7 +894,8 @@ export class RastergeistClient {
       if (!w) return;
       this._inspectWaiters.delete(m.seq);
       clearTimeout(w.timer);
-      w.resolve(normalizeInspection(m));
+      if (m.error) w.reject(new Error(m.error));
+      else w.resolve(normalizeInspection(m));
       return;
     }
     if (m.type === "diskCacheCleared") {
@@ -1124,14 +1129,40 @@ export class RastergeistClient {
   _buildRenderMessage(opts) {
     let type = opts.type;
     if (type !== undefined && !RENDER_TYPES.includes(type)) throw new RangeError(`Unknown render type "${type}"`);
+    if (opts.targetGrid !== undefined && opts.camera?.grid !== undefined && opts.targetGrid !== opts.camera.grid) {
+      throw new RangeError(`Conflicting targetGrid "${opts.targetGrid}" and camera.grid "${opts.camera.grid}"`);
+    }
+    const targetGrid = opts.targetGrid ?? opts.camera?.grid;
+    if (targetGrid !== undefined && targetGrid !== "mercator" && targetGrid !== "pixel") {
+      throw new RangeError(`Unknown targetGrid "${targetGrid}"`);
+    }
+    const isPixel = targetGrid === "pixel" || type === "pixelGrid2D";
     const hasMosaic = opts.mosaic !== undefined && opts.mosaic !== null;
+    if (isPixel) {
+      if (hasMosaic) throw new RangeError("PixelGrid2D does not support `mosaic`");
+      if (opts.mode === "patches") throw new RangeError("PixelGrid2D renders only in native mode");
+      if (type !== undefined && type !== "pixelGrid2D") {
+        throw new RangeError(`targetGrid "pixel" requires render type "pixelGrid2D", not "${type}"`);
+      }
+      if (this.ready && !this._supportsPixelGrid) {
+        throw new Error("Unsupported targetGrid \"pixel\": WASM lacks pixel-grid feature");
+      }
+      const pb = opts.bounds ?? opts.camera?.bounds;
+      if (!Array.isArray(pb) || pb.length !== 4 || !pb.every(Number.isFinite) || pb[2] <= pb[0] || pb[3] <= pb[1]) {
+        throw new RangeError("PixelGrid2D requires finite bounds [left, top, right, bottom] with left < right and top < bottom");
+      }
+      if (!Number.isInteger(opts.width) || opts.width <= 0 || !Number.isInteger(opts.height) || opts.height <= 0) {
+        throw new RangeError("PixelGrid2D requires positive integer width and height");
+      }
+      type = "pixelGrid2D";
+    }
     if (hasMosaic && type !== undefined && type !== "nativeMosaic3857") {
       throw new RangeError(`\`mosaic\` requires render type "nativeMosaic3857", not "${type}"`);
     }
     if (type === "nativeMosaic3857" && !hasMosaic) throw new TypeError("nativeMosaic3857 requires `mosaic` scenes");
     if (hasMosaic && opts.mode === "patches") throw new RangeError("Mosaics render only in native mode");
-    const nativeType = type === "nativeTiles3857" || type === "nativeMosaic3857";
-    const mode = hasMosaic ? "native" : opts.mode ?? (nativeType ? "native" : type === "viewport3857" ? "patches" : this._mode);
+    const nativeType = type === "nativeTiles3857" || type === "nativeMosaic3857" || type === "pixelGrid2D";
+    const mode = hasMosaic || isPixel ? "native" : opts.mode ?? (nativeType ? "native" : type === "viewport3857" ? "patches" : this._mode);
     if (mode !== "native" && mode !== "patches") throw new RangeError(`Invalid mode "${mode}"`);
     type ??= hasMosaic ? "nativeMosaic3857" : mode === "native" ? "nativeTiles3857" : "viewport3857";
     const scenes = hasMosaic ? normalizeMosaic(opts.mosaic) : null;
@@ -1140,7 +1171,7 @@ export class RastergeistClient {
     let irBytes = opts.irBytes ?? null;
     let rgbIrBytes = null;
     if (rgb) {
-      if (type === "xyzTile" || type === "run") throw new RangeError(`RGB is not supported for render type "${type}"`);
+      if (type === "xyzTile" || type === "run" || type === "pixelGrid2D") throw new RangeError(`RGB is not supported for render type "${type}"`);
       rgbIrBytes = compileRgb(opts);
       irBytes = null;
     } else {
@@ -1151,18 +1182,19 @@ export class RastergeistClient {
     if (!Array.isArray(sources) || sources.length === 0) throw new TypeError("render() requires `sources`, `inputs` or `mosaic`");
 
     const style = mergeStyle(this.lastStyle, normalizeStyle(opts), rgb);
+    const bounds = opts.bounds ?? opts.camera?.bounds ?? null;
     const msg = {
       type,
       sources,
       irBytes,
-      bounds: opts.bounds ?? null,
+      bounds,
       width: opts.width,
       height: opts.height,
       ...style,
       arenaBytes: opts.arenaBytes ?? 33554432,
       bandRows: opts.bandRows ?? 16,
       mesh: opts.mesh ?? true,
-      slowMo: type === "nativeTiles3857" || type === "nativeMosaic3857" ? (opts.slowMo ?? "off") : "off",
+      slowMo: type === "nativeTiles3857" || type === "nativeMosaic3857" || type === "pixelGrid2D" ? (opts.slowMo ?? "off") : "off",
       forceReplay: Boolean(opts.forceReplay),
       coldReload: Boolean(opts.coldReload),
     };
@@ -1234,7 +1266,7 @@ export class RastergeistClient {
       ? { ...style, paletteBytes: clonePaletteBytes(style.paletteBytes) }
       : style;
     const saved = { ...opts, mode };
-    if (Array.isArray(opts.bounds)) saved.bounds = msg.bounds = [...opts.bounds];
+    if (Array.isArray(msg.bounds)) saved.bounds = msg.bounds = [...msg.bounds];
     if (!msg.viewportStats) delete saved.viewportStats;
     if (hasOwn(saved, "paletteBytes")) saved.paletteBytes = clonePaletteBytes(saved.paletteBytes);
     delete saved.forceReplay;
@@ -1242,6 +1274,7 @@ export class RastergeistClient {
     delete saved.force;
     delete saved.type;
     if (opts.type === "xyzTile" || opts.type === "run") saved.type = opts.type;
+    if (msg.type === "pixelGrid2D") saved.targetGrid = "pixel";
     this.lastRenderOpts = saved;
     const force = forceSubmit || !this._dedupe || Boolean(opts.force || opts.forceReplay || opts.coldReload);
     const last = this._expectedKey();
@@ -1593,6 +1626,29 @@ export class RastergeistClient {
       }, timeoutMs) : null;
       this._inspectWaiters.set(seq, { resolve, reject, timer });
       this._post({ type: "inspect", seq, x, y });
+    });
+  }
+
+  /**
+   * Value at a canonical PixelGrid2D source pixel-edge coordinate `(u, v)` from already-resident
+   * data (never fetches or renders). Requires a WASM build with the `pixel-grid` feature.
+   */
+  inspectPixelPoint(u, v, opts = {}) {
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
+    if (!this.ready) return Promise.resolve(null);
+    if (!this._supportsPixelGrid) {
+      return Promise.reject(new Error("Unsupported inspectPixelPoint: WASM lacks pixel-grid feature"));
+    }
+    if (!Number.isFinite(u) || !Number.isFinite(v)) return Promise.resolve(null);
+    const seq = ++this._requestSeq;
+    const timeoutMs = opts.timeoutMs ?? 5000;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
+        if (this._inspectWaiters.delete(seq)) reject(new Error(`inspectPixelPoint() timed out after ${timeoutMs} ms`));
+      }, timeoutMs) : null;
+      this._inspectWaiters.set(seq, { resolve, reject, timer });
+      this._post({ type: "inspectPixel", seq, u, v });
     });
   }
 

@@ -252,59 +252,63 @@ pub fn resolve_pixel_grid(
                 }
             }
         }
-        let (idx, _) = cog
-            .iter()
-            .enumerate()
-            .find(|(idx, ifd)| {
-                let idx_u16 = *idx as u16;
-                if slot == 0 && idx_u16 != primary_ifd {
-                    return false;
-                }
-                if let IfdChoice::Fixed(f) = input.ifd
-                    && idx_u16 != f
-                {
-                    return false;
-                }
-                if input.band >= ifd.samples_per_pixel || ifd.gcp_poly.is_some() {
-                    return false;
-                }
-                if (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
-                    != (
-                        primary_level.width,
-                        primary_level.height,
-                        primary_level.tile_width,
-                        primary_level.tile_height,
-                    )
-                {
-                    return false;
-                }
-                let short_last_strip = cog.edge(idx_u16) == EdgeBlocks::ClippedRows
-                    && ifd.height % ifd.tile_height != 0;
-                if short_last_strip != primary_short_last_strip {
-                    return false;
-                }
-                cog.reference_level(idx_u16)
-                    .and_then(|r| cog.level(r))
-                    .is_some_and(|r| {
-                        r.width == primary_ref.width
-                            && r.height == primary_ref.height
-                            && r.gcp_poly.is_none()
-                    })
-            })
-            .ok_or_else(|| {
-                mismatch(
-                    input.source,
-                    "no matching IFD with requested band, dimensions and tile shape",
+        let mut matched = None;
+        for idx in 0..cog.levels() {
+            let idx_u16 = idx as u16;
+            if slot == 0 && idx_u16 != primary_ifd {
+                continue;
+            }
+            if let IfdChoice::Fixed(f) = input.ifd
+                && idx_u16 != f
+            {
+                continue;
+            }
+            let Some(ifd) = cog.level(idx_u16) else {
+                continue;
+            };
+            if input.band >= ifd.samples_per_pixel || ifd.gcp_poly.is_some() {
+                continue;
+            }
+            if (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
+                != (
+                    primary_level.width,
+                    primary_level.height,
+                    primary_level.tile_width,
+                    primary_level.tile_height,
                 )
-            })?;
+            {
+                continue;
+            }
+            let short_last_strip = cog.edge(idx_u16) == EdgeBlocks::ClippedRows
+                && ifd.height % ifd.tile_height != 0;
+            if short_last_strip != primary_short_last_strip {
+                continue;
+            }
+            if cog
+                .reference_level(idx_u16)
+                .and_then(|r| cog.level(r))
+                .is_some_and(|r| {
+                    r.width == primary_ref.width
+                        && r.height == primary_ref.height
+                        && r.gcp_poly.is_none()
+                })
+            {
+                matched = Some(idx_u16);
+                break;
+            }
+        }
+        let idx = matched.ok_or_else(|| {
+            mismatch(
+                input.source,
+                "no matching IFD with requested band, dimensions and tile shape",
+            )
+        })?;
         bindings.push(ResolvedBinding {
             source: input.source,
             band: input.band,
-            ifd: idx as u16,
+            ifd: idx,
         });
-        row_streaming &= cog
-            .spec(idx as u16, 0)
-            .is_some_and(|s| s.caps().publish_rows);
+        row_streaming &= cog.spec(idx, 0).is_some_and(|s| s.caps().publish_rows);
     }
     Ok(NativeLevel {
         bindings,

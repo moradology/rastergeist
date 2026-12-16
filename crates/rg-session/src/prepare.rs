@@ -65,6 +65,14 @@ pub(crate) enum Prepared {
         stretch: RgbStretch,
         have: Vec<TileCoord>,
     },
+    #[cfg(feature = "pixel-grid")]
+    PixelCamera {
+        inputs: Vec<InputBinding>,
+        camera: rg_plan::PixelCamera,
+        program: Program,
+        have: Vec<TileCoord>,
+        histogram: Histogram,
+    },
     Mosaic {
         scenes: Vec<MosaicScene>,
         camera: Camera3857,
@@ -627,6 +635,37 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 programs,
                 stretch: RgbStretch::uniform(vmin, vmax, gamma),
                 have: Vec::new(),
+            })
+        }
+        #[cfg(feature = "pixel-grid")]
+        Submit::PixelCamera {
+            bindings: pairs,
+            bounds,
+            width,
+            height,
+            ir,
+        } => {
+            if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize || ir.is_empty() {
+                return Err("invalid native bindings or expression".into());
+            }
+            if width == 0 || height == 0 || !finite_bounds(bounds) {
+                return Err("invalid pixel camera bounds or dimensions".into());
+            }
+            let program = match Program::compile_ir(&ir) {
+                Ok(p) if p.num_inputs() as usize <= pairs.len() => p,
+                Ok(_) => return Err("IR reads an unbound input".into()),
+                Err(e) => return Err(e.to_string()),
+            };
+            Ok(Prepared::PixelCamera {
+                inputs: bindings(&pairs)?,
+                camera: rg_plan::PixelCamera {
+                    bounds,
+                    width,
+                    height,
+                },
+                program,
+                have: Vec::new(),
+                histogram: ctx.native_histogram,
             })
         }
         mosaic @ (Submit::NativeMosaic { .. } | Submit::NativeMosaicRgb { .. }) => {

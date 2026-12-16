@@ -1022,6 +1022,100 @@ mod tests {
         assert!(command(h, &Cmd::SetClockMs(2.0)).unwrap().is_empty());
         rg_engine_free(h);
     }
+
+    #[cfg(not(feature = "pixel-grid"))]
+    #[test]
+    fn pixel_grid_commands_rejected_without_feature() {
+        let h = rg_engine_new(1 << 20, 16);
+        let mut out = [0u8; 128];
+        // Op 80 (InspectPixel) -> ERR_BAD_COMMAND when pixel-grid is not compiled in.
+        let mut inspect_pixel = Vec::new();
+        inspect_pixel.extend_from_slice(&80u32.to_le_bytes());
+        inspect_pixel.extend_from_slice(&1.5f64.to_le_bytes());
+        inspect_pixel.extend_from_slice(&2.5f64.to_le_bytes());
+        let n = rg_command(
+            h,
+            inspect_pixel.as_ptr(),
+            inspect_pixel.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!(n, ERR_BAD_COMMAND);
+        // Submit kind 14 (PixelCamera) -> ERR_BAD_COMMAND when pixel-grid is not compiled in.
+        let mut submit_pixel = Vec::new();
+        submit_pixel.extend_from_slice(&16u32.to_le_bytes()); // op = Submit
+        submit_pixel.extend_from_slice(&0u32.to_le_bytes()); // hist_bins
+        submit_pixel.extend_from_slice(&0f32.to_le_bytes()); // hist_min
+        submit_pixel.extend_from_slice(&0f32.to_le_bytes()); // hist_max
+        submit_pixel.extend_from_slice(&0u32.to_le_bytes()); // palette len
+        submit_pixel.extend_from_slice(&0u32.to_le_bytes()); // flags
+        submit_pixel.extend_from_slice(&14u32.to_le_bytes()); // submit kind = PixelCamera
+        let n = rg_command(
+            h,
+            submit_pixel.as_ptr(),
+            submit_pixel.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!(n, ERR_BAD_COMMAND);
+        rg_engine_free(h);
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    #[test]
+    fn pixel_grid_capability_validation_and_inspect_roundtrip() {
+        assert_eq!(rg_target_capabilities(), 0b11);
+        let h = rg_engine_new(1 << 20, 16);
+        let ir = vec![1, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0];
+        // Invalid bounds/dimensions rejected cleanly.
+        for bad in [
+            Submit::PixelCamera {
+                bindings: vec![(1, 0)],
+                bounds: [10.0, 0.0, 5.0, 10.0],
+                width: 64,
+                height: 64,
+                ir: ir.clone(),
+            },
+            Submit::PixelCamera {
+                bindings: vec![(1, 0)],
+                bounds: [0.0, 0.0, 10.0, 10.0],
+                width: 0,
+                height: 64,
+                ir: ir.clone(),
+            },
+            Submit::PixelCamera {
+                bindings: vec![],
+                bounds: [0.0, 0.0, 10.0, 10.0],
+                width: 64,
+                height: 64,
+                ir: ir.clone(),
+            },
+        ] {
+            let (code, _) = command(h, &Cmd::Submit(bad)).unwrap_err();
+            assert_eq!(code, ERR_REJECTED);
+        }
+        // Valid submission returns a QueryId.
+        let q = query_of(
+            &command(
+                h,
+                &Cmd::Submit(Submit::PixelCamera {
+                    bindings: vec![(1, 0)],
+                    bounds: [0.0, 0.0, 64.0, 64.0],
+                    width: 64,
+                    height: 64,
+                    ir,
+                }),
+            )
+            .unwrap(),
+        );
+        assert_ne!(q, 0);
+        // InspectPixel before any blocks are resident returns empty EV_INSPECTED (tag 3, len 0).
+        let reply = command(h, &Cmd::InspectPixel { u: 1.5, v: 2.5 }).unwrap();
+        assert_eq!(reply.len(), 8);
+        assert_eq!(u32::from_le_bytes(reply[0..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(reply[4..8].try_into().unwrap()), 0);
+        rg_engine_free(h);
+    }
 }
 
 /// Optional ABI 6 extensions. Bit 0 enables zonal statistics, bit 1 vector extraction,
@@ -1048,4 +1142,11 @@ pub extern "C" fn rg_source_capabilities() -> u32 {
     {
         1
     }
+}
+
+/// Optional target grid capabilities. Bit 0: WebMercator3857. Bit 1: PixelGrid2D.
+#[cfg(feature = "pixel-grid")]
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_target_capabilities() -> u32 {
+    1 | (u32::from(cfg!(feature = "pixel-grid")) << 1)
 }

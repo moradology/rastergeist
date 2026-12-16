@@ -270,6 +270,15 @@ pub enum Submit {
         vmax: f32,
         gamma: f32,
     },
+    /// PixelGrid2D native-tile camera (canonical Y-down pixel-edge bounds `[left, top, right, bottom]`).
+    #[cfg(feature = "pixel-grid")]
+    PixelCamera {
+        bindings: Vec<(u32, u32)>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: Vec<u8>,
+    },
     /// Native mosaic over painter-ordered scenes. `counts == None` is one binding per
     /// scene. `envelopes` are per-scene Mercator bounds (all-NaN means unknown).
     NativeMosaic {
@@ -477,6 +486,12 @@ pub enum Cmd {
     Inspect {
         x: f64,
         y: f64,
+    },
+    /// Exact `value @ cursor` at canonical source pixel-edge `(u, v)` against the warm cache.
+    #[cfg(feature = "pixel-grid")]
+    InspectPixel {
+        u: f64,
+        v: f64,
     },
 
     InspectSeries {

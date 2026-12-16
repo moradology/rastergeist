@@ -349,6 +349,7 @@ impl ResidencyLedger {
 
     /// Bytes of pages the pool of `layer` can hold under `cap`: the planning
     /// budget of a paged view. `None` when the pool holds the whole layer.
+    #[cfg_attr(feature = "pixel-grid", inline(never))]
     pub fn paged_capacity(&self, cap: u64, layer: &[LevelGeometry], rgba: bool) -> Option<u64> {
         self.pages.capacity(self.paged_limits(cap), layer, rgba)
     }
@@ -369,6 +370,7 @@ impl ResidencyLedger {
 
     /// Plan a single view on the page pool and emit it as Manifest v4. The view stays *pending* until delivered, and a
     /// view the pool cannot hold is an [`Overflow`] that changes nothing.
+    #[cfg_attr(feature = "pixel-grid", inline(never))]
     #[allow(clippy::too_many_arguments)]
     pub fn plan_paged_view(
         &mut self,

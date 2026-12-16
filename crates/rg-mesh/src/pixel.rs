@@ -118,6 +118,44 @@ fn pixel_scene_level(
     })
 }
 
+/// Compact in-place binary heapsort (O(n log n) worst-case, zero allocations, avoids std driftsort bloat).
+fn sort_compact<T>(slice: &mut [T], mut lt: impl FnMut(&T, &T) -> bool) {
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    for phase in 0..2 {
+        let count = if phase == 0 { n / 2 } else { n - 1 };
+        for step in 0..count {
+            let (mut root, end) = if phase == 0 {
+                (n / 2 - 1 - step, n)
+            } else {
+                let end = n - 1 - step;
+                slice.swap(0, end);
+                (0, end)
+            };
+            loop {
+                let child = 2 * root + 1;
+                if child >= end {
+                    break;
+                }
+                let mut swap = root;
+                if lt(&slice[swap], &slice[child]) {
+                    swap = child;
+                }
+                if child + 1 < end && lt(&slice[swap], &slice[child + 1]) {
+                    swap = child + 1;
+                }
+                if swap == root {
+                    break;
+                }
+                slice.swap(root, swap);
+                root = swap;
+            }
+        }
+    }
+}
+
 /// Resolve all compatible pixel-grid levels sorted finest-first, deduplicated by decimation.
 pub fn pixel_compatible_levels(
     sources: &BTreeMap<SourceId, SourceIndex>,
@@ -139,7 +177,15 @@ pub fn pixel_compatible_levels(
     if levels.is_empty() {
         return Err(resolve_pixel_grid(sources, inputs, 0).unwrap_err());
     }
-    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // IFD pyramids have at most a handful of levels: 5-line inline insertion sort avoids
+    // monomorphizing heapsort a second time for `(f64, u16, NativeLevel)`.
+    for i in 1..levels.len() {
+        let mut j = i;
+        while j > 0 && levels[j].0.total_cmp(&levels[j - 1].0).is_lt() {
+            levels.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     levels.dedup_by(|a, b| a.0 == b.0);
     Ok(levels)
 }
@@ -284,7 +330,6 @@ pub fn plan_pixel_scene_from_rank(
             levels.push(level);
         }
     }
-    levels.sort_by(|a, b| a.octave.total_cmp(&b.octave));
     if levels.len() > 16 {
         let reference_index = levels.iter().position(|l| l.ifd == ifd).unwrap_or(0);
         let start = reference_index.saturating_sub(7).min(levels.len() - 16);
@@ -334,24 +379,43 @@ pub fn plan_pixel_scene_from_rank(
                     ty,
                     valid_rect,
                 };
-                let (t_origin, t_verts, t_indices) =
-                    build_affine_quad(valid_rect, ref_dims, base_dims);
-                tiles.push(TileMesh::from_parts(
-                    spec,
-                    MeshLevel::Fine,
-                    t_origin,
-                    t_verts,
-                    t_indices,
-                ));
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let bx0 = rescale_pixel(f64::from(valid_rect.x0), ref_dims[0], base_dims[0]);
+                    let bx1 = rescale_pixel(f64::from(valid_rect.x1), ref_dims[0], base_dims[0]);
+                    let by0 = rescale_pixel(f64::from(valid_rect.y0), ref_dims[1], base_dims[1]);
+                    let by1 = rescale_pixel(f64::from(valid_rect.y1), ref_dims[1], base_dims[1]);
+                    let mut m = TileMesh::from_parts(
+                        spec,
+                        MeshLevel::Fine,
+                        [bx0, -by1],
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                    m.bounds = [0.0, 0.0, (bx1 - bx0) as f32, (by1 - by0) as f32];
+                    tiles.push(m);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (t_origin, t_verts, t_indices) =
+                        build_affine_quad(valid_rect, ref_dims, base_dims);
+                    tiles.push(TileMesh::from_parts(
+                        spec,
+                        MeshLevel::Fine,
+                        t_origin,
+                        t_verts,
+                        t_indices,
+                    ));
+                }
             }
         }
-        tiles.sort_by(|a, b| {
-            let dist = |m: &TileMesh| {
-                let bx = m.origin[0] + (f64::from(m.bounds[0]) + f64::from(m.bounds[2])) * 0.5;
-                let by = -(m.origin[1] + (f64::from(m.bounds[1]) + f64::from(m.bounds[3])) * 0.5);
-                ((bx - cx) / sx).hypot((by - cy) / sy)
+        sort_compact(&mut tiles, |a, b| {
+            let dist2 = |m: &TileMesh| {
+                let dx = (m.origin[0] + (f64::from(m.bounds[0]) + f64::from(m.bounds[2])) * 0.5 - cx) / sx;
+                let dy = (-(m.origin[1] + (f64::from(m.bounds[1]) + f64::from(m.bounds[3])) * 0.5) - cy) / sy;
+                dx * dx + dy * dy
             };
-            dist(a).total_cmp(&dist(b))
+            dist2(a).total_cmp(&dist2(b)).is_lt()
         });
         view.tiles = tiles;
         view.assign_tile_ids();
@@ -445,14 +509,13 @@ pub fn pixel_clip_masks(
     cog: &SourceIndex,
 ) -> Result<Vec<ClipMask>, PlanError> {
     camera.validate()?;
-    view.tiles
-        .iter()
-        .map(|m| {
-            if m.level != MeshLevel::Fine {
-                Ok(ClipMask::Empty)
-            } else {
-                pixel_clip_mask(camera, cog, m.tile)
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(view.tiles.len());
+    for m in &view.tiles {
+        out.push(if m.level != MeshLevel::Fine {
+            ClipMask::Empty
+        } else {
+            pixel_clip_mask(camera, cog, m.tile)?
+        });
+    }
+    Ok(out)
 }

@@ -41,6 +41,7 @@ impl SeriesSlot {
     ///
     /// A single pixel addresses its mask tile directly, so unlike render tile rows
     /// a mask IFD tiled differently from its data IFD is still readable here.
+    #[cfg_attr(feature = "pixel-grid", inline(never))]
     pub fn companions(
         &mut self,
         sources: &BTreeMap<SourceId, SourceIndex>,

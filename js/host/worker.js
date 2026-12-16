@@ -5,6 +5,7 @@
 
 import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
+import { PixelRenderer, pixelBoundsRegion } from "./gl/pixel_view.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
@@ -28,7 +29,7 @@ const INGEST_SLAB_BYTES = 65536;
 // Input-count limits come from the engine (`Cmd::Limits`, rg-session `limits`): the worker
 // keeps no copy, so it can never disagree with what the engine accepts.
 let limits = null;
-const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
+const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857", "pixelGrid2D"];
 
 function queryKind(msg) {
   if (!NATIVE_TYPES.includes(msg.type)) return "patches";
@@ -1483,9 +1484,9 @@ function readSketch(style, query) {
 // Exact engine readout from the warm block cache (never fetches, never renders).
 // Scalar layers report `value`; True-Color layers report the `rgb` channel values before the
 // stretch plus the displayed `rgba` texel.
-function exactAt(x, y) {
+function exactAt(x, y, pixel = false) {
   if (!abi?.handle) return null;
-  const hit = abi.inspect(x, y);
+  const hit = pixel ? abi.inspectPixel(x, y) : abi.inspect(x, y);
   if (!hit) return null;
   const r = hit.values;
   const rgb = hit.rgb;
@@ -1507,15 +1508,15 @@ function exactAt(x, y) {
 
 // Value @ cursor: the exact drawn R32UI texel (native GPU mode, scalar layers) plus the engine
 // readout. Pure reads: no draw is requested and no query is touched.
-function inspectAt(x, y) {
+function inspectAt(x, y, pixel = false) {
   // Inspection answers for the frame on screen: none after a clear, a resize or a below-floor
   // frame (background or coarse preview), none mid-install (nothing is drawn then), and none
   // while the renderer holds tiles newer than the last frame (`display.inspectable`): the
   // screen would show older values than the lookup reads. The engine's exact readout answers.
   const gpu = !replayToken?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
-    display.inspectable ? native.lookup(x, y) : null;
+    display.inspectable && Boolean(native.isPixelGrid) === pixel ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
-  return { gpu, exact: gpu?.fallback || native?.overview ? null : exactAt(x, y) };
+  return { gpu, exact: gpu?.fallback || native?.overview ? null : exactAt(x, y, pixel) };
 }
 
 // A BAND node stores its input slot and two literal f32 calibration coefficients.
@@ -1921,6 +1922,21 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "q
     self.postMessage({ type: "error", message, ...stamp });
     return;
   }
+  // PixelGrid2D has no Mercator Screen Patches fallback: fail explicitly.
+  if (msg.type === "pixelGrid2D") {
+    retire("abort");
+    if (capabilities) byteCap = Math.min(msg.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
+    disposeNative(false);
+    dropAllTiles("fallback");
+    patches.release();
+    retractLabels();
+    if (gl && surface.name === "active") {
+      sizeNative();
+      clearDrawable();
+    }
+    self.postMessage({ type: "error", message: "PixelGrid2D unavailable: " + reason, ...stamp });
+    return;
+  }
   // The replay is patches from here on: a later restyle or resubmission must not treat it as
   // native. It may carry a newer style than `msg`.
   const patchQuery = { type: "viewport3857", slowMo: "off" };
@@ -2000,7 +2016,7 @@ function restoreContext(restoring) {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours, stencils: abi.supportsStencils},
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours, stencils: abi.supportsStencils, pixelGrid: abi.supportsPixelGrid},
     ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
@@ -2422,6 +2438,14 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
     return;
   }
+  if (msg.type === "inspectPixel") {
+    if (!abi?.supportsPixelGrid) {
+      self.postMessage({ type: "inspected", seq: msg.seq, x: msg.u, y: msg.v, error: "Unsupported inspectPixelPoint: WASM lacks pixel-grid feature" });
+      return;
+    }
+    self.postMessage({ type: "inspected", seq: msg.seq, x: msg.u, y: msg.v, ...inspectAt(msg.u, msg.v, true) });
+    return;
+  }
   if (msg.type === "analysis") {
     analyze(msg);
     return;
@@ -2629,6 +2653,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   dpr = Math.max(1, msg.dpr ?? 1);
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
+  const isPixel = type === "pixelGrid2D";
+  if (isPixel && !abi.supportsPixelGrid) {
+    throw Error("Unsupported targetGrid \"pixel\": WASM lacks pixel-grid feature");
+  }
   nativeMode = NATIVE_TYPES.includes(type);
   if (replaceEngine) {
     // Deliberately start the network demonstration cold, including displayed rows.
@@ -2649,7 +2677,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
   const { srcIds, cacheOffSources } = resolveSources(sources, inputs, msg.sourceRevision);
-  runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
+  runAllowsPrefetch = !isPixel && slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
   prefetchSources = { ids: srcIds, inputs, urls: sources };
   applyPrefetchPolicy();
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
@@ -2673,9 +2701,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     curBounds = camera?.bounds ?? bounds;
     sizeNative(Infinity, { defer: true });
     try {
+      if (native && !relay && Boolean(native.isPixelGrid) !== isPixel) {
+        disposeNative();
+        dropAllTiles("target grid changed", { renderer: false });
+      }
       if (!native) {
+        const RendererCtor = isPixel ? PixelRenderer : NativeRenderer;
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: !singleViewport, pagedNative: pagedActive(), privateUnpack: true, rawCpuMirror: !abi.supportsResidentLane }));
+          : new RendererCtor(gl, createTex, capabilities, ledger, { panCache: !isPixel && !singleViewport, pagedNative: pagedActive(), privateUnpack: true, rawCpuMirror: !abi.supportsResidentLane }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -2817,6 +2850,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   let overviewGrid = null, sampleError = null, finalBatch = false;
   let qid = 0;
   if (isRgb) {
+    if (isPixel) throw Error("RGB is not supported for pixelGrid2D");
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
       bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
       bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
@@ -2860,6 +2894,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }, { overview: strategy, histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !sampled && (!relay || Boolean(msg.composite && capabilities.stackLimit)), lutOpaque: native.lutOpaque !== false,
         sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
+    } else if (isPixel) {
+      qid = abi.submit("pixelCamera", {
+        bindings, bounds, width, height, ir: irBytes,
+      }, { histogram, nearestFilter: !native.bilinear, residentAnalytics: !relay, lutOpaque: native.lutOpaque !== false });
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
@@ -2950,7 +2988,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       return paintRects.some((rect) => rectsMeet(rect, view));
     }
     if (!paintStrips.size || !camera || !native?.stripVisible) return false;
-    const region = boundsRegion(camera);
+    const region = isPixel ? pixelBoundsRegion(camera) : boundsRegion(camera);
     return paintStrips.some((desc) => native.stripVisible(desc, region));
   };
   // Called after every presented frame of this run.
