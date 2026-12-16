@@ -798,6 +798,7 @@ test("CORS accepts hidden Content-Range with Last-Modified but rejects malformed
   const parse = () => responseHeaders({ type: "cors", status: 206, headers }, 1n, 10n, 19n);
   assert.deepEqual(parse(), {
     fetchId: 1n, status: 206, crStart: 10n, crEnd: 19n, completeLength: null, len: 10n, validator: modified,
+    etag: null, lastModifiedSecs: 2n,
   });
   for (const range of ["", "bytes 10-19/*", "bytes 10-19/19", "bytes 19-10/20", "invalid"]) {
     headers.set("Content-Range", range);
