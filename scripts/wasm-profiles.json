@@ -1,0 +1,24 @@
+{
+  "baselineRevision": "27a3f53",
+  "toolchain": {
+    "rust": "1.100.1",
+    "binaryen": "version_134.a",
+    "gzip": "gzip -9nc"
+  },
+  "profiles": {
+    "display": {
+      "basename": "rg_wasm.wasm",
+      "features": [],
+      "shipping": true,
+      "baseline": { "raw": 3436348, "gzip9": 1268110 },
+      "ceiling": { "raw": 3450000, "gzip9": 1280000 }
+    },
+    "analysis": {
+      "basename": "rg_analysis.wasm",
+      "features": ["zonal-stats", "contours", "stencils"],
+      "shipping": true,
+      "baseline": { "raw": 3966481, "gzip9": 1467406 },
+      "ceiling": { "raw": 3990000, "gzip9": 1485000 }
+    }
+  }
+}

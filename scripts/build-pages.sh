@@ -2,10 +2,17 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
-./scripts/build-wasm.sh "$WASM" "${RG_WASM_FEATURES:-}"
-ANALYSIS="$(dirname "$WASM")/rg_analysis.wasm"
-./scripts/build-wasm.sh "$ANALYSIS" zonal-stats,contours,stencils
+WASM_DIR=target/wasm32-unknown-unknown/release
+# Shipped profiles come from scripts/wasm-profiles.json. RG_WASM_FEATURES, when explicitly
+# set, replaces only the display profile's features (a custom build for local experiments).
+PROFILES=()
+while IFS=$'\t' read -r name base features; do
+  [[ "$name" == display && -n "${RG_WASM_FEATURES:-}" ]] && features="$RG_WASM_FEATURES"
+  ./scripts/build-wasm.sh "$WASM_DIR/$base" "$features"
+  PROFILES+=("$WASM_DIR/$base")
+done < <(node -e '
+  const t = JSON.parse(require("fs").readFileSync("scripts/wasm-profiles.json", "utf8"));
+  for (const [n, p] of Object.entries(t.profiles)) if (p.shipping) console.log([n, p.basename, p.features.join(",")].join("\t"));')
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
@@ -25,7 +32,7 @@ cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/
 cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js js/host/gl/pixel_view.js js/host/gl/pass_context.js js/host/gl/gl_scope.js dist/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
-cp "$WASM" "$ANALYSIS" dist/wasm/
+cp "${PROFILES[@]}" dist/wasm/
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)

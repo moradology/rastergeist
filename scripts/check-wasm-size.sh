@@ -1,37 +1,21 @@
 #!/usr/bin/env bash
-# Check the stripped, Binaryen-optimized artifact. See docs/wasm-size.md.
+# Check shipped WASM profiles against scripts/wasm-profiles.json. See docs/wasm-size.md.
+#   check-wasm-size.sh                      build every shipping profile, then check them
+#   check-wasm-size.sh --dir dist/wasm      check an existing directory (exact inventory)
+#   check-wasm-size.sh --profile display P  check one binary against one profile
 set -euo pipefail
-
-if (( $# > 1 )); then
-  echo "usage: $0 [path/to/rg_wasm.wasm]" >&2
-  exit 2
-fi
+cd "$(dirname "$0")/.."
 
 if (( $# == 0 )); then
-  cd "$(dirname "$0")/.."
-  command -v wasm-opt >/dev/null || { echo "size check requires wasm-opt (Binaryen)" >&2; exit 2; }
-  ./scripts/build-wasm.sh
-  wasm=target/wasm32-unknown-unknown/release/rg_wasm.wasm
-else
-  wasm=$1
+  export RG_REQUIRE_WASM_OPT=1
+  export RG_WASM_FEATURES=
+  dir=target/wasm32-unknown-unknown/release/shipped
+  rm -rf "$dir"; mkdir -p "$dir"
+  while IFS=$'\t' read -r base features; do
+    ./scripts/build-wasm.sh "$dir/$base" "$features"
+  done < <(node -e '
+    const t = JSON.parse(require("fs").readFileSync("scripts/wasm-profiles.json", "utf8"));
+    for (const p of Object.values(t.profiles)) if (p.shipping) console.log(p.basename + "\t" + p.features.join(","));')
+  exec node scripts/check-wasm-size.mjs --dir "$dir"
 fi
-if [[ ! -s "$wasm" || $(head -c 4 < "$wasm" | od -An -tx1 | tr -d '[:space:]') != 0061736d ]]; then
-  echo "missing or invalid WASM file: $wasm" >&2
-  exit 2
-fi
-
-raw=$(wc -c < "$wasm")
-gzip9=$(gzip -9nc < "$wasm" | wc -c)
-status=0
-check() {
-  local label=$1 actual=$2 baseline=$3 limit=$4
-  printf '%s: %d bytes (%+d vs 9bdbefc, %+d vs ceiling %d)\n' \
-    "$label" "$actual" "$((actual - baseline))" "$((actual - limit))" "$limit"
-  if (( actual > limit )); then
-    echo "$label exceeds size budget" >&2
-    status=1
-  fi
-}
-check raw "$raw" 3436427 3450000
-check gzip-9 "$gzip9" 1267822 1280000
-exit "$status"
+exec node scripts/check-wasm-size.mjs "$@"

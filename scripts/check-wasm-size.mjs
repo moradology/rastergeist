@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+// Validate shipped WASM binaries against scripts/wasm-profiles.json. See docs/wasm-size.md.
+import { readFileSync, readdirSync, appendFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
+import { execFileSync } from "node:child_process";
+import { dirname, join, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const PROFILES_PATH = join(here, "wasm-profiles.json");
+
+export function loadProfiles(path = PROFILES_PATH) {
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+/** Exact inventory: every shipping profile present, nothing else. Returns error strings. */
+export function checkInventory(files, table) {
+  const errors = [];
+  const shipping = Object.entries(table.profiles).filter(([, p]) => p.shipping);
+  const expected = new Set(shipping.map(([, p]) => p.basename));
+  const present = new Set(files.filter((f) => f.endsWith(".wasm")));
+  for (const f of expected) if (!present.has(f)) errors.push(`missing shipped binary: ${f}`);
+  for (const f of present) if (!expected.has(f)) errors.push(`unbudgeted binary: ${f}`);
+  return errors;
+}
+
+/** Inclusive ceilings. Returns error strings. */
+export function checkBudget(name, profile, raw, gzip9) {
+  const errors = [];
+  if (raw > profile.ceiling.raw) errors.push(`${name}: raw ${raw} exceeds ceiling ${profile.ceiling.raw}`);
+  if (gzip9 > profile.ceiling.gzip9) errors.push(`${name}: gzip-9 ${gzip9} exceeds ceiling ${profile.ceiling.gzip9}`);
+  return errors;
+}
+
+export const gzip9Size = (bytes) => gzipSync(bytes, { level: 9 }).length;
+export const isValidWasm = (bytes) => WebAssembly.validate(bytes);
+
+const signed = (n) => (n >= 0 ? `+${n}` : `${n}`);
+
+export function renderTable(rows, table) {
+  const lines = [
+    `| Profile | Binary | Metric | Bytes | vs ${table.baselineRevision} | vs ceiling | Ceiling |`,
+    "|---|---|---|---:|---:|---:|---:|",
+  ];
+  for (const r of rows) {
+    for (const [metric, key, actual] of [["raw", "raw", r.raw], ["gzip-9", "gzip9", r.gzip9]]) {
+      lines.push(`| ${r.name} | ${r.basename} | ${metric} | ${actual} | ${signed(actual - r.profile.baseline[key])} | ${signed(actual - r.profile.ceiling[key])} | ${r.profile.ceiling[key]} |`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function tool(cmd, args) {
+  try {
+    return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n")[0].trim();
+  } catch {
+    return "unavailable";
+  }
+}
+
+function usage() {
+  console.error("usage: check-wasm-size.mjs [--dir DIR] | --profile NAME PATH");
+  process.exit(2);
+}
+
+function main(argv) {
+  const table = loadProfiles();
+  let dir = "dist/wasm", profileName = null, path = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--dir" && argv[i + 1]) dir = argv[++i];
+    else if (argv[i] === "--profile" && argv[i + 2]) { profileName = argv[++i]; path = argv[++i]; }
+    else usage();
+  }
+  const errors = [];
+  let targets;
+  if (profileName) {
+    const p = table.profiles[profileName];
+    if (!p) { console.error(`unknown profile: ${profileName}`); process.exit(2); }
+    targets = [[profileName, p, path]];
+  } else {
+    let files;
+    try { files = readdirSync(dir); } catch { console.error(`cannot read directory: ${dir}`); process.exit(2); }
+    errors.push(...checkInventory(files, table));
+    targets = Object.entries(table.profiles)
+      .filter(([, p]) => p.shipping && files.includes(p.basename))
+      .map(([n, p]) => [n, p, join(dir, p.basename)]);
+  }
+
+  const rows = [];
+  for (const [name, profile, file] of targets) {
+    const bytes = readFileSync(file);
+    if (!isValidWasm(bytes)) { errors.push(`${name}: WebAssembly.validate failed for ${file}`); continue; }
+    try {
+      execFileSync("python3", [join(here, "verify_simd.py"), file], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch (e) {
+      errors.push(`${name}: SIMD verification failed for ${file}: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+    }
+    const raw = bytes.length, gzip9 = gzip9Size(bytes);
+    errors.push(...checkBudget(name, profile, raw, gzip9));
+    rows.push({ name, basename: basename(file), profile, raw, gzip9 });
+  }
+
+  const versions = `rustc: ${tool("rustc", ["--version"])}\nwasm-opt: ${tool("wasm-opt", ["--version"])}\ngzip: ${tool("gzip", ["--version"])}`;
+  const md = [renderTable(rows, table), "", errors.length ? errors.map((e) => `- FAIL: ${e}`).join("\n") : "All shipped WASM profiles within budget."].join("\n");
+  console.log(versions + "\n\n" + md);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### WASM size gate\n\n\`\`\`\n${versions}\n\`\`\`\n\n${md}\n`);
+  }
+  for (const e of errors) console.error(e);
+  process.exit(errors.length ? 1 : 0);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main(process.argv.slice(2));
