@@ -26,6 +26,7 @@ cogzilla-tiff = { workspace = true, features = ["test-util"] }
 flate2.workspace = true
 ruzstd.workspace = true
 serde_json = "1"
+zarr-virtual = { workspace = true, features = ["__fixtures"] }
 rg-index = { path = "../rg-index" }
 rg-wasm.workspace = true
 rg-session.workspace = true

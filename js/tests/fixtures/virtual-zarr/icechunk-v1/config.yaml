@@ -1,0 +1,5 @@
+virtual_chunk_containers:
+  ext:
+    url_prefix: https://tiles.test/ext/
+    store:
+      http: {}

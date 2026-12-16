@@ -429,14 +429,41 @@ export class Abi {
   }
 
   // ---- registry & limits ------------------------------------------------------------
+  sourceCapabilities() {
+    return typeof this.x.rg_source_capabilities === "function" ? (this.x.rg_source_capabilities() >>> 0) : 0;
+  }
   /** Stable SourceId for a URL at a revision (any JSON-able value or undefined). */
   resolveSource(url, revision, descriptor) {
     if (descriptor?.sourceKind != null) {
-      if (descriptor.sourceKind !== "kerchunk" || (this.x.rg_source_capabilities?.() & 3) !== 3)
-        throw new AbiError("Source requires the virtual Zarr WASM flavor", -2);
+      const caps = this.sourceCapabilities();
       const path = descriptor.selection ?? "";
-      if (typeof path !== "string") throw new TypeError("Expected Kerchunk array path");
-      return this.one(cmd(77).str(url).str(JSON.stringify(revision ?? null)).str(path), EV.source).view.getUint32(0, true);
+      if (typeof path !== "string") throw new TypeError("Expected virtual Zarr array path");
+      const selectors = [
+        descriptor.branch !== undefined ? ["branch", 0, descriptor.branch] : null,
+        descriptor.tag !== undefined ? ["tag", 1, descriptor.tag] : null,
+        descriptor.snapshot !== undefined ? ["snapshot", 2, descriptor.snapshot] : null,
+      ].filter(Boolean);
+      if (descriptor.sourceKind === "kerchunk") {
+        if (selectors.length > 0)
+          throw new TypeError("Kerchunk sources do not accept branch, tag, or snapshot selectors");
+        if ((caps & 3) !== 3)
+          throw new AbiError("Source requires the virtual Zarr WASM flavor", -2);
+        return this.one(cmd(77).str(url).str(JSON.stringify(revision ?? null)).str(path), EV.source).view.getUint32(0, true);
+      }
+      if (descriptor.sourceKind === "icechunk") {
+        if (selectors.length > 1)
+          throw new TypeError("Icechunk branch, tag, and snapshot selectors are mutually exclusive");
+        if ((caps & 13) !== 13)
+          throw new AbiError("Icechunk source requires the virtual Zarr WASM flavor", -2);
+        const [, refKind, refValue] = selectors[0] ?? ["branch", 0, "main"];
+        if (typeof refValue !== "string" || !refValue)
+          throw new TypeError("Expected non-empty Icechunk ref selector");
+        return this.one(
+          cmd(78).str(url).str(JSON.stringify(revision ?? null)).str(path).u32(refKind).str(refValue),
+          EV.source
+        ).view.getUint32(0, true);
+      }
+      throw new TypeError(`Unsupported sourceKind: ${descriptor.sourceKind}`);
     }
     return this.one(cmd(9).str(url).str(JSON.stringify(revision ?? null)), EV.source).view.getUint32(0, true);
   }
@@ -485,6 +512,25 @@ export class Abi {
     w.bool(validator != null);
     if (validator != null) w.str(validator);
     if (completeLength != null) w.u64(completeLength);
+    this.run(w);
+  }
+  virtualResponseHeaders({fetchId, status, crStart, crEnd, len, validator, completeLength, etag, lastModifiedSecs}) {
+    const w = cmd(79).u64(fetchId).u32(status);
+    for (const n of [crStart, crEnd, len]) { w.bool(n != null); if (n != null) w.u64(n); }
+    w.bool(validator != null);
+    if (validator != null) w.str(validator);
+    w.bool(completeLength != null);
+    if (completeLength != null) w.u64(completeLength);
+    w.bool(etag != null);
+    if (etag != null) w.str(etag);
+    w.bool(lastModifiedSecs != null);
+    if (lastModifiedSecs != null) {
+      const secs = BigInt(lastModifiedSecs);
+      if (secs < 0n || secs > 0xffffffffffffffffn) {
+        throw new RangeError("lastModifiedSecs must be an unsigned 64-bit integer");
+      }
+      w.u64(secs);
+    }
     this.run(w);
   }
   remoteProgress(id, cursor) { this.run(cmd(54).u64(id).u64(cursor)); }

@@ -427,6 +427,21 @@ pub enum Cmd {
         revision: String,
         path: String,
     },
+    #[cfg(feature = "format-virtual-zarr")]
+    ResolveIcechunk {
+        url: String,
+        revision: String,
+        path: String,
+        ref_kind: u32,
+        ref_value: String,
+    },
+    #[cfg(feature = "format-virtual-zarr")]
+    VirtualResponseHeaders {
+        fetch: FetchId,
+        meta: rg_exec::ResponseMeta,
+        etag: Option<String>,
+        last_modified_secs: Option<u64>,
+    },
     ResolveSource {
         url: String,
         revision: String,

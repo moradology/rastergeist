@@ -1111,13 +1111,152 @@ impl Engine {
         }
     }
 
+    /// Validate HTTP response headers against the strict range, validator-pinning,
+    /// and manifest-specified virtual chunk validator contract.
+    #[cfg(feature = "format-virtual-zarr")]
+    pub fn virtual_response_begin(
+        &mut self,
+        id: FetchId,
+        meta: &ResponseMeta,
+        etag: Option<&str>,
+        last_modified_secs: Option<u64>,
+    ) -> Result<(), ExecError> {
+        self.check_virtual_chunk_validators(id, meta, etag, last_modified_secs)?;
+        self.response_begin_inner(id, meta, true)
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    fn check_virtual_chunk_validators(
+        &mut self,
+        id: FetchId,
+        meta: &ResponseMeta,
+        etag: Option<&str>,
+        last_modified_secs: Option<u64>,
+    ) -> Result<(), ExecError> {
+        let Some(f) = self.fetches.get(&id) else {
+            return Ok(());
+        };
+        let source = f.source();
+        let Some(reader) = self.sources.reader(source) else {
+            return Ok(());
+        };
+        let mut required_blocks: Vec<u32> = f.shares().iter().map(|s| s.block.key.block_idx).collect();
+        if let Some(directory::Destination::Block(key)) = self
+            .query
+            .as_ref()
+            .and_then(|q| q.directory.inflight.get(&id))
+        {
+            required_blocks.push(key.block_idx);
+        }
+        if required_blocks.is_empty() {
+            return Ok(());
+        }
+        let mut mismatch = false;
+        for block_idx in required_blocks {
+            let Some(validator) = reader.block_validator(block_idx) else {
+                continue;
+            };
+            match validator {
+                rg_format::VirtualValidator::Etag(expected) => {
+                    let is_strong = |s: &str| s.starts_with('"') && s.ends_with('"') && s.len() >= 2;
+                    let ok = etag.is_some_and(|actual| {
+                        is_strong(actual)
+                            && !expected.starts_with("W/")
+                            && actual.trim_matches('"') == expected.trim_matches('"')
+                    });
+                    if !ok {
+                        mismatch = true;
+                        break;
+                    }
+                }
+                rg_format::VirtualValidator::LastModified(bound) => {
+                    let ok = last_modified_secs.is_some_and(|actual| actual <= bound);
+                    if !ok {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if mismatch {
+            let msg = format!(
+                "manifest validator mismatch (status {})",
+                meta.status
+            );
+            if !self.fetches[&id].is_background() && self.query.is_some() {
+                let failed = self.fail_query(ExecError::RangeContract(id, msg.clone()));
+                self.pending_actions.push_back(failed);
+            }
+            return Err(ExecError::RangeContract(id, msg));
+        }
+        Ok(())
+    }
+
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
+        #[cfg(feature = "format-virtual-zarr")]
+        {
+            self.response_begin_inner(id, meta, false)
+        }
+        #[cfg(not(feature = "format-virtual-zarr"))]
+        {
+            self.response_begin_inner(id, meta)
+        }
+    }
+
+    fn response_begin_inner(
+        &mut self,
+        id: FetchId,
+        meta: &ResponseMeta,
+        #[cfg(feature = "format-virtual-zarr")] virtual_checked: bool,
+    ) -> Result<(), ExecError> {
         let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
             return Ok(());
         };
         if self.is_zarr(source) {
             return self.zarr_response_begin(id, source, meta);
+        }
+        #[cfg(feature = "format-virtual-zarr")]
+        {
+            if !virtual_checked {
+                self.check_virtual_chunk_validators(id, meta, meta.validator.as_deref(), None)?;
+            }
+            if meta.status == 404 && self.fetches[&id].is_metadata() {
+                let f = &self.fetches[&id];
+                let req = rg_core::ReadRequest {
+                    object: f.object,
+                    mode: f.mode,
+                    offset: f.range.start,
+                    len: f.range.end.saturating_sub(f.range.start),
+                };
+                if let Some(directory::Destination::Job { page, request }) = self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.directory.inflight.get(&id))
+                    .copied()
+                    && self
+                        .query
+                        .as_ref()
+                        .and_then(|q| q.directory.jobs.get(&(source, page)))
+                        .is_some_and(|active| active.job.allows_missing(request))
+                {
+                    let _ = self.fetches.remove(&id);
+                    if let Some(q) = self.query.as_mut() {
+                        q.directory.inflight.remove(&id);
+                        if let Some(active) = q.directory.jobs.get_mut(&(source, page)) {
+                            active.inflight = active.inflight.saturating_sub(1);
+                            active.job.push_missing(request)?;
+                            active.poll_needed = true;
+                        }
+                    }
+                    return Ok(());
+                }
+                if self.sources.allows_missing(source, req) {
+                    let _ = self.fetches.remove(&id);
+                    self.sources.push_missing(source, req)?;
+                    return Ok(());
+                }
+            }
         }
         let f = &self.fetches[&id];
         if f.object != rg_core::ObjectId::ROOT {

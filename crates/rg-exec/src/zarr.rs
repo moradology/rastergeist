@@ -312,8 +312,59 @@ impl Engine {
     }
 
     pub(super) fn poll_directory_pages(&mut self) -> Option<Action> {
+        #[cfg(feature = "format-virtual-zarr")]
+        {
+            let budget = self.budget();
+            let dispatch = self.query.as_ref().and_then(|q| {
+                q.directory.jobs.iter().find_map(|(&(source, page), active)| {
+                    if !active.queued.is_empty()
+                        && active.inflight
+                            < rg_format::zarr::virtual_policy::MAX_CONCURRENT_METADATA_READS
+                        && budget.foreground_fits(self.network.origin(source))
+                    {
+                        Some((source, page))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((source, page)) = dispatch {
+                let r = self
+                    .query
+                    .as_mut()
+                    .and_then(|q| q.directory.jobs.get_mut(&(source, page)))
+                    .and_then(|active| {
+                        let r = active.queued.pop_front()?;
+                        active.inflight += 1;
+                        Some(r)
+                    });
+                if let Some(r) = r {
+                    return Some(self.issue_directory_read(
+                        source,
+                        r,
+                        directory::Destination::Job { page, request: r },
+                    ));
+                }
+            }
+            let ready_poll = self.query.as_ref().and_then(|q| {
+                q.directory.jobs.iter().find_map(|(&(source, page), active)| {
+                    (active.poll_needed && active.queued.is_empty() && active.inflight == 0)
+                        .then_some((source, page))
+                })
+            });
+            if let Some((source, page)) = ready_poll {
+                return Some(
+                    self.poll_directory_job(source, page)
+                        .unwrap_or_else(|e| self.fail_query(e)),
+                );
+            }
+        }
         let directory = &self.query.as_ref()?.directory;
         if directory.pages.is_empty() {
+            #[cfg(feature = "format-virtual-zarr")]
+            if !directory.jobs.is_empty() {
+                return Some(Action::Idle);
+            }
             return None;
         }
         let budget = self.budget();

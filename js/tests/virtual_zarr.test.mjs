@@ -2,9 +2,13 @@
 // then set RG_VIRTUAL_WASM to that artifact for the optional worker witness.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { compileFormula } from "../host/expr.js";
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "virtual-zarr");
 
 function chunk(base) {
   // Blosc v1 memcpy frame, 16 little-endian unsigned shorts.
@@ -80,6 +84,231 @@ function verify(requests, pixels) {
     assert.deepEqual([...pixels.slice(i*4,i*4+4)], [v,v,v,255], "pixel "+i);
   }
 }
+
+/** Run a single virtual-Zarr render through a fresh worker.js module instance in Node. */
+async function runWorkerMatrixCase(t, wasmBytes, tag, input, {
+  width = 16,
+  height = 16,
+  window = null,
+  overrides = {},
+} = {}) {
+  const requests = [];
+  const pixels = new Uint8Array(width * height * 4);
+  const terminal = Promise.withResolvers();
+  const scope = {
+    location: new URL("https://tiles.test/worker.js"),
+    postMessage(msg) {
+      if (msg.type === "error") terminal.reject(Error(msg.message));
+      if (msg.type === "done") terminal.resolve(msg);
+    },
+  };
+  globalThis.self = scope;
+  globalThis.ImageData = class { constructor(data, w, h) { Object.assign(this, {data, width: w, height: h}); } };
+  globalThis.requestAnimationFrame = f => setImmediate(() => f(performance.now()));
+  t.after(() => { delete globalThis.self; delete globalThis.ImageData; delete globalThis.requestAnimationFrame; });
+
+  t.mock.method(globalThis, "fetch", async (href, opts) => {
+    if (href.pathname.endsWith(".wasm")) {
+      return new Response(wasmBytes, {headers: {"Content-Type": "application/wasm"}});
+    }
+    const range = new Headers(opts.headers).get("Range");
+    assert.equal(opts.redirect, "error", "virtual fetch must set redirect: error");
+    const rel = href.pathname.replace(/^\/+/, "");
+    const ov = overrides[rel];
+    if (ov === "404") {
+      requests.push([href.href, opts.method, range, 404]);
+      return new Response(null, {status: 404});
+    }
+    let body;
+    try {
+      body = ov?.body ?? await readFile(join(FIXTURES, rel));
+    } catch {
+      requests.push([href.href, opts.method, range, 404]);
+      return new Response(null, {status: 404});
+    }
+    const etag = ov?.etag ?? (rel.startsWith("ext/") ? '"ext-ok"' : `"${rel}"`);
+    const lastMod = ov?.lastModified ?? "Tue, 14 Nov 2023 22:13:19 GMT"; // 1699999999 <= 1700000000
+    if (range) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      assert.ok(m, `unexpected Range: ${range}`);
+      const start = Number(m[1]), end = Math.min(Number(m[2]), body.length - 1);
+      const slice = body.subarray(start, end + 1);
+      requests.push([href.href, opts.method, range, 206]);
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          "Content-Range": `bytes ${start}-${end}/${body.length}`,
+          "Content-Length": String(slice.length),
+          ETag: etag,
+          "Last-Modified": lastMod,
+        },
+      });
+    }
+    requests.push([href.href, opts.method, null, 200]);
+    return new Response(body, {
+      status: 200,
+      headers: { ETag: etag, "Last-Modified": lastMod },
+    });
+  });
+
+  await import(`../host/worker.js?vz_${tag}_${Date.now()}_${Math.random()}`);
+  const send = data => scope.onmessage({data});
+  const ctx = {
+    fillRect() {},
+    putImageData({data, width: w, height: h}, x, y) {
+      for (let row = 0; row < h; row++) {
+        pixels.set(data.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  };
+  await send({type: "init", canvas: {getContext: type => type === "2d" ? ctx : null}});
+  await send({
+    type: "run",
+    inputs: [input],
+    irBytes: compileFormula("b0", {b0: 0}),
+    width,
+    height,
+    ...(window ? { window } : {}),
+    arenaBytes: 1 << 24,
+    vmin: 0,
+    vmax: 255,
+    rampKind: 0,
+    slowMo: "off",
+  });
+  await terminal.promise;
+  return { requests, pixels };
+}
+
+function assertPixelsMatch(pixels, expectedValues, width, height) {
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const v = expectedValues[y * 16 + x];
+      assert.deepEqual([...pixels.slice(idx * 4, idx * 4 + 4)], [v, v, v, 255], `pixel (${x},${y})`);
+    }
+  }
+}
+
+test("9-way store x codec matrix: external Kerchunk, Icechunk v1 & v2 (Blosc, Zstd, gzip) + lazy manifests + validators",
+  {skip: !process.env.RG_VIRTUAL_WASM, timeout: 60000}, async t => {
+  const wasmBytes = await readFile(process.env.RG_VIRTUAL_WASM);
+  const expected = JSON.parse(await readFile(join(FIXTURES, "expected.json"), "utf8"));
+
+  // 1. External Kerchunk v1 across all 3 real codecs (with signed query propagation)
+  for (const codec of ["blosc", "zstd", "gzip"]) {
+    const { requests, pixels } = await runWorkerMatrixCase(t, wasmBytes, `kc_${codec}`, {
+      url: "https://tiles.test/kerchunk-external/manifest.json?sig=s99",
+      sourceKind: "kerchunk",
+      selection: codec,
+    });
+    assertPixelsMatch(pixels, expected.main, 16, 16);
+    assert.ok(requests.every(([u]) => u.endsWith("?sig=s99")), "signed query must survive relative resolution");
+    assert.ok(requests.some(([u, , r]) => u.includes("/meta.bin") && r !== null), "ranged .zarray expected");
+    assert.ok(requests.some(([u, , r]) => u.includes("/attrs.json") && r === null), "whole .zattrs expected");
+  }
+
+  // 2. Icechunk v1 across all 3 codecs (404 repo -> v1 fallback) + tag + explicit snapshot
+  for (const codec of ["blosc", "zstd", "gzip"]) {
+    const { requests, pixels } = await runWorkerMatrixCase(t, wasmBytes, `ic1_${codec}`, {
+      url: "https://tiles.test/icechunk-v1/",
+      sourceKind: "icechunk",
+      selection: codec,
+      branch: "main",
+    });
+    assertPixelsMatch(pixels, expected.main, 16, 16);
+    assert.ok(requests.some(([u, , , st]) => u.endsWith("/icechunk-v1/repo") && st === 404));
+    assert.ok(requests.some(([u]) => u.endsWith("/refs/branch.main/ref.json")));
+  }
+
+  // Icechunk v1 tag (distinct values + LastModified validator)
+  {
+    const { pixels } = await runWorkerMatrixCase(t, wasmBytes, "ic1_tag", {
+      url: "https://tiles.test/icechunk-v1/",
+      sourceKind: "icechunk",
+      selection: "zstd",
+      tag: "release-1",
+    });
+    assertPixelsMatch(pixels, expected.alt, 16, 16);
+  }
+
+  // Icechunk v1 explicit snapshot: ZERO refs/* requests!
+  {
+    const { requests, pixels } = await runWorkerMatrixCase(t, wasmBytes, "ic1_snap", {
+      url: "https://tiles.test/icechunk-v1/",
+      sourceKind: "icechunk",
+      selection: "gzip",
+      snapshot: expected.icechunk_v1.main_snapshot,
+    });
+    assertPixelsMatch(pixels, expected.main, 16, 16);
+    assert.ok(!requests.some(([u]) => u.includes("/refs/")), "explicit snapshot must not fetch refs");
+  }
+
+  // 3. Icechunk v2 across all 3 codecs + alternate branch + lazy manifest pruning!
+  for (const codec of ["blosc", "zstd", "gzip"]) {
+    const { requests, pixels } = await runWorkerMatrixCase(t, wasmBytes, `ic2_${codec}`, {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: codec,
+      branch: "main",
+    });
+    assertPixelsMatch(pixels, expected.main, 16, 16);
+    assert.ok(!requests.some(([u]) => u.includes("/refs/")), "v2 must never fall back to v1 refs");
+  }
+
+  // Icechunk v2 alternate branch produces distinct values
+  {
+    const { pixels } = await runWorkerMatrixCase(t, wasmBytes, "ic2_alt", {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: "blosc",
+      branch: "alt",
+    });
+    assertPixelsMatch(pixels, expected.alt, 16, 16);
+  }
+
+  // Icechunk v2 cropped top-half viewport: ONLY man_top fetched, NEVER man_bot!
+  {
+    const { requests, pixels } = await runWorkerMatrixCase(t, wasmBytes, "ic2_lazy", {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: "zstd",
+      branch: "main",
+    }, { width: 16, height: 8, window: [0, 0, 16, 8] });
+    assertPixelsMatch(pixels, expected.main, 16, 8);
+    assert.ok(requests.some(([u]) => u.includes(expected.icechunk_v2.man_top)), "expected top manifest");
+    assert.ok(!requests.some(([u]) => u.includes(expected.icechunk_v2.man_bot)), "must not fetch off-screen manifest");
+  }
+
+  // 4. Failure cases: wrong ETag, violated Last-Modified, malformed repo 200
+  await assert.rejects(
+    runWorkerMatrixCase(t, wasmBytes, "ic2_bad_etag", {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: "zstd",
+      branch: "main",
+    }, { overrides: { "ext/icechunk-v2.bin": { etag: '"wrong-etag"' } } }),
+    /validator|rejected/i
+  );
+
+  await assert.rejects(
+    runWorkerMatrixCase(t, wasmBytes, "ic2_bad_lm", {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: "zstd",
+      branch: "alt",
+    }, { overrides: { "ext/icechunk-v2.bin": { lastModified: "Wed, 15 Nov 2023 00:00:00 GMT" } } }),
+    /validator|rejected/i
+  );
+
+  await assert.rejects(
+    runWorkerMatrixCase(t, wasmBytes, "ic2_malformed_repo", {
+      url: "https://tiles.test/icechunk-v2/",
+      sourceKind: "icechunk",
+      selection: "zstd",
+      branch: "main",
+    }, { overrides: { "icechunk-v2/repo": { body: Buffer.from("not-valid-repo") } } })
+  );
+});
 
 test("dedicated browser worker publishes the same pixels to a transferred canvas",
   {skip: !process.env.RG_VIRTUAL_BROWSER || !process.env.RG_VIRTUAL_WASM, timeout: 30000}, async t => {

@@ -104,6 +104,8 @@ pub(crate) struct SourceTable {
     indices: BTreeMap<SourceId, SourceIndex>,
     readers: BTreeMap<SourceId, Box<dyn Fn() -> SourceProbe + Send + Sync>>,
     pub(super) children: BTreeMap<(SourceId, rg_core::ObjectId), (Option<String>, Option<u64>)>,
+    #[cfg(feature = "format-virtual-zarr")]
+    active_job_bytes: BTreeMap<SourceId, u64>,
 }
 
 impl SourceTable {
@@ -125,7 +127,14 @@ impl SourceTable {
                     let boundaries = level_boundaries
                         .get()
                         .map_or(0, |v| v.capacity() * size_of::<u64>());
-                    index_bytes
+                    #[cfg(feature = "format-virtual-zarr")]
+                    let live_index_bytes = self
+                        .indices
+                        .get(&id)
+                        .map_or(*index_bytes, SourceIndex::retained_meta_bytes);
+                    #[cfg(not(feature = "format-virtual-zarr"))]
+                    let live_index_bytes = *index_bytes;
+                    live_index_bytes
                         .saturating_add(boundaries as u64)
                         .saturating_add(dense_levels.get().map_or(0, Vec::capacity) as u64)
                 }
@@ -144,6 +153,22 @@ impl SourceTable {
         }
         if let Some(stats) = self.stats.get(&id) {
             bytes = bytes.saturating_add(stats.retained_meta_bytes() as u64);
+        }
+        #[cfg(feature = "format-virtual-zarr")]
+        {
+            for ((sid, _), (val, _)) in self
+                .children
+                .range((id, rg_core::ObjectId(0))..=(id, rg_core::ObjectId(u32::MAX)))
+            {
+                if *sid == id {
+                    bytes = bytes
+                        .saturating_add(32)
+                        .saturating_add(val.as_ref().map_or(0, String::capacity) as u64);
+                }
+            }
+            if let Some(&job_bytes) = self.active_job_bytes.get(&id) {
+                bytes = bytes.saturating_add(job_bytes);
+            }
         }
         let record = self.cache.entry(id).or_default();
         self.bytes = self
@@ -177,6 +202,32 @@ impl SourceTable {
             if self.cache.contains_key(&input.source) {
                 self.charge(input.source);
             }
+        }
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(super) fn refresh_source_charge(&mut self, id: SourceId) {
+        if self.cache.contains_key(&id) {
+            self.charge(id);
+        }
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(super) fn set_active_job_bytes(&mut self, id: SourceId, bytes: u64) {
+        if bytes == 0 {
+            self.active_job_bytes.remove(&id);
+        } else {
+            self.active_job_bytes.insert(id, bytes);
+        }
+        self.refresh_source_charge(id);
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(super) fn clear_active_job_bytes(&mut self) {
+        let ids: Vec<SourceId> = self.active_job_bytes.keys().copied().collect();
+        self.active_job_bytes.clear();
+        for id in ids {
+            self.refresh_source_charge(id);
         }
     }
 
@@ -384,6 +435,33 @@ impl SourceTable {
                 },
                 buf,
             )?;
+            *poll_needed = true;
+            self.charge(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(crate) fn allows_missing(&self, id: SourceId, request: ReadRequest) -> bool {
+        match self.entries.get(&id) {
+            Some(SourceEntry::Parsing { parser, .. }) => parser.allows_missing(request),
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "format-virtual-zarr")]
+    pub(crate) fn push_missing(
+        &mut self,
+        id: SourceId,
+        request: ReadRequest,
+    ) -> Result<(), FormatError> {
+        if let Some(SourceEntry::Parsing {
+            parser,
+            poll_needed,
+            ..
+        }) = self.entries.get_mut(&id)
+        {
+            parser.push_missing(request)?;
             *poll_needed = true;
             self.charge(id);
         }
@@ -689,6 +767,8 @@ impl SourceTable {
 
     pub(super) fn remove(&mut self, id: SourceId) {
         self.children.retain(|(s, _), _| *s != id);
+        #[cfg(feature = "format-virtual-zarr")]
+        self.active_job_bytes.remove(&id);
         self.uncharge(id);
         self.entries.remove(&id);
         self.indices.remove(&id);

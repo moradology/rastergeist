@@ -270,9 +270,15 @@ export interface ZonalStats {
 
 export interface SourceInput {
   /** Requires the optional format-virtual-zarr WASM build. */
-  sourceKind?: "kerchunk";
-  /** Array path inside a Kerchunk manifest, defaulting to the root. */
+  sourceKind?: "kerchunk" | "icechunk";
+  /** Array path inside a Kerchunk or Icechunk store, defaulting to the root. */
   selection?: string;
+  /** Icechunk branch name (default `"main"`). Mutually exclusive with `tag` and `snapshot`. */
+  branch?: string;
+  /** Icechunk tag name. Mutually exclusive with `branch` and `snapshot`. */
+  tag?: string;
+  /** Icechunk immutable snapshot ID. Mutually exclusive with `branch` and `tag`. */
+  snapshot?: string;
   prefetch?: false;
   /** Set to `"off"` to opt this source out of persistent L2 disk caching. */
   cache?: "off";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { wholeReader } from "../host/fetch_timing.mjs";
+import { parseHttpDateSecs, responseHeaders, wholeReader } from "../host/fetch_timing.mjs";
 import { Abi } from "../host/abi.js";
 
 test("whole GET never accepts partial content or exposes an over-limit chunk", async () => {
@@ -17,8 +17,53 @@ test("whole GET never accepts partial content or exposes an over-limit chunk", a
 });
 
 test("a stale ABI cannot silently interpret an explicit selection as a COG", () => {
-  assert.throws(() => Abi.prototype.resolveSource.call({x:{}}, "a.json", 1,
+  const stale = { x: {}, sourceCapabilities: Abi.prototype.sourceCapabilities };
+  assert.throws(() => Abi.prototype.resolveSource.call(stale, "a.json", 1,
     {sourceKind:"kerchunk",selection:"temp"}), /virtual Zarr/);
+  assert.throws(() => Abi.prototype.resolveSource.call(stale, "repo/", 1,
+    {sourceKind:"icechunk",selection:"temp",branch:"main"}), /virtual Zarr/);
+  assert.throws(() => Abi.prototype.resolveSource.call(stale, "a.json", 1,
+    {sourceKind:"kerchunk",selection:"temp",branch:"main"}), /Kerchunk/);
+  assert.throws(() => Abi.prototype.resolveSource.call(stale, "repo/", 1,
+    {sourceKind:"icechunk",selection:"temp",branch:"main",tag:"v1"}), /mutually exclusive/);
+});
+
+test("strictRange exposes independent validators and refuses synthesized CORS ranges", () => {
+  const fakeCors206 = {
+    status: 206,
+    type: "cors",
+    headers: new Headers({ ETag: '"e1"', "Last-Modified": "Tue, 14 Nov 2023 22:13:20 GMT" }),
+  };
+  assert.throws(() => responseHeaders(fakeCors206, 1n, 0n, 15n, { strictRange: true }), /Content-Range/);
+  const valid206 = {
+    status: 206,
+    type: "cors",
+    headers: new Headers({
+      "Content-Range": "bytes 0-15/32",
+      "Content-Length": "16",
+      ETag: '"e1"',
+      "Last-Modified": "Tue, 14 Nov 2023 22:13:20 GMT",
+    }),
+  };
+  const h = responseHeaders(valid206, 1n, 0n, 15n, { strictRange: true });
+  assert.equal(h.etag, '"e1"');
+  assert.equal(h.lastModifiedSecs, 1700000000n);
+});
+
+test("parseHttpDateSecs strictly validates RFC 9110 HTTP-dates and rejects pre-1970 timestamps", () => {
+  assert.equal(parseHttpDateSecs("Tue, 14 Nov 2023 22:13:20 GMT"), 1700000000n);
+  assert.equal(parseHttpDateSecs("Sunday, 06-Nov-94 08:49:37 GMT"), 784111777n);
+  assert.equal(parseHttpDateSecs("Sun Nov  6 08:49:37 1994"), 784111777n);
+  // Pre-1970 must return null, NEVER wrap to a huge u64!
+  assert.equal(parseHttpDateSecs("Wed, 31 Dec 1969 23:59:59 GMT"), null);
+  // Non-HTTP-date strings and invalid calendar dates must be rejected.
+  for (const bad of ["2023-11-14T22:13:20Z", "1700000000", "not-a-date", "Tue, 30 Feb 2023 00:00:00 GMT", ""]) {
+    assert.equal(parseHttpDateSecs(bad), null, `expected null for ${bad}`);
+  }
+  assert.throws(() => Abi.prototype.virtualResponseHeaders.call(
+    { run() {} },
+    { fetchId: 1n, status: 200, crStart: null, crEnd: null, len: null, validator: null, completeLength: null, etag: null, lastModifiedSecs: -1n }
+  ), RangeError);
 });
 
 test("signed GeoZarr uses Range, HEAD, then exact Range on the child object",

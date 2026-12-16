@@ -60,12 +60,13 @@ RG_VIRTUAL_WASM=/tmp/virtual.wasm RG_VIRTUAL_BROWSER=1 \
 ```
 
 For Pages use `RG_WASM_FEATURES=format-virtual-zarr ./scripts/build-pages.sh`.
-Pass an input such as `{url, sourceKind: "kerchunk", selection: "temp"}`.
-This adapter accepts a selected 2D array with inline hierarchy metadata and
-a 4 MiB manifest limit. External metadata and Icechunk need a separate
-asynchronous store bridge. The 8 × 8 fixture checks every pixel and the exact
-GETs for the manifest, a ranged chunk and a complete chunk. Inline and missing
-chunks require no requests.
+Pass an input such as `{url, sourceKind: "kerchunk", selection: "temp"}` or
+`{url, sourceKind: "icechunk", selection: "temp", branch: "main"}` (or `tag` / `snapshot`).
+Both Kerchunk v1 (inline, external, and consolidated hierarchy metadata) and
+Icechunk v1/v2 repositories (with lazy, extent-pruned manifest resolution and
+manifest-pinned ETag/Last-Modified validation) stream through the shared sans-IO
+store bridge and existing streaming Blosc, Zstd, and gzip decoders. Inline and
+missing fill chunks require no payload requests.
 
 Run `cargo run --offline -p rg-sim --example source_parity` on both revisions
 using the same example file and compare stdout. For cold and warm windows,

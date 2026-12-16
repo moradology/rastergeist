@@ -1,0 +1,57 @@
+{
+  "refs": {
+    ".zgroup": "{\"zarr_format\":2}",
+    "blosc/.zarray": [
+      "meta.bin",
+      16,
+      172
+    ],
+    "blosc/.zattrs": [
+      "attrs.json"
+    ],
+    "blosc/0.0": [
+      "chunks.bin",
+      32,
+      51
+    ],
+    "blosc/0.1": [
+      "whole_blosc.bin"
+    ],
+    "blosc/1.0": "base64:AgFgAoAAAACAAAAAMwAAABQAAAAbAAAAeJyLYohhiGNIYEhiSGFIY8hgiKIzHwAj2hhB",
+    "gzip/.zarray": [
+      "meta.bin",
+      331,
+      143
+    ],
+    "gzip/.zattrs": [
+      "attrs.json"
+    ],
+    "gzip/0.0": [
+      "chunks.bin",
+      140,
+      39
+    ],
+    "gzip/0.1": [
+      "whole_gzip.bin"
+    ],
+    "gzip/1.0": "base64:H4sIAAAAAAAA/4tiiGGIY0hgSGJIYUhjyGCIojMfAONZvKaAAAAA",
+    "zstd/.zarray": [
+      "meta.bin",
+      188,
+      143
+    ],
+    "zstd/.zattrs": [
+      "attrs.json"
+    ],
+    "zstd/0.0": [
+      "chunks.bin",
+      83,
+      57
+    ],
+    "zstd/0.1": [
+      "whole_zstd.bin"
+    ],
+    "zstd/1.0": "base64:KLUv/QQ4ZQEADAEAWgBcAF4AYABiAGQAZgBoAAOoEOPfDxAGygcQ/oHxr8T7AR3GMGY4HwEHAr2r"
+  },
+  "version": 1
+}
