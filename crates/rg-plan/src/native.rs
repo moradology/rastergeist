@@ -42,6 +42,7 @@ impl<'a> NativeRowPlanner<'a> {
     }
 
     /// Append the row units of `tile` evaluated over `inputs`. `Skip` adds nothing.
+    #[cfg_attr(feature = "pixel-grid", inline(never))]
     pub fn push(
         &mut self,
         inputs: &'a [InputBinding],
@@ -296,6 +297,31 @@ impl Plan {
         arena_budget: usize,
         select: impl Fn(&NativeTileSpec) -> NativeTileMode,
     ) -> Result<Self, PlanError> {
+        Self::build_selected_rows_inner(
+            sources,
+            inputs,
+            tiles,
+            band_rows,
+            format,
+            arena_budget,
+            true,
+            &select,
+        )
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_selected_rows_inner(
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        tiles: &[NativeTileSpec],
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+        pixel: bool,
+        select: &dyn Fn(&NativeTileSpec) -> NativeTileMode,
+    ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
             return Err(PlanError::NoInputs);
         }
@@ -310,12 +336,14 @@ impl Plan {
                 ));
             }
             let mode = select(&tile);
-            if mode == NativeTileMode::Skip {
-                continue;
-            }
-            if seeded.insert(tile.primary_ifd) {
-                let level = rg_georef::resolve_pixel_grid(sources, inputs, tile.primary_ifd)?;
-                planner.seed_level(inputs, tile.primary_ifd, level);
+            if pixel {
+                if mode == NativeTileMode::Skip {
+                    continue;
+                }
+                if seeded.insert(tile.primary_ifd) {
+                    let level = rg_georef::resolve_pixel_grid(sources, inputs, tile.primary_ifd)?;
+                    planner.seed_level(inputs, tile.primary_ifd, level);
+                }
             }
             planner.push(inputs, tile, mode)?;
         }
@@ -359,21 +387,37 @@ impl Plan {
         arena_budget: usize,
         select: impl Fn(&NativeTileSpec) -> NativeTileMode,
     ) -> Result<Self, PlanError> {
-        if inputs.is_empty() {
-            return Err(PlanError::NoInputs);
+        #[cfg(feature = "pixel-grid")]
+        {
+            Self::build_selected_rows_inner(
+                sources,
+                inputs,
+                tiles,
+                band_rows,
+                format,
+                arena_budget,
+                false,
+                &select,
+            )
         }
-        let mut planner = NativeRowPlanner::new(sources, band_rows, format, arena_budget);
-        let mut ids = BTreeSet::new();
-        let mut keys = BTreeSet::new();
-        for &tile in tiles {
-            if !ids.insert(tile.tile_id) || !keys.insert(tile.coord()) {
-                return Err(PlanError::InvalidNativeTile(
-                    "duplicate tile ID or coordinates",
-                ));
+        #[cfg(not(feature = "pixel-grid"))]
+        {
+            if inputs.is_empty() {
+                return Err(PlanError::NoInputs);
             }
-            planner.push(inputs, tile, select(&tile))?;
+            let mut planner = NativeRowPlanner::new(sources, band_rows, format, arena_budget);
+            let mut ids = BTreeSet::new();
+            let mut keys = BTreeSet::new();
+            for &tile in tiles {
+                if !ids.insert(tile.tile_id) || !keys.insert(tile.coord()) {
+                    return Err(PlanError::InvalidNativeTile(
+                        "duplicate tile ID or coordinates",
+                    ));
+                }
+                planner.push(inputs, tile, select(&tile))?;
+            }
+            Ok(planner.finish())
         }
-        Ok(planner.finish())
     }
 
     /// Build a halo-expanded native stencil plan across all requested tiles and levels.

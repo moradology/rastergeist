@@ -103,6 +103,8 @@ export const SUBMIT = {
     .bytes(a.ir),
   nativeCameraRgb: (w, a) => w.u32(7).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
+  pixelCamera: (w, a) => w.u32(14).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
+    .bytes(a.ir),
   nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
   nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
   analysis: (w, a) => {
@@ -397,6 +399,7 @@ export class Abi {
   get supportsStencils() { return Boolean(this.x.rg_analysis_features?.() & 4); }
   get supportsContours() { return Boolean(this.x.rg_analysis_features?.() & 2); }
   get supportsZonalStats() { return Boolean(this.x.rg_analysis_features?.() & 1); }
+  get supportsPixelGrid() { return Boolean(this.x.rg_target_capabilities?.() & 2); }
   get supportsResidentLane() { return typeof this.x.rg_resident_lane === "function"; }
 
   /** Run one command; returns the parsed event records or throws `AbiError`. */
@@ -727,6 +730,15 @@ export class Abi {
   /** Exact `value @ cursor`, or null (outside the footprint / not resident). */
   inspect(x, y) {
     const { view, len } = this.one(cmd(20).f64(x).f64(y), EV.inspected);
+    if (!len) return null;
+    return {
+      scene: view.getUint32(0, true), rgb: view.getUint32(4, true) === 1,
+      values: Array.from({ length: 10 }, (_, i) => view.getFloat64(8 + 8 * i, true)),
+    };
+  }
+  /** Exact `value @ cursor` at canonical pixel-edge `(u, v)`, or null. Requires `pixel-grid` WASM. */
+  inspectPixel(u, v) {
+    const { view, len } = this.one(cmd(80).f64(u).f64(v), EV.inspected);
     if (!len) return null;
     return {
       scene: view.getUint32(0, true), rgb: view.getUint32(4, true) === 1,

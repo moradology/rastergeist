@@ -227,6 +227,7 @@ pub(super) fn transparent(opacity: f32) -> bool {
 /// `<= 0` invalidate the input, associated alpha un-premultiplies it, and the
 /// minimum opacity over all inputs hides the output when the displayed texel
 /// would be fully transparent.
+#[cfg_attr(feature = "pixel-grid", inline(never))]
 pub(super) fn evaluate_point_with(
     blocks: &impl BlockRows,
     frame: &mut Frame,
@@ -536,11 +537,11 @@ impl Engine {
             {
                 continue;
             }
-            let levels: Vec<u16> = match inputs[0].ifd {
-                IfdChoice::Fixed(i) => vec![i],
-                IfdChoice::Auto => (0..primary_cog.levels() as u16).collect(),
+            let (k_start, k_end) = match inputs[0].ifd {
+                IfdChoice::Fixed(i) => (i, i.saturating_add(1)),
+                IfdChoice::Auto => (0, primary_cog.levels() as u16),
             };
-            'level: for k in levels {
+            'level: for k in k_start..k_end {
                 let Ok(resolved) =
                     rg_georef::resolve_pixel_grid(self.sources.indices(), inputs, k)
                 else {

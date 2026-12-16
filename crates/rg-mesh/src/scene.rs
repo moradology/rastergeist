@@ -95,24 +95,7 @@ impl SceneMesh {
         vertices: Vec<MeshVertex>,
         indices: Vec<u16>,
     ) -> Self {
-        let mut bounds = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
-        for v in &vertices {
-            for (axis, hi) in v.off_hi.into_iter().enumerate() {
-                let d = v.offset()[axis];
-                bounds[axis] = bounds[axis].min(if f64::from(hi) > d {
-                    hi.next_down()
-                } else {
-                    hi
-                });
-                bounds[axis + 2] =
-                    bounds[axis + 2].max(if f64::from(hi) < d { hi.next_up() } else { hi });
-            }
-        }
+        let bounds = crate::mesh::vertex_bounds(&vertices);
         let key = GeometryKey::of(origin, &vertices, &indices);
         Self {
             origin,

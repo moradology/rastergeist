@@ -193,7 +193,14 @@ export declare function formatHashState(state: HashStateInput): string;
 // ----- Client -----
 
 export type RenderMode = "native" | "patches";
-export type RenderType = "nativeTiles3857" | "nativeMosaic3857" | "viewport3857" | "xyzTile" | "run";
+export type RenderType = "nativeTiles3857" | "nativeMosaic3857" | "pixelGrid2D" | "viewport3857" | "xyzTile" | "run";
+export type TargetGrid = "mercator" | "pixel";
+/** [left, top, right, bottom] in canonical Y-down source pixel-edge coordinates. */
+export type PixelBounds = [number, number, number, number];
+export interface TargetCameraOptions {
+  grid: TargetGrid;
+  bounds: Bounds3857 | PixelBounds;
+}
 
 export interface StyleOptions {
   /** Alias of `rampKind`; accepts names. */
@@ -384,6 +391,10 @@ export interface RenderOptions extends StyleOptions {
    * The default limits are 48 MiB of scratch and 16 scenes per batch. */
   overview?: boolean | { scratchCap?: number; maxBatchScenes?: number };
   composite?: CompositeSpec;
+  /** Target coordinate grid (`"mercator"` default, or `"pixel"` for PixelGrid2D). */
+  targetGrid?: TargetGrid;
+  /** Explicit target camera specification (alternative to `targetGrid` + `bounds`). */
+  camera?: TargetCameraOptions;
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
   /** Explicit worker message type (overrides `mode`). */
@@ -633,6 +644,7 @@ export interface GpuProfile {
 export interface Capabilities extends GpuProfile {
   zonalStats?: boolean;
   contours?: boolean;
+  pixelGrid?: boolean;
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
@@ -1047,6 +1059,7 @@ export declare class RastergeistClient {
   readonly supportsZonalStats: boolean;
   /** True when the loaded WASM module includes the spatial `stencils` feature. */
   readonly supportsStencils: boolean;
+  readonly supportsPixelGrid: boolean;
   zonalStats(options: ZonalOptions): Promise<ZonalStats>;
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
@@ -1056,6 +1069,11 @@ export declare class RastergeistClient {
    * `init`, `dispose` or a timeout.
    */
   inspect(x: number, y: number, opts?: InspectOptions): Promise<InspectResult | null>;
+  /**
+   * Value at a canonical PixelGrid2D source pixel-edge coordinate `(u, v)` from already-resident
+   * data (never fetches or renders). Requires a WASM build with the `pixel-grid` feature.
+   */
+  inspectPixelPoint(u: number, v: number, opts?: InspectOptions): Promise<InspectResult | null>;
   /**
    * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching
    * pixel blocks. Supersedes the active render. Rejects on HTTP/CORS/Range/TIFF errors or timeout,

@@ -328,6 +328,11 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             x: r.f64()?,
             y: r.f64()?,
         },
+        #[cfg(feature = "pixel-grid")]
+        80 => Cmd::InspectPixel {
+            u: r.f64()?,
+            v: r.f64()?,
+        },
         61 => Cmd::InspectSeries {
             x: r.f64()?,
             y: r.f64()?,
@@ -536,6 +541,7 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             vmax: r.f32()?,
             gamma: r.f32()?,
         },
+        #[cfg(not(feature = "pixel-grid"))]
         6 => Submit::NativeCamera {
             bindings: r.pairs()?,
             bounds: r.bounds()?,
@@ -553,6 +559,28 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             vmax: r.f32()?,
             gamma: r.f32()?,
         },
+        #[cfg(feature = "pixel-grid")]
+        k @ (6 | 14) => {
+            let (bindings, bounds, width, height, ir) =
+                (r.pairs()?, r.bounds()?, r.u32()?, r.u32()?, r.bytes()?);
+            if k == 6 {
+                Submit::NativeCamera {
+                    bindings,
+                    bounds,
+                    width,
+                    height,
+                    ir,
+                }
+            } else {
+                Submit::PixelCamera {
+                    bindings,
+                    bounds,
+                    width,
+                    height,
+                    ir,
+                }
+            }
+        }
         11 => Submit::PointSeries {
             bindings: r.pairs()?,
             counts: r.opt_words()?,
@@ -911,6 +939,10 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::Inspect { x, y } => {
             w.u32(20).f64(*x).f64(*y);
         }
+        #[cfg(feature = "pixel-grid")]
+        Cmd::InspectPixel { u, v } => {
+            w.u32(80).f64(*u).f64(*v);
+        }
         Cmd::SourceBounds(s) => {
             w.u32(21).u32(s.0);
         }
@@ -1246,6 +1278,21 @@ fn encode_submit_body(w: &mut Wr, s: &Submit) {
                 .u32(*width)
                 .u32(*height);
             w.rgb_ir(ir).f32(*vmin).f32(*vmax).f32(*gamma);
+        }
+        #[cfg(feature = "pixel-grid")]
+        Submit::PixelCamera {
+            bindings,
+            bounds,
+            width,
+            height,
+            ir,
+        } => {
+            w.u32(14)
+                .pairs(bindings)
+                .bounds(*bounds)
+                .u32(*width)
+                .u32(*height);
+            w.bytes(ir);
         }
         Submit::NativeMosaic {
             bindings,

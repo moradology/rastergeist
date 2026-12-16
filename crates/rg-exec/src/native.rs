@@ -400,6 +400,7 @@ impl NativeHistogram {
     /// Resume starts the suffix on a new strip boundary. An off-grid split
     /// changes the addition tree of the fixed-bin sum, even for identical
     /// masks. Sketch-only merges use integer partials and need no such guard.
+    #[cfg_attr(feature = "pixel-grid", inline(never))]
     pub(super) fn canonical_bands(
         tile: &NativeTileSpec,
         retained: &BTreeMap<u32, u32>,
@@ -417,6 +418,7 @@ impl NativeHistogram {
     }
 
     /// `groups[tile_id]` selects the cache layer for each tile's reduction.
+    #[cfg(not(feature = "pixel-grid"))]
     pub(super) fn grouped(
         mut masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],
@@ -462,6 +464,62 @@ impl NativeHistogram {
         }
     }
 
+    #[cfg(feature = "pixel-grid")]
+    pub(super) fn grouped(
+        masks: Vec<ClipMask>,
+        tiles: &[NativeTileSpec],
+        groups: Vec<usize>,
+        layers: BTreeMap<usize, LayerId>,
+        cache: &mut HistogramCache,
+        canonical: impl Fn(usize, &NativeTileSpec) -> bool,
+    ) -> Self {
+        Self::grouped_dyn(masks, tiles, groups, layers, cache, &canonical)
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    #[inline(never)]
+    fn grouped_dyn(
+        mut masks: Vec<ClipMask>,
+        tiles: &[NativeTileSpec],
+        groups: Vec<usize>,
+        layers: BTreeMap<usize, LayerId>,
+        cache: &mut HistogramCache,
+        canonical: &dyn Fn(usize, &NativeTileSpec) -> bool,
+    ) -> Self {
+        let mut sums = BTreeMap::new();
+        for &tile in tiles {
+            let group = groups[tile.tile_id as usize];
+            let key = tile.coord();
+            let mask = &mut masks[tile.tile_id as usize];
+            let canonical = matches!(mask, ClipMask::Empty) || canonical(group, &tile);
+            if (canonical || matches!(mask, ClipMask::Full))
+                && let Some(&id) = layers.get(&group)
+                && cache.tiles.contains_key(&(id, key))
+                && let Some(clip) = ClipKey::from_mask(mask)
+                && let Some(hit) = cache.hit((id, key), &clip)
+            {
+                sums.insert(
+                    (group, RowMajor(key)),
+                    TileReduction {
+                        cached: Some(hit),
+                        ..Default::default()
+                    },
+                );
+                *mask = ClipMask::Empty;
+            } else if !canonical {
+                sums.insert((group, RowMajor(key)), TileReduction::default());
+            }
+        }
+        Self {
+            masks,
+            shadows: Box::default(),
+            sums,
+            groups,
+            layers,
+            stale: false,
+        }
+    }
+
     pub(super) fn queue_stack(
         &mut self,
         tiles: &[NativeTileSpec],
@@ -474,6 +532,7 @@ impl NativeHistogram {
 
     /// Queue the resident tiles whose reduction the host will supply from its
     /// texture mirror (tiles with an empty or cached mask need none).
+    #[cfg(not(feature = "pixel-grid"))]
     pub(super) fn queue_shadows(
         &mut self,
         tiles: &[NativeTileSpec],
@@ -482,6 +541,29 @@ impl NativeHistogram {
         self.shadows.queue.extend(tiles.iter().copied().filter(|t| {
             !matches!(self.masks[t.tile_id as usize], ClipMask::Empty) && is_resident(t)
         }));
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    pub(super) fn queue_shadows(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        is_resident: impl Fn(&NativeTileSpec) -> bool,
+    ) {
+        self.queue_shadows_dyn(tiles, &is_resident);
+    }
+
+    #[cfg(feature = "pixel-grid")]
+    #[inline(never)]
+    fn queue_shadows_dyn(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        is_resident: &dyn Fn(&NativeTileSpec) -> bool,
+    ) {
+        for &t in tiles {
+            if !matches!(self.masks[t.tile_id as usize], ClipMask::Empty) && is_resident(&t) {
+                self.shadows.queue.push_back(t);
+            }
+        }
     }
 
     /// `[tile, first row, rows, width]` of the next host strip. One copy is

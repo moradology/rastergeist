@@ -27,6 +27,7 @@ pub(crate) struct PixelPlanCtx<'a> {
     pub arena_budget: usize,
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_pixel_target(
     ctx: &mut PixelPlanCtx<'_>,
@@ -46,6 +47,8 @@ pub(crate) fn plan_pixel_target(
     underlay_units: &mut usize,
 ) -> Result<Option<Plan>, PlanError> {
     let cap = ctx.residency.cap_or(ctx.native_gpu_bytes);
+    #[cfg(target_arch = "wasm32")]
+    let _ = have;
     let paged = cfg!(target_arch = "wasm32") || (ctx.ledger_residency && ctx.residency.is_paged());
     let layer = paged.then(|| {
         let primary = inputs.first().map(|i| i.source);
@@ -77,15 +80,6 @@ pub(crate) fn plan_pixel_target(
                     crate::page_table::PageTableGeometry::choose(log2, limits.max_texture).side();
                 let max_pages =
                     (page_budget / crate::page_pool::PoolGeometry::page_bytes(log2)) as usize;
-                let primary_id = inputs.first().ok_or(PlanError::NoInputs)?.source;
-                let base = ctx
-                    .sources
-                    .get(&primary_id)
-                    .ok_or(PlanError::MissingSource(primary_id))?
-                    .level(0)
-                    .ok_or(PlanError::InvalidIfd(primary_id, 0))?;
-                let base_dims = [base.width, base.height];
-
                 let mut rank = 0usize;
                 loop {
                     let (v, m, chosen_rank, total_levels) = rg_plan::plan_pixel_scene_from_rank(
@@ -99,23 +93,24 @@ pub(crate) fn plan_pixel_target(
                     let Some(scene) = m else {
                         break (v, None);
                     };
-                    match rg_plan::pixel_wanted_pages(
-                        &scene,
-                        camera,
-                        base_dims,
-                        page_size,
-                        window_side,
-                        max_pages,
-                        false,
-                    ) {
-                        Ok(_) => break (v, Some(scene)),
-                        Err(PlanError::GpuBudget) if chosen_rank + 1 < total_levels => {
-                            rank = chosen_rank + 1;
-                        }
-                        Err(err) => return Err(err),
+                    let rect = scene.rect;
+                    let nx = rect.x1.div_ceil(page_size).saturating_sub(rect.x0 / page_size);
+                    let ny = rect.y1.div_ceil(page_size).saturating_sub(rect.y0 / page_size);
+                    let fits = nx <= window_side
+                        && ny <= window_side
+                        && u64::from(nx) * u64::from(ny) <= max_pages as u64;
+                    if fits {
+                        break (v, Some(scene));
+                    } else if chosen_rank + 1 < total_levels {
+                        rank = chosen_rank + 1;
+                    } else {
+                        return Err(PlanError::GpuBudget);
                     }
                 }
             } else {
+                #[cfg(target_arch = "wasm32")]
+                unreachable!();
+                #[cfg(not(target_arch = "wasm32"))]
                 rg_plan::plan_pixel_scene_with_budget(
                     ctx.sources,
                     inputs,
@@ -175,6 +170,9 @@ pub(crate) fn plan_pixel_target(
                 });
                 Action::NativeView(plan.manifest)
             } else {
+                #[cfg(target_arch = "wasm32")]
+                unreachable!();
+                #[cfg(not(target_arch = "wasm32"))]
                 Action::PlannedGeometry(view.tiles.iter().cloned().map(|m| (0, m)).collect())
             };
             if let Some(levels) = rendered_levels {
@@ -250,33 +248,36 @@ pub(crate) fn plan_pixel_target(
                 )
             },
         );
-        if ctx.ledger_residency && ctx.page_readback {
+        if (ctx.ledger_residency && ctx.page_readback) || !ctx.ledger_residency {
+            let ledger = ctx.ledger_residency;
             hist.queue_shadows(&tiles, |t| {
                 retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
-            });
-        } else if !ctx.ledger_residency {
-            hist.queue_shadows(&tiles, |t| {
-                retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
-                    && resident.contains(&t.coord())
+                    && (ledger || resident.contains(&t.coord()))
             });
         }
         *native_hist = Some(hist);
     }
 
     ctx.native_stats.proj_points = view.proj_points;
-    ctx.native_stats.retained_rows = tiles
-        .iter()
-        .filter(|t| !resident.contains(&t.coord()))
-        .filter_map(|t| {
+    let mut retained_total = 0u64;
+    for t in &tiles {
+        if !resident.contains(&t.coord()) {
             let h = t.valid_rect.height();
-            let rows = *retained_rows.get(&t.tile_id)?;
-            (h > 1).then(|| u64::from(rows.min(h - 1)))
-        })
-        .sum();
+            if h > 1
+                && let Some(&rows) = retained_rows.get(&t.tile_id)
+            {
+                retained_total += u64::from(rows.min(h - 1));
+            }
+        }
+    }
+    ctx.native_stats.retained_rows = retained_total;
 
     let root_ifd = paged_tiles.as_ref().and_then(|p| p.root_ifd);
     if let Some(root) = root_ifd {
-        tiles.sort_by_key(|tile| tile.primary_ifd != root);
+        let (mut roots, rest): (Vec<_>, Vec<_>) =
+            tiles.into_iter().partition(|t| t.primary_ifd == root);
+        roots.extend(rest);
+        tiles = roots;
     }
 
     let plan = Plan::build_selected_pixel_rows(
