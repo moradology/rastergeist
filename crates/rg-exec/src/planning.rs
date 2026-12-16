@@ -1182,11 +1182,17 @@ impl Engine {
                             }
                         }
                         Ok(
-                            if raw_work.is_none() && *analytics && q.program.scalar().is_some() {
-                                stage.staged = Some(StagedView::Camera(view));
-                                None
-                            } else {
-                                Some(view)
+                            {
+                                #[cfg(feature = "stencils")]
+                                let scalar_analytics = q.program.is_scalar_analytics();
+                                #[cfg(not(feature = "stencils"))]
+                                let scalar_analytics = q.program.scalar().is_some();
+                                if raw_work.is_none() && *analytics && scalar_analytics {
+                                    stage.staged = Some(StagedView::Camera(view));
+                                    None
+                                } else {
+                                    Some(view)
+                                }
                             },
                         )
                     }),
@@ -1207,13 +1213,18 @@ impl Engine {
                         None => have.iter().copied().collect(),
                     };
                     self.native_stats.tiles_visible = tiles.len() as u64;
-                    if let (true, Some(program)) = (*analytics, q.program.scalar()) {
+                    #[cfg(feature = "stencils")]
+                    let run_camera_analytics = *analytics && q.program.is_scalar_analytics();
+                    #[cfg(not(feature = "stencils"))]
+                    let run_camera_analytics = *analytics && q.program.scalar().is_some();
+                    if run_camera_analytics {
                         // Underlay tiles get empty masks, so coarse units never count.
                         let mut masks =
                             view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
                         // Neither do tiles outside the view.
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
-                        let layer =
+                        #[cfg(feature = "stencils")]
+                        let layer = q.program.scalar().and_then(|program| {
                             masks
                                 .iter()
                                 .any(|m| !matches!(m, ClipMask::Empty))
@@ -1224,7 +1235,23 @@ impl Engine {
                                         q.output.histogram,
                                         self.cfg.streaming_band_rows,
                                     )
-                                });
+                                })
+                        });
+                        #[cfg(not(feature = "stencils"))]
+                        let layer = {
+                            let program = q.program.scalar().unwrap();
+                            masks
+                                .iter()
+                                .any(|m| !matches!(m, ClipMask::Empty))
+                                .then(|| {
+                                    self.histogram_cache.select(
+                                        &q.inputs,
+                                        program,
+                                        q.output.histogram,
+                                        self.cfg.streaming_band_rows,
+                                    )
+                                })
+                        };
                         let mut hist = NativeHistogram::grouped(
                             masks,
                             &tiles,

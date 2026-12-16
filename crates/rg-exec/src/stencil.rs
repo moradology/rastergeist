@@ -337,6 +337,31 @@ fn ensure_stage_row(
     Ok(())
 }
 
+/// Clip a computed stage row's validity to the physical raster extent `[0, raster_w)`
+/// so out-of-bounds halo cells outside the dataset never manufacture valid samples
+/// (e.g. via `is_valid(b0)` or nested `focal_mean(focal_mean(b0, 3), 3)`).
+#[inline]
+fn clip_row_to_raster_bounds(
+    x_start: i64,
+    raster_w: u32,
+    dst_vals: &mut [f32],
+    dst_valid: &mut [u8],
+) {
+    let out_w = dst_vals.len();
+    if x_start < 0 {
+        let left_oob = ((-x_start) as usize).min(out_w);
+        dst_vals[..left_oob].fill(0.0);
+        dst_valid[..left_oob].fill(0);
+    }
+    let x_end = x_start + out_w as i64;
+    if x_end > i64::from(raster_w) {
+        let valid_end = (i64::from(raster_w) - x_start).max(0) as usize;
+        let valid_end = valid_end.min(out_w);
+        dst_vals[valid_end..out_w].fill(0.0);
+        dst_valid[valid_end..out_w].fill(0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_stage_row(
     program: &SpatialProgram,
@@ -355,6 +380,16 @@ fn compute_stage_row(
     let out_halo = stage.required_halo as usize;
     let out_w = core.width() as usize + 2 * out_halo;
     let x_start = i64::from(core.x0) - i64::from(stage.required_halo);
+    let primary_w = ifd_dims.first().map_or(0, |&(w, _)| w);
+
+    // Rows outside the physical raster extent `[0, primary_ifd_height)` are unconditionally invalid
+    // for every stage (never manufacture valid pixels outside the dataset boundary).
+    if global_y < 0 || global_y >= i64::from(primary_ifd_height) {
+        let (dst_vals, dst_valid) = scratch.rings[stage_idx].row_mut(global_y);
+        dst_vals.fill(0.0);
+        dst_valid.fill(0);
+        return Ok(());
+    }
 
     match &stage.kind {
         StageKind::Pointwise {
@@ -442,6 +477,7 @@ fn compute_stage_row(
                 }
                 x += len;
             }
+            clip_row_to_raster_bounds(x_start, primary_w, dst_vals, dst_valid);
             Ok(())
         }
         StageKind::Stencil { op, input } => {
@@ -616,6 +652,7 @@ fn compute_stage_row(
             let (dst_vals, dst_valid) = scratch.rings[stage_idx].row_mut(global_y);
             nan_to_mask_plane(out_nan, dst_vals, dst_valid)
                 .map_err(|e| ExecError::Stencil(e.to_string()))?;
+            clip_row_to_raster_bounds(x_start, primary_w, dst_vals, dst_valid);
             Ok(())
         }
     }
@@ -737,6 +774,15 @@ fn row_work_cost(program: &SpatialProgram, core_width: u32) -> u64 {
 }
 
 impl Engine {
+    /// True when the active query has an in-progress resumable [`StencilCursor`] mid-strip.
+    #[inline]
+    pub fn has_active_stencil_cursor(&self) -> bool {
+        self.query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(|run| run.stencil_cursor.is_some())
+    }
+
     /// Start executing a ready `UnitKind::Stencil` unit by installing a resumable
     /// [`StencilCursor`] on `RunState`, then stepping it under `remaining`.
     pub(crate) fn start_stencil_unit(

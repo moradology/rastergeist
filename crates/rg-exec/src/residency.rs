@@ -760,7 +760,7 @@ impl ResidencyLedger {
     }
 
     /// Select layer identity for a spatial stencil program, invalidating derived pages
-    /// whenever the spatial program, its parameters, calibration, or output format change.
+    /// whenever the source bindings, spatial program, parameters, calibration, or output format change.
     #[cfg(feature = "stencils")]
     pub(crate) fn select_spatial_layer(
         &mut self,
@@ -768,19 +768,18 @@ impl ResidencyLedger {
         program: &Arc<rg_expr::SpatialProgram>,
         rgba: bool,
     ) {
-        self.tile_event();
-        if self.mode != Some(Mode::Single) {
-            self.generation.0 += 1;
-            self.mode = Some(Mode::Single);
+        self.select_mode(Mode::Single);
+        let keep = self.groups.ids.len() == 1
+            && self
+                .groups
+                .ids
+                .keys()
+                .any(|(key, slot)| slot.is_none() && key.as_ref() == inputs);
+        if !keep && self.pages.holds_layer() {
+            self.clear_layer();
+        }
+        if !keep {
             self.groups = BindingGroups::default();
-            self.pages.clear();
-            self.bands = Default::default();
-            self.page_outbox.clear();
-        } else {
-            let group_key = (Arc::<[InputBinding]>::from(inputs), None);
-            if !self.groups.ids.contains_key(&group_key) {
-                self.groups = BindingGroups::default();
-            }
         }
         let same = self.spatial_program.as_deref() == Some(program.as_ref())
             && self.programs.is_empty()

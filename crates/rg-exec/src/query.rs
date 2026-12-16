@@ -114,6 +114,15 @@ impl QueryProgram {
         }
     }
 
+    /// True for scalar programs (including spatial stencils) eligible for native viewport analytics.
+    #[cfg(feature = "stencils")]
+    pub(crate) fn is_scalar_analytics(&self) -> bool {
+        match self {
+            Self::Scalar(_) | Self::Composite { .. } | Self::Spatial(_) => true,
+            Self::Rgb { .. } | Self::SceneRgb { .. } => false,
+        }
+    }
+
     pub(crate) fn max_inputs(&self, scene: usize) -> usize {
         match self {
             Self::Scalar(p) => p.num_inputs() as usize,

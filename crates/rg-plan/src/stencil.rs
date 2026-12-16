@@ -76,8 +76,9 @@ pub fn estimate_stencil_scratch_bytes(program: &SpatialProgram, core_width: u32)
     for stage in program.stages() {
         let out_halo = usize::try_from(stage.required_halo).ok()?;
         let out_w = core_w.checked_add(out_halo.checked_mul(2)?)?;
-        // Per-stage output row buffer (f32 + u8 valid = 5 bytes/px).
-        total = total.checked_add(out_w.checked_mul(5)?)?;
+        let stage_ring_rows = out_halo.checked_mul(2)?.checked_add(1)?;
+        // Per-stage RowRing buffer: `5` bytes/px (`f32` value + `u8` validity) × `(2·required_halo + 1)` rows.
+        total = total.checked_add(out_w.checked_mul(stage_ring_rows)?.checked_mul(5)?)?;
 
         if let StageKind::Stencil { op, .. } = stage.kind {
             let r = usize::from(op.radius());
@@ -1342,6 +1343,34 @@ mod tests {
             }]
                 .needed_rows,
             6
+        );
+    }
+
+    #[test]
+    fn estimate_stencil_scratch_bytes_bounds_24_nested_tri_rings() {
+        let mut dag = SpatialDag::new();
+        let mut cur = dag.band(0);
+        for _ in 0..24 {
+            cur = dag.stencil(Stencil::Tri, cur);
+        }
+        let CompiledExpr::Spatial(prog) = dag.compile(cur).expect("24 nested TRI compiles") else {
+            panic!("expected spatial program");
+        };
+        let core_w = 64u32;
+        let estimated = estimate_stencil_scratch_bytes(&prog, core_w).expect("no overflow");
+        let actual_ring_bytes: usize = prog
+            .stages()
+            .iter()
+            .map(|stage| {
+                let h = stage.required_halo as usize;
+                let w = core_w as usize + 2 * h;
+                let rows = 2 * h + 1;
+                w * rows * 5
+            })
+            .sum();
+        assert!(
+            estimated >= actual_ring_bytes,
+            "estimate ({estimated}) must be >= actual RowRing bytes ({actual_ring_bytes}) for 24 nested TRI stages"
         );
     }
 }

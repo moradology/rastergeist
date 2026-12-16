@@ -52,8 +52,9 @@ function windowToRadius(diameter, name) {
 }
 
 function validateLooks(looks, name) {
-  if (typeof looks !== "number" || !Number.isFinite(looks) || looks <= 0) {
-    throw new Error(`${name} looks must be finite and positive`);
+  const f32 = typeof looks === "number" ? Math.fround(looks) : NaN;
+  if (!Number.isFinite(looks) || looks <= 0 || !Number.isFinite(f32) || f32 <= 0) {
+    throw new Error(`${name} looks must be finite and positive in f32`);
   }
   return looks;
 }
@@ -90,9 +91,11 @@ export class ExprRef {
 export class ExprBuilder {
   constructor() {
     this.nodes = [];
+    this._hasSpatial = false;
   }
   _push(node) {
     const id = this.nodes.length;
+    if (node[0] >= SPATIAL_TAG.FOCAL_MEAN) this._hasSpatial = true;
     this.nodes.push(node);
     return new ExprRef(this, id);
   }
@@ -149,8 +152,7 @@ export class ExprBuilder {
       out.push(f32u8[0], f32u8[1], f32u8[2], f32u8[3]);
     };
 
-    const isSpatial = this.nodes.some((n) => n[0] >= SPATIAL_TAG.FOCAL_MEAN);
-    if (isSpatial) {
+    if (this._hasSpatial) {
       pushU16(0);
       pushU8(SPATIAL_WIRE_VERSION);
     }
@@ -188,7 +190,7 @@ export class ExprBuilder {
  */
 export function compileFormula(src, env) {
   const tokens = [];
-  const re = /\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([+\-*/(),<>]))/y;
+  const re = /\s*(?:(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|([+\-*/(),<>]))/y;
   let pos = 0;
   while (pos < src.length) {
     re.lastIndex = pos;

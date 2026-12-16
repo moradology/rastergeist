@@ -55,7 +55,7 @@ function makeEngine(t, wasm) {
 }
 
 test("JS formula and fluent builder encode pointwise unchanged and spatial with v1 envelope", () => {
-  // 1. Pure pointwise formula MUST NOT emit the 0u16 spatial envelope.
+  // 1. Pure pointwise formula MUST NOT emit the 0u16 spatial envelope and matches frozen legacy golden.
   const pw = compileFormula("nir - red", { nir: 0, red: 1 });
   const pwView = new DataView(pw.buffer, pw.byteOffset, pw.byteLength);
   assert.notEqual(pwView.getUint16(0, true), 0, "pointwise IR must use legacy nonzero node count");
@@ -63,6 +63,15 @@ test("JS formula and fluent builder encode pointwise unchanged and spatial with 
   const bPw = new ExprBuilder();
   bPw.band(0).sub(bPw.band(1));
   assert.deepEqual(pw, bPw.encode(), "pointwise formula and fluent IR must be byte-identical");
+
+  // Frozen legacy pointwise bytecode golden for `nir - red` (3 nodes: BAND(0,1,0), BAND(1,1,0), SUB(0,1)).
+  const FROZEN_SUB_GOLDEN = new Uint8Array([
+    3, 0,
+    0, 0, 0, 0, 128, 63, 0, 0, 0, 0,
+    0, 1, 0, 0, 128, 63, 0, 0, 0, 0,
+    3, 0, 0, 1, 0,
+  ]);
+  assert.deepEqual(pw, FROZEN_SUB_GOLDEN, "legacy pointwise IR bytes must remain frozen");
 
   // 2. All 11 stencil ops emit the exact spatial envelope: u16(0), u8(1), u16(count).
   const cases = [
@@ -104,6 +113,12 @@ test("JS formula and fluent builder encode pointwise unchanged and spatial with 
   assert.throws(() => compileFormula("focal_mean(b0, 131)", { b0: 0 }), /exceeds maximum/);
   assert.throws(() => compileFormula("lee(b0, 5, 0)", { b0: 0 }), /positive/);
   assert.throws(() => compileFormula("gamma_map(b0, 5, -2)", { b0: 0 }), /positive/);
+  assert.throws(() => compileFormula("lee(b0, 5, 1e-50)", { b0: 0 }), /positive/);
+  assert.throws(() => compileFormula("lee(b0, 5, 1e40)", { b0: 0 }), /positive/);
+  assert.throws(() => compileFormula("gamma_map(b0, 5, 1e-50)", { b0: 0 }), /positive/);
+  assert.throws(() => compileFormula("gamma_map(b0, 5, 1e40)", { b0: 0 }), /positive/);
+  assert.throws(() => new ExprBuilder().band(0).lee(5, 1e-50), /positive/);
+  assert.throws(() => new ExprBuilder().band(0).gammaMap(5, 1e40), /positive/);
   assert.throws(() => compileFormula("focal_mean(b0, b0)", { b0: 0 }), /constant/);
 });
 
@@ -304,13 +319,78 @@ test("stencils WASM capability, malformed IR rejection, and streamed numeric ora
     }
   }
 
-  // (e) lee(b0, 3, 4) and gamma_map(b0, 3, 4) produce valid finite filtered values across the 4-tile seam
-  for (const formula of ["lee(b0, 3, 4)", "gamma_map(b0, 3, 4)", "slope(b0)"]) {
-    const { grid, valid } = runNativeCamera(compileFormula(formula, { b0: 0 }));
+  // (e) Exact numeric JS oracles for lee(b0, 3, 4) and gamma_map(b0, 3, 4) across the 4-tile seam
+  function windowMoments(cx, cy) {
+    let sum = 0;
+    const vals = [];
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const v = valAt(cx + dx, cy + dy);
+        vals.push(v);
+        sum += v;
+      }
+    }
+    const mean = sum / vals.length;
+    let varSum = 0;
+    for (const v of vals) varSum += (v - mean) * (v - mean);
+    return { mean, variance: varSum / vals.length };
+  }
+  function leeOracle(center, mean, variance, looks) {
+    if (mean === 0 || variance <= 0) return mean;
+    const cu2 = 1 / looks;
+    const ci2 = variance / (mean * mean);
+    if (ci2 <= cu2) return mean;
+    const w = Math.max(0, Math.min(1, 1 - cu2 / ci2));
+    return mean * (1 - w) + center * w;
+  }
+  function gammaMapOracle(center, mean, variance, looks) {
+    if (mean <= 0 || variance <= 0) return mean;
+    const cu2 = 1 / looks;
+    const cmax2 = 2 * cu2;
+    const ci2 = variance / (mean * mean);
+    if (ci2 <= cu2) return mean;
+    if (ci2 >= cmax2) return center;
+    const alpha = (1 + cu2) / (ci2 - cu2);
+    const b = alpha - looks - 1;
+    const disc = b * b * mean * mean + 4 * alpha * looks * mean * center;
+    if (disc < 0) return mean;
+    return (b * mean + Math.sqrt(disc)) / (2 * alpha);
+  }
+
+  {
+    const { grid, valid } = runNativeCamera(compileFormula("lee(b0, 3, 4)", { b0: 0 }));
     for (let y = 62; y < 66; y++) {
       for (let x = 62; x < 66; x++) {
-        assert.equal(valid[y * 128 + x], 1, `${formula} invalid at (${x},${y})`);
-        assert.ok(Number.isFinite(grid[y * 128 + x]), `${formula} non-finite at (${x},${y})`);
+        assert.equal(valid[y * 128 + x], 1, `lee invalid at (${x},${y})`);
+        const { mean, variance } = windowMoments(x, y);
+        const expected = Math.fround(leeOracle(valAt(x, y), mean, variance, 4));
+        assert.ok(
+          Math.abs(grid[y * 128 + x] - expected) <= 1e-4,
+          `lee mismatch at (${x},${y}): got ${grid[y * 128 + x]}, expected ${expected}`,
+        );
+      }
+    }
+  }
+  {
+    const { grid, valid } = runNativeCamera(compileFormula("gamma_map(b0, 3, 4)", { b0: 0 }));
+    for (let y = 62; y < 66; y++) {
+      for (let x = 62; x < 66; x++) {
+        assert.equal(valid[y * 128 + x], 1, `gamma_map invalid at (${x},${y})`);
+        const { mean, variance } = windowMoments(x, y);
+        const expected = Math.fround(gammaMapOracle(valAt(x, y), mean, variance, 4));
+        assert.ok(
+          Math.abs(grid[y * 128 + x] - expected) <= 1e-4,
+          `gamma_map mismatch at (${x},${y}): got ${grid[y * 128 + x]}, expected ${expected}`,
+        );
+      }
+    }
+  }
+  {
+    const { grid, valid } = runNativeCamera(compileFormula("slope(b0)", { b0: 0 }));
+    for (let y = 62; y < 66; y++) {
+      for (let x = 62; x < 66; x++) {
+        assert.equal(valid[y * 128 + x], 1, `slope invalid at (${x},${y})`);
+        assert.ok(Number.isFinite(grid[y * 128 + x]), `slope non-finite at (${x},${y})`);
       }
     }
   }
