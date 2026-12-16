@@ -357,6 +357,8 @@ pub(super) fn evaluate_point_with(
             hit.rgb = Some(channels);
             hit.rgba = Some(px);
         }
+        #[cfg(feature = "stencils")]
+        QueryProgram::Spatial(_) => {}
     }
     hit.contributors = u16::from(hit.valid);
     hit

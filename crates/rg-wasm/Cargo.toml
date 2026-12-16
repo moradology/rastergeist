@@ -13,6 +13,7 @@ format-virtual-zarr = ["rg-session/format-virtual-zarr"]
 default = []
 zonal-stats = ["rg-session/zonal-stats"]
 contours = ["rg-session/contours"]
+stencils = ["rg-session/stencils"]
 
 [dependencies]
 rg-core.workspace = true

@@ -96,6 +96,8 @@ pub(crate) struct ResidencyLedger {
     pub(super) priority: Option<crate::cache::TilePriority>,
     /// Identity of the layer the resident textures were generated for.
     programs: Vec<Program>,
+    #[cfg(feature = "stencils")]
+    spatial_program: Option<Arc<rg_expr::SpatialProgram>>,
     stretch: Option<[u32; 7]>,
     rgba: bool,
     groups: BindingGroups,
@@ -722,6 +724,16 @@ impl ResidencyLedger {
                 .iter()
                 .zip(programs)
                 .all(|(a, b)| a.same_bytecode(b))
+            && {
+                #[cfg(feature = "stencils")]
+                {
+                    self.spatial_program.is_none()
+                }
+                #[cfg(not(feature = "stencils"))]
+                {
+                    true
+                }
+            }
             && self.stretch == bits
             && self.rgba == rgba;
         if !same {
@@ -739,7 +751,57 @@ impl ResidencyLedger {
             }
         }
         self.programs = programs.to_vec();
+        #[cfg(feature = "stencils")]
+        {
+            self.spatial_program = None;
+        }
         self.stretch = bits;
+        self.rgba = rgba;
+    }
+
+    /// Select layer identity for a spatial stencil program, invalidating derived pages
+    /// whenever the source bindings, spatial program, parameters, calibration, or output format change.
+    #[cfg(feature = "stencils")]
+    pub(crate) fn select_spatial_layer(
+        &mut self,
+        inputs: &[InputBinding],
+        program: &Arc<rg_expr::SpatialProgram>,
+        rgba: bool,
+    ) {
+        self.select_mode(Mode::Single);
+        let keep = self.groups.ids.len() == 1
+            && self
+                .groups
+                .ids
+                .keys()
+                .any(|(key, slot)| slot.is_none() && key.as_ref() == inputs);
+        if !keep && self.pages.holds_layer() {
+            self.clear_layer();
+        }
+        if !keep {
+            self.groups = BindingGroups::default();
+        }
+        let same = self.spatial_program.as_deref() == Some(program.as_ref())
+            && self.programs.is_empty()
+            && self.stretch.is_none()
+            && self.rgba == rgba;
+        if !same {
+            self.generation.0 += 1;
+            let any = self.pages.has_pages();
+            self.pages.drop_pages();
+            if any
+                && !self
+                    .page_outbox
+                    .iter()
+                    .any(|c| matches!(c, PageCmd::ClearLayer))
+            {
+                self.page_outbox.clear();
+                self.page_outbox.push(PageCmd::DropPages);
+            }
+        }
+        self.programs.clear();
+        self.spatial_program = Some(Arc::clone(program));
+        self.stretch = None;
         self.rgba = rgba;
     }
 

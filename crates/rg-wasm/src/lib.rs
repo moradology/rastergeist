@@ -1024,11 +1024,14 @@ mod tests {
     }
 }
 
-/// Optional ABI 6 extensions. Bit 0 enables zonal statistics, bit 1 vector extraction.
-#[cfg(any(feature = "zonal-stats", feature = "contours"))]
+/// Optional ABI 6 extensions. Bit 0 enables zonal statistics, bit 1 vector extraction,
+/// bit 2 spatial stencils.
+#[cfg(any(feature = "zonal-stats", feature = "contours", feature = "stencils"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_analysis_features() -> u32 {
-    u32::from(cfg!(feature = "zonal-stats")) | (u32::from(cfg!(feature = "contours")) << 1)
+    u32::from(cfg!(feature = "zonal-stats"))
+        | (u32::from(cfg!(feature = "contours")) << 1)
+        | (u32::from(cfg!(feature = "stencils")) << 2)
 }
 
 /// Bit 0: bounded whole GET records.

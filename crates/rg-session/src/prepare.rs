@@ -28,6 +28,13 @@ pub(crate) enum Prepared {
     #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     Analysis(Box<rg_exec::analysis::AnalysisSpec>),
     Window(Box<QuerySpec>),
+    #[cfg(feature = "stencils")]
+    WindowSpatial {
+        inputs: Vec<InputBinding>,
+        window: Rect,
+        program: Box<rg_expr::SpatialProgram>,
+        output: OutputSpec,
+    },
     Rgb {
         inputs: Vec<InputBinding>,
         window: Rect,
@@ -40,6 +47,14 @@ pub(crate) enum Prepared {
         inputs: Vec<InputBinding>,
         camera: Camera3857,
         program: Program,
+        have: Vec<TileCoord>,
+        histogram: Histogram,
+    },
+    #[cfg(feature = "stencils")]
+    CameraSpatial {
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Box<rg_expr::SpatialProgram>,
         have: Vec<TileCoord>,
         histogram: Histogram,
     },
@@ -350,24 +365,63 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             if ir.is_empty() {
                 return Err("empty expression IR".into());
             }
-            let program = compile_prefixed(&ir)?;
-            let n_in = program.num_inputs() as u32;
-            let ids: Vec<u32> = match sources {
-                Some(ids) => {
-                    if (num_inputs as usize).min(ids.len()) < n_in as usize {
-                        return Err(format!(
-                            "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
-                        ));
+            #[cfg(feature = "stencils")]
+            {
+                let compiled = rg_expr::CompiledExpr::compile_ir(&ir)
+                    .map_err(|e| format!("IR compile error: {e}"))?;
+                let n_in = compiled.num_inputs() as u32;
+                let ids: Vec<u32> = match sources {
+                    Some(ids) => {
+                        if (num_inputs as usize).min(ids.len()) < n_in as usize {
+                            return Err(format!(
+                                "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
+                            ));
+                        }
+                        ids.into_iter().take(num_inputs as usize).collect()
                     }
-                    ids.into_iter().take(num_inputs as usize).collect()
+                    None => (0..num_inputs.max(n_in)).collect(),
+                };
+                let inputs = ids
+                    .into_iter()
+                    .map(|s| InputBinding::fixed(SourceId(s), ifd as u16, 0))
+                    .collect();
+                match compiled {
+                    rg_expr::CompiledExpr::Pointwise(program) => {
+                        Ok(window_spec(inputs, window, program, (vmin, vmax, ramp)))
+                    }
+                    rg_expr::CompiledExpr::Spatial(program) => Ok(Prepared::WindowSpatial {
+                        inputs,
+                        window: rect(window),
+                        program,
+                        output: OutputSpec {
+                            format: PixelFormat::Rgba8,
+                            ramp: Some(pick_ramp(ramp, vmin, vmax)),
+                            histogram: Some((vmin, vmax, 32)),
+                        },
+                    }),
                 }
-                None => (0..num_inputs.max(n_in)).collect(),
-            };
-            let inputs = ids
-                .into_iter()
-                .map(|s| InputBinding::fixed(SourceId(s), ifd as u16, 0))
-                .collect();
-            Ok(window_spec(inputs, window, program, (vmin, vmax, ramp)))
+            }
+            #[cfg(not(feature = "stencils"))]
+            {
+                let program = compile_prefixed(&ir)?;
+                let n_in = program.num_inputs() as u32;
+                let ids: Vec<u32> = match sources {
+                    Some(ids) => {
+                        if (num_inputs as usize).min(ids.len()) < n_in as usize {
+                            return Err(format!(
+                                "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
+                            ));
+                        }
+                        ids.into_iter().take(num_inputs as usize).collect()
+                    }
+                    None => (0..num_inputs.max(n_in)).collect(),
+                };
+                let inputs = ids
+                    .into_iter()
+                    .map(|s| InputBinding::fixed(SourceId(s), ifd as u16, 0))
+                    .collect();
+                Ok(window_spec(inputs, window, program, (vmin, vmax, ramp)))
+            }
         }
         Submit::Ndvi {
             src_a,
@@ -499,22 +553,55 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize || ir.is_empty() {
                 return Err("invalid native bindings or expression".into());
             }
-            let program = match Program::compile_ir(&ir) {
-                Ok(p) if p.num_inputs() as usize <= pairs.len() => p,
-                Ok(_) => return Err("IR reads an unbound input".into()),
-                Err(e) => return Err(e.to_string()),
-            };
-            Ok(Prepared::Camera {
-                inputs: bindings(&pairs)?,
-                camera: Camera3857 {
+            #[cfg(feature = "stencils")]
+            {
+                let compiled = match rg_expr::CompiledExpr::compile_ir(&ir) {
+                    Ok(c) if c.num_inputs() as usize <= pairs.len() => c,
+                    Ok(_) => return Err("IR reads an unbound input".into()),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let inputs = bindings(&pairs)?;
+                let camera = Camera3857 {
                     bounds,
                     width,
                     height,
-                },
-                program,
-                have: Vec::new(),
-                histogram: ctx.native_histogram,
-            })
+                };
+                match compiled {
+                    rg_expr::CompiledExpr::Pointwise(program) => Ok(Prepared::Camera {
+                        inputs,
+                        camera,
+                        program,
+                        have: Vec::new(),
+                        histogram: ctx.native_histogram,
+                    }),
+                    rg_expr::CompiledExpr::Spatial(program) => Ok(Prepared::CameraSpatial {
+                        inputs,
+                        camera,
+                        program,
+                        have: Vec::new(),
+                        histogram: ctx.native_histogram,
+                    }),
+                }
+            }
+            #[cfg(not(feature = "stencils"))]
+            {
+                let program = match Program::compile_ir(&ir) {
+                    Ok(p) if p.num_inputs() as usize <= pairs.len() => p,
+                    Ok(_) => return Err("IR reads an unbound input".into()),
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok(Prepared::Camera {
+                    inputs: bindings(&pairs)?,
+                    camera: Camera3857 {
+                        bounds,
+                        width,
+                        height,
+                    },
+                    program,
+                    have: Vec::new(),
+                    histogram: ctx.native_histogram,
+                })
+            }
         }
         Submit::NativeCameraRgb {
             bindings: pairs,

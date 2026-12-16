@@ -11,6 +11,7 @@ default = []
 zonal-stats = ["rg-kernel/zonal-stats"]
 contours = ["rg-kernel/contours"]
 pixel-grid = ["rg-georef/pixel-grid", "rg-plan/pixel-grid"]
+stencils = ["rg-expr/stencils", "rg-georef/stencils", "rg-kernel/stencils", "rg-plan/stencils"]
 
 [dependencies]
 rg-decode.workspace = true

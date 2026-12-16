@@ -1087,18 +1087,43 @@ impl Engine {
                                 Action::GpuLayer(plan.manifest)
                             } else {
                                 if self.cfg.gpu_expr {
-                                    let stretch = match &q.program {
-                                        QueryProgram::Rgb { stretch, .. } => Some(stretch),
-                                        _ => None,
-                                    };
-                                    self.residency.select_layer(
-                                        false,
-                                        &q.inputs,
-                                        q.program.programs(),
-                                        stretch,
-                                        q.output.format == PixelFormat::Rgba8,
-                                    );
-                                    q.residency_gen = self.residency.generation();
+                                    #[cfg(feature = "stencils")]
+                                    if let QueryProgram::Spatial(sp) = &q.program {
+                                        self.residency.select_spatial_layer(
+                                            &q.inputs,
+                                            sp,
+                                            q.output.format == PixelFormat::Rgba8,
+                                        );
+                                        q.residency_gen = self.residency.generation();
+                                    } else {
+                                        let stretch = match &q.program {
+                                            QueryProgram::Rgb { stretch, .. } => Some(stretch),
+                                            _ => None,
+                                        };
+                                        self.residency.select_layer(
+                                            false,
+                                            &q.inputs,
+                                            q.program.programs(),
+                                            stretch,
+                                            q.output.format == PixelFormat::Rgba8,
+                                        );
+                                        q.residency_gen = self.residency.generation();
+                                    }
+                                    #[cfg(not(feature = "stencils"))]
+                                    {
+                                        let stretch = match &q.program {
+                                            QueryProgram::Rgb { stretch, .. } => Some(stretch),
+                                            _ => None,
+                                        };
+                                        self.residency.select_layer(
+                                            false,
+                                            &q.inputs,
+                                            q.program.programs(),
+                                            stretch,
+                                            q.output.format == PixelFormat::Rgba8,
+                                        );
+                                        q.residency_gen = self.residency.generation();
+                                    }
                                 }
                                 let group = self.residency.group(&q.inputs);
                                 let plan = self
@@ -1157,11 +1182,17 @@ impl Engine {
                             }
                         }
                         Ok(
-                            if raw_work.is_none() && *analytics && q.program.scalar().is_some() {
-                                stage.staged = Some(StagedView::Camera(view));
-                                None
-                            } else {
-                                Some(view)
+                            {
+                                #[cfg(feature = "stencils")]
+                                let scalar_analytics = q.program.is_scalar_analytics();
+                                #[cfg(not(feature = "stencils"))]
+                                let scalar_analytics = q.program.scalar().is_some();
+                                if raw_work.is_none() && *analytics && scalar_analytics {
+                                    stage.staged = Some(StagedView::Camera(view));
+                                    None
+                                } else {
+                                    Some(view)
+                                }
                             },
                         )
                     }),
@@ -1182,13 +1213,18 @@ impl Engine {
                         None => have.iter().copied().collect(),
                     };
                     self.native_stats.tiles_visible = tiles.len() as u64;
-                    if let (true, Some(program)) = (*analytics, q.program.scalar()) {
+                    #[cfg(feature = "stencils")]
+                    let run_camera_analytics = *analytics && q.program.is_scalar_analytics();
+                    #[cfg(not(feature = "stencils"))]
+                    let run_camera_analytics = *analytics && q.program.scalar().is_some();
+                    if run_camera_analytics {
                         // Underlay tiles get empty masks, so coarse units never count.
                         let mut masks =
                             view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
                         // Neither do tiles outside the view.
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
-                        let layer =
+                        #[cfg(feature = "stencils")]
+                        let layer = q.program.scalar().and_then(|program| {
                             masks
                                 .iter()
                                 .any(|m| !matches!(m, ClipMask::Empty))
@@ -1199,7 +1235,23 @@ impl Engine {
                                         q.output.histogram,
                                         self.cfg.streaming_band_rows,
                                     )
-                                });
+                                })
+                        });
+                        #[cfg(not(feature = "stencils"))]
+                        let layer = {
+                            let program = q.program.scalar().unwrap();
+                            masks
+                                .iter()
+                                .any(|m| !matches!(m, ClipMask::Empty))
+                                .then(|| {
+                                    self.histogram_cache.select(
+                                        &q.inputs,
+                                        program,
+                                        q.output.histogram,
+                                        self.cfg.streaming_band_rows,
+                                    )
+                                })
+                        };
                         let mut hist = NativeHistogram::grouped(
                             masks,
                             &tiles,
@@ -1273,22 +1325,51 @@ impl Engine {
                         }
                         planner.finish()
                     } else {
-                        Plan::build_selected_native_rows(
-                            self.sources.indices(),
-                            &q.inputs,
-                            &tiles,
-                            self.cfg.streaming_band_rows,
-                            q.output.format,
-                            self.arena.budget(),
-                            |t| {
-                                camera_tile_mode(
-                                    t,
-                                    resident.contains(&t.coord()),
+                        #[cfg(feature = "stencils")]
+                        let spatial_plan = if let QueryProgram::Spatial(sp) = &q.program {
+                            acceleration = Some((PruneReport::default(), None));
+                            let mut planner = rg_plan::NativeRowPlanner::new(
+                                self.sources.indices(),
+                                self.cfg.streaming_band_rows,
+                                q.output.format,
+                                self.arena.budget(),
+                            );
+                            for tile in &tiles {
+                                let mode = camera_tile_mode(
+                                    tile,
+                                    resident.contains(&tile.coord()),
                                     retained,
                                     native_hist.as_ref(),
-                                )
-                            },
-                        )?
+                                );
+                                planner.push_stencil(&q.inputs, sp, *tile, mode)?;
+                            }
+                            Some(planner.finish())
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "stencils"))]
+                        let spatial_plan: Option<Plan> = None;
+
+                        if let Some(p) = spatial_plan {
+                            p
+                        } else {
+                            Plan::build_selected_native_rows(
+                                self.sources.indices(),
+                                &q.inputs,
+                                &tiles,
+                                self.cfg.streaming_band_rows,
+                                q.output.format,
+                                self.arena.budget(),
+                                |t| {
+                                    camera_tile_mode(
+                                        t,
+                                        resident.contains(&t.coord()),
+                                        retained,
+                                        native_hist.as_ref(),
+                                    )
+                                },
+                            )?
+                        }
                     };
                     underlay_units = plan
                         .units
@@ -1361,6 +1442,41 @@ impl Engine {
                     });
                 }
                 self.native_stats.tiles_visible = tiles.len() as u64;
+                #[cfg(feature = "stencils")]
+                let plan = if let QueryProgram::Spatial(sp) = &q.program {
+                    acceleration = Some((PruneReport::default(), None));
+                    let have_set: BTreeSet<TileCoord> = have.iter().copied().collect();
+                    let mut planner = rg_plan::NativeRowPlanner::new(
+                        self.sources.indices(),
+                        *band_rows,
+                        q.output.format,
+                        self.arena.budget(),
+                    );
+                    let mut res = Ok(());
+                    for tile in tiles.iter() {
+                        let mode = if have_set.contains(&tile.coord()) {
+                            NativeTileMode::Skip
+                        } else {
+                            NativeTileMode::Display
+                        };
+                        if let Err(err) = planner.push_stencil(&q.inputs, sp, *tile, mode) {
+                            res = Err(err);
+                            break;
+                        }
+                    }
+                    res.map(|()| planner.finish())
+                } else {
+                    Plan::build_native_rows(
+                        self.sources.indices(),
+                        &q.inputs,
+                        tiles,
+                        have,
+                        *band_rows,
+                        q.output.format,
+                        self.arena.budget(),
+                    )
+                };
+                #[cfg(not(feature = "stencils"))]
                 let plan = Plan::build_native_rows(
                     self.sources.indices(),
                     &q.inputs,
@@ -1726,22 +1842,60 @@ impl Engine {
             Target::Window {
                 window,
                 reproj: None,
-            } => q
-                .inputs
-                .iter()
-                .map(InputBinding::resolved)
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|inputs| {
-                    Plan::build_with_format(
-                        self.sources.indices(),
-                        &inputs,
-                        *window,
-                        self.cfg.streaming_band_rows,
-                        q.output.format,
-                        self.arena.budget(),
-                    )
-                })
-                .map(Some),
+            } => {
+                #[cfg(feature = "stencils")]
+                if let QueryProgram::Spatial(sp) = &q.program {
+                    acceleration = Some((PruneReport::default(), None));
+                    q.inputs
+                        .iter()
+                        .map(InputBinding::resolved)
+                        .collect::<Result<Vec<_>, _>>()
+                        .and_then(|inputs| {
+                            Plan::build_stencil_rows(
+                                self.sources.indices(),
+                                &inputs,
+                                sp,
+                                *window,
+                                self.cfg.streaming_band_rows,
+                                q.output.format,
+                                self.arena.budget(),
+                            )
+                        })
+                        .map(Some)
+                } else {
+                    q.inputs
+                        .iter()
+                        .map(InputBinding::resolved)
+                        .collect::<Result<Vec<_>, _>>()
+                        .and_then(|inputs| {
+                            Plan::build_with_format(
+                                self.sources.indices(),
+                                &inputs,
+                                *window,
+                                self.cfg.streaming_band_rows,
+                                q.output.format,
+                                self.arena.budget(),
+                            )
+                        })
+                        .map(Some)
+                }
+                #[cfg(not(feature = "stencils"))]
+                q.inputs
+                    .iter()
+                    .map(InputBinding::resolved)
+                    .collect::<Result<Vec<_>, _>>()
+                    .and_then(|inputs| {
+                        Plan::build_with_format(
+                            self.sources.indices(),
+                            &inputs,
+                            *window,
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            self.arena.budget(),
+                        )
+                    })
+                    .map(Some)
+            }
         };
         let plan_res = plan_res.and_then(|plan| {
             plan.map(|mut plan| {
