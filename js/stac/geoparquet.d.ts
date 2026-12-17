@@ -55,7 +55,9 @@ export interface GeoParquetOptions {
   /**
    * Access scope (`createRequestContext`). Closing it clears the footer cache and aborts and
    * refuses searches; protected manifests and partitions bypass the HTTP cache and never
-   * appear in error messages.
+   * appear in error messages. Its routes sign manifest (`"parquet-manifest"`) and partition
+   * (`"parquet-range"`) reads before `fetchImpl`; an auth denial or route rejection stops the
+   * search without consulting `fallbackBackend`.
    */
   requests?: RequestScope;
 }

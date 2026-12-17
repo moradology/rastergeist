@@ -3877,6 +3877,43 @@ describe("RequestContext binding", () => {
     assert.equal(h.workers.length, 1);
   });
 
+  test("each worker incarnation gets its own request broker; a replaced worker's calls are ignored", async (t) => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    let signs = 0;
+    const requests = createRequestContext({ routes: [{ id: "tenant", origin: "https://example.test",
+      transformRequest: (r) => { signs++; return { headers: { "x-sig": String(r.attempt) } }; } }] });
+    const h = setup(t, { layer: { requests } });
+    const first = h.init.requestPort;
+    assert.ok(first instanceof MessagePort);
+    assert.equal(h.init.workerGen, 1);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.layer.onRemove(h.map, h.gl);
+    h.gl.restoreContext();
+    h.layer.onAdd(h.map, h.gl);
+    const second = h.workers.at(-1).of("init").at(-1);
+    assert.equal(second.workerGen, 2);
+    assert.notEqual(second.requestPort, first);
+    const replies = [];
+    const ask = (port, workerGen) => {
+      port.onmessage = ({ data }) => replies.push([workerGen, data.type]);
+      port.postMessage({ type: "prepare", routeId: "tenant", key: { scopeId: requests.scopeId, workerGen, requestId: 1, fetchId: "1", attempt: 0 },
+        request: { kind: "raster", url: "https://example.test/a.tif", method: "GET", mode: "range", range: "bytes=0-1" } });
+    };
+    ask(first, 1);
+    ask(second.requestPort, 2);
+    const deadline = Date.now() + 500;
+    while (replies.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(replies, [[2, "prepared"]], "only the live incarnation is served");
+    assert.equal(signs, 1);
+    first.close();
+    second.requestPort.close();
+    await requests.close();
+  });
+
   test("closing the scope while the context is lost suppresses the MapLibre re-add", async (t) => {
     const { createRequestContext } = await import("../rastergeist.js");
     const requests = createRequestContext();

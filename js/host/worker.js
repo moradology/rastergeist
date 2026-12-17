@@ -23,6 +23,7 @@ import { JpegFallback } from "./jpeg_native.js";
 import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
+import { RequestAgent } from "./request_broker.js";
 import { diagnosticUrl, redactText, redactUrl } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
@@ -80,6 +81,18 @@ let ingestPtr = 0;
 // The access scope this worker tree belongs to (`RequestContext.wire()`, see
 // request_context.js). One worker never serves two scopes: a closed scope retires it.
 let scope = { scopeId: null, generation: 0, routes: [] };
+// Request hooks of the scope (headers, credentials, signing, 401/403 refresh): see
+// request_broker.js. Null without a scope; public and unrouted URLs never consult it.
+let requestAgent = null;
+/** The kind of a source's reads: a virtual store's resolved child object, or a raster. */
+function requestKind(id) {
+  return sourceOwner(id) !== id && sourceMeta.get(sourceOwner(id))?.virtual ? "child" : "raster";
+}
+/** The `{ routeId }` decoders forward preparation for, or undefined for public reads. */
+function decoderAuth(id, url) {
+  const route = requestAgent?.route(url, requestKind(id));
+  return route ? { routeId: route.id, kind: requestKind(id) } : undefined;
+}
 const ZARRISH = /\.zarr\/?$|\/zarr\.json$/i;
 
 // Source ids come from the engine's registry (URL + revision -> SourceId). A source of a
@@ -113,7 +126,8 @@ function redactMessage(text) {
   return redactText(out, protectedUrls);
 }
 const resolveSource = (url, revision, descriptor) => {
-  const access = classifyUrl(scope.routes, url, self.location?.href);
+  // Raster sources classify as "raster" reads: a route limited to catalog kinds never owns them.
+  const access = classifyUrl(scope.routes, url, self.location?.href, "raster");
   const path = String(url).split(/[?#]/, 1)[0];
   const managed = access.managed && access.logicalUrl && !descriptor?.sourceKind && !ZARRISH.test(path);
   const id = abi.resolveSource(managed ? access.logicalUrl : url, revision, descriptor);
@@ -287,7 +301,9 @@ function applyPrefetchPolicy() {
     // Save the opt-outs for policy changes while this render is current.
     // With the default policy, the foreground path never parses billing URLs.
     if (!prefetchSources.optOut) {
-      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
+      // Protected routes opt in explicitly: a guess must not spend a grant or a payer's bill.
+      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i]) ||
+        (requestAgent && !requestAgent.allowsPrefetch(urls[i]))));
       prefetchSources.optOut = [...blocked];
       // Several band bindings may share one physical source.
       prefetchSources.allBlocked = ids.every(id => blocked.has(id));
@@ -1235,6 +1251,10 @@ function configureDecoders() {
     ] }),
     caps:o.decoders, diskCache:diskCacheOptions.diskCache, diskCacheBytes:diskCacheOptions.diskCacheBytes,
     busy:() => current.live,
+    // Decoders prepare protected reads through this agent, outside the lane's strip queue.
+    auth:(m, reply, lane) => requestAgent
+      ? requestAgent.serveDecoder(m, reply, lane)
+      : reply({ type: "authReply", id: m.id, ok: false, error: { name: "RequestRejectedError", code: "no-scope", message: "Request rejected: no access scope" } }),
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
     lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
     consume:async (m, route, fresh) => {
@@ -1878,6 +1898,7 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
             url: fetchUrl(rec.source),
             revision: sourceMeta.get(owner)?.revision ?? null,
             scope: l2Scope(sourceMeta.get(owner)),
+            auth: decoderAuth(rec.source, fetchUrl(rec.source)),
             bypassL2: cacheOffSources.has(owner),
             onHttpGet,
             measure: true,
@@ -2256,6 +2277,7 @@ self.onmessage = async (ev) => {
     retire("abort");
     byteCache.closeScope?.(msg.scopeId);
     decodePool?.closeScope?.(msg.scopeId);
+    requestAgent?.close();
     for (const ctrl of activeControllers.values()) ctrl.abort();
     activeControllers.clear();
     sourceMeta.clear();
@@ -2286,6 +2308,8 @@ self.onmessage = async (ev) => {
     decodeOptions = msg;
     if (msg.scope && typeof msg.scope.scopeId === "string") {
       scope = { scopeId: msg.scope.scopeId, generation: msg.scope.generation ?? 1, routes: msg.scope.routes ?? [] };
+      requestAgent?.close();
+      requestAgent = new RequestAgent({ scope: msg.scope, port: msg.requestPort ?? null, workerGen: msg.workerGen ?? 1 });
     }
     diskCacheOptions = {
       diskCache: msg.diskCache ?? "off",
@@ -3580,6 +3604,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         url,
         revision,
         scope: l2Scope(meta),
+        auth: decoderAuth(rec.source, url),
         noStore: cold || msg.noStore,
         bypassL2,
         onHttpGet,
@@ -3728,8 +3753,11 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const revision = meta?.revision ?? null;
     const isVirtual = Boolean(meta?.virtual);
     const l2 = l2Scope(meta);
-    const isProtected = meta?.access === "protected";
-    diag = diagnosticUrl(url, meta?.access);
+    const kind = requestKind(sourceId);
+    // A protected route owns this read: it is signed, never redirected and 401/403-intercepted.
+    const authRoute = requestAgent?.route(href.href, kind) ?? null;
+    const isProtected = meta?.access === "protected" || Boolean(authRoute);
+    diag = diagnosticUrl(url, isProtected ? "protected" : meta?.access);
     if (isVirtual) {
       if ((href.protocol !== "http:" && href.protocol !== "https:") ||
           href.username || href.password ||
@@ -3812,14 +3840,26 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     // Chromium can serialize same-URL ranges behind its HTTP cache entry.
     // Keep the validator-aware L2 policy independent of the browser cache.
     const bypassHttpCache = !head || noStore || isProtected;
-    const request = headers => fetch(href, {
-      method: head ? "HEAD" : "GET",
-      ...(fetchClass === "speculative" ? { priority: "low" } : {}),
-      headers,
-      cache: bypassHttpCache ? "no-store" : "default",
-      ...(isVirtual ? { redirect: "error" } : {}),
-      signal: ctrl.signal,
-    });
+    const parentUrl = kind === "child" ? redactUrl(fetchUrl(sourceOwner(sourceId))) : undefined;
+    const request = (headers, reason = "initial") => authRoute
+      ? requestAgent.fetch(authRoute, {
+        kind, url: href.href, parentUrl, method: head ? "HEAD" : "GET", mode: whole ? "whole" : head ? "head" : "range",
+        range: headers.Range, ifMatch: headers["If-Match"], reason,
+      }, {
+        fetch: (target, init) => fetch(target, init),
+        engineHeaders: headers,
+        init: fetchClass === "speculative" ? { priority: "low" } : {},
+        signal: ctrl.signal,
+        fetchId,
+      })
+      : fetch(href, {
+        method: head ? "HEAD" : "GET",
+        ...(fetchClass === "speculative" ? { priority: "low" } : {}),
+        headers,
+        cache: bypassHttpCache ? "no-store" : "default",
+        ...(isVirtual ? { redirect: "error" } : {}),
+        signal: ctrl.signal,
+      });
     const last = offset + len - 1n;
     const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator,
       href.origin === self.location.origin));
@@ -3895,7 +3935,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       resume(suffix) {
         transfer.measure = false;
         onHttpGet?.();
-        return deadline(request(suffix), headerMs, "headers", diag, expire);
+        return deadline(request(suffix, "resume"), headerMs, "headers", diag, expire);
       },
       changed: meta => {
         writer?.abort();

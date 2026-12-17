@@ -756,6 +756,10 @@ export function isTimeoutError(err) {
  */
 export async function searchStac(endpoint, req, fetchImpl = fetch, opts = {}) {
     const timeoutMs = opts.timeoutMs;
+    if (opts.requests?.closed)
+        throw namedError("RequestContextClosedError", "RequestContext is closed");
+    if (opts.requests?.fetcher)
+        fetchImpl = opts.requests.fetcher("stac-search", fetchImpl);
     if (typeof timeoutMs !== "number" || !(timeoutMs > 0) || !Number.isFinite(timeoutMs)) {
         return postSearch(endpoint, req, fetchImpl, opts.signal);
     }
@@ -1292,12 +1296,14 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
 export class StacApiBackend {
     endpoint;
     fetchImpl;
-    constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl = fetch) {
+    requests;
+    constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl = fetch, requests) {
         this.endpoint = endpoint;
         this.fetchImpl = fetchImpl;
+        this.requests = requests;
     }
     search(req, opts) {
-        return searchStac(this.endpoint, req, this.fetchImpl, opts);
+        return searchStac(this.endpoint, req, this.fetchImpl, this.requests && !opts.requests ? { ...opts, requests: this.requests } : opts);
     }
 }
 /** Finest discovery grid: 2^14 cells per side, each approximately 2.45 km wide. */
@@ -1580,7 +1586,7 @@ export class LazyStacCatalog {
         if (requests?.closed)
             throw namedError("RequestContextClosedError", "RequestContext is closed");
         this.requests = requests ?? null;
-        this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+        this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl, requests ?? undefined);
         const install = opts.installHeaderPack;
         const scoped = install && requests
             ? (bytes, trust) => (requests.closed ? false : install(bytes, trust, { scopeId: requests.scopeId }))

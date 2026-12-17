@@ -91,6 +91,7 @@
     "host/byte_cache_crc32.js",
     "host/redact.js",
     "host/request_context.js",
+    "host/request_broker.js",
     "host/wasm_startup.js",
     "host/wheel.js",
     "host/prefetch.js",

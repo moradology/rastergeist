@@ -130,6 +130,8 @@ export class RastergeistLayer {
     // The access scope (`createRequestContext`). Closing it retires the worker tree and GPU
     // bands, fails the layer and suppresses the context-restore re-add.
     this._requests = null;
+    this._broker = null;
+    this._workerGen = 0;
     this._scopeClosed = false;
     if (o.requests !== undefined && o.requests !== null) {
       if (!isRequestContext(o.requests)) throw new TypeError("`requests` must come from createRequestContext()");
@@ -1196,12 +1198,24 @@ export class RastergeistLayer {
     };
     init.gpuExpr = this._gpuExpr;
     init.pagedNative = this._pagedNative;
-    if (this._requests) init.scope = this._requests.wire();
-    worker.postMessage(init);
+    if (this._requests && !this._requests.closed) {
+      init.scope = this._requests.wire();
+      // Request hooks run on this thread; each worker incarnation gets its own broker port, so a
+      // replaced worker's late calls are ignored.
+      this._broker?.close();
+      this._broker = this._requests.openBroker({ workerGen: ++this._workerGen });
+      init.workerGen = this._workerGen;
+      init.requestPort = this._broker.port;
+      worker.postMessage(init, [init.requestPort]);
+    } else {
+      worker.postMessage(init);
+    }
   }
 
   _terminateWorker() {
     this._decodeBridge.close();
+    this._broker?.close();
+    this._broker = null;
     if (this._worker) {
       this._worker.onmessage = null;
       this._worker.onerror = null;

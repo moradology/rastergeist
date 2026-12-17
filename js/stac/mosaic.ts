@@ -1048,6 +1048,13 @@ export function isTimeoutError(err: unknown): boolean {
 }
 
 export interface SearchStacOptions {
+  /**
+   * Access scope (`createRequestContext` in rastergeist.js). A protected route of kind
+   * `"stac-search"` signs the POST before `fetchImpl` (headers, credentials, `transformRequest`)
+   * and may replay it once after a provider-approved 401/403 refresh. Asset URLs never inherit
+   * these credentials: rasters are routed on their own.
+   */
+  requests?: RequestScope;
   /** Install inline metadata returned by static catalog readers. */
   installHeaderPack?: PackInstaller;
   packTrust?: PackTrust;
@@ -1071,6 +1078,8 @@ export async function searchStac(
   opts: SearchStacOptions = {},
 ): Promise<StacFeatureCollection> {
   const timeoutMs = opts.timeoutMs;
+  if (opts.requests?.closed) throw namedError("RequestContextClosedError", "RequestContext is closed");
+  if (opts.requests?.fetcher) fetchImpl = opts.requests.fetcher("stac-search", fetchImpl);
   if (typeof timeoutMs !== "number" || !(timeoutMs > 0) || !Number.isFinite(timeoutMs)) {
     return postSearch(endpoint, req, fetchImpl, opts.signal);
   }
@@ -1661,12 +1670,14 @@ export interface StacSearchBackend {
 export class StacApiBackend implements StacSearchBackend {
   private readonly endpoint: string;
   private readonly fetchImpl: typeof fetch;
-  constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl: typeof fetch = fetch) {
+  private readonly requests: RequestScope | undefined;
+  constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl: typeof fetch = fetch, requests?: RequestScope) {
     this.endpoint = endpoint;
     this.fetchImpl = fetchImpl;
+    this.requests = requests;
   }
   search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection> {
-    return searchStac(this.endpoint, req, this.fetchImpl, opts);
+    return searchStac(this.endpoint, req, this.fetchImpl, this.requests && !opts.requests ? { ...opts, requests: this.requests } : opts);
   }
 }
 
@@ -1674,7 +1685,9 @@ export interface LazyStacCatalogOptions {
   /**
    * Access scope (`createRequestContext` in rastergeist.js). Closing it clears every cached
    * item, region and header-pack page, aborts in-flight searches and rejects later calls;
-   * packs install with the scope's id so a worker of another scope refuses them.
+   * packs install with the scope's id so a worker of another scope refuses them. Its routes
+   * sign the default backend's searches (`"stac-search"`) and header-pack reads
+   * (`"header-pack"`) before `fetchImpl`.
    */
   requests?: RequestScope;
   backend?: StacSearchBackend;
@@ -2210,7 +2223,7 @@ export class LazyStacCatalog {
     const requests = opts.requests;
     if (requests?.closed) throw namedError("RequestContextClosedError", "RequestContext is closed");
     this.requests = requests ?? null;
-    this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+    this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl, requests ?? undefined);
     const install = opts.installHeaderPack;
     const scoped: PackInstaller | undefined = install && requests
       ? (bytes, trust) => (requests.closed ? false : install(bytes, trust, { scopeId: requests.scopeId }))

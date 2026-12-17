@@ -1807,6 +1807,36 @@ describe("RequestContext binding", () => {
     assert.ok(teardownDone);
   });
 
+  test("init transfers a broker port: hooks run on this thread, keyed by worker incarnation, closed on dispose", async () => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const signed = [];
+    const requests = createRequestContext({ routes: [{ id: "tenant", origin: "https://private.example", kinds: ["raster"],
+      transformRequest: (r) => { signed.push(r.range); return { url: `${r.url}?sig=${r.range.replace(/\W/g, "")}` }; } }] });
+    const { client, worker } = await readyClient({ requests });
+    const init = worker.last("init");
+    assert.ok(init.requestPort instanceof MessagePort);
+    assert.equal(init.workerGen, 1);
+    assert.ok(worker.transfers[0].includes(init.requestPort), "the port is transferred, not cloned");
+    assert.doesNotThrow(() => structuredClone(init.scope), "no hook function crosses to the worker");
+    assert.equal(init.scope.routes[0].hooked, true);
+    const port = init.requestPort;
+    const replies = [];
+    port.onmessage = ({ data }) => replies.push(data);
+    const ask = (workerGen, requestId) => port.postMessage({ type: "prepare", routeId: "tenant",
+      key: { scopeId: requests.scopeId, workerGen, requestId, fetchId: "9", attempt: 0 },
+      request: { kind: "raster", url: "https://private.example/a.tif", method: "GET", mode: "range", range: "bytes=0-9" } });
+    ask(1, 1);
+    ask(2, 2); // another worker incarnation: ignored
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(replies.map((m) => [m.type, m.requestId, m.prepared?.url]), [["prepared", 1, "https://private.example/a.tif?sig=bytes09"]]);
+    assert.deepEqual(signed, ["bytes=0-9"]);
+    client.dispose();
+    ask(1, 3);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(replies.length, 1, "a disposed client's broker answers nothing");
+    port.close();
+  });
+
   test("header packs installed through a scoped client carry its scope id", async () => {
     const { createRequestContext } = await import("../rastergeist.js");
     const requests = createRequestContext();

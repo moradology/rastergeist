@@ -3,6 +3,7 @@ import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReade
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 import { createByteCache } from "./byte_cache.js";
 import { diagnosticUrl, redactText } from "./redact.js";
+import { decoderRequests } from "./request_broker.js";
 
 const CHUNK = 65536;
 const text = new TextEncoder();
@@ -76,6 +77,9 @@ export function serveDecoder(port, env = globalThis) {
     jpeg = new JpegFallback(),
     timings = timingTracker(performance);
   const post = (m, transfer = []) => port.postMessage({ worker, epoch, ...m }, transfer);
+  // Protected reads are prepared by the planner (which owns the route state and the caller-thread
+  // broker); replies arrive as `authReply`, never behind this lane's strip traffic.
+  const auth = decoderRequests((m) => post(m));
   const heap = (ptr, n) => new Uint8Array(x.memory.buffer, ptr, n);
   function withBytes(bytes, fn) {
     const p = bytes.length > CHUNK ? x.rg_alloc(bytes.length) : scratch;
@@ -240,7 +244,7 @@ export function serveDecoder(port, env = globalThis) {
       return true;
     }
     // Protected objects appear in no diagnostic; public ones by origin + path only.
-    const diag = diagnosticUrl(href.href, m.scope?.access);
+    const diag = diagnosticUrl(href.href, m.auth ? "protected" : m.scope?.access);
     const scope = m.scope && closedScopes.has(m.scope.scopeId) ? { ...m.scope, partition: null } : m.scope;
     try {
       if (m.scope && closedScopes.has(m.scope.scopeId)) throw new Error("access scope closed");
@@ -275,12 +279,19 @@ export function serveDecoder(port, env = globalThis) {
         return;
       }
       started = performance.now();
-      const request = headers => env.fetch(href, {
-        headers,
-        // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
-        cache: "no-store",
-        signal: ctrl.signal,
-      });
+      const request = (headers, reason = "initial") => m.auth
+        // A protected route: signed per exact range (and again per suffix resume), no redirects,
+        // and a 401/403 never reaches the decoder.
+        ? auth.fetch(m.auth, { kind: m.auth.kind ?? "raster", url: href.href, method: "GET", mode: "range",
+          range: headers.Range, ifMatch: headers["If-Match"], reason }, {
+          fetch: (target, init) => env.fetch(target, init), engineHeaders: headers, init: {}, signal: ctrl.signal, fetchId: String(fetchId),
+        })
+        : env.fetch(href, {
+          headers,
+          // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
+          cache: "no-store",
+          signal: ctrl.signal,
+        });
       const pending = request(rangeHeaders(start, end - 1n, m.validator, href.origin === env.location?.origin));
       ticket = timings.track(href.href, started, performance.now());
       const response = await deadline(pending, m.headerMs, "headers", diag, expire);
@@ -328,7 +339,7 @@ export function serveDecoder(port, env = globalThis) {
         resume(suffix) {
           m.measure = false;
           post({ type: "resumeGet", fetchId });
-          return deadline(request(suffix), m.headerMs, "headers", diag, expire);
+          return deadline(request(suffix, "resume"), m.headerMs, "headers", diag, expire);
         },
         changed: meta => {
           writer?.abort();
@@ -453,6 +464,8 @@ export function serveDecoder(port, env = globalThis) {
       if (!dec || !scratch || !hdr) throw new Error("decoder allocation failed");
       x.rg_dec_reset(dec, epoch);
       post({ type: "ready", caps: await decoderCaps(env), memBytes: x.memory.buffer.byteLength });
+    } else if (m.type === "authReply") {
+      auth.receive(m);
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
     } else if (m.type === "closeScope") {
@@ -477,6 +490,7 @@ export function serveDecoder(port, env = globalThis) {
       if (m.type === "bye") {
         if (closed) return;
         closed = true;
+        auth.close();
         try {
           if (diskCacheMode !== "off") await byteCache.flush();
         } catch {

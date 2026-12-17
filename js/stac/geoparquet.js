@@ -4,6 +4,11 @@ import { parseDatetimeInterval, stacRowMatcher } from "./mosaic.js";
 import { embeddedHeaderPack, scopedSignal } from "./header-pack.js";
 import { diagnosticUrl } from "../host/redact.js";
 
+// Auth denials and route rejections stop a search: falling back to another backend would retry
+// the same private data anonymously or through a different route.
+const DENIALS = new Set(["RequestAuthError", "RequestRejectedError", "RequestContextClosedError"]);
+const isDenial = (error) => DENIALS.has(error?.name);
+
 const baseColumns = new Set(["id", "collection", "bbox", "geometry", "datetime", "start_datetime",
   "end_datetime", "eo:cloud_cover", "assets", "raster:bands", "grid:code", "s2:nodata_pixel_percentage"]);
 const finite = Number.isFinite;
@@ -278,7 +283,10 @@ export class GeoParquetBackend {
     this._requestsOff = requests?.onClose?.(() => this.footers.clear()) ?? null;
     this.manifest = manifest;
     this.reader = reader;
-    this.fetchImpl = fetchImpl;
+    // Protected manifests and partitions get their route's headers, credentials and signatures
+    // (and the shared 401/403 refresh) from the scope; any other URL goes to `fetchImpl` as is.
+    this.fetchImpl = requests?.fetcher ? requests.fetcher("parquet-range", fetchImpl) : fetchImpl;
+    this.manifestFetch = requests?.fetcher ? requests.fetcher("parquet-manifest", fetchImpl) : fetchImpl;
     this.fallbackBackend = fallbackBackend;
     this.install = installHeaderPack;
     this.trust = packTrust;
@@ -293,7 +301,7 @@ export class GeoParquetBackend {
     signal?.throwIfAborted();
     if (typeof this.manifest !== "string") return this.manifest.partitions;
     const noStore = Boolean(this.requests?.isProtected?.(this.manifest));
-    const response = await raceAbort(this.fetchImpl(this.manifest, { signal, ...(noStore ? { cache: "no-store" } : {}) }), signal);
+    const response = await raceAbort(this.manifestFetch(this.manifest, { signal, ...(noStore ? { cache: "no-store" } : {}) }), signal);
     signal?.throwIfAborted();
     if (!response.ok) throw new Error("Cannot load partition manifest: HTTP " + response.status);
     const base = response.url || new URL(this.manifest, globalThis.location?.href).href;
@@ -430,7 +438,7 @@ export class GeoParquetBackend {
       }
     } catch (error) {
       signal?.throwIfAborted();
-      if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
+      if (this.fallbackBackend && !isDenial(error)) return this.fallbackBackend.search(req, { ...opts, signal });
       throw error;
     }
     signal?.throwIfAborted();
