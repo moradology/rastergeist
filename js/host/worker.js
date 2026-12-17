@@ -1295,6 +1295,8 @@ function configureDecoders() {
     auth:(m, reply, lane) => requestAgent
       ? requestAgent.serveDecoder(m, reply, lane)
       : reply({ type: "authReply", id: m.id, ok: false, error: { name: "RequestRejectedError", code: "no-scope", message: "Request rejected: no access scope" } }),
+    // A lane admitted while an origin cools down must not send to it (e.g. the bridge fallback).
+    seed:() => (requestAgent?.cooldowns.active() ?? []).map((c) => ({ type:"cooldown", ...c })),
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
     lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
     consume:async (m, route, fresh) => {

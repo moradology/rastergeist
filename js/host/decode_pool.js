@@ -24,6 +24,8 @@ export class DecodePool {
     consume,
     busy = () => false,
     auth = null,
+    // Unsequenced control messages (active origin `cooldown`s) a newly admitted lane starts with.
+    seed = () => [],
     budget = 2 << 20,
     slabs = 2,
     slabBytes = 128 << 10,
@@ -47,6 +49,7 @@ export class DecodePool {
       consume,
       busy,
       auth,
+      seed,
       budget,
       slabs,
       slabBytes,
@@ -366,6 +369,9 @@ export class DecodePool {
         clearTimeout(lane.startTimer);
         lane.startTimer = null;
         lane.ready = true;
+        try {
+          for (const msg of this.seed()) lane.port?.postMessage(msg);
+        } catch {}
         const onReady = lane.onReady;
         lane.onReady = undefined;
         lane.resolveReady?.(true);

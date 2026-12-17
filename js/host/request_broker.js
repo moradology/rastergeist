@@ -49,7 +49,8 @@ export class RequestAgent {
     };
     // Current static headers and credential generation per route (updated by the broker).
     this.state = new Map(this.routes.map((r) => [r.id, {
-      headers: r.headers ?? null, gen: r.gen ?? 1, expiresAtMs: r.expiresAtMs ?? null, objectGens: new Map(),
+      headers: r.headers ?? null, gen: r.gen ?? 1, expiresAtMs: r.expiresAtMs ?? null,
+      objectGens: new Map(Object.entries(r.objectGens ?? {}).filter(([, g]) => Number.isInteger(g) && g > 0)),
     }]));
     if (port) {
       port.onmessage = ({ data }) => this.receive(data);
