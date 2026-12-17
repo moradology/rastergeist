@@ -183,10 +183,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: browser
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-opt
+      - name: Install pinned Binaryen (wasm-opt)
+        run: ./scripts/install-binaryen.sh
       - name: Build optimized WASM & static demo bundle
+        env:
+          RG_REQUIRE_WASM_OPT: "1"
         run: ./scripts/build-pages.sh
       - name: Generate mosaic WebGL fixtures
         run: cargo run --release --locked -p rg-sim --example mosaic_bench -- --webgl-fixtures js/demo/fixtures

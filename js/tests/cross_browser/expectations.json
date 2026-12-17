@@ -1,9 +1,4 @@
 {
   "$comment": "Engines whose native WebGL2 path is known to be rejected by the capability probe. Each case on such an engine must report a fallback whose reason matches `reason` (a regular expression); any other fallback, failure or silent path still fails the gate. A native pass prints a stale-expectation notice: delete the entry once the engine passes natively.",
-  "knownFallback": {
-    "firefox": {
-      "reason": "Insufficient (vertex|fragment) HIGH_FLOAT/HIGH_INT precision",
-      "note": "Gecko on desktop GL reports a hardcoded HIGH_INT range of 24 bits (getShaderPrecisionFormat), below the probe's 30-bit floor, so the worker serves Screen Patches and the MapLibre layer refuses to start. Tracked as a follow-up to #267."
-    }
-  }
+  "knownFallback": {}
 }
