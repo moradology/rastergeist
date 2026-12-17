@@ -97,6 +97,27 @@ export function logicalUrl(url, base) {
   return identityKey(u.origin + u.pathname + u.search);
 }
 
+/**
+ * Signature metadata that rotates with every presigned URL without selecting a different
+ * object (expiry, signing date, algorithm, signed headers, Azure SAS fields).
+ */
+export const SIGNING_PARAM = /^(x-amz-date|x-amz-expires|x-amz-algorithm|x-amz-signedheaders|x-amz-content-sha256|x-goog-date|x-goog-expires|x-goog-algorithm|x-goog-signedheaders|expires|se|st|sp|sv|sr|spr|ss|srt|sip|si|skoid|sktid|skt|ske|sks|skv|sdd)$/i;
+
+/**
+ * Representation identity of a URL: origin + path plus every query parameter that is neither
+ * a credential (`SIGNED_PARAM`) nor rotating signature metadata (`SIGNING_PARAM`), in a
+ * stable order. Unlike `logicalUrl` it keeps selectors such as `?tenant=red`, so two
+ * representations of one path never share an engine source. Null for unparseable input.
+ */
+export function representationUrl(url, base) {
+  const u = parse(url, base);
+  if (!u) return null;
+  const kept = [...u.searchParams].filter(([name]) => !SIGNED_PARAM.test(name) && !SIGNING_PARAM.test(name));
+  kept.sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0));
+  const query = new URLSearchParams(kept).toString();
+  return u.origin + u.pathname + (query ? "?" + query : "");
+}
+
 /** True when the URL names a specific object version (S3, GCS or Azure selectors). */
 export function isVersioned(url, base) {
   const u = parse(url, base);

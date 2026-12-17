@@ -24,7 +24,7 @@ import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { RequestAgent } from "./request_broker.js";
-import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, redactUrl, requestErrorFor } from "./redact.js";
+import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, redactUrl, representationUrl, requestErrorFor } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
 
@@ -154,12 +154,23 @@ function redactMessage(text) {
   }
   return redactText(out, protectedUrls);
 }
+/**
+ * Engine identity of a managed (protected-route) source: its representation URL (credentials
+ * and rotating signature metadata stripped, representation selectors such as `?tenant=` kept)
+ * plus the access route and cache partition in the fragment. A rotated signature keeps the
+ * source id and warm blocks; another tenant, route or partition never reuses them. The engine
+ * fetches through `wireUrl`, and `identity_key` drops the fragment for header-pack claims.
+ */
+function managedSourceKey(url, access) {
+  const base = representationUrl(url, self.location?.href) ?? access.logicalUrl;
+  return `${base}#rg-access=${encodeURIComponent(access.routeId ?? "")}:${encodeURIComponent(access.partition ?? "")}`;
+}
 const resolveSource = (url, revision, descriptor) => {
   // Raster sources classify as "raster" reads: a route limited to catalog kinds never owns them.
   const access = classifyUrl(scope.routes, url, self.location?.href, "raster");
   const path = String(url).split(/[?#]/, 1)[0];
   const managed = access.managed && access.logicalUrl && !descriptor?.sourceKind && !ZARRISH.test(path);
-  const id = abi.resolveSource(managed ? access.logicalUrl : url, revision, descriptor);
+  const id = abi.resolveSource(managed ? managedSourceKey(url, access) : url, revision, descriptor);
   const prev = sourceMeta.get(id);
   const isVirtual = Boolean(descriptor?.sourceKind ?? prev?.virtual);
   let virtualOrigin = prev?.virtualOrigin ?? null;
@@ -3622,8 +3633,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const metadata = wasm.rg_fetch_is_metadata(abi.handle, rec.fetchId) === 1;
     const owner = sourceOwner(rec.source);
     const meta = sourceMeta.get(owner);
-    // Diagnostics name public objects by origin + path only and omit protected ones.
-    const shown = meta?.access === "protected" ? null : redactUrl(url);
+    // Diagnostics name public objects by origin + path only and omit protected ones. A virtual
+    // store's child object is classified on its own URL and kind: a public manifest may
+    // resolve children a protected `kinds: ["child"]` route owns.
+    const readAccess = meta?.access === "protected" ? "protected"
+      : classifyUrl(scope.routes, url, self.location?.href, requestKind(rec.source)).access;
+    const shown = readAccess === "protected" ? null : redactUrl(url);
     const onHttpGet = rec.class !== "speculative" ? () => {
       if (metadata) headerGets++;
       httpGets++;
@@ -3960,7 +3975,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       if (!(err instanceof AbiError)) throw err;
       cause = whole ? "Whole object rejected: " + err.message : resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
-        : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : err.message || "Range response rejected";
+        // Never the raw statusText: a server may echo secrets into it.
+        : resp.status !== 206 ? `HTTP ${resp.status}` : err.message || "Range response rejected";
       const rangeCode = resp.status === 200 ? "range-ignored" : resp.status === 416 ? "range-unavailable"
         : resp.status === 206 ? "range-invalid" : "http";
       throw new RequestHttpError(rangeCode, { status: resp.status, phase: "headers", attempt: budget.used,
