@@ -1,6 +1,6 @@
 // From the repository root, serve dist/ after scripts/build-pages.sh and run
 // node js/tests/native_aniso.mjs http://127.0.0.1:8787 (requires Playwright).
-export async function verifyAniso(base) {
+export async function verifyAniso(base, forcedOffFloatLinear = true) {
   const { NativeRenderer } = await import(base + "/host/gl_native.js");
   const size = 256, half = size / 2;
   const canvas = document.createElement("canvas");
@@ -10,7 +10,9 @@ export async function verifyAniso(base) {
     if (!ok) throw Error(message);
   };
   assert(gl, "WebGL2 unavailable");
-  assert(gl.getExtension("OES_texture_float_linear") === null, "float-linear extension enabled");
+  // Chromium launches with GL_OES_texture_float_linear forced off (see below): the footprint
+  // sampler must not depend on it. Other engines keep their own extension set.
+  if (forcedOffFloatLinear) assert(gl.getExtension("OES_texture_float_linear") === null, "float-linear extension enabled");
   function checkGL(label) {
     const error = gl.getError();
     assert(error === gl.NO_ERROR, `${label}: GL error ${error}`);
@@ -398,21 +400,18 @@ export async function verifyAniso(base) {
 if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
   let browser;
   try {
-    const { chromium } = await import("playwright");
+    const { launchBrowser } = await import("./playwright_launcher.mjs");
     const base = (process.argv[2] ?? "http://127.0.0.1:8787").replace(/\/$/, "");
-    browser = await chromium.launch({
-      args: [
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
-        "--disable-gl-extensions=GL_OES_texture_float_linear",
-      ],
-    });
+    let name;
+    ({ browser, name } = await launchBrowser({ chromiumArgs: ["--disable-gl-extensions=GL_OES_texture_float_linear"] }));
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
     const { V4, encodeV4 } = await import("./paged_harness.mjs");
     await page.evaluate((constants) => { window.V4 = constants; }, V4);
     await page.addScriptTag({ content: "window.encodeV4 = " + encodeV4.toString() });
-    console.log(JSON.stringify(await page.evaluate(verifyAniso, base), null, 2));
+    await page.addScriptTag({ content: "window.verifyAniso = " + verifyAniso.toString() });
+    const forcedOff = name === "chromium";
+    console.log(JSON.stringify(await page.evaluate(([b, f]) => window.verifyAniso(b, f), [base, forcedOff]), null, 2));
   } catch (e) {
     console.error(JSON.stringify({ error: e.message }));
     process.exitCode = 1;

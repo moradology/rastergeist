@@ -213,9 +213,9 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
 }
 
 if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
-  const { chromium } = await import("playwright");
+  const { launchBrowser } = await import("./playwright_launcher.mjs");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
-  const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+  const { browser } = await launchBrowser();
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");

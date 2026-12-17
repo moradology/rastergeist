@@ -1,0 +1,141 @@
+name: Cross-browser nightly
+
+# The full page-suite matrix that PR CI keeps Chromium-only: the five WebGL2 suites (seam/edge
+# ownership, anisotropic footprints, df64 deep zoom, native streaming, cross-UTM mosaic painter),
+# the cross-browser smoke, and (Chromium) the JPEG worker and stencil suites. Every step runs
+# and reports even when an earlier one fails. See docs/cross-browser-testing.md.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      engines:
+        description: "Comma-separated engines (chromium,firefox,webkit)"
+        required: false
+        default: "chromium,firefox,webkit"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  engines:
+    name: Select engines
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          ENGINES: ${{ github.event.inputs.engines || 'chromium,firefox,webkit' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          legs = {
+              "chromium": {"os": "ubuntu-latest", "browser": "chromium", "xvfb": False},
+              "firefox": {"os": "ubuntu-latest", "browser": "firefox", "xvfb": True},
+              "webkit": {"os": "macos-latest", "browser": "webkit", "xvfb": False},
+          }
+          picked = [e.strip() for e in os.environ["ENGINES"].split(",") if e.strip()]
+          unknown = [e for e in picked if e not in legs]
+          if unknown or not picked:
+              raise SystemExit(f"unknown engines: {unknown or picked}")
+          print("matrix=" + json.dumps({"include": [legs[e] for e in picked]}))
+          PY
+
+  suites:
+    name: Full suites (${{ matrix.browser }}, ${{ matrix.os }})
+    needs: engines
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.engines.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: browser-nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build optimized WASM & static demo bundle
+        run: ./scripts/build-pages.sh
+      - name: Generate mosaic WebGL fixtures
+        run: cargo run --release --locked -p rg-sim --example mosaic_bench -- --webgl-fixtures js/demo/fixtures
+      - name: Install Playwright ${{ matrix.browser }}
+        run: |
+          npm install --no-save --no-package-lock playwright@1.65.2
+          npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Start the source-mode demo server
+        run: |
+          node js/demo/server.mjs > server.log 2>&1 &
+          for i in $(seq 1 50); do curl -sf -o /dev/null http://127.0.0.1:8787/map && break; sleep 0.2; done
+      - name: Cross-browser smoke
+        if: always()
+        env:
+          RG_BROWSER: ${{ matrix.browser }}
+          RG_RESULTS: cross-browser-results/${{ matrix.browser }}.json
+        run: |
+          if [ "${{ matrix.xvfb }}" = "true" ]; then RG_HEADED=1 xvfb-run -a node js/tests/cross_browser_smoke.mjs
+          else node js/tests/cross_browser_smoke.mjs; fi
+      - name: WebGL2 page suites
+        if: always()
+        env:
+          RG_BROWSER: ${{ matrix.browser }}
+        run: |
+          run() { if [ "${{ matrix.xvfb }}" = "true" ]; then RG_HEADED=1 xvfb-run -a "$@"; else "$@"; fi; }
+          failed=""
+          for suite in native_raster native_aniso deep_zoom_precision native_stage3 native_mosaic; do
+            echo "::group::$suite (${{ matrix.browser }})"
+            run node "js/tests/$suite.mjs" http://127.0.0.1:8787 || failed="$failed $suite"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "::error::${{ matrix.browser }} failed:$failed"; exit 1; fi
+      # These drive Chrome directly (js/tests/swiftshader.mjs) or WASM only, so they run once.
+      - name: JPEG worker and stencil suites
+        if: always() && matrix.browser == 'chromium'
+        run: node --test js/tests/jpeg_worker_browser.test.mjs js/tests/stencils.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-${{ matrix.browser }}
+          path: |
+            cross-browser-results/
+            server.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: Nightly cross-browser gate
+    needs: [engines, suites]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: nightly-*
+          path: nightly
+      - name: Gate the smoke records of every selected engine
+        env:
+          ENGINES: ${{ github.event.inputs.engines || 'chromium,firefox,webkit' }}
+          SUITES: ${{ needs.suites.result }}
+        run: |
+          node js/tests/cross_browser_gate.mjs --engines "$ENGINES" nightly
+          if [ "$SUITES" != "success" ]; then echo "::error::suite matrix result: $SUITES"; exit 1; fi

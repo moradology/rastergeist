@@ -231,15 +231,10 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
 }
 
 export async function runBrowser(verify, helpers = [], bindings = {}) {
-  const { chromium } = await import("playwright");
+  const { launchBrowser } = await import("./playwright_launcher.mjs");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
-  const browser = await chromium.launch({
-    args: [
-      "--use-angle=swiftshader",
-      "--enable-unsafe-swiftshader",
-      "--disable-gl-extensions=GL_OES_texture_float_linear",
-    ],
-  });
+  // RG_BROWSER picks the engine; the forced-off extension (like SwiftShader) is Chromium-only.
+  const { browser } = await launchBrowser({ chromiumArgs: ["--disable-gl-extensions=GL_OES_texture_float_linear"] });
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");

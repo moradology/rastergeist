@@ -166,6 +166,89 @@ jobs:
           RG_VIRTUAL_BROWSER: "1"
         run: node --test js/tests/virtual_zarr.test.mjs
 
+  # Built dist/ bundle + generated mosaic fixtures, shared by every cross-browser leg so the
+  # macOS runner needs no Rust toolchain.
+  browser-bundle:
+    name: Cross-browser bundle
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: browser
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+      - name: Build optimized WASM & static demo bundle
+        run: ./scripts/build-pages.sh
+      - name: Generate mosaic WebGL fixtures
+        run: cargo run --release --locked -p rg-sim --example mosaic_bench -- --webgl-fixtures js/demo/fixtures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-bundle
+          path: |
+            dist/
+            js/demo/fixtures/
+          if-no-files-found: error
+          retention-days: 3
+
+  # Worker OffscreenCanvas WebGL2 + shipped WASM smoke per engine (js/tests/cross_browser_smoke.mjs).
+  # Each leg uploads one JSON run record; CI Gate fails on any missing or failing engine.
+  browser-matrix:
+    name: Cross-browser smoke (${{ matrix.browser }}, ${{ matrix.os }})
+    needs: [changes, browser-bundle]
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            browser: chromium
+          - os: ubuntu-latest
+            browser: firefox
+            xvfb: true
+          - os: macos-latest
+            browser: webkit
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-bundle
+      - name: Install Playwright ${{ matrix.browser }}
+        run: |
+          npm install --no-save --no-package-lock playwright@1.65.2
+          npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Run cross-browser smoke
+        env:
+          RG_BROWSER: ${{ matrix.browser }}
+          RG_RESULTS: cross-browser-results/${{ matrix.browser }}.json
+        run: |
+          # Headed Firefox under Xvfb uses the regular GLX (Mesa) WebGL path.
+          if [ "${{ matrix.xvfb }}" = "true" ]; then
+            RG_HEADED=1 xvfb-run -a node js/tests/cross_browser_smoke.mjs
+          else
+            node js/tests/cross_browser_smoke.mjs
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cross-browser-${{ matrix.browser }}
+          path: cross-browser-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
   gate:
     name: CI Gate
     if: always()
@@ -174,6 +257,8 @@ jobs:
       - test
       - wasm
       - browser
+      - browser-bundle
+      - browser-matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -190,3 +275,21 @@ jobs:
               sys.exit(1)
           print(f"CI Gate passed: {len(results)} jobs OK ({results})")
           '
+      # A green matrix is not enough: every engine must have uploaded a record, and every
+      # record must be a native pass (or the engine's pinned, reported fallback).
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        continue-on-error: true
+        with:
+          pattern: cross-browser-*
+          path: cross-browser-results
+          merge-multiple: true
+      - name: Verify every engine's cross-browser record
+        if: needs.changes.outputs.code == 'true'
+        run: node js/tests/cross_browser_gate.mjs --engines chromium,firefox,webkit cross-browser-results

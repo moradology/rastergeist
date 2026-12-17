@@ -1,5 +1,10 @@
 // Zero-dependency Node HTTP server with full HTTP 206 Partial Content + Content-Range + ETag
 // support for streaming local COG fixtures into the Rastergeist WASM browser demo.
+//
+//   node js/demo/server.mjs               source mode: js/ modules + target/ WASM (demo, page suites)
+//   node js/demo/server.mjs --dist [dir]  the built bundle (default dist/) exactly as shipped, plus
+//                                         generated fixtures and the cross-browser smoke page
+//                                         (/__rg_test__/, see js/tests/cross_browser_smoke.mjs)
 
 import http from "node:http";
 import fs from "node:fs";
@@ -14,6 +19,7 @@ const WASM_DIR = path.resolve(ROOT, "target/wasm32-unknown-unknown/release");
 const WASM_ROUTES = new Map(Object.values(JSON.parse(fs.readFileSync(path.join(ROOT, "scripts/wasm-profiles.json"), "utf8")).profiles)
   .map(({ basename }) => [`/wasm/${basename}`, path.join(WASM_DIR, basename)]));
 const PORT = Number(process.env.PORT || 8787);
+const SMOKE_PAGES = path.resolve(ROOT, "js/tests/cross_browser");
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -23,7 +29,16 @@ const MIME = {
   ".tif": "image/tiff",
   ".json": "application/json",
   ".ts": "application/typescript; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
 };
+
+// Resolve `rel` under `root`, or null when it escapes it (`..`, absolute or encoded paths).
+function inside(root, rel) {
+  let decoded;
+  try { decoded = decodeURIComponent(rel); } catch { return null; }
+  const target = path.resolve(root, "." + path.posix.normalize("/" + decoded));
+  return target === root || target.startsWith(root + path.sep) ? target : null;
+}
 
 function serveFile(req, res, filePath) {
   let stat;
@@ -79,7 +94,31 @@ function serveFile(req, res, filePath) {
   fs.createReadStream(filePath).pipe(res);
 }
 
-const server = http.createServer((req, res) => {
+// The built bundle: every path maps into `dist`; extensionless page routes (/map) get `.html`.
+// Fixtures fall back to js/demo/fixtures, where CI generates the mosaic set.
+function distHandler(dist) {
+  return (req, res) => {
+    const urlPath = new URL(req.url, "http://localhost").pathname;
+    if (urlPath.startsWith("/__rg_test__/")) {
+      const target = inside(SMOKE_PAGES, urlPath.slice("/__rg_test__/".length));
+      if (target) return serveFile(req, res, target);
+    } else if (urlPath.startsWith("/fixtures/")) {
+      const name = path.basename(urlPath);
+      const local = [path.join(dist, "fixtures", name), path.join(__dirname, "fixtures", name), path.join(FIXTURES, name)];
+      return serveFile(req, res, local.find((f) => fs.existsSync(f)) ?? local[0]);
+    } else {
+      const target = inside(dist, urlPath === "/" ? "index.html" : urlPath);
+      if (target) {
+        const page = !path.extname(target) && fs.existsSync(target + ".html") ? target + ".html" : target;
+        return serveFile(req, res, page);
+      }
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  };
+}
+
+function sourceHandler(req, res) {
   const urlPath = new URL(req.url, `http://localhost:${PORT}`).pathname;
   if (urlPath === "/" || urlPath === "/index.html" || urlPath === "/stream" || urlPath === "/stream.html") {
     return serveFile(req, res, path.join(__dirname, "index.html"));
@@ -123,12 +162,31 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404);
   res.end("Not found");
-});
+}
 
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Rastergeist demo server listening at http://127.0.0.1:${PORT}`);
-  console.log(`  TMS Map:     http://127.0.0.1:${PORT}/map`);
-  console.log(`  STAC Mosaic: http://127.0.0.1:${PORT}/stac-mosaic`);
-  console.log(`  MapLibre:    http://127.0.0.1:${PORT}/maplibre`);
-  console.log(`  Stream:      http://127.0.0.1:${PORT}/stream`);
-});
+/**
+ * Create (but do not start) the demo server. `{ dist }` serves a built bundle directory
+ * instead of the source tree. Listen on port 0 for an ephemeral loopback port.
+ */
+export function createDemoServer({ dist = null } = {}) {
+  if (dist && !fs.existsSync(path.join(dist, "host/worker.js"))) {
+    throw Error(`${dist} is not a built bundle (missing host/worker.js): run scripts/build-pages.sh`);
+  }
+  return http.createServer(dist ? distHandler(path.resolve(dist)) : sourceHandler);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const flag = process.argv.indexOf("--dist");
+  const next = flag >= 0 ? process.argv[flag + 1] : undefined;
+  const dist = flag < 0 ? null : path.resolve(next && !next.startsWith("--") ? next : path.join(ROOT, "dist"));
+  const server = createDemoServer({ dist });
+  server.listen(PORT, "127.0.0.1", () => {
+    const { port } = server.address();
+    console.log(`Rastergeist demo server listening at http://127.0.0.1:${port}` + (dist ? ` (bundle ${dist})` : ""));
+    console.log(`  TMS Map:     http://127.0.0.1:${port}/map`);
+    console.log(`  STAC Mosaic: http://127.0.0.1:${port}/stac-mosaic`);
+    console.log(`  MapLibre:    http://127.0.0.1:${port}/maplibre`);
+    console.log(`  Stream:      http://127.0.0.1:${port}/stream`);
+    if (dist) console.log(`  Smoke page:  http://127.0.0.1:${port}/__rg_test__/smoke.html?autorun=1`);
+  });
+}

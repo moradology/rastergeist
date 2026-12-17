@@ -1,0 +1,19 @@
+<!doctype html>
+<!--
+  Cross-browser smoke page. Served by `node js/demo/server.mjs --dist` at /__rg_test__/smoke.html
+  against the built dist/ bundle. Playwright drives window.rgSmoke (js/tests/cross_browser_smoke.mjs);
+  open it with ?autorun=1 in any browser (e.g. shipping Safari) to run every case by hand.
+-->
+<meta charset="utf-8">
+<title>Rastergeist cross-browser smoke</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 16px; background: #fafafa; }
+  canvas { border: 1px solid #ccc; margin: 4px; image-rendering: pixelated; }
+  pre { background: #fff; border: 1px solid #ddd; padding: 8px; white-space: pre-wrap; }
+  #summary { font-weight: 600; }
+</style>
+<h1>Rastergeist cross-browser smoke</h1>
+<p id="summary">Loading…</p>
+<div id="stage"></div>
+<pre id="results"></pre>
+<script type="module" src="./smoke.js"></script>
