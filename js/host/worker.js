@@ -5,6 +5,7 @@
 
 import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
+import * as pixelViewMod from "./gl/pixel_view.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
@@ -19,7 +20,7 @@ import { FrameClock, LABEL_PERIOD_MS, IDLE_MS } from "./frame_clock.js";
 import { Patches } from "./patches.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
-import { Abi, AbiError, POLL } from "./abi.js";
+import { ABI_VERSION, Abi, AbiError, POLL } from "./abi.js";
 import { capabilityFlags, selectProfile, verifyModule } from "./wasm_profiles.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
@@ -1424,7 +1425,7 @@ function ensureWasm() {
       });
       const ex = instance.exports;
       const caps = capabilityFlags(verifyModule(ex, profile));
-      const view = caps.pixelGrid ? await import("./gl/pixel_view.js") : null;
+      const view = caps.pixelGrid ? pixelViewMod : null;
       compiledModule = module;
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);

@@ -31,10 +31,10 @@ test("runtime lookup mirrors scripts/wasm-profiles.json in selection order", () 
   assert.ok(Object.isFrozen(WASM_PROFILES) && Object.isFrozen(byName.full.features) && Object.isFrozen(byName.full.masks));
 });
 
-test("worker.js defers the PixelGrid2D view module to pixel-grid profiles", () => {
+test("worker.js imports gl/pixel_view.js statically and uses literal WASM URLs", () => {
   const src = readFileSync(new URL("../host/worker.js", import.meta.url), "utf8");
-  assert.doesNotMatch(src, /^\s*import\b[^;]*from\s*"\.\/gl\/pixel_view\.js"/m);
-  assert.match(src, /import\("\.\/gl\/pixel_view\.js"\)/);
+  assert.match(src, /^\s*import\b[^;]*from\s*"\.\/gl\/pixel_view\.js"/m);
+  assert.doesNotMatch(src, /import\("\.\/gl\/pixel_view\.js"\)/);
   for (const b of ["rg_wasm.wasm", "rg_analysis.wasm", "rg_full.wasm"]) {
     assert.ok(src.includes(`new URL("../wasm/${b}", import.meta.url)`), `static URL literal for ${b}`);
   }
