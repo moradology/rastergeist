@@ -2483,6 +2483,10 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "testContextLoss" && gl) {
     const loss = gl.getExtension("WEBGL_lose_context");
+    if (!loss) {
+      self.postMessage({ type: "contextLossUnavailable", reason: "WEBGL_lose_context is not available" });
+      return;
+    }
     canvas.addEventListener("webglcontextlost", () => {
       const epoch = generation;
       setTimeout(() => { if (contextOf().name !== "active" && epoch === generation) loss.restoreContext(); }, 10);

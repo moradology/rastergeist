@@ -7,11 +7,55 @@ import { EXPR_BLOCK_BYTES } from "./expr_glsl.js";
 
 export const BG = [0.043, 0.059, 0.090];
 
-/** The GPU refused an allocation (out of memory, or a tile beyond MAX_TEXTURE_SIZE). Terminal for the run. */
-export class GpuAllocationError extends Error {}
+/**
+ * The GPU refused an allocation (any GL error at an allocation boundary, a lost context, or a tile
+ * beyond MAX_TEXTURE_SIZE). Terminal for the run. `details` carries `operation`, `format`, `width`,
+ * `height`, `layers`, `bytes`, `limits`, `glError` (code), `contextLost` and `foreignError`.
+ */
+export class GpuAllocationError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "GpuAllocationError";
+    Object.assign(this, details);
+  }
+}
 
-// Drains the GL error flag; true when the driver reported GL_OUT_OF_MEMORY for the last allocation.
-const outOfMemory = (gl) => gl.OUT_OF_MEMORY !== undefined && gl.getError?.() === gl.OUT_OF_MEMORY;
+const GL_ERRORS = { 0x500: "INVALID_ENUM", 0x501: "INVALID_VALUE", 0x502: "INVALID_OPERATION", 0x505: "OUT_OF_MEMORY", 0x506: "INVALID_FRAMEBUFFER_OPERATION", 0x9242: "CONTEXT_LOST_WEBGL" };
+/** Drain the GL error flag; returns the first code found (0 for none). Bounded, never spins on a lost context. */
+export function drainGlErrors(gl) {
+  let first = 0;
+  for (let i = 0; i < 16; i++) {
+    const code = gl.getError?.() ?? 0;
+    if (!code) break;
+    first ||= code;
+  }
+  return first;
+}
+
+/**
+ * Run one GL allocation (`texStorage*`, `bufferData`) at an allocation boundary. Errors already pending
+ * (a shared MapLibre context) are drained first and recorded as `foreignError`, never charged to this
+ * allocation. Afterwards the flag and `isContextLost()` are checked once: any error or a lost context
+ * throws a structured GpuAllocationError. The caller accounts bytes only after this returns, and
+ * disposes what it created on a throw. Never call it per strip or per texel.
+ */
+export function checkedAllocation(gl, info, allocate) {
+  const foreignError = drainGlErrors(gl);
+  allocate();
+  const glError = drainGlErrors(gl);
+  const contextLost = gl.isContextLost?.() === true;
+  if (!glError && !contextLost) return;
+  const { operation, format, width, height, layers, bytes } = info;
+  const what = info.label ?? operation;
+  const reason = contextLost ? "context lost"
+    : glError === 0x505 ? "GL out of memory" : `GL ${GL_ERRORS[glError] ?? "error 0x" + glError.toString(16)}`;
+  const limits = {};
+  for (const key of ["MAX_TEXTURE_SIZE", "MAX_ARRAY_TEXTURE_LAYERS"]) {
+    try { limits[key] = gl.getParameter?.(gl[key] ?? key) ?? null; } catch { limits[key] = null; }
+  }
+  throw new GpuAllocationError(`${reason} allocating ${what} (${operation})`,
+    { operation, format, width, height, layers, bytes, limits, glError, contextLost, foreignError });
+}
 
 // Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
 // context (e.g. the MapLibre custom layer) compose their programs from these.
@@ -884,8 +928,8 @@ export function createTexture(gl, internalFormat, width, height) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, width, height);
-    if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${width}x${height} texture`);
+    checkedAllocation(gl, { operation: "texStorage2D", label: `a ${width}x${height} texture`, format: internalFormat, width, height, bytes: width * height * 4 },
+      () => gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, width, height));
     return t;
   } catch (error) {
     gl.deleteTexture(t);
@@ -895,8 +939,8 @@ export function createTexture(gl, internalFormat, width, height) {
 
 // (Re)allocate the store of the buffer bound to `target`: `data` is its contents or its byte size.
 export function bufferStore(gl, target, data, usage = gl.STATIC_DRAW) {
-  gl.bufferData(target, data, usage);
-  if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${data.byteLength ?? data} B buffer`);
+  const bytes = data.byteLength ?? data;
+  checkedAllocation(gl, { operation: "bufferData", label: `a ${bytes} B buffer`, format: String(target), bytes }, () => gl.bufferData(target, data, usage));
 }
 
 // Probe the freshly linked overlay program before its first draw, through the path
