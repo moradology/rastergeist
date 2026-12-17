@@ -19,7 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDemoServer } from "../demo/server.mjs";
 import {
-  RESULT_SCHEMA, browserName, capturePage, caseRecord, hostInfo, launchBrowser, validateRun,
+  CASE_EXPECTATIONS, RESULT_SCHEMA, browserName, capturePage, caseRecord, hostInfo, launchBrowser, validateRun,
 } from "./playwright_launcher.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -29,9 +29,8 @@ export async function loadExpectations() {
   return JSON.parse(await readFile(join(ROOT, "js/tests/cross_browser/expectations.json"), "utf8"));
 }
 
-export const SMOKE_CASES = Object.freeze([
-  "worker-scalar", "worker-rgb", "worker-mosaic", "maplibre-host-gl", "fault-link-after-probe", "fault-gpu-expr-probe",
-]);
+// Every canonical case (js/tests/cross_browser/cases.js), in its declared order.
+export const SMOKE_CASES = Object.freeze(Object.keys(CASE_EXPECTATIONS));
 
 export async function runSmoke({
   name = browserName(), base = null, cases = SMOKE_CASES, requireNative = true, corrupt = false,
@@ -55,14 +54,16 @@ export async function runSmoke({
     await page.waitForFunction(() => window.rgSmoke, null, { timeout: 30_000 });
     for (const name of cases) {
       const started = Date.now();
-      let raw;
+      let raw, timer;
       try {
         raw = await Promise.race([
           page.evaluate(([n, o]) => window.rgSmoke.run(n, o), [name, { corrupt }]),
-          new Promise((_, reject) => setTimeout(() => reject(Error(`timed out after ${caseTimeoutMs} ms`)), caseTimeoutMs)),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`timed out after ${caseTimeoutMs} ms`)), caseTimeoutMs); }),
         ]);
       } catch (error) {
-        raw = { case: name, status: "failed", assertions: 0, error: String(error?.message ?? error) };
+        raw = { case: name, expect: CASE_EXPECTATIONS[name] ?? null, status: "failed", assertions: 0, error: String(error?.message ?? error) };
+      } finally {
+        clearTimeout(timer);
       }
       if (log.crashed) raw = { ...raw, status: "failed", error: "page crashed" };
       const record = caseRecord({ ...raw, case: name, browser: run.browser, os: run.os,

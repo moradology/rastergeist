@@ -8,6 +8,9 @@
 // js/tests/cross_browser_gate.test.mjs exercises it, and js/tests/cross_browser_gate.mjs
 // applies it to the per-engine JSON written by js/tests/cross_browser_smoke.mjs.
 import os from "node:os";
+import { CASE_EXPECTATIONS, FAULT_CASES, LINK_FAULT } from "./cross_browser/cases.js";
+
+export { CASE_EXPECTATIONS };
 
 export const ENGINES = Object.freeze(["chromium", "firefox", "webkit"]);
 export const STATUSES = Object.freeze(["native-pass", "fallback-pass", "unsupported", "failed"]);
@@ -80,15 +83,14 @@ export function capturePage(page, log = { console: [], pageErrors: [], crashed: 
 // ---------------------------------------------------------------------------------------------
 
 /**
- * One per-case record. `expect` says what a correct engine must report:
- *  - "native":       status native-pass, renderer webgl2, pagedNative true (when native is required)
- *  - "fallback":     a deliberately injected fault; the worker must *report* fallback-pass
- *  - "native-cpu-expr": native display with the GPU expression path disabled by a probe fault
+ * One per-case record. `expect` is what the page claims the case expects; the gate checks it
+ * against the canonical CASE_EXPECTATIONS (js/tests/cross_browser/cases.js) and never trusts it.
+ * A missing `expect` stays null (and fails the gate).
  */
 export function caseRecord(fields) {
   return {
     case: fields.case,
-    expect: fields.expect ?? "native",
+    expect: fields.expect ?? null,
     browser: fields.browser ?? null,
     os: fields.os ?? null,
     status: STATUSES.includes(fields.status) ? fields.status : "failed",
@@ -96,6 +98,8 @@ export function caseRecord(fields) {
     pagedNative: fields.pagedNative === true,
     df64Verified: fields.df64Verified === true,
     gpuExpr: fields.gpuExpr ?? null,
+    referenceGpuExpr: fields.referenceGpuExpr ?? null,
+    faultInjected: Number.isInteger(fields.faultInjected) ? fields.faultInjected : null,
     glLimits: fields.glLimits ?? null,
     assertions: Number.isInteger(fields.assertions) ? fields.assertions : 0,
     mismatch: fields.mismatch ?? null,
@@ -107,23 +111,40 @@ export function caseRecord(fields) {
 }
 
 /**
- * Problems with one case record (empty when it passes). `knownFallback` (`{ reason }`, from
+ * Problems with one case record (empty when it passes). What the case must report comes from
+ * the canonical CASE_EXPECTATIONS; a record whose `expect` is missing or differs fails. Its
+ * values: see js/tests/cross_browser/cases.js. `knownFallback` (`{ reason }`, from
  * js/tests/cross_browser/expectations.json) declares that this engine's probe rejects the native
  * path: the case must then report a fallback whose reason matches `reason`.
  */
 export function validateCase(rec, { requireNative = true, knownFallback = null, notes = [] } = {}) {
   const at = `${rec?.browser ?? "?"}/${rec?.case ?? "?"}`;
   if (!rec || typeof rec !== "object") return [`${at}: missing record`];
-  if (knownFallback) return validateKnownFallback(rec, at, knownFallback, notes);
+  const expect = Object.hasOwn(CASE_EXPECTATIONS, rec.case) ? CASE_EXPECTATIONS[rec.case] : null;
+  if (!expect) return [`${at}: unknown case`];
   const problems = [];
+  if (rec.expect == null) problems.push(`${at}: record has no expect field (canonical ${JSON.stringify(expect)})`);
+  else if (rec.expect !== expect) problems.push(`${at}: record expect ${JSON.stringify(rec.expect)} !== canonical ${JSON.stringify(expect)}`);
+  if (knownFallback && rec.status === "native-pass") {
+    // Never a correctness problem, but the expectation is stale: validate it as native.
+    notes.push(`${at}: passed natively although a known fallback is declared; remove it from expectations.json`);
+    requireNative = true;
+  } else if (knownFallback) {
+    return [...problems, ...validateKnownFallback(rec, at, knownFallback)];
+  }
   if (!STATUSES.includes(rec.status)) problems.push(`${at}: unknown status ${JSON.stringify(rec.status)}`);
   if (rec.status === "failed") problems.push(`${at}: failed${rec.error ? ": " + rec.error : ""}`);
   if (!(Number.isInteger(rec.assertions) && rec.assertions > 0)) problems.push(`${at}: zero assertions`);
   if (rec.mismatch) problems.push(`${at}: pixel mismatch ${JSON.stringify(rec.mismatch)}`);
   if (rec.error && rec.status !== "failed") problems.push(`${at}: error with status ${rec.status}: ${rec.error}`);
-  const expect = rec.expect ?? "native";
+  if (FAULT_CASES.includes(rec.case) && rec.status !== "failed" && !(Number.isInteger(rec.faultInjected) && rec.faultInjected > 0)) {
+    problems.push(`${at}: fault injection not confirmed (faultInjected=${JSON.stringify(rec.faultInjected)})`);
+  }
   if (expect === "fallback") {
     if (rec.status !== "fallback-pass") problems.push(`${at}: injected fault was not reported as fallback (status ${rec.status})`);
+    else if (!String(rec.fallbackReason ?? "").includes(LINK_FAULT)) {
+      problems.push(`${at}: fallback reason ${JSON.stringify(rec.fallbackReason)} is not the injected fault`);
+    }
     return problems;
   }
   if (rec.status === "unsupported") {
@@ -134,23 +155,24 @@ export function validateCase(rec, { requireNative = true, knownFallback = null, 
     if (rec.renderer !== "webgl2") problems.push(`${at}: renderer ${JSON.stringify(rec.renderer)} !== "webgl2"`);
     if (rec.pagedNative !== true) problems.push(`${at}: pagedNative is not verified`);
   }
-  if (expect === "native-cpu-expr" && rec.gpuExpr !== false) {
-    problems.push(`${at}: GPU expression probe fault left gpuExpr=${JSON.stringify(rec.gpuExpr)}`);
+  if (expect === "native-cpu-expr" && rec.status !== "failed") {
+    if (rec.gpuExpr !== false) problems.push(`${at}: GPU expression probe fault left gpuExpr=${JSON.stringify(rec.gpuExpr)}`);
+    if (rec.referenceGpuExpr !== true) {
+      problems.push(`${at}: unfaulted reference reported gpuExpr=${JSON.stringify(rec.referenceGpuExpr)} (parity needs true)`);
+    }
   }
   return problems;
 }
 
-function validateKnownFallback(rec, at, { reason }, notes) {
+function validateKnownFallback(rec, at, { reason }) {
   const problems = [];
   if (!(Number.isInteger(rec.assertions) && rec.assertions > 0)) problems.push(`${at}: zero assertions`);
   if (rec.mismatch) problems.push(`${at}: pixel mismatch ${JSON.stringify(rec.mismatch)}`);
-  if (rec.status === "native-pass") {
-    // Never a correctness problem, but the expectation is stale.
-    notes.push(`${at}: passed natively although a known fallback is declared; remove it from expectations.json`);
-    return [...problems, ...validateCase(rec, { requireNative: true })];
-  }
   if (rec.status !== "fallback-pass" && rec.status !== "unsupported") {
     problems.push(`${at}: ${rec.status}${rec.error ? ": " + rec.error : ""}`);
+  } else if (rec.error) {
+    // A fallback outcome never carries an error: a swallowed timeout or worker error is not one.
+    problems.push(`${at}: error with status ${rec.status}: ${rec.error}`);
   } else if (!rec.fallbackReason || !new RegExp(reason).test(rec.fallbackReason)) {
     problems.push(`${at}: fallback reason ${JSON.stringify(rec.fallbackReason)} does not match the declared /${reason}/`);
   }
@@ -168,10 +190,18 @@ export function validateRun(run, {
   if (!ENGINES.includes(run.browser)) problems.push(`${who}: unknown engine`);
   if (run.crashed) problems.push(`${who}: page crashed`);
   if (run.error) problems.push(`${who}: ${run.error}`);
+  // Uncaught page errors (smoke page, worker bootstrap, MapLibre layer) fail the run outright.
+  const pageErrors = Array.isArray(run.pageErrors) ? run.pageErrors : run.pageErrors ? [run.pageErrors] : [];
+  if (pageErrors.length) problems.push(`${who}: ${pageErrors.length} page error(s): ${String(pageErrors[0]).split("\n")[0]}`);
   const cases = Array.isArray(run.cases) ? run.cases : [];
   if (!cases.length) problems.push(`${who}: no case records`);
   for (const name of requiredCases) {
     if (!cases.some((c) => c?.case === name)) problems.push(`${who}/${name}: missing case record`);
+  }
+  const seen = new Set();
+  for (const rec of cases) {
+    if (seen.has(rec?.case)) problems.push(`${who}/${rec?.case}: duplicate case record`);
+    seen.add(rec?.case);
   }
   const knownFallback = expectations.knownFallback?.[run.browser] ?? null;
   for (const rec of cases) {

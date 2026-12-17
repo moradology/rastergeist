@@ -32,13 +32,22 @@ transferred `OffscreenCanvas` with the shipped WASM:
 | `worker-rgb` | three expressions of one band, each channel against its oracle |
 | `worker-mosaic` | four overlapping UTM scenes (generated fixtures) against independently rendered single scenes; a fifth, offscreen scene that does not exist must never be fetched |
 | `maplibre-host-gl` | `RastergeistLayer` on a host-owned WebGL2 context with a map double: foreign GL state (program, VAO, buffer, texture unit, blend, scissor, unpack, clear colour) preserved across every `render()`, zero GL errors, pixels against the oracle |
-| `fault-link-after-probe` | every program link fails after the probe reported `ready`: the worker must report a fallback |
-| `fault-gpu-expr-probe` | the GPU expression probe fails to compile: `gpuExpr` must be off, the display still native and paged, and CPU-evaluated pixels must match the oracle and an unfaulted GPU worker (±1) |
+| `fault-link-after-probe` | every program link fails after the probe reported `ready`: the worker must report a fallback carrying the injected link error, and the fault wrapper must confirm it fired |
+| `fault-gpu-expr-probe` | the GPU expression probe fails to compile (the wrapper must confirm it fired): `gpuExpr` must be off, the display still native and paged, and CPU-evaluated pixels must match the oracle and an unfaulted worker that reports `gpuExpr: true` (±1) |
 
 Each case reports `status`: `native-pass`, `fallback-pass` (the engine reported a fallback and the
 fallback completed), `unsupported` (the probe rejected the path) or `failed`, together with `renderer`,
 `pagedNative`, `df64Verified`, `gpuExpr`, `glLimits`, the assertion count and the first mismatching
 pixel.
+
+When the probe rejects the native path, each case must produce its exact expected outcome: Screen
+Patches cases need a device-scope `fallback` with the probe's reason followed by `done`, and the mosaic
+case needs exactly the `error` "Native mosaic unavailable: <probe reason>". A timeout, a worker script
+error or any other worker error is `failed`, never `unsupported`.
+
+What each case expects (`native`, `fallback` or `native-cpu-expr`) is canonical in
+`js/tests/cross_browser/cases.js`. The gate rejects a record whose `expect` is missing or differs from it,
+an unknown or duplicate case, and any run with uncaught page errors.
 
 ### Known engine fallbacks
 

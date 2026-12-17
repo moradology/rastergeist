@@ -4,20 +4,23 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
-  ENGINES, RESULT_SCHEMA, browserName, caseRecord, launchOptions, validateCase, validateResults, validateRun,
+  CASE_EXPECTATIONS, ENGINES, RESULT_SCHEMA, browserName, caseRecord, launchOptions, validateCase, validateResults, validateRun,
 } from "./playwright_launcher.mjs";
+import { LINK_FAULT } from "./cross_browser/cases.js";
+import { SMOKE_CASES } from "./cross_browser_smoke.mjs";
 
 const CASES = ["worker-scalar", "fault-link-after-probe"];
 
 function nativeCase(browser, name = "worker-scalar", fields = {}) {
-  return caseRecord({ case: name, browser, os: "linux-x64", status: "native-pass", renderer: "webgl2",
+  return caseRecord({ case: name, expect: CASE_EXPECTATIONS[name], browser, os: "linux-x64", status: "native-pass", renderer: "webgl2",
     pagedNative: true, df64Verified: true, assertions: 16385, glLimits: { maxTextureSize: 8192 }, ...fields });
 }
 const faultCase = (browser, fields = {}) => caseRecord({ case: "fault-link-after-probe", expect: "fallback", browser,
-  status: "fallback-pass", renderer: "webgl2", pagedNative: true, assertions: 2, fallbackReason: "link failed", ...fields });
+  status: "fallback-pass", renderer: "webgl2", pagedNative: true, assertions: 3, faultInjected: 4, fallbackReason: LINK_FAULT, ...fields });
 
 function engineRun(browser, cases = [nativeCase(browser), faultCase(browser)]) {
-  return { schema: RESULT_SCHEMA, browser, browserVersion: "1.0", os: "linux-x64", requireNative: true, cases, crashed: false, error: null };
+  return { schema: RESULT_SCHEMA, browser, browserVersion: "1.0", os: "linux-x64", requireNative: true, cases, crashed: false,
+    error: null, console: [], pageErrors: [] };
 }
 const allRuns = () => ENGINES.map((e) => engineRun(e));
 const gate = (runs, options = {}) => validateResults(runs, { requiredCases: CASES, requireNative: true, ...options });
@@ -93,12 +96,58 @@ test("an injected fault must be reported as a fallback", () => {
   failsWith(gate(runs), /firefox\/fault-link-after-probe: injected fault was not reported as fallback/);
   runs[1].cases[1] = faultCase("firefox", { status: "unsupported" });
   failsWith(gate(runs), /not reported as fallback \(status unsupported\)/);
+  // The fallback must be the injected one, and the wrapper must confirm it fired.
+  runs[1].cases[1] = faultCase("firefox", { fallbackReason: "GPU budget cannot fit the native LUT and tile" });
+  failsWith(gate(runs), /firefox\/fault-link-after-probe: fallback reason .* is not the injected fault/);
+  for (const faultInjected of [0, undefined]) {
+    runs[1].cases[1] = faultCase("firefox", { faultInjected });
+    failsWith(gate(runs), /firefox\/fault-link-after-probe: fault injection not confirmed/);
+  }
 });
 
-test("the GPU expression probe fault must leave gpuExpr off", () => {
-  const rec = nativeCase("chromium", "fault-gpu-expr-probe", { expect: "native-cpu-expr", gpuExpr: true });
-  assert.match(validateCase(rec).join(), /gpuExpr=true/);
-  assert.deepEqual(validateCase({ ...rec, gpuExpr: false }), []);
+test("the GPU expression probe fault must leave gpuExpr off against a GPU reference", () => {
+  const rec = nativeCase("chromium", "fault-gpu-expr-probe", { gpuExpr: false, faultInjected: 1, referenceGpuExpr: true });
+  assert.deepEqual(validateCase(rec), []);
+  assert.match(validateCase({ ...rec, gpuExpr: true }).join(), /gpuExpr=true/);
+  // Parity against a reference that also evaluated on the CPU proves nothing.
+  for (const referenceGpuExpr of [false, null]) {
+    assert.match(validateCase({ ...rec, referenceGpuExpr }).join(), /unfaulted reference reported gpuExpr=/);
+  }
+  assert.match(validateCase({ ...rec, faultInjected: 0 }).join(), /fault injection not confirmed/);
+  assert.match(validateCase({ ...rec, faultInjected: null }).join(), /fault injection not confirmed/);
+});
+
+test("expect comes from the canonical case map, never from the record", () => {
+  assert.deepEqual(SMOKE_CASES, Object.keys(CASE_EXPECTATIONS));
+  // A native case declaring itself an injected fallback would otherwise pass as fallback-pass.
+  const selfDeclared = caseRecord({ case: "worker-scalar", expect: "fallback", browser: "chromium", status: "fallback-pass",
+    renderer: "2d", pagedNative: false, assertions: 2, faultInjected: 1, fallbackReason: LINK_FAULT });
+  const runs = allRuns();
+  runs[0].cases[0] = selfDeclared;
+  failsWith(gate(runs), /chromium\/worker-scalar: record expect "fallback" !== canonical "native"/);
+  failsWith(gate(runs), /chromium\/worker-scalar: unexpected fallback-pass where native rendering is required/);
+  // Missing, unknown and duplicate records fail too.
+  runs[0].cases[0] = { ...nativeCase("chromium"), expect: undefined };
+  failsWith(gate(runs), /chromium\/worker-scalar: record has no expect field/);
+  runs[0].cases[0] = nativeCase("chromium");
+  runs[0].cases.push(nativeCase("chromium", "worker-bogus", { expect: "native" }));
+  failsWith(gate(runs), /chromium\/worker-bogus: unknown case/);
+  runs[0].cases = [nativeCase("chromium"), faultCase("chromium"), nativeCase("chromium")];
+  failsWith(gate(runs), /chromium\/worker-scalar: duplicate case record/);
+  // A self-declared fallback stays wrong under a known-fallback engine as well.
+  const expectations = { knownFallback: { firefox: { reason: "HIGH_INT precision" } } };
+  const firefox = allRuns();
+  firefox[1].cases[0] = { ...nativeCase("firefox"), expect: "fallback" };
+  failsWith(gate(firefox, { expectations }), /firefox\/worker-scalar: record expect "fallback" !== canonical "native"/);
+});
+
+test("nonempty page errors fail the run", () => {
+  const runs = allRuns();
+  runs[2].pageErrors = ["TypeError: undefined is not an object (evaluating 'layer._caps')\n    at smoke.js:369"];
+  failsWith(gate(runs), /^webkit: 1 page error\(s\): TypeError: undefined is not an object/);
+  assert.match(validateRun(runs[2]).join(), /page error/);
+  runs[2].pageErrors = [];
+  assert.equal(gate(runs).ok, true);
 });
 
 test("crashes, timeouts, launch errors and unknown statuses fail", () => {
@@ -117,7 +166,7 @@ test("crashes, timeouts, launch errors and unknown statuses fail", () => {
 
 test("a declared known fallback passes only with its pinned reason", () => {
   const expectations = { knownFallback: { firefox: { reason: "HIGH_INT precision" } } };
-  const fallback = (fields = {}) => caseRecord({ case: "worker-scalar", browser: "firefox", status: "fallback-pass",
+  const fallback = (fields = {}) => caseRecord({ case: "worker-scalar", expect: "native", browser: "firefox", status: "fallback-pass",
     renderer: "webgl2", pagedNative: false, assertions: 2, fallbackReason: "Insufficient vertex HIGH_FLOAT/HIGH_INT precision", ...fields });
   const runs = allRuns();
   runs[1].cases = [fallback(), faultCase("firefox", { status: "unsupported", assertions: 1,
@@ -132,11 +181,41 @@ test("a declared known fallback passes only with its pinned reason", () => {
   failsWith(gate(runs, { expectations }), /firefox\/worker-scalar: failed/);
   runs[1].cases[0] = fallback({ assertions: 0 });
   failsWith(gate(runs, { expectations }), /zero assertions/);
+  // A timed-out or erroring worker is never the declared fallback, whatever reason it carries.
+  runs[1].cases[0] = fallback({ status: "unsupported", assertions: 1, error: "worker-scalar: timed out after 60000 ms waiting for done" });
+  failsWith(gate(runs, { expectations }), /firefox\/worker-scalar: error with status unsupported: .*timed out/);
   // A native pass is fine but flags the stale expectation.
   runs[1].cases[0] = nativeCase("firefox");
   const stale = gate(runs, { expectations });
   assert.equal(stale.ok, true);
   assert.match(stale.notes.join(), /remove it from expectations.json/);
+});
+
+test("a Firefox timeout under its declared known fallback fails the gate", () => {
+  const expectations = { knownFallback: { firefox: { reason: "Insufficient (vertex|fragment) HIGH_FLOAT/HIGH_INT precision" } } };
+  const precision = "Insufficient vertex HIGH_FLOAT/HIGH_INT precision";
+  const runs = allRuns();
+  runs[1].cases = [
+    caseRecord({ case: "worker-scalar", expect: "native", browser: "firefox", status: "fallback-pass", renderer: "webgl2",
+      assertions: 2, fallbackReason: precision }),
+    faultCase("firefox", { status: "unsupported", assertions: 1, faultInjected: null,
+      fallbackReason: "probe rejected native before the injected fault: " + precision }),
+  ];
+  assert.deepEqual(gate(runs, { expectations }).problems, []);
+  // As smoke.js now reports a wait that timed out on the probe-rejected path: failed, with the
+  // probe reason still attached. The matching reason must not rescue it.
+  for (const name of ["worker-scalar", "worker-mosaic"]) {
+    const timedOut = allRuns();
+    timedOut[1].cases = [...runs[1].cases.filter((c) => c.case !== name), caseRecord({ case: name, expect: "native",
+      browser: "firefox", status: "failed", renderer: "webgl2", assertions: 0, fallbackReason: precision,
+      error: `${name}: timed out after 60000 ms waiting for done` })];
+    failsWith(gate(timedOut, { expectations, requiredCases: [name] }), new RegExp(`firefox/${name}: failed: .*timed out`));
+  }
+  // A runner-level case timeout (page.evaluate never returned) fails the same way.
+  const runner = allRuns();
+  runner[1].cases[0] = caseRecord({ case: "worker-scalar", expect: "native", browser: "firefox", status: "failed",
+    error: "timed out after 240000 ms" });
+  failsWith(gate(runner, { expectations }), /firefox\/worker-scalar: failed: timed out after 240000 ms/);
 });
 
 test("the checked-in expectations pin only engines the matrix runs", async () => {

@@ -6,6 +6,7 @@
 // seam_3857.tif: 64x64 uint16, 32x32 tiles, sample (x, y) = 1 + x + 2y except nodata at
 // (31, 31); top left (1000, 2000) in EPSG:3857 metres, 1 m pixels.
 import { compileFormula } from "/host/expr.js";
+import { CASE_EXPECTATIONS as EXPECT, LINK_FAULT } from "./cases.js";
 
 const base = location.origin;
 const params = new URLSearchParams(location.search);
@@ -156,23 +157,51 @@ const probeReason = (client) => {
   return caps.reason ?? caps.pagedReason ?? (client.state.ready?.renderer !== "webgl2" ? "WebGL2 unavailable" : null);
 };
 
-// The capability probe rejected the native path. Submit anyway and record what the engine
-// does: a reported fallback that completes is "fallback-pass", anything else "unsupported".
-// Either fails the gate where native rendering is required, with the probe's reason.
+// The reason the capability probe gave for rejecting native rendering on a WebGL2 worker, or
+// throw: any other non-native state (no WebGL2, or a rejection without a reason) has no
+// defined fallback outcome and fails the case.
+function probeRejection(client, fields) {
+  const reason = client.state.ready?.capabilities?.reason;
+  if (fields.renderer === "webgl2" && typeof reason === "string" && reason) return reason;
+  throw new CaseFailure(`native path unavailable without a capability-probe rejection: ${probeReason(client) ?? "no reason"}` +
+    ` (renderer ${fields.renderer}, pagedNative ${fields.pagedNative})`);
+}
+
+// The capability probe rejected the native path. Submit anyway: the engine must produce the
+// case's exact expected fallback outcome, recorded with the probe's reason (the gate fails it
+// where native rendering is required, unless expectations.json pins that reason). A timeout, a
+// worker script error or any other worker error propagates and fails the case.
+//   Screen Patches (nativeTiles3857): a device-scope `fallback` carrying the probe reason, then `done`.
+//   Mosaic (nativeMosaic3857): no patch fallback; exactly the `error` "Native mosaic unavailable: <reason>".
 async function nonNative(client, fields, message) {
-  const reason = probeReason(client);
-  let outcome;
-  try {
-    outcome = await client.wait(["done"], () => client.post(message), 60_000);
-  } catch (error) {
-    outcome = { type: "failed", message: error.message };
+  const reason = probeRejection(client, fields);
+  if (message.type === "nativeMosaic3857") {
+    const expected = "Native mosaic unavailable: " + reason;
+    const outcome = await client.wait(["error", "done", "fallback"], () => client.post(message), 60_000);
+    if (outcome.type !== "error" || outcome.message !== expected || outcome.fallback) {
+      throw new CaseFailure(`expected the rejection ${JSON.stringify(expected)}, got ${outcome.type}` +
+        (outcome.message ? ` ${JSON.stringify(outcome.message)}` : ""));
+    }
+    return { ...fields, status: "unsupported", assertions: 1, fallbackReason: reason,
+      detail: { outcome: "rejected", message: outcome.message } };
   }
-  const fallback = client.state.fallbacks[0] ?? client.state.errors[0];
-  const reported = fallback?.reason ?? fallback?.message ?? null;
-  const completed = outcome.type === "done" && client.state.fallbacks.length > 0;
-  return { ...fields, status: completed ? "fallback-pass" : "unsupported", assertions: completed ? 2 : 1,
-    fallbackReason: [reason, reported].filter(Boolean).join("; ") || outcome.message || "native path unavailable",
-    detail: { outcome: outcome.type } };
+  if (message.type !== "nativeTiles3857") throw new CaseFailure(`no expected fallback outcome for ${message.type}`);
+  const done = await client.wait("done", () => client.post(message), 60_000);
+  const { fallbacks, errors } = client.state;
+  if (errors.length) throw new CaseFailure(`worker error during Screen Patches fallback: ${errors[0].message}`);
+  const wrong = fallbacks.find((f) => f.type !== "fallback" || f.reason !== reason || f.scope !== "device");
+  if (!fallbacks.length || wrong) {
+    throw new CaseFailure(`Screen Patches fallback was not reported with the probe reason ${JSON.stringify(reason)}` +
+      (wrong ? ` (got ${JSON.stringify({ type: wrong.type, reason: wrong.reason ?? wrong.message, scope: wrong.scope })})` : ""));
+  }
+  return { ...fields, status: "fallback-pass", assertions: 2, fallbackReason: reason,
+    detail: { outcome: "done", scope: "device", httpGets: done.httpGets } };
+}
+
+// Ask the fault wrapper (fault_patch.js) how often it injected its fault.
+async function faultInjected(client) {
+  const reply = await client.wait("rgFault", () => client.post({ type: "rgFaultQuery" }), 10_000);
+  return Number.isInteger(reply.injected) ? reply.injected : 0;
 }
 
 const W = 128, SCALE = 4, VIEW = [1016, 1952, 1048, 1984];
@@ -426,9 +455,10 @@ const CASES = {
       url: base + "/__rg_test__/fault_worker.js?fault=link-after-ready" });
     try {
       const fields = nativeFields(client);
-      if (fields.renderer !== "webgl2" || !fields.pagedNative) {
+      if (!isNative(fields)) {
+        // The fault arms after `ready`, so it never reached a native renderer: record the probe's reason.
         return { ...fields, status: "unsupported", assertions: 1,
-          fallbackReason: "probe rejected native before the injected fault: " + probeReason(client) };
+          fallbackReason: "probe rejected native before the injected fault: " + probeRejection(client, fields) };
       }
       const reported = await client.wait(["fallback", "done", "error"],
         () => client.post({ type: "nativeTiles3857", ...seamQuery(compileFormula("b0", { b0: 0 })) }));
@@ -436,7 +466,13 @@ const CASES = {
       if (!fallback) {
         throw new CaseFailure(`injected link failure was not reported (first message: ${reported.type}${reported.message ? " " + reported.message : ""})`);
       }
-      return { ...fields, status: "fallback-pass", assertions: 2, fallbackReason: fallback.reason ?? fallback.message,
+      const reason = fallback.reason ?? fallback.message ?? "";
+      if (!reason.includes(LINK_FAULT)) {
+        throw new CaseFailure(`fallback reason ${JSON.stringify(reason)} is not the injected link failure`);
+      }
+      const injected = await faultInjected(client);
+      if (!(injected > 0)) throw new CaseFailure("the link fault was never injected");
+      return { ...fields, status: "fallback-pass", assertions: 3, fallbackReason: reason, faultInjected: injected,
         detail: { firstMessage: reported.type, scope: fallback.scope } };
     } finally {
       client.close();
@@ -455,9 +491,16 @@ const CASES = {
       if (!isNative(fields)) {
         return await nonNative(faulted, fields, { type: "nativeTiles3857", ...seamQuery(compileFormula(formula, { b0: 0 })) });
       }
+      const injected = await faultInjected(faulted);
+      if (!(injected > 0)) throw new CaseFailure("the GPU expression probe fault was never injected");
+      if (fields.gpuExpr !== false) throw new CaseFailure(`injected probe failure left gpuExpr=${JSON.stringify(fields.gpuExpr)}`);
       const cpu = await scalarView(faulted, formula, fn, options);
       reference = await startWorker("fault-gpu-expr-reference", { width: W, height: W });
       const refFields = nativeFields(reference);
+      // Parity is only meaningful against a reference that really evaluates on the GPU.
+      if (refFields.gpuExpr !== true) {
+        throw new CaseFailure(`unfaulted reference reports gpuExpr=${JSON.stringify(refFields.gpuExpr)}, not true`);
+      }
       const gpu = await scalarView(reference, formula, fn, {});
       let parity = 0;
       for (let i = 0; i < cpu.frame.pixels.length; i++) {
@@ -469,9 +512,9 @@ const CASES = {
         }
         parity++;
       }
-      return { ...fields, status: nativeStatus(fields, faulted), assertions: cpu.check.assertions + parity + 1,
-        fallbackReason: faulted.state.fallbacks[0]?.reason ?? null,
-        detail: { referenceGpuExpr: refFields.gpuExpr, nonBackground: cpu.check.nonBackground } };
+      return { ...fields, status: nativeStatus(fields, faulted), assertions: cpu.check.assertions + parity + 3,
+        fallbackReason: faulted.state.fallbacks[0]?.reason ?? null, faultInjected: injected,
+        referenceGpuExpr: refFields.gpuExpr, detail: { nonBackground: cpu.check.nonBackground } };
     } finally {
       faulted.close();
       reference?.close();
@@ -479,18 +522,13 @@ const CASES = {
   },
 };
 
-export const EXPECT = Object.freeze({
-  "worker-scalar": "native", "worker-rgb": "native", "worker-mosaic": "native", "maplibre-host-gl": "native",
-  "fault-link-after-probe": "fallback", "fault-gpu-expr-probe": "native-cpu-expr",
-});
-
 async function run(name, options = {}) {
   const started = performance.now();
-  const expect = EXPECT[name];
-  if (!CASES[name]) return { case: name, expect: expect ?? "native", status: "failed", assertions: 0, error: "unknown case" };
+  const expect = EXPECT[name] ?? null;
+  if (!CASES[name] || !expect) return { case: name, expect, status: "failed", assertions: 0, error: "unknown case" };
   try {
     const result = await CASES[name](options);
-    return { case: name, expect, ...result, elapsedMs: Math.round(performance.now() - started) };
+    return { ...result, case: name, expect, elapsedMs: Math.round(performance.now() - started) };
   } catch (error) {
     return { case: name, expect, status: "failed", assertions: 0, error: String(error?.message ?? error),
       mismatch: error?.mismatch ?? null, elapsedMs: Math.round(performance.now() - started) };
