@@ -272,7 +272,11 @@ const CASES = {
     try {
       const fields = nativeFields(client);
       const scenes = catalog.scenes.slice(0, 4).map((s) => ({ url: base + "/fixtures/" + s.file, bounds3857: s.bounds3857 }));
-      const query = { bandRows: 256, sliceMs: 50, bounds: catalog.bounds, width: size, height: size,
+      // Nudge the camera by a small sub-pixel offset (~0.07 px) for both the single-scene oracle
+      // and the mosaic render so nearest-neighbor `floor(v_px)` does not land within ~1e-5 of an
+      // integer texel boundary (which llvmpipe's single-scene vs stencil pipelines can tie-break differently).
+      const bounds = [catalog.bounds[0] + 17.3, catalog.bounds[1] + 23.7, catalog.bounds[2] + 17.3, catalog.bounds[3] + 23.7];
+      const query = { bandRows: 256, sliceMs: 50, bounds, width: size, height: size,
         irBytes: compileFormula("b0", { b0: 0 }), resample: 0, vmin: 1000, vmax: 5000, rampKind: 0, arenaBytes: 16 << 20, mesh: false };
       if (!isNative(fields)) return await nonNative(client, fields, { ...query, type: "nativeMosaic3857", scenes });
       // Painter oracle: the highest scene with a valid (grey, r === b) pixel wins.
