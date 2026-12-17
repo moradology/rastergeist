@@ -73,7 +73,7 @@ export function frameGuardScope(renderer, queue, queueHead, budgetBytes, sourceS
   const pending = queue.length - queueHead;
   let full = Boolean(sourceScenes || renderer.mosaicClaims);
   let upload = pending > 0;
-  let willDraw = renderer.drawsData;
+  let willDraw = Boolean(renderer.drawsData);
   let unitMask = 0;
 
   if (pending > 0) {

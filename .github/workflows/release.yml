@@ -41,7 +41,7 @@ jobs:
           CARGO=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' Cargo.toml | head -1)
           [[ "$PKG" == "$VERSION" ]] || { echo "js/package.json is $PKG, tag is $VERSION"; exit 1; }
           [[ "$CARGO" == "$VERSION" ]] || { echo "Cargo.toml workspace version is $CARGO, tag is $VERSION"; exit 1; }
-          grep -qE "^## \[$VERSION\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$VERSION] entry"; exit 1; }
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { found = 1 } END { exit !found }' CHANGELOG.md || { echo "CHANGELOG.md has no [$VERSION] entry"; exit 1; }
           # Releases come from main only.
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -61,13 +61,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm-release
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-opt
+      - name: Install pinned Binaryen (wasm-opt)
+        run: ./scripts/install-binaryen.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - name: Pack and verify tarball
+        env:
+          RG_REQUIRE_WASM_OPT: "1"
         run: ./scripts/pack-npm.sh --out "$RUNNER_TEMP/npm"
       - name: Checksum
         working-directory: ${{ runner.temp }}/npm
@@ -132,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd npm && sha256sum -c SHA256SUMS)
-          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           PRE=(); [[ "$VERSION" == *-* ]] && PRE=(--prerelease)
           gh release create "$TAG" "npm/rastergeist-${VERSION}.tgz" npm/SHA256SUMS \
             --title "rastergeist $VERSION" --notes-file notes.md --verify-tag "${PRE[@]}"

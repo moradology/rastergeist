@@ -14,14 +14,15 @@ import { fileURLToPath } from "node:url";
 
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const WASM_DIR = process.env.RG_WASM_DIR ?? join(REPO, "target/wasm32-unknown-unknown/release");
-const haveWasm = ["rg_wasm.wasm", "rg_analysis.wasm"].every((f) => existsSync(join(WASM_DIR, f)));
+const BINARIES = ["rg_wasm.wasm", "rg_analysis.wasm", "rg_full.wasm"]; // == shipping profiles in scripts/wasm-profiles.json
+const haveWasm = BINARIES.every((f) => existsSync(join(WASM_DIR, f)));
 const skipWasm = haveWasm ? false : `no prebuilt WASM in ${WASM_DIR} (set RG_WASM_DIR)`;
 const tmp = (p) => mkdtempSync(join(tmpdir(), `rg-${p}-`));
 const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", ...opts });
 
 function wasmDirWith(overrides) {
   const dir = tmp("wasm");
-  for (const f of ["rg_wasm.wasm", "rg_analysis.wasm"]) {
+  for (const f of BINARIES) {
     if (f in overrides) writeFileSync(join(dir, f), overrides[f]);
     else copyFileSync(join(WASM_DIR, f), join(dir, f));
   }
@@ -48,7 +49,7 @@ test("empty, corrupt and truncated WASM are rejected", { skip: skipWasm }, () =>
     ["corrupt body", Buffer.concat([minimal, Buffer.from("garbage garbage garbage")]), /does not instantiate/],
     ["no exports", minimal, /rg_abi_version/],
   ]) {
-    for (const f of ["rg_wasm.wasm", "rg_analysis.wasm"]) {
+    for (const f of BINARIES) {
       const r = pack(wasmDirWith({ [f]: bytes }));
       assert.notEqual(r.status, 0, `${name} ${f} was accepted`);
       assert.match(r.stderr, msg, `${name} ${f}: ${r.stderr}`);
@@ -60,9 +61,21 @@ test("swapped WASM binaries are rejected", { skip: skipWasm }, () => {
   const dir = tmp("swap");
   copyFileSync(join(WASM_DIR, "rg_analysis.wasm"), join(dir, "rg_wasm.wasm"));
   copyFileSync(join(WASM_DIR, "rg_wasm.wasm"), join(dir, "rg_analysis.wasm"));
+  copyFileSync(join(WASM_DIR, "rg_full.wasm"), join(dir, "rg_full.wasm"));
   const r = pack(dir);
   assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /rg_analysis_features\(\)/);
+  assert.match(r.stderr, /rg_analysis_features\(\)|rg_source_capabilities\(\)|rg_target_capabilities\(\)/);
+});
+
+test("analysis and full binaries swapped are rejected (masks differ in source/target)", { skip: skipWasm }, () => {
+  const dir = tmp("swap-full");
+  copyFileSync(join(WASM_DIR, "rg_wasm.wasm"), join(dir, "rg_wasm.wasm"));
+  copyFileSync(join(WASM_DIR, "rg_full.wasm"), join(dir, "rg_analysis.wasm"));
+  copyFileSync(join(WASM_DIR, "rg_analysis.wasm"), join(dir, "rg_full.wasm"));
+  const r = pack(dir);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /rg_analysis\.wasm: rg_(source|target)_capabilities\(\)/);
+  assert.match(r.stderr, /rg_full\.wasm: rg_(source|target)_capabilities\(\)/);
 });
 
 test("extra files and cache-busted imports leaking into the tarball are rejected", { skip: skipWasm }, () => {

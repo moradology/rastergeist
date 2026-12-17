@@ -2,18 +2,22 @@
 // Verify a packed `rastergeist` npm tarball: node scripts/verify-npm-tarball.mjs <file.tgz>
 //
 // Checks the archive itself (not the source tree): file set, zero runtime dependencies, license
-// files, no tests/demos/fixtures/cache-busted imports, and that both WASM binaries are real,
-// instantiate, report the expected ABI version and the expected analysis feature mask, and
+// files, no tests/demos/fixtures/cache-busted imports, and that every shipping WASM binary is real,
+// instantiates, reports the expected ABI version and all three capability masks, and
 // still contain SIMD128 opcodes. Exits non-zero with every problem found.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ABI_VERSION_RE = /export const ABI_VERSION\s*=\s*(\d+)\s*;/;
-const WASM = { "wasm/rg_wasm.wasm": 0, "wasm/rg_analysis.wasm": 7 }; // expected rg_analysis_features()
+// Shipping binaries and their expected capability masks come from scripts/wasm-profiles.json.
+const PROFILES = JSON.parse(readFileSync(new URL("./wasm-profiles.json", import.meta.url), "utf8")).profiles;
+const WASM = Object.fromEntries(Object.values(PROFILES).filter((p) => p.shipping).map((p) => [`wasm/${p.basename}`, p.masks]));
+// Same absent-export defaults as js/host/wasm_profiles.js moduleMasks().
+const MASK_EXPORTS = { analysis: ["rg_analysis_features", 0], source: ["rg_source_capabilities", 0], target: ["rg_target_capabilities", 1] };
 const REQUIRED = ["package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "RUZSTD_LICENSE", "host/abi.js", ...Object.keys(WASM)];
 const FORBIDDEN = /(^|\/)(tests?|demos?|fixtures?|node_modules|\.git)(\/|$)|\.(tiff?|map|test\.m?js)$|(^|\/)\.env/;
 
@@ -47,6 +51,18 @@ export async function verifyTarball(tgz) {
       }
       if (pkg.license !== "MIT") fail(`license is ${pkg.license}, expected MIT`);
       if (!/moradology\/rastergeist/.test(JSON.stringify(pkg.repository ?? {}))) fail("repository missing/incorrect");
+      const targets = new Set(["rastergeist.js", "rastergeist.d.ts", "host/worker.js", "host/decode_worker.js"]);
+      for (const k of ["main", "types"]) typeof pkg[k] === "string" ? targets.add(pkg[k]) : fail(`package.json missing ${k}`);
+      const collect = (v) => {
+        if (typeof v === "string") targets.add(v);
+        else if (v && typeof v === "object") Object.values(v).forEach(collect);
+      };
+      collect(pkg.exports);
+      for (const t of targets) {
+        const rel = t.replace(/^\.\//, "");
+        if (!rel.startsWith("..") && !existsSync(join(root, rel))) fail(`package.json target missing from tarball: ${t}`);
+        else if (rel.startsWith("..")) fail(`package.json target escapes package: ${t}`);
+      }
     }
 
     // Shipped JS must be pristine: no Pages cache-busting query strings on relative imports.
@@ -60,7 +76,7 @@ export async function verifyTarball(tgz) {
     if (!Number.isInteger(abi)) fail("could not read ABI_VERSION from host/abi.js");
 
     const simd = fileURLToPath(new URL("./verify_simd.py", import.meta.url));
-    for (const [rel, expectedFeatures] of Object.entries(WASM)) {
+    for (const [rel, expectedMasks] of Object.entries(WASM)) {
       if (!files.includes(rel)) continue;
       const path = join(root, rel);
       const bytes = readFileSync(path);
@@ -71,8 +87,10 @@ export async function verifyTarball(tgz) {
       } catch (e) { fail(`${rel}: does not instantiate: ${e.message}`); continue; }
       const got = typeof ex.rg_abi_version === "function" ? ex.rg_abi_version() : undefined;
       if (got !== abi) fail(`${rel}: rg_abi_version() = ${got}, expected ${abi}`);
-      const features = ex.rg_analysis_features?.() ?? 0;
-      if (features !== expectedFeatures) fail(`${rel}: rg_analysis_features() = ${features}, expected ${expectedFeatures} (swapped or wrong build?)`);
+      for (const [kind, [exportName, absent]] of Object.entries(MASK_EXPORTS)) {
+        const got = typeof ex[exportName] === "function" ? ex[exportName]() >>> 0 : absent;
+        if (got !== expectedMasks[kind]) fail(`${rel}: ${exportName}() = ${got}, expected ${expectedMasks[kind]} (swapped or wrong build?)`);
+      }
       try {
         execFileSync("python3", ["-I", simd, path], { stdio: "pipe" });
       } catch (e) { fail(`${rel}: SIMD128 check failed: ${String(e.stderr || e.message).trim().split("\n").pop()}`); }
@@ -90,7 +108,7 @@ function walk(root, rel = "") {
   });
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   const tgz = process.argv[2];
   if (!tgz || process.argv.length > 3) { console.error("usage: verify-npm-tarball.mjs <file.tgz>"); process.exit(2); }
   const problems = await verifyTarball(tgz).catch((e) => [`verification crashed: ${e.message}`]);
