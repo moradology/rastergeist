@@ -166,7 +166,7 @@ test("MEDIUM-6: protected virtual Zarr children stay out of done.fetchedUrls", {
   await import(`../host/worker.js?vz_telemetry_${Math.random()}`);
   const c2d = { fillRect() {}, putImageData() {} };
   await self.onmessage({ data: { type: "init", canvas: { getContext: (type) => type === "2d" ? c2d : null },
-    scope: ctx.wire(), requestPort: broker.port, workerGen: 1 } });
+    features: ["format-virtual-zarr"], scope: ctx.wire(), requestPort: broker.port, workerGen: 1 } });
   await self.onmessage({ data: { type: "run", inputs: [{ url: "https://tiles.test/data/manifest.json", sourceKind: "kerchunk", selection: "temp" }],
     irBytes: compileFormula("b0", { b0: 0 }), width: 8, height: 8, arenaBytes: 1 << 24, vmin: 0, vmax: 255, rampKind: 0, slowMo: "off" } });
   const { done, error } = await terminal.promise;
