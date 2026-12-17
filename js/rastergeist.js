@@ -37,8 +37,12 @@ import { prefetchPolicy } from "./host/prefetch.js";
 import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
 import { MOSAIC_LIMITS, checkMosaicCounts } from "./stac/mosaic_limits.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
+import { createRequestContext, isRequestContext, RequestContextClosedError } from "./host/request_context.js";
+import { hasCredentials, redactUrl } from "./host/redact.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay };
+// Access scopes and source-level redaction (./host/request_context.js, ./host/redact.js).
+export { createRequestContext, isRequestContext, RequestContextClosedError, redactUrl };
 // Shared Web Mercator math (./geo/mercator.js), re-exported as part of this module's public API.
 export { ORIGIN_SHIFT, lonLatTo3857, mercator3857ToLonLat };
 
@@ -246,14 +250,33 @@ export function parseHashState(hashString = "") {
   };
 }
 
-/** Inverse of `parseHashState`; `null`/`undefined` fields are omitted. */
-export function formatHashState(state = {}) {
+/**
+ * True when `url` must stay out of a share link: it carries credentials (userinfo or a signature
+ * parameter) or a protected route of `requests` owns it.
+ */
+export function isUnshareableUrl(url, requests) {
+  try {
+    if (hasCredentials(url)) return true;
+    return Boolean(requests && typeof requests.isProtected === "function" && requests.isProtected(url));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Inverse of `parseHashState`; `null`/`undefined` fields are omitted. Signed or protected URLs
+ * (see `isUnshareableUrl`; pass `{ requests }` to apply its routes) are never serialized:
+ * they are dropped from `cog`, and a `scene` that is such a URL is omitted. Ordinary query
+ * parameters of public URLs are kept.
+ */
+export function formatHashState(state = {}, { requests } = {}) {
   const params = new URLSearchParams();
   const put = (k, v) => {
     if (v === null || v === undefined) return;
     params.set(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
   };
-  put("scene", state.scene);
+  const shareable = (v) => !(typeof v === "string" && /^[a-z][a-z0-9+.-]*:/i.test(v) && isUnshareableUrl(v, requests));
+  if (shareable(state.scene)) put("scene", state.scene);
   put("mode", state.mode);
   put("mesh", state.mesh);
   put("slow", state.slow);
@@ -264,7 +287,8 @@ export function formatHashState(state = {}) {
   put("ramp", state.ramp);
   put("vmin", state.vmin);
   put("vmax", state.vmax);
-  if (Array.isArray(state.cog) && state.cog.length) put("cog", state.cog.join(","));
+  const cog = Array.isArray(state.cog) ? state.cog.filter((u) => !isUnshareableUrl(u, requests)) : [];
+  if (cog.length) put("cog", cog.join(","));
   const c = state.camera;
   if (Array.isArray(c)) put("camera", c.join(","));
   else if (c) put("camera", [c.cx, c.cy, c.res].join(","));
@@ -616,6 +640,17 @@ export class RastergeistClient {
     prefetchPolicy(this._prefetch);
     this._diskCache = normalizeDiskCache(options.diskCache);
     this._diskCacheBytes = normalizeDiskCacheBytes(options.diskCacheBytes);
+    // The access scope (`createRequestContext`). Closing it disposes this client: queued and
+    // scheduled renders and the dedup key are dropped, every waiter rejects, late worker
+    // replies are ignored and the worker tree (with its GPU bands) is retired.
+    this._requests = null;
+    this._requestsOff = null;
+    this._scopeClosed = false;
+    if (options.requests !== undefined && options.requests !== null) {
+      if (!isRequestContext(options.requests)) throw new TypeError("`requests` must come from createRequestContext()");
+      options.requests.assertOpen();
+      this._requests = options.requests;
+    }
     // Lifecycle (`CLIENT_TRANSITIONS`); written only by `_transition()`.
     this._state = "uninit";
     this._mode = "native";
@@ -659,6 +694,20 @@ export class RastergeistClient {
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
     this._diskCacheWaiters = new Map();
+    if (this._requests) this._requestsOff = this._requests.onClose(() => this._closeScope());
+  }
+
+  /** The bound access scope (`createRequestContext`), or null. */
+  get requests() { return this._requests; }
+
+  /** The bound access scope closed: fence the worker tree, then dispose. */
+  _closeScope() {
+    if (this._scopeClosed) return;
+    this._scopeClosed = true;
+    if (this._worker && this._requests) {
+      try { this._worker.postMessage({ type: "closeScope", scopeId: this._requests.scopeId }); } catch {}
+    }
+    if (!this.disposed) this._transition("disposed");
   }
 
   get ready() { return this._state === "ready"; }
@@ -705,7 +754,7 @@ export class RastergeistClient {
     } else {
       let err = arg;
       if (next === "failed") this._failure = err;
-      else err = new Error("RastergeistClient disposed");
+      else err = this._scopeClosed ? new RequestContextClosedError() : new Error("RastergeistClient disposed");
       this._queued = null;
       this._lastKey = null;
       this._takePending()?.resolve(next === "failed"
@@ -718,6 +767,7 @@ export class RastergeistClient {
   }
 
   init(canvas, opts = {}) {
+    if (this._requests?.closed) return Promise.reject(new RequestContextClosedError());
     if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
     if (this._state !== "uninit") return Promise.reject(new Error("RastergeistClient is already initialized"));
@@ -756,6 +806,7 @@ export class RastergeistClient {
       diskCache: this._diskCache,
       diskCacheBytes: this._diskCacheBytes,
     };
+    if (this._requests) init.scope = this._requests.wire();
     Object.assign(init,this._decodeBridge.options);
     if (opts.analysis) init.analysis = true;
     if (opts.singleViewport) init.singleViewport = true;
@@ -807,7 +858,8 @@ export class RastergeistClient {
 
   /** Install an explicitly configured page before submitting its scenes. */
   installHeaderPack(bytes, trust = "verified") {
-    return this._post({ type: "installHeaderPack", bytes, trust });
+    return this._post({ type: "installHeaderPack", bytes, trust,
+      ...(this._requests ? { scopeId: this._requests.scopeId } : {}) });
   }
 
   attachBlockStats(source, bytes, revision) {
@@ -815,7 +867,7 @@ export class RastergeistClient {
   }
 
   _post(msg, transfer) {
-    if (this.disposed || !this._worker) return false;
+    if (this.disposed || !this._worker || this._requests?.closed) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
     else this._worker.postMessage(msg);
     return true;
@@ -1031,6 +1083,8 @@ export class RastergeistClient {
   }
 
   _terminate() {
+    this._requestsOff?.();
+    this._requestsOff = null;
     this._connection?.removeEventListener?.("change", this._sendPrefetchPolicy);
     if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     if (!this._worker) return;

@@ -187,8 +187,78 @@ export interface HashStateInput {
 }
 
 export declare function parseHashState(hashString?: string): HashState;
-/** Returns `"#" + URLSearchParams`; `null`/`undefined` fields are omitted, booleans become 1/0. */
-export declare function formatHashState(state: HashStateInput): string;
+/**
+ * Returns `"#" + URLSearchParams`; `null`/`undefined` fields are omitted, booleans become 1/0.
+ * Signed or protected URLs (credentials in the URL, or a protected route of `requests`) are never
+ * serialized: they are dropped from `cog`, and a `scene` that is one is omitted. Ordinary query
+ * parameters of public URLs are kept.
+ */
+export declare function formatHashState(state: HashStateInput, options?: { requests?: RequestContext | null }): string;
+/** True when `url` must stay out of share links: it carries credentials or a protected route of `requests` owns it. */
+export declare function isUnshareableUrl(url: string, requests?: RequestContext | null): boolean;
+
+// ----- Access scopes & redaction -----
+
+/** A route classifying request URLs of one access scope. The first matching route wins. */
+export interface RequestRoute {
+  /** Opaque, non-secret id (1-128 of `[A-Za-z0-9._:-]`; "signed" and "public" are reserved). */
+  id: string;
+  /** Absolute URL prefix(es) without query, fragment or credentials, or RegExp(s) tested against the href. */
+  match: string | RegExp | ReadonlyArray<string | RegExp>;
+  /** Default `"protected"`: no persistent L2 reads or writes, `cache: "no-store"`, omitted from diagnostics and share links. */
+  access?: "public" | "protected";
+  /**
+   * Opt-in L2 partition for a protected route: an app-issued opaque, non-secret id (never a token).
+   * Partitioned entries are keyed by SHA-256 over ["rg-l2-v2", "scoped", partition, routeId,
+   * logicalUrl, revision] and readable only after a live network read in the current scope pinned
+   * a strong ETag and the object's length.
+   */
+  cachePartition?: string;
+}
+
+/** Classification of one URL under a `RequestContext`. */
+export interface RequestAccess {
+  scopeId: string;
+  generation: number;
+  routeId: string;
+  access: "public" | "protected";
+  partition: string | null;
+  /** Path plus version selectors (`versionId`, `generation`, `snapshot`); never a signature. */
+  logicalUrl: string | null;
+  /** A protected route owns the URL: its signature is a managed wire credential outside the source identity. */
+  managed: boolean;
+}
+
+/**
+ * One immutable access scope (account, grant and representation). Bind clients, MapLibre layers
+ * and STAC/GeoParquet/header-pack caches to it; `close()` rejects new work, fences late replies and
+ * cache writes, retires workers and GPU bands, clears catalog/pack/footer caches and suppresses
+ * MapLibre re-adds. `RastergeistClient.clearDiskCache()` remains the explicit global purge.
+ */
+export interface RequestContext {
+  readonly scopeId: string;
+  readonly generation: number;
+  readonly closed: boolean;
+  readonly signal: AbortSignal;
+  readonly routes: readonly Readonly<Required<Omit<RequestRoute, "cachePartition" | "match">> & { match: readonly (string | RegExp)[]; cachePartition: string | null }>[];
+  resolve(url: string, base?: string | URL): RequestAccess;
+  isProtected(url: string, base?: string | URL): boolean;
+  assertOpen(): void;
+  isCurrent(generation: number): boolean;
+  guard<T>(promise: PromiseLike<T> | T): Promise<T>;
+  onClose(fn: () => unknown): () => void;
+  wire(): { scopeId: string; generation: number; routes: unknown[] };
+  close(): Promise<void>;
+}
+
+export declare function createRequestContext(options?: { routes?: readonly RequestRoute[] }): RequestContext;
+export declare function isRequestContext(value: unknown): value is RequestContext;
+export declare class RequestContextClosedError extends Error {
+  constructor(message?: string);
+  readonly name: "RequestContextClosedError";
+}
+/** `origin + pathname` of `url`: no query, fragment or userinfo. */
+export declare function redactUrl(url: string | URL, base?: string | URL): string;
 
 // ----- Client -----
 
@@ -493,6 +563,13 @@ export interface ScheduleRenderOptions {
 export type DiskCacheMode = "auto" | "opfs" | "idb" | "off";
 
 export interface RastergeistClientOptions {
+  /**
+   * Access scope from `createRequestContext()`. Closing it disposes the client: pending work
+   * rejects with `RequestContextClosedError`, late worker replies are dropped and the worker tree
+   * is retired. Protected requests skip the persistent L2 cache unless their route opts into a
+   * `cachePartition`, even with `diskCache: "auto"`.
+   */
+  requests?: RequestContext;
   /** Persistent L2 compressed-byte cache backend. Defaults to `"off"`. */
   diskCache?: DiskCacheMode;
   /** Maximum persistent L2 disk cache budget in bytes. Defaults to 256 MiB (`256 * 1024 * 1024`). */
@@ -970,6 +1047,8 @@ export declare class RastergeistClient {
   attachBlockStats(source: string | number, bytes: Uint8Array, revision?: unknown): boolean;
 
   constructor(options?: RastergeistClientOptions);
+  /** The bound access scope, or null. */
+  readonly requests: RequestContext | null;
   readonly ready: boolean;
   readonly disposed: boolean;
   /**

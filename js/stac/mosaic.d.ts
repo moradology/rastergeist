@@ -1,4 +1,4 @@
-import { type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
+import { type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust, type RequestScope } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -293,6 +293,12 @@ export declare class StacApiBackend implements StacSearchBackend {
     search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
 }
 export interface LazyStacCatalogOptions {
+    /**
+     * Access scope (`createRequestContext` in rastergeist.js). Closing it clears every cached
+     * item, region and header-pack page, aborts in-flight searches and rejects later calls;
+     * packs install with the scope's id so a worker of another scope refuses them.
+     */
+    requests?: RequestScope;
     backend?: StacSearchBackend;
     headerPack?: HeaderPackOption;
     collection?: PackCollection;
@@ -489,6 +495,7 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export declare class LazyStacCatalog {
+    private readonly requests;
     private readonly backend;
     private readonly pack?;
     private readonly embeddedHeaders;

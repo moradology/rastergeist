@@ -89,6 +89,8 @@
     "host/byte_cache_idb.js",
     "host/byte_cache_opfs.js",
     "host/byte_cache_crc32.js",
+    "host/redact.js",
+    "host/request_context.js",
     "host/wheel.js",
     "host/prefetch.js",
     "host/relay.js",

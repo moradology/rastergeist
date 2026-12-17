@@ -2,9 +2,29 @@ import { requesterPays } from "./prefetch.js";
 import { update } from "./byte_cache_crc32.js";
 import { openOPFS } from "./byte_cache_opfs.js";
 import { hex64, openByteCacheDB } from "./byte_cache_idb.js";
+import { SIGNED_PARAM as sensitive } from "./redact.js";
 
-const sensitive = /^(x-amz-signature|x-goog-signature|sig|signature|policy|key-pair-id|awsaccesskeyid|token)$/i;
 const strong = /^"[\x21\x23-\x7e\x80-\xff]*"$/;
+// Request headers a cached range may vary on without changing its bytes. Any other `Vary`
+// names an input this cache does not model, so the response is never stored.
+const MODELLED_VARY = /^(origin|accept-encoding|access-control-request-method|access-control-request-headers)$/i;
+
+function unmodelledVary(value) {
+  if (value == null) return false;
+  return String(value).split(",").map(v => v.trim()).filter(Boolean).some(v => v === "*" || !MODELLED_VARY.test(v));
+}
+
+// Access scope of a request (see request_context.js): `{ access, scopeId, routeId,
+// logicalUrl, partition?, pin? }`. Public (or absent) scopes keep the unscoped L2 policy.
+// Protected scopes never touch L2 unless the route opted into a `partition`; partitioned
+// reads further need a live pin (strong ETag + complete length) seen in the same scope.
+const isProtected = scope => scope?.access === "protected";
+const pinKey = (scope, revision) =>
+  JSON.stringify([scope.scopeId ?? null, scope.partition, scope.routeId, scope.logicalUrl, revision ?? null]);
+function validPin(pin) {
+  return Boolean(pin && typeof pin.etag === "string" && strong.test(pin.etag) &&
+    pin.completeLength != null && BigInt(pin.completeLength) > 0n);
+}
 
 function version(value) {
   const tag = value?.trim();
@@ -107,6 +127,9 @@ export function createByteCache(options = {}, env = globalThis) {
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
   const keys = new Map();
+  // Live network pins of partitioned protected objects, per scope: pinKey -> { etag, completeLength }.
+  const pins = new Map();
+  const closedScopes = new Set();
   const pendingRemovals = new Set();
   let db, files, epoch = 0;
   let init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
@@ -200,15 +223,40 @@ export function createByteCache(options = {}, env = globalThis) {
     return opening;
   }
 
-  async function objectKey(q) {
+  // The live pin a partitioned read may trust: one this cache saw on the network in the
+  // request's scope, or the planner's (same worker tree, same scope) carried on the request.
+  function livePin(q) {
+    const scope = q.scope;
+    if (!scope?.scopeId || closedScopes.has(scope.scopeId)) return null;
+    const own = pins.get(pinKey(scope, q.revision));
+    if (validPin(own)) return { etag: own.etag, completeLength: BigInt(own.completeLength) };
+    if (validPin(scope.pin)) return { etag: scope.pin.etag, completeLength: BigInt(scope.pin.completeLength) };
+    return null;
+  }
+
+  // `need`: "read" requires a live pin, "write" a scope that is still open, "expire" neither.
+  async function objectKey(q, need = "read") {
     if (mode === "off" || veto(options) || veto(q) || q.bypass === true || veto(q.bypass) ||
         env.navigator?.connection?.saveData || q.signal?.aborted) return null;
+    const scope = q.scope;
+    const scoped = isProtected(scope);
+    if (scoped) {
+      // Protected default: zero L2 reads and writes (no IDB open, no OPFS access).
+      if (!scope.partition || !scope.routeId || !scope.logicalUrl || !scope.scopeId) return null;
+      if (need !== "expire" && closedScopes.has(scope.scopeId)) return null;
+      if (need === "read" && !livePin(q)) return null;
+    }
     const url = new URL(q.url, env.location?.href);
+    // A managed signature on a partitioned route is a wire credential outside the key: the
+    // logical URL replaces it. Raw signed inputs (unrouted) are protected without a
+    // partition and never reach this point; public requests keep the signed-input veto.
     if (!/^https?:$/.test(url.protocol) || url.username || url.password || requesterPays(url) ||
-        [...url.searchParams.keys()].some(name => sensitive.test(name))) return null;
+        (!scoped && [...url.searchParams.keys()].some(name => sensitive.test(name)))) return null;
     url.hash = "";
     if (!await ready()) return null;
-    const key = JSON.stringify([url.href, q.revision ?? null]);
+    const key = scoped
+      ? JSON.stringify(["rg-l2-v2", "scoped", scope.partition, scope.routeId, scope.logicalUrl, q.revision ?? null])
+      : JSON.stringify([url.href, q.revision ?? null]);
     if (!keys.has(key)) {
       if (keys.size >= 1024) keys.delete(keys.keys().next().value);
       keys.set(key, crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))
@@ -310,7 +358,7 @@ export function createByteCache(options = {}, env = globalThis) {
     if (/\b(no-store|private)\b/i.test(cc)) {
       // Expire any previously fresh cached header for this URL without opening IDB on a cold/vetoed cache.
       if (db && !db.closed && !veto(q) && q.bypass !== true) {
-        const key = await objectKey({ url: q.url, revision: q.revision, signal: q.signal });
+        const key = await objectKey({ url: q.url, revision: q.revision, signal: q.signal, scope: q.scope }, "expire");
         if (key && epoch === localEpoch) await db.expireObject(key);
       }
       return null;
@@ -318,11 +366,18 @@ export function createByteCache(options = {}, env = globalThis) {
     if ((h.status != null && h.status !== 206) || (h.len != null && BigInt(h.len) !== end - start) ||
         (h.crStart != null && BigInt(h.crStart) !== start) ||
         (h.crEnd != null && BigInt(h.crEnd) !== end - 1n)) return null;
+    if (unmodelledVary(get("Vary"))) return null;
     const v = version(h.validator ?? get("ETag")) ?? version(get("Last-Modified"));
     const completeLength = h.completeLength == null ? null : BigInt(h.completeLength);
     if (!v || (completeLength != null && completeLength < end)) return null;
+    if (isProtected(q.scope)) {
+      // A partitioned write is itself a live network read in this scope: it must carry a
+      // strong ETag and the object's length, which pin the object for later reads.
+      if (!v.strong || completeLength == null) return null;
+      if (!notePin(q.scope, q.revision, v.validator, completeLength)) return null;
+    }
     const startHex = hex64(start), endHex = hex64(end);
-    const object = await objectKey(q);
+    const object = await objectKey(q, "write");
     if (!object || epoch !== localEpoch) return null;
     // Only header writes (start === 0n) establish or refresh unvalidated freshness;
     // imagery range writes (start > 0n) only expire freshness if Cache-Control forbids reuse.
@@ -332,6 +387,7 @@ export function createByteCache(options = {}, env = globalThis) {
     const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil });
     const record = { objectKey: object, versionKey: v.versionKey, generation, epoch: cacheEpoch, completeLength,
       startHex, endHex, length, crc: 0 };
+    const scopeId = isProtected(q.scope) ? q.scope.scopeId : null;
     let data = new Uint8Array(length), at = 0;
     return {
       append(chunk) {
@@ -365,8 +421,9 @@ export function createByteCache(options = {}, env = globalThis) {
             counters.l2WriteDrops++;
             return false;
           });
+          if (scopeId && closedScopes.has(scopeId)) { counters.l2WriteDrops++; return; }
           if (size + length > segmentCap) await seal();
-          pending.push({ record, data: copy });
+          pending.push({ record, data: copy, scopeId });
           size += length;
           if (size >= segmentCap || pending.length >= maxSegmentRecords) await seal();
         });
@@ -402,11 +459,29 @@ export function createByteCache(options = {}, env = globalThis) {
     return null;
   }
 
+  function notePin(scope, revision, etag, completeLength) {
+    if (!scope?.scopeId || !scope.partition || closedScopes.has(scope.scopeId)) return false;
+    const pin = { etag, completeLength: BigInt(completeLength) };
+    if (!validPin(pin)) return false;
+    const k = pinKey(scope, revision);
+    pins.delete(k);
+    if (pins.size >= 4096) pins.delete(pins.keys().next().value);
+    pins.set(k, pin);
+    return true;
+  }
+
   async function find(q) {
     const { start, end, signal } = q;
     const v = version(q.validator);
-    const unvalidated = !v && q.validator == null && Boolean(q.allowUnvalidated);
+    const scoped = isProtected(q.scope);
+    // Partitioned protected reads never bootstrap from an unvalidated offset-0 entry.
+    const unvalidated = !scoped && !v && q.validator == null && Boolean(q.allowUnvalidated);
     if ((!v && !unvalidated) || end <= start || end - start > 4n * BigInt(maxSpanBytes)) return null;
+    let pin = null;
+    if (scoped) {
+      pin = livePin(q);
+      if (!v?.strong || !pin || pin.etag !== v.validator) return null;
+    }
     const key = await objectKey(q);
     if (!key || signal?.aborted) return null;
     const lo = hex64(start);
@@ -417,6 +492,7 @@ export function createByteCache(options = {}, env = globalThis) {
     let rows, validator, isStrong;
     if (v) {
       rows = await db.lookupCandidates(key, v.versionKey, lo, lookbackHex, hi);
+      if (pin) rows = rows.filter(r => r.completeLength != null && BigInt(r.completeLength) === pin.completeLength);
       validator = v.validator;
       isStrong = v.strong;
       const cl = rows.find(r => r.completeLength != null)?.completeLength;
@@ -477,6 +553,33 @@ export function createByteCache(options = {}, env = globalThis) {
       } catch {}
     },
     flush: () => enqueue(seal),
+    /**
+     * Record a live network response for a partitioned protected request: a strong ETag and
+     * the object's complete length pin it for later reads in the same scope. Returns false
+     * (and drops any older pin) when the response cannot pin.
+     */
+    pin(q) {
+      if (!isProtected(q?.scope) || !q.scope.partition) return false;
+      const v = version(q.validator);
+      if (!v?.strong || q.completeLength == null || !notePin(q.scope, q.revision, v.validator, q.completeLength)) {
+        if (q.scope.scopeId) pins.delete(pinKey(q.scope, q.revision));
+        return false;
+      }
+      return true;
+    },
+    /** Forget a scope: its pins are dropped and its later reads and writes are refused. */
+    closeScope(scopeId) {
+      if (!scopeId) return;
+      closedScopes.add(scopeId);
+      for (const k of [...pins.keys()]) if (JSON.parse(k)[0] === scopeId) pins.delete(k);
+      // Buffered records of the closed scope never reach disk.
+      pending = pending.filter(p => {
+        if (p.scopeId !== scopeId) return true;
+        size -= p.record.length;
+        counters.l2WriteDrops++;
+        return false;
+      });
+    },
     stats: () => ({ ...counters }),
     /** The backend lifecycle state (BYTE_CACHE_INIT) and, when failed, the earliest retry time. */
     initState: () => ({ state: init.state, failures: init.failures, retryAt: init.retryAt }),

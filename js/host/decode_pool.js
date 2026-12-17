@@ -323,6 +323,12 @@ export class DecodePool {
     }
     return { l2Hits, l2BytesServed, l2Misses, l2Corruptions, backend };
   }
+  /** Fence a closed access scope in every lane: pins dropped, in-flight fetches cancelled, no late writes. */
+  closeScope(scopeId) {
+    for (const lane of this.lanes.values()) {
+      try { lane.port?.postMessage({ type: "closeScope", scopeId }); } catch {}
+    }
+  }
   async clearDiskCache(timeoutMs = 5000) {
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
     const seq = ++this.clearSeq;

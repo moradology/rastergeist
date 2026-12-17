@@ -1,5 +1,5 @@
 import { MOSAIC_LIMITS, mosaicSceneBudget } from "./mosaic_limits.js";
-import { HeaderPackClient, discoverHeaderPack, type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
+import { HeaderPackClient, discoverHeaderPack, type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust, type RequestScope } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -1022,7 +1022,7 @@ function perCallMeta(): MetaLookup {
  * An `Error` whose `name` is `"AbortError"` or `"TimeoutError"` (a `DOMException` where the
  * runtime provides one), matching what `fetch` rejects with for aborted signals.
  */
-function namedError(name: "AbortError" | "TimeoutError", message: string): Error {
+function namedError(name: "AbortError" | "TimeoutError" | "RequestContextClosedError", message: string): Error {
   if (typeof DOMException === "function") return new DOMException(message, name);
   const err = new Error(message);
   err.name = name;
@@ -1112,15 +1112,13 @@ async function postSearch(
     ...(signal ? { signal } : {}),
   });
   if (!resp.ok) {
-    let detail = "";
+    // Never surface the server's body: it can echo credentials, tokens or private item data.
     try {
-      detail = (await resp.text()).slice(0, 200);
+      await resp.body?.cancel();
     } catch {
-      detail = "";
+      // The body is discarded either way.
     }
-    throw new Error(
-      `STAC search failed (${resp.status} ${resp.statusText})${detail ? `: ${detail}` : ""}`,
-    );
+    throw new Error(`STAC search failed (HTTP ${resp.status})`);
   }
   const payload = (await resp.json()) as Partial<StacFeatureCollection>;
   if (!payload || !Array.isArray(payload.features)) {
@@ -1673,6 +1671,12 @@ export class StacApiBackend implements StacSearchBackend {
 }
 
 export interface LazyStacCatalogOptions {
+  /**
+   * Access scope (`createRequestContext` in rastergeist.js). Closing it clears every cached
+   * item, region and header-pack page, aborts in-flight searches and rejects later calls;
+   * packs install with the scope's id so a worker of another scope refuses them.
+   */
+  requests?: RequestScope;
   backend?: StacSearchBackend;
   headerPack?: HeaderPackOption;
   collection?: PackCollection;
@@ -2147,6 +2151,7 @@ interface InFlightSearch {
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
+  private readonly requests: RequestScope | null;
   private readonly backend: StacSearchBackend;
   private readonly pack?: HeaderPackClient;
   private readonly embeddedHeaders: Pick<SearchStacOptions, "installHeaderPack" | "packTrust">;
@@ -2202,12 +2207,20 @@ export class LazyStacCatalog {
   get evictedItems(): number { return this.evictionCount; }
 
   constructor(opts: LazyStacCatalogOptions = {}) {
+    const requests = opts.requests;
+    if (requests?.closed) throw namedError("RequestContextClosedError", "RequestContext is closed");
+    this.requests = requests ?? null;
     this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
-    this.embeddedHeaders = opts.installHeaderPack ? { installHeaderPack: opts.installHeaderPack, packTrust: opts.packTrust } : {};
+    const install = opts.installHeaderPack;
+    const scoped: PackInstaller | undefined = install && requests
+      ? (bytes, trust) => (requests.closed ? false : install(bytes, trust, { scopeId: requests.scopeId }))
+      : install;
+    this.embeddedHeaders = scoped ? { installHeaderPack: scoped, packTrust: opts.packTrust } : {};
     const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
-    if (packUrl && opts.installHeaderPack) this.pack = new HeaderPackClient(packUrl, {
-      fetchImpl: opts.fetchImpl, install: opts.installHeaderPack, trust: opts.packTrust,
+    if (packUrl && install) this.pack = new HeaderPackClient(packUrl, {
+      fetchImpl: opts.fetchImpl, install, trust: opts.packTrust, ...(requests ? { requests } : {}),
     });
+    requests?.onClose(() => this.clear());
     this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
     this.limit = opts.limit ?? 40;
     this.baseQuery = opts.query;
@@ -2260,6 +2273,7 @@ export class LazyStacCatalog {
   /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
   clear(): void {
     this.catalogGeneration++;
+    this.pack?.invalidate();
     this.abort();
     this.rerank();
     this.histories = new WeakMap();
@@ -2518,6 +2532,7 @@ export class LazyStacCatalog {
     viewportBounds3857: readonly [number, number, number, number],
     opts: EnsureCoverageOptions = {},
   ): Promise<EnsureCoverageResult> {
+    if (this.requests?.closed) throw namedError("RequestContextClosedError", "RequestContext is closed");
     if (opts.signal?.aborted) throw abortReason(opts.signal);
     const params = this.searchParams(opts);
     const views = clippedViews(viewportBounds3857);
@@ -2991,6 +3006,7 @@ export class LazyStacCatalog {
 
   /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
   private async request(req: StacSearchRequest, signal: AbortSignal): Promise<StacFeatureCollection> {
+    if (this.requests?.closed) throw namedError("RequestContextClosedError", "RequestContext is closed");
     if (signal.aborted) throw signal.reason;
     let onAbort = () => {};
     const aborted = new Promise<never>((_, reject) => {

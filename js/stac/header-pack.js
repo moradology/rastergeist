@@ -1,4 +1,6 @@
 // Collection header packs are opt-in. A single prefix usually contains the whole directory.
+import { identityKey } from "../host/redact.js";
+
 const PREFIX = 16 * 1024, MAX_PAGE = 64 * 1024 * 1024, MAX_TABLE = 16 * 1024 * 1024;
 const table = Uint32Array.from({ length: 256 }, (_, byte) => {
   let crc = byte;
@@ -13,7 +15,25 @@ function crc32c(bytes) {
 const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 function check(ok) { if (!ok) throw new Error("Invalid or changed header pack"); }
 
-export function urlKey(href) { return String(href).split(/[?#]/, 1)[0]; }
+// The key a packed entry claims sources by: the path plus its version selectors (S3
+// `versionId`, Azure `versionid`/`snapshot`, GCS `generation`), never a signature. Two
+// versions of one path therefore never claim each other's packed metadata. Mirrors the
+// engine's `identity_key`.
+export function urlKey(href) { return identityKey(href); }
+
+function closedError() {
+  const err = new Error("RequestContext is closed");
+  err.name = "RequestContextClosedError";
+  return err;
+}
+
+/** `signal` joined with a bound access scope's signal (aborted when the scope closes). */
+export function scopedSignal(signal, requests) {
+  const scope = requests?.signal;
+  if (!scope) return signal;
+  if (!signal) return scope;
+  return AbortSignal.any([signal, scope]);
+}
 
 export function discoverHeaderPack(option, collection) {
   const configured = typeof option === "function" ? option(collection) : option;
@@ -125,8 +145,14 @@ function waitSharedOp(op, signal, onAbandoned) {
 }
 
 export class HeaderPackClient {
-  constructor(url, {fetchImpl = fetch, install, trust = "verified", revision, session} = {}) {
+  constructor(url, {fetchImpl = fetch, install, trust = "verified", revision, session, requests} = {}) {
+    if (requests?.closed) throw closedError();
     this.url = url;
+    // A bound access scope: closing it invalidates every cached directory and page, aborts
+    // in-flight reads and refuses later ones. Packs install with the scope's id so a worker of
+    // another scope refuses them.
+    this.requests = requests ?? null;
+    this._requestsOff = requests?.onClose?.(() => this.invalidate()) ?? null;
     this.fetchImpl = fetchImpl;
     this.install = install;
     this.trust = trust;
@@ -177,7 +203,9 @@ export class HeaderPackClient {
 
   async range(start, length, signal, pin) {
     const end = start + BigInt(length) - 1n;
-    const response = await this.fetchImpl(this.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+    const noStore = Boolean(this.requests?.isProtected?.(this.url));
+    const response = await this.fetchImpl(this.url, { headers: { Range: `bytes=${start}-${end}` }, signal,
+      ...(noStore ? { cache: "no-store" } : {}) });
     const reader = response.body?.getReader();
     check(reader);
     try {
@@ -301,7 +329,10 @@ export class HeaderPackClient {
 
   async read(bbox, {datetime, signal, install = this.install, revision = this.revision, session = this.session, forceRefresh = false} = {}) {
     if (!install) throw new TypeError("A header pack install callback is required");
+    if (this.requests?.closed) throw closedError();
+    signal = scopedSignal(signal, this.requests);
     signal?.throwIfAborted();
+    const scopeMeta = this.requests ? { scopeId: this.requests.scopeId } : undefined;
     const gen = this._generation;
     const dir = await this._loadDirectory({signal, revision, forceRefresh});
     signal?.throwIfAborted();
@@ -381,9 +412,11 @@ export class HeaderPackClient {
           opSignal.throwIfAborted();
           if (gen !== this._generation || dirToken !== this._dirRevToken) return false;
           op.installing = true;
+          if (this.requests?.closed) return false;
           const ok = await install(
             singlePage(dir.prefixBytes, dir.directory.subarray(entry.recordOffset, entry.recordOffset + 64), page),
             this.trust,
+            ...(scopeMeta ? [scopeMeta] : []),
           );
           return ok !== false;
         });

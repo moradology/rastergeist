@@ -1649,3 +1649,120 @@ describe("aggregate mosaic binding limit (#271)", () => {
     assert.equal(worker.posted.length, posted);
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// Access scopes and share-link redaction (#264)
+// ---------------------------------------------------------------------------------------------
+
+describe("RequestContext binding", () => {
+  test("routes reach the worker; closing mid-flight fences replies, waiters, dedup and the worker tree", async () => {
+    const { createRequestContext, RequestContextClosedError } = await import("../rastergeist.js");
+    const requests = createRequestContext({ routes: [
+      { id: "tenant", match: "https://private.example/", cachePartition: "acct-1" },
+      { id: "open", match: /^https:\/\/open\.example\//, access: "public" },
+    ] });
+    const { client, worker } = await readyClient({ requests });
+    assert.equal(client.requests, requests);
+    const init = worker.last("init");
+    assert.equal(init.scope.scopeId, requests.scopeId);
+    assert.deepEqual(init.scope.routes.map((r) => [r.id, r.access, r.cachePartition]),
+      [["tenant", "protected", "acct-1"], ["open", "public", null]]);
+    assert.doesNotThrow(() => structuredClone(init.scope), "the scope is structured-clonable");
+
+    const events = [];
+    client.on("done", (m) => events.push(m));
+    client.render({ ...BASE, sources: ["https://private.example/a.tif"] });
+    const { viewportId } = worker.last("nativeTiles3857") ?? worker.posted.at(-1);
+    const probe = client.probe(["https://private.example/a.tif"]);
+    const scheduled = client.scheduleRender({ ...BASE, vmax: 2 });
+    await requests.close();
+    assert.equal(worker.last("closeScope")?.scopeId, requests.scopeId, "the worker tree is fenced first");
+    assert.ok(worker.terminated, "the worker tree is retired");
+    assert.ok(client.disposed);
+    await assert.rejects(probe, RequestContextClosedError);
+    assert.equal((await scheduled).status, "disposed");
+    // A late reply from the retired worker paints nothing and satisfies no waiter.
+    worker.emit({ type: "done", viewportId, qid: 1 });
+    assert.equal(events.length, 0);
+    const posted = worker.posted.length;
+    assert.ok(!client.render(BASE));
+    assert.equal(worker.posted.length, posted, "no new work after close");
+    // A client bound to a scope that closes before init never starts a worker.
+    const early = createRequestContext();
+    const { client: later, worker: unused } = makeClient({ requests: early });
+    await early.close();
+    await assert.rejects(later.init(new MockOffscreen()), RequestContextClosedError);
+    assert.equal(unused.posted.length, 0);
+    assert.throws(() => new RastergeistClient({ requests }), RequestContextClosedError);
+    assert.throws(() => new RastergeistClient({ requests: {} }), TypeError);
+  });
+
+  test("header packs installed through a scoped client carry its scope id", async () => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const requests = createRequestContext();
+    const { client, worker } = await readyClient({ requests });
+    client.installHeaderPack(new Uint8Array(8));
+    assert.equal(worker.last("installHeaderPack").scopeId, requests.scopeId);
+  });
+});
+
+describe("share-link redaction", () => {
+  const SENTINEL = "SENTINELshare264";
+  test("signed and protected URLs never serialize; ordinary query parameters survive", async () => {
+    const { createRequestContext, isUnshareableUrl, redactUrl } = await import("../rastergeist.js");
+    const requests = createRequestContext({ routes: [{ id: "tenant", match: "https://private.example/" }] });
+    const cog = [
+      "https://open.example/a.tif?tile=3&style=dark",
+      `https://bucket.s3.amazonaws.com/b.tif?X-Amz-Signature=${SENTINEL}&X-Amz-Credential=c`,
+      `https://acct.blob.core.windows.net/c/d.tif?sv=2024&sig=${SENTINEL}`,
+      `https://user:${SENTINEL}@open.example/e.tif`,
+      "https://private.example/f.tif?versionId=7",
+    ];
+    const hash = formatHashState({ scene: `https://bucket.example/x.json?token=${SENTINEL}`, cog }, { requests });
+    assert.ok(!hash.includes(SENTINEL), hash);
+    assert.ok(!hash.includes("private.example"), hash);
+    const parsed = parseHashState(hash);
+    assert.deepEqual(parsed.cog, ["https://open.example/a.tif?tile=3&style=dark"]);
+    assert.equal(parsed.scene, null);
+    // Without a context only URL-borne credentials are dropped.
+    assert.deepEqual(parseHashState(formatHashState({ cog })).cog,
+      ["https://open.example/a.tif?tile=3&style=dark", "https://private.example/f.tif?versionId=7"]);
+    assert.equal(isUnshareableUrl(cog[1]), true);
+    assert.equal(isUnshareableUrl(cog[4], requests), true);
+    assert.equal(redactUrl(`https://u:p@h.example/p/q.tif?sig=${SENTINEL}#f`), "https://h.example/p/q.tif");
+  });
+});
+
+describe("createRequestContext", () => {
+  test("routes validate, classify URLs and keep secrets out of partitions and logical identity", async () => {
+    const { createRequestContext, RequestContextClosedError } = await import("../rastergeist.js");
+    for (const routes of [[{ id: "", match: "https://a.example/" }], [{ id: "signed", match: "https://a.example/" }],
+      [{ id: "a", match: "https://a.example/?sig=x" }], [{ id: "a", match: () => true }],
+      [{ id: "a", match: "https://a.example/", access: "public", cachePartition: "p" }],
+      [{ id: "a", match: "https://a.example/", cachePartition: "Bearer abc=" }],
+      [{ id: "a", match: "https://a.example/" }, { id: "a", match: "https://b.example/" }]]) {
+      assert.throws(() => createRequestContext({ routes }), TypeError, JSON.stringify(routes, (_, v) => typeof v === "function" ? "fn" : v));
+    }
+    const ctx = createRequestContext({ routes: [
+      { id: "tenant", match: "https://private.example/", cachePartition: "acct-1" },
+      { id: "open", match: "https://open.example/", access: "public" },
+    ] });
+    const managed = ctx.resolve("https://private.example/k.tif?X-Amz-Signature=s&versionId=4#f");
+    assert.deepEqual({ ...managed, scopeId: undefined, generation: undefined }, { scopeId: undefined, generation: undefined,
+      routeId: "tenant", access: "protected", partition: "acct-1", logicalUrl: "https://private.example/k.tif?versionId=4", managed: true });
+    assert.equal(ctx.resolve("https://open.example/a.tif?tile=1").access, "public");
+    assert.deepEqual(ctx.resolve("https://open.example/a.tif?sig=raw"), { scopeId: ctx.scopeId, generation: 1,
+      routeId: "open", access: "protected", partition: null, logicalUrl: "https://open.example/a.tif", managed: false });
+    assert.equal(ctx.resolve("https://elsewhere.example/a.tif?token=t").routeId, "signed");
+    assert.equal(ctx.resolve("https://elsewhere.example/a.tif").access, "public");
+    assert.notEqual(createRequestContext().scopeId, ctx.scopeId);
+    const slow = new Promise((resolve) => setTimeout(resolve, 5, "late"));
+    const guarded = ctx.guard(slow);
+    const closing = ctx.close();
+    assert.equal(ctx.close(), closing, "close() is idempotent");
+    await assert.rejects(guarded, RequestContextClosedError);
+    assert.ok(ctx.signal.aborted && ctx.closed && ctx.generation === 2);
+    assert.throws(() => ctx.resolve("https://open.example/a.tif"), RequestContextClosedError);
+    await closing;
+  });
+});

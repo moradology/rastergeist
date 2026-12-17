@@ -790,14 +790,14 @@ async function postSearch(endpoint, req, fetchImpl, signal) {
         ...(signal ? { signal } : {}),
     });
     if (!resp.ok) {
-        let detail = "";
+        // Never surface the server's body: it can echo credentials, tokens or private item data.
         try {
-            detail = (await resp.text()).slice(0, 200);
+            await resp.body?.cancel();
         }
         catch {
-            detail = "";
+            // The body is discarded either way.
         }
-        throw new Error(`STAC search failed (${resp.status} ${resp.statusText})${detail ? `: ${detail}` : ""}`);
+        throw new Error(`STAC search failed (HTTP ${resp.status})`);
     }
     const payload = (await resp.json());
     if (!payload || !Array.isArray(payload.features)) {
@@ -1525,6 +1525,7 @@ const MAX_ASSESSED = 16;
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
+    requests;
     backend;
     pack;
     embeddedHeaders;
@@ -1575,13 +1576,22 @@ export class LazyStacCatalog {
     /** Items evicted by the `maxItems` bound. */
     get evictedItems() { return this.evictionCount; }
     constructor(opts = {}) {
+        const requests = opts.requests;
+        if (requests?.closed)
+            throw namedError("RequestContextClosedError", "RequestContext is closed");
+        this.requests = requests ?? null;
         this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
-        this.embeddedHeaders = opts.installHeaderPack ? { installHeaderPack: opts.installHeaderPack, packTrust: opts.packTrust } : {};
+        const install = opts.installHeaderPack;
+        const scoped = install && requests
+            ? (bytes, trust) => (requests.closed ? false : install(bytes, trust, { scopeId: requests.scopeId }))
+            : install;
+        this.embeddedHeaders = scoped ? { installHeaderPack: scoped, packTrust: opts.packTrust } : {};
         const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
-        if (packUrl && opts.installHeaderPack)
+        if (packUrl && install)
             this.pack = new HeaderPackClient(packUrl, {
-                fetchImpl: opts.fetchImpl, install: opts.installHeaderPack, trust: opts.packTrust,
+                fetchImpl: opts.fetchImpl, install, trust: opts.packTrust, ...(requests ? { requests } : {}),
             });
+        requests?.onClose(() => this.clear());
         this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
         this.limit = opts.limit ?? 40;
         this.baseQuery = opts.query;
@@ -1628,6 +1638,7 @@ export class LazyStacCatalog {
     /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
     clear() {
         this.catalogGeneration++;
+        this.pack?.invalidate();
         this.abort();
         this.rerank();
         this.histories = new WeakMap();
@@ -1886,6 +1897,8 @@ export class LazyStacCatalog {
         return added;
     }
     async ensureCoverage(viewportBounds3857, opts = {}) {
+        if (this.requests?.closed)
+            throw namedError("RequestContextClosedError", "RequestContext is closed");
         if (opts.signal?.aborted)
             throw abortReason(opts.signal);
         const params = this.searchParams(opts);
@@ -2335,6 +2348,8 @@ export class LazyStacCatalog {
     }
     /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
     async request(req, signal) {
+        if (this.requests?.closed)
+            throw namedError("RequestContextClosedError", "RequestContext is closed");
         if (signal.aborted)
             throw signal.reason;
         let onAbort = () => { };
