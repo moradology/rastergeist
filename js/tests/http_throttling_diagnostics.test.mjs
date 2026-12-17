@@ -87,6 +87,7 @@ async function worker(t, { serve, decodeWorkers, scope, requestPort } = {}) {
     frames.clear();
     g.now += period;
     for (const fn of copy) fn(g.now);
+    return copy.length;
   };
   const count = (type) => events.filter((e) => e.type === type).length;
   await send({ type: "init", canvas, deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 }, decodeWorkers, testHooks: true,
@@ -100,7 +101,9 @@ async function renderMosaic(t, h, { decoderFetch } = {}) {
   await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
   const strips = [];
   let ports = 0;
-  for (let i = 0; i < 2000 && !h.count("done") && !h.count("error"); i++) {
+  let idle = 0;
+  for (let i = 0; i < 4000 && !h.count("done") && !h.count("error"); i++) {
+    const before = ports;
     for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
       const { port1, port2 } = new MessageChannel();
       t.after(() => { port1.close(); port2.close(); });
@@ -110,8 +113,10 @@ async function renderMosaic(t, h, { decoderFetch } = {}) {
       await h.send({ type: "decodePorts", token, ports: [port1] });
       ports++;
     }
-    await flush();
-    h.frame();
+    const ran = h.frame();
+    idle = ran || ports > before ? 0 : idle + 1;
+    // Yield a real timer tick once microtasks/rAFs go idle so setTimeout backoffs cannot starve the loop.
+    await (idle < 8 ? flush() : sleep(1));
   }
   return { done: h.events.find((e) => e.type === "done"), errors: h.events.filter((e) => e.type === "error"), strips, ports };
 }
@@ -634,13 +639,15 @@ describe("4. worker: throttled mosaics", () => {
     assert.ok(baseline);
   });
 
-  for (const [name, first] of [
+  for (const [name, first, maxWaitMs = 8] of [
     ["429 then 206 (planner)", () => new Response("slow down", { status: 429, headers: { "Retry-After": "0" } })],
     ["503 then 206 with an HTTP-date Retry-After (planner)", () => new Response("busy", { status: 503, headers: { "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT" } })],
-    ["503 then 206 with hidden Retry-After (planner)", () => new Response("busy", { status: 503 })],
+    // Hidden Retry-After uses jittered 0..250 ms backoff: leave headroom above BACKOFF_BASE_MS so
+    // concurrent reads extending the shared origin cooldown under CI scheduling skew never trip maxWaitMs.
+    ["503 then 206 with hidden Retry-After (planner)", () => new Response("busy", { status: 503 }), 600],
   ]) {
     test(name, async (t) => {
-      const ctx = scope({ maxWaitMs: 8 });
+      const ctx = scope({ maxWaitMs });
       const h = await worker(t, { decodeWorkers: 0, scope: ctx.wire(), serve: throttleOnce(first) });
       const run = await renderMosaic(t, h);
       assert.deepEqual(run.errors, []);
