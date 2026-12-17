@@ -278,7 +278,8 @@ export declare function buildStack(items: readonly StacItem[], { order, ...opts 
  * The client applies one formula env to every scene, so scenes whose `raster:bands`
  * scale/offset differ from the reference scaling are excluded rather than mis-scaled (see
  * `BuiltMosaic.excluded`: the most common scaling for a footprint cover, else the top
- * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
+ * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most), and never more than `MOSAIC_LIMITS.maxMosaicInputs` total bindings
+ * (`binding-budget` exclusions).
  */
 export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
 export interface StacSearchBackend {
