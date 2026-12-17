@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_codec::PlanarConfig;
-use cogzilla_raster::{Affine2D, SampleType};
+use rg_core::{Affine2D, SampleType};
+use rg_format::PlanarConfig;
 use rg_format::{
     Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},

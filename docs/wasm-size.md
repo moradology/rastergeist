@@ -40,12 +40,33 @@ Ceilings are inclusive. Both raw and gzip-9 must pass for every profile.
 | Profile | Binary | Features | Baseline raw | Baseline gzip-9 | Ceiling raw | Ceiling gzip-9 |
 |---|---|---|---:|---:|---:|---:|
 | display | `rg_wasm.wasm` | none | 3,436,348 | 1,268,110 | 3,450,000 | 1,280,000 |
-| analysis | `rg_analysis.wasm` | `zonal-stats`, `contours`, `stencils` | 3,966,481 | 1,467,406 | 3,990,000 | 1,485,000 |
+| analysis | `rg_analysis.wasm` | `zonal-stats`, `contours`, `stencils` | 3,966,481 | 1,467,406 | 4,000,000 | 1,485,000 |
 | full | `rg_full.wasm` | `zonal-stats`, `contours`, `stencils`, `format-virtual-zarr`, `pixel-grid` | 4,497,184 | 1,674,292 | 4,520,000 | 1,692,000 |
 
 The `full` baseline was measured at 80ceccd (`baselineRevision` in its profile)
 with the same toolchain on macOS; the CI gate's step summary confirms the exact
 Linux bytes.
+
+### Leaf crates from crates.io, cogzilla removed (`deps/drop-cogzilla`)
+
+Moving every moradology leaf crate to its crates.io release (cog-header 0.5,
+exactcover 0.3.1, pure-proj 0.2, isoline 0.2, rastermath 0.3, deltiff 0.4, …)
+and dropping `cogzilla-codec` / `cogzilla-raster`, measured against `main`
+(aef9265) on the same machine and toolchain:
+
+| Profile | `main` raw | Branch raw | Change | `main` gzip-9 | Branch gzip-9 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| display | 3,445,826 | 3,422,652 | −23,174 | 1,271,032 | 1,267,571 | −3,461 |
+| analysis | 3,975,290 | 3,992,192 | +16,902 | 1,470,019 | 1,478,767 | +8,748 |
+| full | 4,510,433 | 4,499,364 | −11,069 | 1,677,318 | 1,674,897 | −2,421 |
+
+The analysis growth is upstream feature code on the zonal-stats path: exactcover
+0.3's polygon even-odd repair and edge index (about 12 KB of named symbols),
+cog-header's GDAL metadata item parsing, and exact streaming sums (about 1 KB,
+exactcover 0.3.1). Building `cog-header` at `opt-level = "z"` (header parsing
+runs once per source) recovered 7.7 KB on display but only 0.6 KB here, so the
+analysis raw ceiling moved from 3,990,000 to 4,000,000. Its gzip-9 ceiling is
+unchanged.
 
 ## Running the gate
 

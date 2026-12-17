@@ -13,7 +13,7 @@ fn sidecar() -> BlockStatsTable {
         nodata: None,
         lossy: false,
         planes_per_block: 1,
-        sample_type: cogzilla_raster::SampleType::Float32,
+        sample_type: rg_core::SampleType::Float32,
         sketch_bits: 0,
         levels: &[Level {
             width: 1,

@@ -1,8 +1,8 @@
 //! Synthetic in-memory [`CogIndex`] / [`IfdMeta`] builders for unit tests.
 use std::sync::Arc;
 
-use cogzilla_codec::{BlockLayout, Compression, PlanarConfig, Predictor};
-use cogzilla_raster::{Affine2D, SampleType, is_geographic_epsg};
+use crate::tiff_layout::{BlockLayout, Compression, PlanarConfig, Predictor};
+use rg_core::{Affine2D, SampleType, is_geographic_epsg};
 
 use crate::{CogIndex, GeoKeys, Georef, IfdMeta, TiffByteOrder};
 

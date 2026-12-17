@@ -1,7 +1,7 @@
 //! Raster registration and the pixel-edge coordinate system shared by all renderers.
 use crate::{InputBinding, PlanError};
-use cogzilla_raster::Affine2D;
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_core::SourceId;
 use rg_core::mercator::{WORLD, wrap_near};
 use rg_format::SourceIndex;
@@ -200,12 +200,7 @@ impl GeoGrid {
         dst: &CrsModel,
         output: Affine2D,
     ) -> Option<pure_proj::Warp> {
-        let mut warp = pure_proj::Warp::new(
-            src,
-            &crate::pure_affine(self.base_affine),
-            dst,
-            &crate::pure_affine(output),
-        )?;
+        let mut warp = pure_proj::Warp::new(src, &self.base_affine, dst, &output)?;
         if !self.is_unreduced() {
             warp = warp.with_source_overview(self.base_size, [self.width, self.height])?;
         }

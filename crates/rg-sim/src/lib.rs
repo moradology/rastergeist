@@ -295,9 +295,10 @@ fn cold_block_config() -> rg_exec::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::{Affine2D, BandIndex, SampleValue, TileCoord, tile_bounds_3857};
+    use cogzilla_raster::{BandIndex, SampleValue, TileCoord, tile_bounds_3857};
     use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
     use pure_proj::CrsModel;
+    use rg_core::Affine2D;
     use rg_core::{PixelFormat, Rect, r32ui};
     use rg_exec::{Config, OutputSpec};
     use rg_expr::{Expr, Program};

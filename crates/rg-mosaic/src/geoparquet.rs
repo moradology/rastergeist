@@ -503,14 +503,14 @@ impl StacGeoParquetCatalog {
     }
 
     /// Return the row-group indices that cannot be ruled out by footer spatial bounds
-    /// (`GeoParquetSpatialIndex::intersecting_row_groups`) or column min/max statistics
+    /// (`GeoParquetSpatialIndex::candidate_row_groups`) or column min/max statistics
     /// (`eo:cloud_cover`, `datetime`).
     ///
     /// Performs zero I/O; operates strictly on the already-parsed footer.
     pub fn candidate_row_groups(&self, query: &CatalogQuery) -> Result<Vec<usize>, CatalogError> {
         query.validate()?;
         let mut rgs: Vec<usize> = match query.bbox {
-            Some(bbox) => self.spatial.intersecting_row_groups(bbox),
+            Some(bbox) => self.spatial.candidate_row_groups(bbox),
             None => (0..self.file.num_row_groups()).collect(),
         };
 

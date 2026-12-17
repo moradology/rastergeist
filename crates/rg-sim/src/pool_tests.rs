@@ -7,7 +7,7 @@ use rg_format::{CogIndex, parse_cog};
 use rg_core::{PixelFormat, Rect, SourceId};
 use rg_exec::{Action, Config, Engine, MosaicScene, OutputSpec, QuerySpec, QueryStats};
 use rg_expr::{Expr, Program};
-use rg_format::{TiffCompression as Compression, TiffPredictor as Predictor};
+use cogzilla_tiff::{Compression, Predictor};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding};
 

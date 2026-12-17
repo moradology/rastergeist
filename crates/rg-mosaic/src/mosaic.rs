@@ -1889,8 +1889,8 @@ impl MosaicPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::Affine2D;
     use pure_proj::CrsModel;
+    use rg_core::Affine2D;
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use std::ops::Range;
 
@@ -1901,7 +1901,7 @@ mod tests {
         let ifd = IfdMetaBuilder::new(size, size)
             .tile_size(tile, tile)
             .bands(2)
-            .sample_type(cogzilla_raster::SampleType::Uint16)
+            .sample_type(rg_core::SampleType::Uint16)
             .pixel_to_crs(Affine2D {
                 a: res[0],
                 b: 0.,
@@ -1935,7 +1935,7 @@ mod tests {
             IfdMetaBuilder::new(size, size)
                 .tile_size(tile, tile)
                 .offsets_and_counts(vec![4096; n], vec![128; n])
-                .sample_type(cogzilla_raster::SampleType::Uint16)
+                .sample_type(rg_core::SampleType::Uint16)
                 .pixel_to_crs(Affine2D {
                     a: res,
                     b: 0.,
@@ -2401,7 +2401,7 @@ mod tests {
             let ifd = IfdMetaBuilder::new(w, h)
                 .tile_size(w, h)
                 .bands(2)
-                .sample_type(cogzilla_raster::SampleType::Uint16)
+                .sample_type(rg_core::SampleType::Uint16)
                 .pixel_to_crs(Affine2D {
                     a: res[0],
                     b: 0.,

@@ -372,7 +372,7 @@ fn sentinel_band(nir: bool) -> Vec<u8> {
     };
     let options = GeoTiffWriteOptions {
         tile_size: Some(512),
-        compression: rg_format::TiffCompression::Deflate,
+        compression: cogzilla_tiff::Compression::Deflate,
         ..Default::default()
     };
     write_geotiff_with_options(&spec, options, |out| {

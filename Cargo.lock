@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "alloc-no-stdlib"
-version = "2.0.4"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
 
 [[package]]
 name = "alloc-stdlib"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
  "alloc-no-stdlib",
 ]
@@ -25,26 +25,27 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "blosc-decode"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
+checksum = "302f49e6c0521fc41d23bbcb5522bfc4f88e08075ea2c36c6b36f57bd4260b88"
 
 [[package]]
 name = "blosc-decode"
-version = "0.1.1"
-source = "git+https://github.com/moradology/blosc-decode?rev=60c8e6f#60c8e6fbdc9ec44e58503af43e032b464dc08164"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86cac1f3bc06e85635514b4dbdf1d1bd63d206d93e96b79d0bd3a8f5302eb605"
 
 [[package]]
 name = "brotli"
-version = "8.0.4"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -53,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "5.0.3"
+version = "6.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -102,13 +103,15 @@ dependencies = [
 
 [[package]]
 name = "cmaps"
-version = "0.1.1"
-source = "git+https://github.com/moradology/cmaps?rev=98d1eba#98d1eba8b3173c5e6df7ac9db8e20616fa6f0a1e"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553d1c720b8cafafd8087825dbadd62c5aedb1e6d69626bc1a9ca512119d9a5b"
 
 [[package]]
 name = "cog-header"
-version = "0.2.1"
-source = "git+https://github.com/moradology/cog-header?rev=46525f1#46525f18987128d2aa5d483e19c741a032053249"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19ff4f32e9a269669c531062d6f25f82f98027176d04bfa462cccb7224a063c5"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -167,16 +170,17 @@ dependencies = [
 
 [[package]]
 name = "deltiff"
-version = "0.2.0"
-source = "git+https://github.com/moradology/deltiff?rev=a0c54d3#a0c54d3dd919640c9608814c0a0f64a362ac13d7"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f44cbec03d295553ebab3792672d1551f76b78b15e1aefb10a807da48ba91b"
 
 [[package]]
 name = "exactcover"
-version = "0.1.0"
-source = "git+https://github.com/moradology/exactcover?rev=0b01f99#0b01f99ce511c9352c00b9d69329a5a832a505d3"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06b34b7f06ac24dac63988d95caf038577ee4515fda780ac36212c12ea229b03"
 dependencies = [
- "isoline",
- "pure-proj",
+ "pure-proj-core",
  "thiserror",
 ]
 
@@ -233,9 +237,9 @@ dependencies = [
 
 [[package]]
 name = "httpdate"
-version = "1.0.3"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "image-webp"
@@ -249,8 +253,9 @@ dependencies = [
 
 [[package]]
 name = "isoline"
-version = "0.1.1"
-source = "git+https://github.com/moradology/isoline?rev=d7580c2#d7580c2cf58dc2573a7d1009e2fee467d98f6c48"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d82d295279724bee6da46b3f54348ce768e87a27d62dba355b8e7e01343ec7b"
 
 [[package]]
 name = "itoa"
@@ -260,9 +265,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom",
  "libc",
@@ -297,10 +302,11 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.1.1"
-source = "git+https://github.com/moradology/parqour?rev=5bf425f#5bf425f8f20c01f1f07086e69ba39730e76d7dac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c82f23f60baec3ea56bf8ea3c37b4d0bc7c6117071f1d24f4c083be5c3dbed"
 dependencies = [
- "blosc-decode 0.1.0",
+ "blosc-decode 0.2.0",
  "brotli",
  "serde_json",
  "snap",
@@ -330,8 +336,9 @@ dependencies = [
 
 [[package]]
 name = "pure-proj"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21dd1b43cd2df51e310113137bb01df9334e57c9524866de59abe5bf382fde2f"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -340,16 +347,18 @@ dependencies = [
 
 [[package]]
 name = "pure-proj-core"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9c6385db1021d8e49a40f3021cb7fbd0607ab174886fceea39eee4946060c68"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "pure-proj-sensor"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj?rev=e7b0a9d#e7b0a9da7003fa78f94cde5a72fe87144c38eb60"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ec0b7302c0d50db1937f799839ab1f7569083d8a4af25934ae059fd1ec819b6"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -378,14 +387,15 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rastermath"
-version = "0.1.0"
-source = "git+https://github.com/moradology/rastermath?rev=ef1fcba#ef1fcba5fd024ca2c76cc8153d4d8fdb8c607b9a"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddb330c6d3a88d6577ecff62aad914c8f54ae8c1f9bb742f92058a5afd60a801"
 
 [[package]]
 name = "rg-core"
 version = "0.1.0"
 dependencies = [
- "cogzilla-raster",
+ "pure-proj-core",
 ]
 
 [[package]]
@@ -404,8 +414,6 @@ dependencies = [
 name = "rg-exec"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
  "pure-proj",
  "rg-core",
  "rg-decode",
@@ -430,10 +438,8 @@ dependencies = [
 name = "rg-format"
 version = "0.1.0"
 dependencies = [
- "blosc-decode 0.1.1",
+ "blosc-decode 0.3.0",
  "cog-header",
- "cogzilla-codec",
- "cogzilla-raster",
  "deltiff",
  "flate2",
  "rg-core",
@@ -452,7 +458,6 @@ dependencies = [
 name = "rg-georef"
 version = "0.1.0"
 dependencies = [
- "cogzilla-raster",
  "pure-proj",
  "rg-core",
  "rg-format",
@@ -464,7 +469,6 @@ name = "rg-index"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "cogzilla-codec",
  "cogzilla-tiff",
  "httpdate",
  "rg-core",
@@ -492,7 +496,6 @@ dependencies = [
 name = "rg-mesh"
 version = "0.1.0"
 dependencies = [
- "cogzilla-raster",
  "pure-proj",
  "rg-core",
  "rg-format",
@@ -503,8 +506,6 @@ dependencies = [
 name = "rg-mosaic"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
  "parqour",
  "pure-proj",
  "rg-core",
@@ -519,8 +520,6 @@ dependencies = [
 name = "rg-plan"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
  "pure-proj",
  "rg-core",
  "rg-expr",
@@ -535,7 +534,6 @@ dependencies = [
 name = "rg-session"
 version = "0.1.0"
 dependencies = [
- "cogzilla-raster",
  "cogzilla-tiff",
  "httpdate",
  "pure-proj",
@@ -551,7 +549,6 @@ dependencies = [
 name = "rg-sim"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
  "cogzilla-raster",
  "cogzilla-tiff",
  "flate2",
@@ -593,9 +590,6 @@ dependencies = [
 [[package]]
 name = "ruzstd"
 version = "0.9.1"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "serde"
@@ -690,8 +684,9 @@ dependencies = [
 
 [[package]]
 name = "tifflzw"
-version = "0.1.1"
-source = "git+https://github.com/moradology/tifflzw?rev=7a37550#7a37550dfed7abfc0c1101feed5180734428c7e5"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfd9819cd024d2a1148d69aa256b2d0d9199124818a7dcb775f3c6bb7c646cc7"
 
 [[package]]
 name = "twox-hash"
@@ -713,10 +708,12 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "zarr-virtual"
-version = "0.2.0"
-source = "git+https://github.com/moradology/zarr-virtual?rev=1e95d0d#1e95d0de2885b47c17705b9b0ba05f9991904ad2"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "938f71ab72d31af2bdabd40027d929e2e11f339ee6c7003de4534a1ce0a45b5c"
 dependencies = [
  "base64",
+ "blosc-decode 0.3.0",
  "bytes",
  "futures-util",
  "ruzstd",
@@ -725,9 +722,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

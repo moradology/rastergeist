@@ -3,11 +3,11 @@
 //! missing row shows up as a wrong pixel, never as a matching but wrong oracle.
 use super::*;
 use cogzilla_tiff::geotiff::*;
+use cogzilla_tiff::{Compression, Predictor};
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, NativeQuerySpec, NativeTileSpec, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_format::{CogIndex, parse_cog};
-use rg_format::{TiffCompression as Compression, TiffPredictor as Predictor};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding, NativeTileMode, Plan, ReprojTarget, UnitKind};
 use std::sync::Arc;
@@ -101,11 +101,11 @@ pub(super) fn lzw_cog(width: u32, height: u32, tile: u32, predictor: bool) -> (V
     }
     ifd.tile_offsets = offsets.into();
     ifd.tile_byte_counts = counts.into();
-    ifd.compression = Compression::Lzw;
+    ifd.compression = rg_format::TiffCompression::Lzw;
     ifd.predictor = if predictor {
-        Predictor::HorizontalInt
+        rg_format::TiffPredictor::HorizontalInt
     } else {
-        Predictor::None
+        rg_format::TiffPredictor::None
     };
     (file, cog)
 }
@@ -241,9 +241,7 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
         let target = ReprojTarget {
             dst_crs: pure_proj::CrsModel::from_epsg(3857).unwrap(),
             // 3857 metres = source pixels: rows 40.3..201.1 of the first tile row.
-            dst_pixel_to_crs: cogzilla_raster::Affine2D::from_gdal([
-                30.25, 1.37, 0.11, 471.7, 0.07, -1.33,
-            ]),
+            dst_pixel_to_crs: rg_core::Affine2D::from_gdal([30.25, 1.37, 0.11, 471.7, 0.07, -1.33]),
             width: 180,
             height: 121,
             patch_size: 64,

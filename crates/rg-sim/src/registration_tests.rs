@@ -9,9 +9,9 @@ mod grid_regressions;
 pub(crate) mod shader;
 
 use super::*;
-use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
 use rg_expr::{Expr, Program};

@@ -1,6 +1,6 @@
 //! Conservative union of the displayed geometry of completely valid GPU tiles.
 use super::*;
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use rg_core::Rect;
 use rg_core::mercator::CAP;
 use rg_georef::{GeoGrid, SourceGrids};

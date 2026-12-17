@@ -53,7 +53,7 @@ impl ColorRamp {
     /// Parse any built-in `cmaps` colormap name (case-insensitive, including `_r` reversed
     /// variants and aliases such as `grey` and `ndvi`) into a continuous ramp over `[min, max]`.
     pub fn from_name(name: &str, min: f32, max: f32) -> Result<Self, ColormapError> {
-        Ok(Self::from_cmaps(min, max, ColormapName::parse(name)?))
+        Ok(Self::from_cmaps(min, max, name.parse::<ColormapName>()?))
     }
 
     /// Identity `0..=255` grayscale ramp over `[min, max]`.
@@ -281,7 +281,7 @@ mod tests {
         let turbo = ColorRamp::from_name("turbo", 0.0, 1.0).unwrap();
         let turbo_lut = ColormapName::Turbo.lut();
         for i in 0..=255u8 {
-            assert_eq!(turbo.lut[usize::from(i)], turbo_lut.rgba(i));
+            assert_eq!(turbo.lut[usize::from(i)], turbo_lut.rgba_at(i));
         }
 
         let viridis = ColorRamp::viridis(0.0, 1.0);

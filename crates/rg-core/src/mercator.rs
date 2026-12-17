@@ -1,13 +1,13 @@
 //! Spherical Web Mercator (`EPSG:3857`) constants, periodic wrapping and `[f64; 4]` boxes.
 
 /// Sphere radius of spherical Web Mercator, in metres.
-pub const EARTH_RADIUS: f64 = cogzilla_raster::mercator::WEB_MERCATOR_R;
+pub const EARTH_RADIUS: f64 = pure_proj_core::tiles::WEB_MERCATOR_R;
 /// Half-extent of the square Web Mercator domain (`π · EARTH_RADIUS` metres).
 pub const CAP: f64 = 20_037_508.342_789_244;
 /// Period of `EPSG:3857` in `x`.
 pub const WORLD: f64 = 2.0 * CAP;
 /// Latitude (degrees) at which spherical Web Mercator reaches `±CAP`.
-pub const MAX_LAT: f64 = cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT;
+pub const MAX_LAT: f64 = pure_proj_core::tiles::WEB_MERCATOR_MAX_LAT;
 
 /// The copy of `x` (modulo `period`) nearest to `reference`.
 ///

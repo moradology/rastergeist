@@ -15,7 +15,7 @@ See the [CORS deployment checklist](docs/cors.md) for S3, GCS, Azure/Planetary C
 - **Primitive SSA DAG + CSE + 256-lane SIMD128 VM:** Compose expressions from primitives (`+`, `-`, `*`, `/`, `>`, `<`, `where`, `clamp`, `abs`, `sqrt`, `log10`, `coalesce`); CSE deduplicates band loads and repeated subexpressions automatically with an explicit 3-state validity algebra (never `NaN`-as-nodata).
 - **Exact liveness & Belady's MIN arena:** Static bipartite graph (`source blocks ↔ output units`) with atomic consumer-side admission, engine-wide warm LRU cache, reusable block/fragment buffer pools, and streaming HTTP range coalescing ($O(1)$ gap discard).
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
-- **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `cogzilla-raster`, `pure-proj` (scanline `Warp` + `Transformer::points_soa`), `cog-header` (zero-unsafe sans-IO COG parser with wave-closure driver & `max_rounds = 64`), and `cogzilla-codec`.
+- **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `pure-proj` (scanline `Warp` + `Transformer::points_soa`), `pure-proj-core` (affine and tile math), and `cog-header` (zero-unsafe sans-IO COG parser with wave-closure driver & `max_rounds = 64`).
 
 > **Building an app on Rastergeist?** Start with the [developer guide](docs/developer-guide.md): lifecycle, MapLibre, STAC mosaics, analysis, PixelGrid2D, virtual Zarr, API reference and troubleshooting.
 

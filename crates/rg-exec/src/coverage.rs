@@ -775,7 +775,7 @@ mod tests {
             spec: rg_format::BlockSpec {
                 width: 1,
                 height: 1,
-                sample_type: cogzilla_raster::SampleType::Uint8,
+                sample_type: rg_core::SampleType::Uint8,
                 layout: rg_format::SampleLayout::Interleaved { spp: 1 },
                 band_layout: BandLayout::Together,
                 encoding: BlockEncoding::Raw,

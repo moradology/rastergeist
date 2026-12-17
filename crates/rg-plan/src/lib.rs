@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cogzilla_raster::Affine2D;
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 
 use rg_format::{BlockAddress, BlockSpec, LocatedBlock, SourceIndex};

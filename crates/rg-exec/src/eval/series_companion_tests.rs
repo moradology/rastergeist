@@ -1,7 +1,7 @@
 //! Point-series drill applies the per-scene render's internal masks and source alpha:
 //! a pixel render shows transparent is never a valid drill value, fetched or warm.
 use super::*;
-use cogzilla_raster::SampleType;
+use rg_core::SampleType;
 use rg_format::{
     Compression, IfdMeta, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},

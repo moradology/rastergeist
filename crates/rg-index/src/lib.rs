@@ -3,7 +3,7 @@
 #[cfg(target_family = "wasm")]
 compile_error!("rg-index is an offline native tool. Build rg-wasm for the browser runtime.");
 
-use cogzilla_codec::{Compression, PlanarConfig};
+use rg_format::{Compression, PlanarConfig};
 use rg_format::{CogIndex, SparseParseResult};
 use rg_core::SampleType;
 use rg_format::stats::{Level, Record, StatsBuilder};

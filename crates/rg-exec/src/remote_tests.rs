@@ -1,6 +1,6 @@
 //! Protocol regressions through the normal submit / poll / response loop.
 use super::*;
-use cogzilla_codec::Compression;
+use rg_format::Compression;
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_decode::{DecodeWorker, Event, FetchDescriptor};
 

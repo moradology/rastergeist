@@ -81,7 +81,7 @@ impl KerchunkProbe {
                 let meta = hierarchy
                     .array(&self.path)
                     .ok_or(FormatError::Zarr("missing array selection"))?;
-                let layout = VirtualArrayLayout::from_array_meta(&self.path, meta)?;
+                let layout = VirtualArrayLayout::from_array_meta(&self.path, meta.meta())?;
                 if layout.shape().len() != 2 {
                     return Err(FormatError::Zarr("select a 2D array"));
                 }

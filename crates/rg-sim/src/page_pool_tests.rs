@@ -24,7 +24,7 @@ use rg_format::parse_cog;
 use rg_exec::manifest_v4::{self, *};
 use rg_exec::{Config, ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry, PoolGeometry};
 use rg_expr::{Expr, Program};
-use rg_format::TiffCompression as Compression;
+use cogzilla_tiff::Compression;
 use rg_plan::{Camera3857, InputBinding};
 use std::collections::BTreeSet;
 

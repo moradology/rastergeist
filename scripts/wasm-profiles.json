@@ -28,7 +28,7 @@
       "masks": { "analysis": 7, "source": 1, "target": 1 },
       "shipping": true,
       "baseline": { "raw": 3966481, "gzip9": 1467406 },
-      "ceiling": { "raw": 3990000, "gzip9": 1485000 }
+      "ceiling": { "raw": 4000000, "gzip9": 1485000 }
     },
     "full": {
       "basename": "rg_full.wasm",

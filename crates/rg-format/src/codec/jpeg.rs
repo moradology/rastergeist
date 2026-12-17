@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 
-use cogzilla_codec::CodecError;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
@@ -29,7 +28,7 @@ impl JpegBlockDecoder {
 }
 
 fn jpeg_err(msg: impl Into<String>) -> FormatError {
-    FormatError::Codec(CodecError::Jpeg(msg.into()))
+    FormatError::Codec(msg.into())
 }
 
 /// Header fields used to select a JPEG decoder without touching entropy data.
@@ -116,7 +115,7 @@ pub fn jpeg_fits_worker(bytes: &[u8], spec: crate::BlockSpec) -> bool {
     let Some(info) = jpeg_sniff(bytes) else {
         return false;
     };
-    spec.sample_type == cogzilla_raster::SampleType::Uint8
+    spec.sample_type == rg_core::SampleType::Uint8
         && spec.predictor == crate::SampleEncoding::None
         && matches!(info.sof, 0xc0 | 0xc2)
         && info.precision == 8
@@ -316,8 +315,8 @@ mod jpeg_tests {
     use super::*;
     use crate::{BandLayout, BlockEncoding, SampleEncoding};
     use crate::{BlockSpec, StreamBlockDecoder};
-    use cogzilla_raster::SampleType;
     use rg_core::ByteOrder;
+    use rg_core::SampleType;
 
     fn make_dc_jpeg(width: u16, height: u16, comps: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let n_comp = comps.len() as u8;

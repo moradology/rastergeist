@@ -15,9 +15,7 @@ test-util = ["metadata"]
 [dependencies]
 rg-core.workspace = true
 blosc-decode.workspace = true
-cogzilla-raster.workspace = true
 cog-header = { workspace = true, optional = true }
-cogzilla-codec.workspace = true
 deltiff.workspace = true
 zune-jpeg.workspace = true
 flate2.workspace = true

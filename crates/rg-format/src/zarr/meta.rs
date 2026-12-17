@@ -7,7 +7,7 @@ use crate::{
     BlockAddress, BlockLocation, BlockSpec, FormatError, GeoKeys, Georef, LevelIndex, LocatedBlock,
     SampleLayout,
 };
-use cogzilla_raster::{Affine2D, SampleType, is_geographic_epsg};
+use rg_core::{Affine2D, SampleType, is_geographic_epsg};
 use rg_core::{ByteOrder, ObjectId};
 use std::{
     collections::{BTreeMap, BTreeSet},

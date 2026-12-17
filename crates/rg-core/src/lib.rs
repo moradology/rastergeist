@@ -1,6 +1,16 @@
 //! Core vocabulary, IDs, geometry primitives, and 256-lane SIMD chunk types for Rastergeist.
 
-pub use cogzilla_raster::{Affine2D, BandIndex, Bounds, ByteRange, Crs, SampleType};
+pub use pure_proj_core::{Affine2D, Bounds};
+pub use sample_type::SampleType;
+
+mod sample_type;
+
+/// `true` for EPSG codes of geographic (longitude/latitude) CRSs: WGS84 and its 3D form, the
+/// WGS84-equivalent datums, and the datum-shifted geographic CRSs `pure-proj` resolves.
+#[inline]
+pub fn is_geographic_epsg(code: u16) -> bool {
+    pure_proj_core::geotiff::is_geographic_epsg(u32::from(code), true)
+}
 
 pub mod coarse;
 pub mod composite;

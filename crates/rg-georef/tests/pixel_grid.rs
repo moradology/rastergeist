@@ -1,6 +1,6 @@
 #![cfg(feature = "pixel-grid")]
 
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use rg_core::{SampleType, SourceId};
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_format::{

@@ -4,8 +4,8 @@ use super::{
     BlockStorage, Camera3857, IfdChoice, InputBinding, PlannedBlock, ReprojTarget, ResolvedBinding,
     TargetProjection, overview_scale, resolve_tile_blocks,
 };
-use cogzilla_raster::Affine2D;
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_core::{BlockKey, SourceId};
 use rg_format::SourceIndex;
 use rg_georef::{Footprint, SourceGrids, ViewProjection, corners, overview_levels};

@@ -19,6 +19,7 @@ pub mod contour;
 #[cfg(feature = "contours")]
 pub use contour::{GridLayout, ScalarGrid};
 pub mod focal;
+mod math_fast;
 #[cfg(feature = "stencils")]
 pub mod speckle;
 #[cfg(feature = "stencils")]

@@ -2,13 +2,12 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 
-use cog_header::{ByteRange, Chunking, GeorefSource, HeaderBuffer, Parse, TiffVariant};
-pub use cog_header::{GcpPoly, GeoKeys, ParseLimits, PolyOrder, Rpc, TiffError};
-use cogzilla_codec::{
+use crate::tiff_layout::{
     BlockLayout, Compression, MaskBlockLayout, PlanarConfig, Predictor, YCbCrParams,
 };
-use cogzilla_raster::{Affine2D, SampleType};
-use rg_core::ByteOrder;
+use cog_header::{ByteRange, Chunking, GeorefSource, HeaderBuffer, Parse, TiffVariant};
+pub use cog_header::{GcpPoly, GeoKeys, ParseLimits, PolyOrder, Rpc, TiffError};
+use rg_core::{Affine2D, ByteOrder, SampleType};
 
 use crate::{
     BandLayout, BlockEncoding, BlockSpec, FormatError, SampleEncoding, SampleInterpretation,
@@ -373,7 +372,7 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, FormatError> {
 
 /// Parse a COG / GeoTIFF from a contiguous byte slice with custom [`ParseLimits`].
 pub fn parse_cog_with_limits(bytes: &[u8], limits: &ParseLimits) -> Result<CogIndex, FormatError> {
-    let header = cog_header::parse_cog_with_limits(bytes, limits)?;
+    let header = cog_header::parse_cog_with_limits(bytes, *limits)?;
     CogIndex::from_header(header)
 }
 
@@ -435,9 +434,9 @@ enum ParserState {
 }
 
 impl ParserState {
-    fn parsing() -> Self {
+    fn parsing(limits: ParseLimits) -> Self {
         Self::Parsing {
-            buf: HeaderBuffer::new(),
+            buf: HeaderBuffer::with_limits(None, limits),
             inserted_chunks: 0,
             rounds: 0,
             over_limit: false,
@@ -468,7 +467,7 @@ impl SparseCogParser {
     /// Feed a completed byte range `(offset, bytes)`.
     pub fn push_chunk(&mut self, offset: u64, bytes: Vec<u8>) {
         if matches!(self.state, ParserState::InitialProbe) {
-            self.state = ParserState::parsing();
+            self.state = ParserState::parsing(self.limits);
         }
         let ParserState::Parsing {
             buf,
@@ -497,7 +496,7 @@ impl SparseCogParser {
             *over_limit = true;
             return;
         }
-        if buf.try_insert_owned(offset, bytes).is_err() {
+        if buf.insert(offset, bytes).is_err() {
             *over_limit = true;
             return;
         }
@@ -531,7 +530,7 @@ impl SparseCogParser {
     ) -> Result<SparseParseResult, FormatError> {
         match &mut self.state {
             ParserState::InitialProbe => {
-                self.state = ParserState::parsing();
+                self.state = ParserState::parsing(self.limits);
                 Ok(SparseParseResult::NeedsRanges(vec![(
                     0,
                     initial_probe_bytes,
@@ -540,7 +539,7 @@ impl SparseCogParser {
             ParserState::Parsing {
                 over_limit: true, ..
             } => Err(FormatError::RetentionLimit),
-            ParserState::Parsing { buf, rounds, .. } => match buf.parse(&self.limits)? {
+            ParserState::Parsing { buf, rounds, .. } => match buf.parse()? {
                 Parse::Complete(index) => Ok(SparseParseResult::Complete(Box::new(
                     CogIndex::from_header(index)?,
                 ))),
@@ -636,17 +635,6 @@ fn map_planar_config(p: cog_header::PlanarConfig) -> PlanarConfig {
     match p {
         cog_header::PlanarConfig::Chunky => PlanarConfig::Chunky,
         cog_header::PlanarConfig::Planar => PlanarConfig::Planar,
-    }
-}
-
-fn map_affine(a: cog_header::Affine2D) -> Affine2D {
-    Affine2D {
-        a: a.a,
-        b: a.b,
-        c: a.c,
-        d: a.d,
-        e: a.e,
-        f: a.f,
     }
 }
 
@@ -748,11 +736,7 @@ fn convert_ifd(ifd: cog_header::Ifd) -> Result<IfdMeta, FormatError> {
     };
 
     let (pixel_to_crs, crs_to_pixel, gcp_poly) = match transform {
-        Some(t) => (
-            map_affine(t.affine()),
-            map_affine(t.inverse()),
-            t.gcp_poly().cloned(),
-        ),
+        Some(t) => (t.affine(), t.inverse(), t.gcp_poly().cloned()),
         None => (IDENTITY_AFFINE, IDENTITY_AFFINE, None),
     };
 

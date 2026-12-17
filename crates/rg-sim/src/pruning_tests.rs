@@ -1,7 +1,7 @@
 //! End-to-end pruning differentials. TIFF padding is deliberately non-observable.
 use super::*;
-use cogzilla_raster::Affine2D;
 use cogzilla_tiff::geotiff::*;
+use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Camera3857, Config, MosaicScene, NativeQuerySpec, NativeTileSpec, OutputSpec};
 use rg_expr::{AbsVal, Expr, Program, Prune, Validity3, decide};
@@ -53,7 +53,7 @@ fn file(band: usize) -> Vec<u8> {
         &spec,
         GeoTiffWriteOptions {
             tile_size: Some(TILE),
-            compression: rg_format::TiffCompression::Deflate,
+            compression: cogzilla_tiff::Compression::Deflate,
             ..Default::default()
         },
         |buf| {
@@ -461,7 +461,7 @@ fn joint_sketch_requires_exact_bytecode_physical_band_order_and_coverage() {
             &spec,
             GeoTiffWriteOptions {
                 tile_size: Some(TILE),
-                compression: rg_format::TiffCompression::Deflate,
+                compression: cogzilla_tiff::Compression::Deflate,
                 ..Default::default()
             },
             |buf| {
@@ -663,7 +663,7 @@ fn cold_packed_stats_emit_provisional_stretch_before_fetch_and_never_prune_stale
             &stale_spec,
             GeoTiffWriteOptions {
                 tile_size: Some(TILE),
-                compression: rg_format::TiffCompression::Deflate,
+                compression: cogzilla_tiff::Compression::Deflate,
                 ..Default::default()
             },
             |buf| {
@@ -787,9 +787,9 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
                         TILE
                     }),
                     compression: if repeat || fixture == CoarseHoles {
-                        rg_format::TiffCompression::None
+                        cogzilla_tiff::Compression::None
                     } else {
-                        rg_format::TiffCompression::Deflate
+                        cogzilla_tiff::Compression::Deflate
                     },
                     overviews: n == 0 || fixture == CoarseHoles,
                     ..Default::default()

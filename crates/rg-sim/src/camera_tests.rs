@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_raster::Affine2D;
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_core::TileCoord;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
@@ -797,7 +797,7 @@ fn affine_cap_crossings_keep_the_solved_uv_and_packed_y() {
         for sign in [-1., 1.] {
             let geographic = epsg == 4326;
             let limit = if geographic {
-                cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT
+                rg_core::mercator::MAX_LAT
             } else {
                 CAP
             };

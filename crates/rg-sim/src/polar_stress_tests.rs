@@ -6,8 +6,8 @@
 //! 5. Partially Mercator-cap-clipped (±85.05°) and wholly outside-cap / out-of-zone views
 
 use super::*;
-use cogzilla_raster::Affine2D;
 use pure_proj::CrsModel;
+use rg_core::Affine2D;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
 use rg_format::{CogIndex, parse_cog};

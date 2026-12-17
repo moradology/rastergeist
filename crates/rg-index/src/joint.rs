@@ -1,7 +1,7 @@
 //! Pixelwise program sketches. A sidecar is bound to one TIFF validator, so
 //! all inputs here are explicit sample planes of that one object.
 use crate::{RangeRead, Result, decode_block};
-use cogzilla_codec::PlanarConfig;
+use rg_format::PlanarConfig;
 use rg_format::CogIndex;
 use rg_core::LANES;
 use rg_expr::Program;

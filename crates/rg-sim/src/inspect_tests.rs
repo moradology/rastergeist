@@ -2,6 +2,7 @@
 //! checked against a dense independent projection oracle, rendered output, and cogzilla-tiff.
 use super::*;
 use cogzilla_raster::{BandIndex, SampleValue};
+use cogzilla_tiff::Compression;
 use cogzilla_tiff::geotiff::*;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
@@ -9,7 +10,6 @@ use rg_exec::{
     Config, MERCATOR_CAP, OutputSpec, PointInspection, SourceBounds3857, footprint_3857,
 };
 use rg_expr::{Expr, Program};
-use rg_format::TiffCompression as Compression;
 use rg_format::{CogIndex, parse_cog};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding};

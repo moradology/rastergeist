@@ -4,7 +4,7 @@
 //! Run with:
 //!   cargo bench --locked -p rg-mesh --bench target_3857
 //!   cargo bench --locked -p rg-mesh --bench target_3857 -- --json --batches 30 --warmup 5 --batch-ms 100
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use rg_core::mercator::{CAP, WORLD};
 use rg_core::{SourceId, TileCoord};
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};

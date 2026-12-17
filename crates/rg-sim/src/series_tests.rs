@@ -118,8 +118,8 @@ fn clicked_row_stops_deflate_and_reuses_viewport_rows() {
         512,
         512,
         512,
-        rg_format::TiffCompression::Deflate,
-        rg_format::TiffPredictor::HorizontalInt,
+        cogzilla_tiff::Compression::Deflate,
+        cogzilla_tiff::Predictor::HorizontalInt,
     );
     let cog = parse_cog(&file).unwrap();
     let len = cog.ifds[0].tile_byte_counts[0] as u64;
