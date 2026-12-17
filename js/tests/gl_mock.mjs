@@ -74,7 +74,7 @@ export function gpu(fault = {}) {
     });
   }
   const gl = {
-    NO_ERROR: 0, OUT_OF_MEMORY: 0x505, getError() {const error=state.errors; state.errors=0; return error;},
+    NO_ERROR: 0, INVALID_ENUM: 0x500, INVALID_VALUE: 0x501, INVALID_OPERATION: 0x502, OUT_OF_MEMORY: 0x505, getError() {const error=state.errors; state.errors=0; return error;},
     getParameter(key) {
       if (key === "UNPACK_ALIGNMENT") return alignment;
       if (key === "PIXEL_UNPACK_BUFFER_BINDING") return formats.get("PIXEL_UNPACK_BUFFER") ?? null;
@@ -88,7 +88,8 @@ export function gpu(fault = {}) {
         STENCIL_BITS: fault.stencilBits ?? 8 })[key] ?? null;
     },
     isContextLost: () => Boolean(fault.lost),
-    getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
+    getExtension: name => name === "WEBGL_lose_context" && fault.loseContext
+      ? { loseContext() { fault.lost = true; }, restoreContext() { fault.lost = false; } } : fault.timer && name === "EXT_disjoint_timer_query_webgl2"
       ? { TIME_ELAPSED_EXT: "elapsed", GPU_DISJOINT_EXT: "disjoint" } : null,
     beginQuery(_, q) { assert.ok(!query); query = valid(q); queryStart = state.drawCost; },
     endQuery() { query.ns = (state.drawCost - queryStart) * 1e6; query = null; },
@@ -143,7 +144,9 @@ export function gpu(fault = {}) {
       assert.ok(tex && tex.w === undefined, "texStorage3D needs a fresh bound array texture");
       assert.ok(depth <= (fault.layers ?? 2048) && Math.max(w, h) <= (fault.size ?? 4096), "pool within the device limits");
       // `state.failPool`: the driver refuses the allocation.
-      if (state.failPool) {state.errors=0x505; return;}
+      // `true` is OUT_OF_MEMORY; a number is that GL error code; `loseOnPool` loses the context mid-allocation.
+      if (state.loseOnPool) {fault.lost = true; return;}
+      if (state.failPool) {state.errors = state.failPool === true ? 0x505 : state.failPool; return;}
       state.textures = (state.textures ?? 0) + 1;
       const Type = { R8UI: Uint8Array, R16UI: Uint16Array, R16I: Int16Array, R32UI: Uint32Array, R32F: Float32Array, RGBA8: Uint8Array }[fmt];
       const elements = w * h * depth * (fmt === "RGBA8" ? 4 : 1);
@@ -169,6 +172,8 @@ export function gpu(fault = {}) {
     },
     texStorage2D(_, levels, fmt, w, h) {
       const tex = bindings.get(unit);
+      // `state.failTexture`: refuse 2D allocations (`true` is OUT_OF_MEMORY, a number is the code).
+      if (state.failTexture) {state.errors = state.failTexture === true ? 0x505 : state.failTexture; return;}
       // Optional per-texture cost, e.g. to spread a manifest install over slices.
       state.textures = (state.textures ?? 0) + 1;
       state.now += state.textureCost ?? 0;

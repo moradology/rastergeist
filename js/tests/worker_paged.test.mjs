@@ -729,3 +729,138 @@ test("a sliced Overview install failure redraws the previous publication", { ski
   assert.ok(restored);
   assert.equal(h.count("done"), 1);
 });
+
+// ==========================================================================================
+// Allocation failures: every non-NO_ERROR texStorage / page-table outcome rolls back (#269)
+// ==========================================================================================
+
+const poolUrl = new URL("gl/page_pool.js", workerUrl);
+// 16-texel RGBA8 pages, one page per layer, 8 layers: 8 * 16 * 16 * 4 = 8192 pool + 64 page table bytes.
+const GEOMETRY = [1, 4 | (1 << 16), 8, 2, 1];
+
+async function pagePool(extra = {}) {
+  const { PagePool, poolGeometry } = await import(poolUrl);
+  const g = gpu(extra);
+  const ledger = { bytes: 0, calls: [] };
+  const pool = new PagePool(g.gl, (delta) => { ledger.bytes += delta; ledger.calls.push(delta); });
+  return { g, ledger, pool, fault: extra, geometry: poolGeometry(GEOMETRY) };
+}
+const liveTextures = (g) => [...g.live].filter((o) => o.kind === "Texture");
+
+test("PagePool.create: NO_ERROR bills the pool and the page table and publishes every slot", { skip }, async () => {
+  const { g, ledger, pool, geometry } = await pagePool();
+  pool.create(geometry);
+  assert.equal(ledger.bytes, 8256);
+  assert.equal(pool.slotCount, 8);
+  assert.equal(pool.bytes, 8256);
+  assert.equal(g.bytes, 8256);
+});
+
+for (const [name, code] of [["OUT_OF_MEMORY", 0x505], ["INVALID_VALUE", 0x501], ["INVALID_OPERATION", 0x502], ["INVALID_ENUM", 0x500]]) {
+  test(`PagePool.create: ${name} rolls back to zero and a fitting query then recovers`, { skip }, async () => {
+    const { g, ledger, pool, geometry } = await pagePool();
+    g.failPool = code;
+    assert.throws(() => pool.create(geometry), (error) => {
+      assert.equal(error.name, "GpuAllocationError"); // dist imports programs.js with a cache-busting query
+      assert.equal(error.glError, code);
+      assert.equal(error.operation, "texStorage3D");
+      assert.deepEqual([error.width, error.height, error.layers, error.format], [16, 16, 8, "RGBA8"]);
+      assert.equal(error.bytes, 8192);
+      assert.equal(error.contextLost, false);
+      assert.ok("MAX_TEXTURE_SIZE" in error.limits && "MAX_ARRAY_TEXTURE_LAYERS" in error.limits);
+      return true;
+    });
+    assert.equal(pool.slotCount, 0, "no slot was published");
+    assert.equal(ledger.bytes, 0, "no ledger byte leaked");
+    assert.equal(pool.bytes, 0);
+    assert.equal(liveTextures(g).length, 0, "the partial texture was deleted");
+    assert.equal(g.gl.getError(), 0, "the failure was consumed at the boundary");
+    g.failPool = false;
+    pool.create(geometry);
+    assert.equal(ledger.bytes, 8256);
+    assert.equal(pool.slotCount, 8);
+  });
+}
+
+test("PagePool.create: a page-table failure after the pool deletes the pool and returns the ledger to zero", { skip }, async () => {
+  for (const code of [0x505, 0x501, 0x502]) {
+    const { g, ledger, pool, geometry } = await pagePool();
+    const storage2D = g.gl.texStorage2D;
+    g.gl.texStorage2D = (...args) => { g.failTexture = code; storage2D(...args); g.failTexture = false; };
+    assert.throws(() => pool.create(geometry), (e) => e.name === "GpuAllocationError" && e.operation === "texStorage2D" && e.glError === code);
+    assert.equal(pool.slotCount, 0);
+    assert.equal(ledger.bytes, 0, `ledger after page-table error 0x${code.toString(16)}`);
+    assert.equal(ledger.calls.reduce((a, b) => a + b, 0), 0);
+    assert.equal(liveTextures(g).length, 0, "neither texture survives");
+    g.gl.texStorage2D = storage2D;
+    pool.create(geometry);
+    assert.equal(ledger.bytes, 8256);
+  }
+});
+
+test("PagePool.create: context loss mid-allocation is rejected as a lost-context allocation error", { skip }, async () => {
+  const { g, ledger, pool, fault, geometry } = await pagePool();
+  g.loseOnPool = true;
+  assert.throws(() => pool.create(geometry), (e) => e.name === "GpuAllocationError" && e.contextLost === true);
+  assert.equal(pool.slotCount, 0);
+  assert.equal(ledger.bytes, 0);
+  g.loseOnPool = false;
+  // The restored context starts clean: the same geometry fits again.
+  fault.lost = false;
+  pool.create(geometry);
+  assert.equal(ledger.bytes, 8256);
+});
+
+test("PagePool.create: an error already pending on a shared context is not charged to the allocation", { skip }, async () => {
+  const { g, ledger, pool, geometry } = await pagePool();
+  g.errors = 0x502; // MapLibre's own earlier mistake
+  pool.create(geometry);
+  assert.equal(pool.slotCount, 8, "a foreign error does not fail a healthy allocation");
+  assert.equal(ledger.bytes, 8256);
+});
+
+test("PagePool.create: the allocation boundary adds no getError per strip or texel", { skip }, async () => {
+  const { g, pool, geometry } = await pagePool();
+  let reads = 0;
+  const getError = g.gl.getError;
+  g.gl.getError = () => { reads++; return getError(); };
+  pool.create(geometry);
+  const atCreate = reads;
+  assert.ok(atCreate <= 8, `bounded error reads at the boundary (${atCreate})`);
+  pool.freePages();
+  assert.equal(reads, atCreate, "freePages reads no GL error");
+});
+
+for (const [name, code] of [["INVALID_VALUE", 0x501], ["INVALID_OPERATION", 0x502]]) {
+  test(`a worker's pool refused with ${name} fails the run and the next view recovers`, { skip }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t, { pagedNative: { pageSize: 16 } });
+    const q = query(compileFormula);
+    h.g.failPool = code;
+    await h.send(q);
+    await h.until(() => h.errors().length > 0, { failing: true });
+    assert.match(h.errors()[0].message, /page pool/);
+    assert.equal(h.textures().filter((o) => o.depth).length, 0, "nothing of the failed pool survives");
+    h.g.failPool = false;
+    h.events.length = 0;
+    await h.render(q);
+    const p = await h.counters();
+    assertParity(h, p, `after ${name}`);
+    assert.equal(p.paged.pool.used, 20);
+  });
+}
+
+test("testContextLoss reports a missing WEBGL_lose_context instead of throwing", { skip }, async (t) => {
+  const h = await worker(t, { pagedNative: { pageSize: 16 } });
+  await h.send({ type: "testContextLoss" });
+  const event = h.events.findLast((e) => e.type === "contextLossUnavailable");
+  assert.match(event.reason, /WEBGL_lose_context/);
+  assert.deepEqual(h.errors(), []);
+});
+
+test("testContextLoss uses WEBGL_lose_context when the extension exists", { skip }, async (t) => {
+  const h = await worker(t, { pagedNative: { pageSize: 16 }, fault: { loseContext: true } });
+  await h.send({ type: "testContextLoss" });
+  assert.ok(!h.events.some((e) => e.type === "contextLossUnavailable"));
+  assert.equal(h.g.gl.isContextLost(), true);
+});

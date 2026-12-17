@@ -2670,6 +2670,83 @@ describe("7. Paged native (Manifest v4)", () => {
     assert.deepEqual(h.gl.live(h.firstId), {});
   });
 
+  for (const [name, error] of [["OUT_OF_MEMORY", 0x505], ["INVALID_VALUE", 0x501], ["INVALID_OPERATION", 0x502]]) {
+    test(`a ${name} pool allocation on the shared context resynchronises, leaks nothing and recovers (#269)`, (t) => {
+      const h = setup(t, { layer: { pagedNative: true, verifyState: "always" } });
+      const baseline = h.gl.live(h.firstId);
+      const errors = [];
+      h.layer.on("error", (e) => errors.push(e));
+      h.gl.pendingError = 0x502; // MapLibre's own earlier error is not charged to the layer
+      h.gl.allocFault = { error };
+      feedPaged(h, pagedFixture(h));
+      h.mirror.flush(h.worker);
+      drain(h);
+      assert.equal(h.layer.getTelemetry().paged?.pools ?? 0, 0, "no pool was published");
+      assert.ok(errors.length >= 1, "the refusal is reported");
+      assert.ok(h.worker.last("relayResync"), "the failed manifest resynchronises");
+      assert.deepEqual(h.gl.live(h.firstId), baseline, "the partial pool and page table were deleted");
+      assert.equal(h.gl.getError(), 0, "the shared context's error flag is left clean");
+      h.gl.allocFault = null;
+      const resync = h.worker.last("relayResync");
+      const fresh = relayMirror(h.init.capabilities, resync.epoch), f = pagedFixture(h);
+      feedPaged(h, f, fresh, { manifest: f.manifest() });
+      fresh.flush(h.worker);
+      drain(h);
+      const tel = h.layer.getTelemetry();
+      assert.deepEqual([tel.paged.pools, tel.paged.pool.used, tel.paged.divergences], [1, 20, 0], "a fitting stream recovers");
+      assert.deepEqual(h.gl.violations, []);
+      h.layer.onRemove(h.map, h.gl);
+      assert.deepEqual(h.gl.live(h.firstId), {});
+    });
+  }
+
+  test("context loss mid-pool-allocation (MapLibre v4 in-place) is not an allocation failure, and the restore resyncs (#269)", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, verifyState: "always" } });
+    h.gl.allocFault = { lose: true };
+    feedPaged(h, pagedFixture(h));
+    h.mirror.flush(h.worker);
+    drain(h);
+    assert.equal(h.gl.isContextLost(), true);
+    assert.equal(h.layer.getTelemetry().paged?.pools ?? 0, 0);
+    h.gl.allocFault = null;
+    h.map.fire("webglcontextlost");
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const resync = h.worker.last("relayResync");
+    assert.ok(resync.epoch > h.init.epoch);
+    const fresh = relayMirror(h.init.capabilities, resync.epoch), f = pagedFixture(h);
+    feedPaged(h, f, fresh, { manifest: f.manifest() });
+    fresh.flush(h.worker);
+    drain(h);
+    assert.equal(h.layer.getTelemetry().paged.pool.used, 20);
+    assert.deepEqual(h.gl.violations, []);
+  });
+
+  test("a restore with reduced limits resyncs the lower capabilities, and one below the pool probe fails cleanly (#269)", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, verifyState: "always" } });
+    feedPaged(h, pagedFixture(h));
+    h.mirror.flush(h.worker);
+    drain(h);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.gl.restoreContext();
+    h.gl.maxArrayTextureLayers = 256;
+    h.map.fire("webglcontextrestored");
+    const resync = h.worker.last("relayResync");
+    assert.equal(resync.capabilities.maxArrayTextureLayers, 256, "the restored limits travel with the resync");
+    assert.deepEqual(h.gl.violations, []);
+    // A second loss that comes back below what the pool probe needs: failed, no resync, no GL leak.
+    const posted = h.worker.posted.length;
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.gl.restoreContext();
+    h.gl.maxArrayTextureLayers = 1;
+    h.map.fire("webglcontextrestored");
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    assert.ok(!h.worker.posted.slice(posted).some((m) => m.type === "relayResync"));
+    assert.deepEqual(h.gl.violations, []);
+  });
+
   test("a manifest the renderer cannot execute resynchronises: nothing paged survives, the worker restarts empty", (t) => {
     const h = setup(t, { layer: { pagedNative: true } });
     const f = pagedFixture(h);

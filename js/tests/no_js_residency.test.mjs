@@ -74,7 +74,10 @@ test("every slot, window and pool size the page pool uses comes from a Manifest 
   assert.match(pool, /this\.windows\[win\] = \{ group: b, ifd: a >>> 16, ox: c \| 0, oy: d \| 0 \}/, "WIN's origin is the command's");
   // The only texStorage3D takes its size from the POOL command's geometry.
   assert.equal(pool.match(/texStorage3D\(/g)?.length, 1);
-  assert.match(pool, /texStorage3D\(gl\.TEXTURE_2D_ARRAY, 1, gl\[geometry\.format \?\? \(geometry\.rgba \? "RGBA8" : "R32UI"\)\], side, side, geometry\.layers\)/);
+  assert.match(pool, /const format = geometry\.format \?\? \(geometry\.rgba \? "RGBA8" : "R32UI"\)/);
+  assert.match(pool, /gl\.texStorage3D\(gl\.TEXTURE_2D_ARRAY, 1, gl\[format\], side, side, geometry\.layers\)/);
+  // ...and it runs inside the allocation boundary that rejects every GL error and a lost context.
+  assert.match(pool, /checkedAllocation\(gl, \{ operation: "texStorage3D"/);
 });
 
 for (const [pattern, what] of FORBIDDEN) {

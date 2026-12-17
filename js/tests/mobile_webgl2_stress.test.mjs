@@ -98,6 +98,47 @@ test("successive mobile POOL replacements fit the cap at peak and keep zero stal
   assert.equal(g.live.size, 0);
 });
 
+// #269: every refused pool allocation (not only OUT_OF_MEMORY) rolls the renderer back to zero GPU
+// bytes, and a later POOL that fits succeeds on the same context.
+for (const [name, code] of [["OUT_OF_MEMORY", 0x505], ["INVALID_VALUE", 0x501], ["INVALID_OPERATION", 0x502]]) {
+  test(`a POOL refused with ${name} leaves no pool bytes or textures, and the next fitting POOL recovers`, () => {
+    const g = gpu(), gl = g.gl;
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+    const baseline = g.live.size, baseBytes = g.bytes;
+    g.failPool = code;
+    const stack = mosaicStack(4);
+    assert.throws(() => r.manifest(stack.manifest), (error) => error.name === "GpuAllocationError" && error.glError === code);
+    assert.equal(r.pagedStats.pool?.used ?? 0, 0, "no slot was published");
+    assert.equal(r.gpuBytes, g.bytes, "the ledger equals what the context holds");
+    assert.equal(g.bytes, baseBytes, "the failed pool's bytes were returned");
+    assert.ok([...g.live].every((o) => o.kind !== "Texture" || !o.depth), "no array texture survives");
+    assert.ok(g.live.size <= baseline + 2);
+    g.failPool = false;
+    const again = mosaicStack(4);
+    r.manifest(again.manifest);
+    for (const strip of again.strips) r.upload(...strip);
+    assert.equal(r.pagedStats.pool.used, 4);
+    assert.equal(r.gpuBytes, g.bytes);
+    r.dispose();
+    assert.equal(g.live.size, 0);
+  });
+}
+
+test("a 2D texture or buffer refusal of any kind throws a structured error and deletes the partial object", () => {
+  for (const code of [0x505, 0x501, 0x502, 0x500]) {
+    const g = gpu(), gl = g.gl;
+    g.failTexture = code;
+    assert.throws(() => createTexture(gl, gl.R32UI, 8, 8), (e) => e.name === "GpuAllocationError" && e.glError === code &&
+      e.operation === "texStorage2D" && e.width === 8 && e.height === 8 && e.contextLost === false);
+    assert.equal(g.live.size, 0);
+    assert.equal(g.bytes, 0);
+    assert.equal(gl.getError(), 0);
+    g.failTexture = false;
+    createTexture(gl, gl.R32UI, 8, 8);
+    assert.equal(g.live.size, 1);
+  }
+});
+
 // `intercept[op](call)` wraps the engine's handling of one `rg_command` op: `call.words` are the
 // command's words (op first), `call.run()` lets the engine answer, `call.reply(tag, word)` answers
 // with one single-word event instead, and `call.body(n)` reads/rewrites the first reply word.

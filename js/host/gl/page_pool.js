@@ -14,7 +14,7 @@
 //
 // Every sample is a manual texelFetch (NEAREST; integer textures cannot filter), so atlas
 // cells need no padding and pages need no gutters.
-import { GpuAllocationError, createTexture } from "./programs.js";
+import { GpuAllocationError, checkedAllocation, createTexture } from "./programs.js";
 import { V4_FORMATS, V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
 import { withPackState, withReadFbo, withUnpackState } from "./gl_scope.js";
 
@@ -132,10 +132,9 @@ export class PagePool {
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl[geometry.format ?? (geometry.rgba ? "RGBA8" : "R32UI")], side, side, geometry.layers);
-      if (gl.OUT_OF_MEMORY !== undefined && gl.getError?.() === gl.OUT_OF_MEMORY) {
-        throw new GpuAllocationError(`GL out of memory allocating a ${side}x${side}x${geometry.layers} page pool`);
-      }
+      const format = geometry.format ?? (geometry.rgba ? "RGBA8" : "R32UI");
+      checkedAllocation(gl, { operation: "texStorage3D", label: `a ${side}x${side}x${geometry.layers} page pool`, format, width: side, height: side, layers: geometry.layers,
+        bytes: poolBytes(geometry) }, () => gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl[format], side, side, geometry.layers));
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this.tex = tex;
       this.account(poolBytes(geometry));
@@ -148,6 +147,7 @@ export class PagePool {
       this.scratch = new Uint32Array(1 << (2 * geometry.sideLog2));
     } catch (error) {
       if (!this.tex) gl.deleteTexture(tex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       // The byte counts are released with the objects.
       this.geometry = geometry;
       this.release();

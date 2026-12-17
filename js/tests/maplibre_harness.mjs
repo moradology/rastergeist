@@ -226,7 +226,8 @@ export class MockWebGL2 {
   isContextLost() { return this.lost; }
 
   // ---- queries
-  getError() { return GL.NO_ERROR; }
+  // `pendingError` models a GL error flag (set by a refused allocation or by a foreign caller).
+  getError() { const e = this.pendingError ?? GL.NO_ERROR; this.pendingError = GL.NO_ERROR; return e; }
   getExtension() { return null; }
   getParameter(p) {
     const s = this.s, vao = s.vao ?? this.defaultVao, unit = s.activeTexture - GL.TEXTURE0;
@@ -590,6 +591,12 @@ export class MockWebGL2 {
     this.log("texStorage3D", [format, w, h, depth]);
     if (target !== GL.TEXTURE_2D_ARRAY || !t) return this.violate("texStorage3D with no bound array texture");
     if (t.w !== undefined) return this.violate("texStorage3D on immutable storage");
+    // `allocFault`: { error } sets that GL error and allocates nothing; { lose: true } loses the context.
+    if (this.allocFault) {
+      const { error, lose } = this.allocFault;
+      if (lose) this.loseContext(); else this.pendingError = error;
+      return;
+    }
     if (depth > this.maxArrayTextureLayers || Math.max(w, h) > 8192) this.violate(`texStorage3D ${w}x${h}x${depth} beyond the device limits`);
     Object.assign(t, { format, w, h, depth });
     if (w * h * depth <= 1 << 22) t.image = format === GL.RGBA8 ? new Uint8Array(4 * w * h * depth) : new Uint32Array(w * h * depth);
