@@ -1394,3 +1394,20 @@ test("disabled zonal-stats rejects before replacing a live render", async t => {
   assert.match(h.events.find(e=>e.type==="analysisError").message,/WASM lacks zonal-stats/);
   assert.deepEqual((await h.log()).current,first);
 });
+
+test("an over-budget mosaic is rejected before the active run is retired (#271)", async t => {
+  const h = await setup(t, { hold: true });
+  await h.view();
+  await flush();
+  const active = (await h.log()).current;
+  const before = h.events.length;
+  const scene = { inputs: Array.from({ length: 8 }, (_, b) => ({ url: "https://tiles.s3.amazonaws.com/seam.tif", band: b })) };
+  await h.view({ type: "nativeMosaic3857", sources: undefined, scenes: Array.from({ length: 513 }, () => scene) });
+  await flush();
+  const errors = h.events.slice(before).filter(e => e.type === "error");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /Too many mosaic inputs \(4104 > 4096\)/);
+  const after = (await h.log()).current;
+  assert.equal(after.qid, active.qid, "the previous run is still the active one");
+  assert.ok(["planning", "installing", "streaming"].includes(after.state), after.state);
+});

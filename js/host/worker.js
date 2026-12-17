@@ -22,6 +22,7 @@ import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
 import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 import { createByteCache } from "./byte_cache.js";
+import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 
 
 const timings = timingTracker(performance);
@@ -64,8 +65,7 @@ function mosaicScenes(msg, maxScenes = limits.maxScenes) {
     counts.push(group.length);
     envelopes.push(...(b ?? [NaN, NaN, NaN, NaN]));
   }
-  if (inputs.length > limits.maxMosaicInputs) throw Error(`Too many mosaic inputs (${inputs.length} > ${limits.maxMosaicInputs})`);
-  if (counts.some((n) => n > limits.maxInputsPerScene)) throw Error(`A mosaic scene has more than ${limits.maxInputsPerScene} inputs`);
+  try { checkMosaicCounts(counts, limits, maxScenes); } catch (e) { throw Error(e.message); }
   return { inputs, counts, envelopes };
 }
 
@@ -1818,6 +1818,14 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
+  // With the engine up, reject a mosaic over its live limits before anything (the active run,
+  // the replay token) is touched. Before init nothing is active; runQuery re-checks.
+  if (limits && msg.type === "nativeMosaic3857") {
+    try { mosaicScenes(msg); } catch (err) {
+      self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
+      return;
+    }
+  }
   cancelSample();
   if (resubmit) self.postMessage({ type: "replayStarted", viewportId: msg.viewportId });
   try {
@@ -2585,6 +2593,8 @@ function configureTransport(url, sourceId, fetchId) {
 // A replay (filter refresh, visibility, restore) plans the submitted view, but keeps the
 // display state (`camera`) that camera messages have moved since.
 function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
+  // Validate the mosaic shape against the live engine limits before retiring the active run.
+  const mosaic = msg.type === "nativeMosaic3857" ? mosaicScenes(msg) : null;
   // Consume one-shot reload/force flags once execution actually begins so deferred submits
   // (while hidden, restoring context, relay-suspended, or falling back) still execute cold once,
   // while subsequent replays (tab hide/show, context restore, fallback, relay resync) stay warm.
@@ -2619,7 +2629,6 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     idleMs: msg.fetchTimeouts?.idleMs ?? DEFAULT_IDLE_TIMEOUT_MS,
   };
 
-  const mosaic = msg.type === "nativeMosaic3857" ? mosaicScenes(msg) : null;
   const inputs = mosaic ? mosaic.inputs : msg.inputs;
   // A mosaic binds its scenes' inputs; any `sources` field is ignored.
   const sources = mosaic ? inputs.map((i) => i.url) : msg.sources ?? inputs?.map((i) => i.url);

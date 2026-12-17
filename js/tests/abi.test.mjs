@@ -385,3 +385,11 @@ test("sourceParent returns 0 for root sources and degrades when export is absent
   const withoutExport = new Abi({ ...wasm, rg_source_parent: undefined }, abi.handle);
   assert.equal(withoutExport.sourceParent(root), 0);
 });
+
+test("the pre-init mosaic limit snapshot matches the live engine limits (#271)", async (t) => {
+  const { MOSAIC_LIMITS } = await import("../stac/mosaic_limits.js");
+  const live = engine(t).limits();
+  assert.deepEqual({ ...MOSAIC_LIMITS }, {
+    maxScenes: live.maxScenes, maxInputsPerScene: live.maxInputsPerScene, maxMosaicInputs: live.maxMosaicInputs,
+  });
+});
