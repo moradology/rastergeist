@@ -497,7 +497,8 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             } else {
                 y
             };
-            let (min_x, min_y, max_x, max_y) = xyz_tile_bounds_3857(z as u8, x, y_xyz);
+            let (min_x, min_y, max_x, max_y) =
+                rg_core::mercator::xyz_tile_bounds(z as u8, x, y_xyz);
             viewport(
                 ctx,
                 &sources,
@@ -867,19 +868,4 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             Ok(Prepared::Probe(sources.into_iter().map(SourceId).collect()))
         }
     }
-}
-
-/// `EPSG:3857` bounds `(min_x, min_y, max_x, max_y)` of XYZ tile `z/x/y`.
-///
-/// Same arithmetic as `cogzilla-raster` 0.15's `tile_bounds_3857` (`max_x = min_x + span`),
-/// kept so XYZ requests render exactly as before the dependency moved.
-fn xyz_tile_bounds_3857(z: u8, x: u32, y: u32) -> (f64, f64, f64, f64) {
-    let origin_shift = std::f64::consts::PI * rg_core::mercator::EARTH_RADIUS;
-    let n = (1u64 << z) as f64;
-    let span = (2.0 * origin_shift) / n;
-    let min_x = -origin_shift + (x as f64) * span;
-    let max_x = min_x + span;
-    let max_y = origin_shift - (y as f64) * span;
-    let min_y = max_y - span;
-    (min_x, min_y, max_x, max_y)
 }

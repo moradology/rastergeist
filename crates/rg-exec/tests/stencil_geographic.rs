@@ -360,7 +360,7 @@ fn geographic_reduced_resolution_and_non_integer_overview_ratio() {
 
 #[test]
 fn geographic_pixel_is_point_slope_aspect() {
-    // PixelIsPoint (raster_type = 2): tiepoint is already edge-normalized by cogzilla-tiff,
+    // PixelIsPoint (raster_type = 2): tiepoint is already edge-normalized by cog-header,
     // so row 32 center is at exact 40°N when top_edge = 40 + 32.5 * step.
     let step = 1.0 / 3600.0;
     let target_row: u32 = 32;

@@ -17,6 +17,7 @@ members = [
     "crates/rg-session",
     "crates/rg-wasm",
     "crates/rg-sim",
+    "crates/rg-testkit",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ rg-mosaic = { path = "crates/rg-mosaic" }
 rg-transport = { path = "crates/rg-transport" }
 rg-decode = { path = "crates/rg-decode" }
 rg-exec = { path = "crates/rg-exec" }
+rg-testkit = { path = "crates/rg-testkit" }
 rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
 
@@ -54,11 +56,6 @@ pure-proj = "0.2"
 pure-proj-core = { version = "0.2", default-features = false }
 rastermath = "0.3"
 zune-jpeg = "0.4"
-
-# Test-only: cogzilla-tiff's GeoTIFF writer and decode oracle build rg-sim, rg-index and
-# rg-session fixtures. Neither crate is in any shipped dependency graph.
-cogzilla-raster = "0.15"
-cogzilla-tiff = { version = "0.15", default-features = false }
 
 # Minimal external deps
 blosc-decode = "0.3"

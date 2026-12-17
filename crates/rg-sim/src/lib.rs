@@ -4,7 +4,7 @@
 //! and strict assertions for:
 //! 1. Sub-block streaming (first output emitted BEFORE the first compressed tile finishes!)
 //! 2. Bit-identical determinism across all network seeds
-//! 3. Exact agreement with `cogzilla-tiff` whole-block oracle
+//! 3. Exact agreement with the `rg-testkit` whole-block oracle
 //! 4. Hard bounded memory (`peak_arena <= arena_bytes`)
 
 pub mod pool;
@@ -295,8 +295,6 @@ fn cold_block_config() -> rg_exec::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::{BandIndex, SampleValue, TileCoord, tile_bounds_3857};
-    use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
     use pure_proj::CrsModel;
     use rg_core::Affine2D;
     use rg_core::{PixelFormat, Rect, r32ui};
@@ -305,6 +303,8 @@ mod tests {
     use rg_format::parse_cog;
     use rg_kernel::{ColorRamp, ResampleMode};
     use rg_plan::{InputBinding, ReprojTarget};
+    use rg_testkit::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
+    use rg_testkit::oracle::{BandIndex, SampleValue};
     use std::path::PathBuf;
 
     fn read_fixture_or_synth(name: &str, synth: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
@@ -514,8 +514,8 @@ mod tests {
             cfg.arena_bytes
         );
 
-        // 3. Exact match against cogzilla-tiff whole-block oracle on tile (0, 0).
-        let oracle_cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+        // 3. Exact match against the rg-testkit whole-block oracle on tile (0, 0).
+        let oracle_cog = rg_testkit::oracle::parse_cog(&bytes).unwrap();
         let oracle_block = oracle_cog
             .block(0, (0, 0), BandIndex::new(1).unwrap())
             .unwrap()
@@ -1006,7 +1006,7 @@ mod tests {
         let prog = Program::compile(&Expr::band(0)).unwrap();
 
         let make_tile_q = |z: u8, x: u32, y: u32| {
-            let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
+            let (min_x, min_y, max_x, max_y) = rg_core::mercator::xyz_tile_bounds(z, x, y);
             let size = 256u32;
             let dst_affine = Affine2D::from_gdal([
                 min_x,

@@ -1,5 +1,5 @@
-use cogzilla_raster::{BandIndex, SampleValue};
 use rg_format::parse_cog;
+use rg_testkit::oracle::{BandIndex, SampleValue};
 use std::path::Path;
 
 fn main() {
@@ -27,7 +27,7 @@ fn main() {
                 let tx = ifd.tiles_across / 2;
                 let ty = ifd.tiles_down / 2;
                 let mut vals = Vec::new();
-                let oracle_cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+                let oracle_cog = rg_testkit::oracle::parse_cog(&bytes).unwrap();
                 if let Ok(Some(blk)) = oracle_cog.block(0, (tx, ty), BandIndex::new(1).unwrap()) {
                     if let Ok(dec) = blk.decode_from_slice(&bytes) {
                         for i in 0..dec.len() {

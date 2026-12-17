@@ -16,4 +16,4 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 rg-expr.workspace = true
 
 [dev-dependencies]
-cogzilla-tiff = { workspace = true, features = ["test-util"] }
+rg-testkit.workspace = true

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cogzilla_tiff::geotiff::*;
+use rg_testkit::geotiff::*;
 use rg_format::{CogIndex, parse_cog};
 use rg_core::{BlockKey, SourceId, TileCoord};
 use rg_exec::{Action, Config, Engine, FetchClass, PrefetchPolicy, PrefetchStats, QueryStats};
@@ -57,7 +57,7 @@ impl Fixture {
                 &spec,
                 GeoTiffWriteOptions {
                     tile_size: Some(TILE),
-                    compression: cogzilla_tiff::Compression::Deflate,
+                    compression: rg_testkit::Compression::Deflate,
                     ..Default::default()
                 },
                 |buf| {
@@ -909,7 +909,7 @@ fn speculative_etag_change_discards_previous_pixels_and_recovers_active_query() 
         &spec,
         GeoTiffWriteOptions {
             tile_size: Some(TILE),
-            compression: cogzilla_tiff::Compression::Deflate,
+            compression: rg_testkit::Compression::Deflate,
             ..Default::default()
         },
         |buf| {
@@ -918,7 +918,7 @@ fn speculative_etag_change_discards_previous_pixels_and_recovers_active_query() 
             }
         },
     );
-    let file: Arc<[u8]> = replacement.as_ref().into();
+    let file: Arc<[u8]> = replacement.as_slice().into();
     net.replace(SOURCE, file.clone(), "\"v2\"");
     // Start a real query while the speculative request is waiting for headers.
     // Keep this foreground GET's TTFB later than the speculative validator check.
@@ -1098,7 +1098,7 @@ fn speculative_etag_change_clears_caller_have_and_matches_cold_v2() {
         &spec,
         GeoTiffWriteOptions {
             tile_size: Some(TILE),
-            compression: cogzilla_tiff::Compression::Deflate,
+            compression: rg_testkit::Compression::Deflate,
             ..Default::default()
         },
         |buf| {
@@ -1107,7 +1107,7 @@ fn speculative_etag_change_clears_caller_have_and_matches_cold_v2() {
             }
         },
     );
-    let file: Arc<[u8]> = replacement.as_ref().into();
+    let file: Arc<[u8]> = replacement.as_slice().into();
     net.replace(SOURCE, file.clone(), "\"v2\"");
 
     // Let the speculative request be in flight awaiting headers before submitting A+B with have=[A].

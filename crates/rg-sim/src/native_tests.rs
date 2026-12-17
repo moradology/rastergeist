@@ -1,8 +1,5 @@
-//! Native output is compared with cogzilla-tiff's whole-block decoder and scalar expressions.
+//! Native output is compared with rg-testkit's whole-block oracle and scalar expressions.
 use super::*;
-use cogzilla_raster::{BandIndex, SampleValue};
-use cogzilla_tiff::Compression;
-use cogzilla_tiff::geotiff::*;
 use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
@@ -10,6 +7,9 @@ use rg_expr::{Expr, Program};
 use rg_format::{CogIndex, parse_cog};
 use rg_plan::NativeTileMode;
 use rg_plan::{InputBinding, PlanError, resolve_common_grid};
+use rg_testkit::Compression;
+use rg_testkit::geotiff::*;
+use rg_testkit::oracle::{BandIndex, SampleValue};
 
 fn fixture(
     size: u32,
@@ -176,7 +176,7 @@ fn compare(
 ) -> QueryStats {
     let oracle_indices: Vec<_> = files
         .iter()
-        .map(|file| cogzilla_tiff::parse_cog(file).unwrap())
+        .map(|file| rg_testkit::oracle::parse_cog(file).unwrap())
         .collect();
     let indices: Vec<_> = files.iter().map(|file| parse_cog(file).unwrap()).collect();
     let (results, stats) = native_strips(files, spec, seed);
@@ -1516,7 +1516,7 @@ fn multiplexed_first_tile_matches_whole_block_pixels_in_both_body_orders() {
                         token,
                         ..
                     } => {
-                        let oracle = cogzilla_tiff::parse_cog(&files[0])
+                        let oracle = rg_testkit::oracle::parse_cog(&files[0])
                             .unwrap()
                             .block(0, (tx, 0), BandIndex::new(1).unwrap())
                             .unwrap()
@@ -1877,7 +1877,7 @@ fn multiplexed_cold_window_and_pan_match_every_source_pixel() {
             assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
             for ty in 0..2 {
                 for tx in 0..3 {
-                    let oracle = cogzilla_tiff::parse_cog(&file)
+                    let oracle = rg_testkit::oracle::parse_cog(&file)
                         .unwrap()
                         .block(0, (tx, ty + y0 / 64), BandIndex::new(1).unwrap())
                         .unwrap()

@@ -1,0 +1,18 @@
+[package]
+name = "rg-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Test-only GeoTIFF fixture writer and independent block decode oracle"
+
+[dependencies]
+cog-header = { workspace = true, features = ["test-util"] }
+# `runtime_detection` matches the zlib-rs configuration cogzilla-tiff's writer used, so the
+# Deflate payloads of existing fixtures stay byte-identical.
+flate2 = { workspace = true, features = ["runtime_detection"] }
+rg-core.workspace = true
+rg-format.workspace = true
+# LZW for the oracle: a different implementation from rg-format's tifflzw.
+weezl = "0.1"

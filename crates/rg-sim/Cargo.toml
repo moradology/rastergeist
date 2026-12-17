@@ -20,8 +20,7 @@ rg-exec.workspace = true
 pure-proj.workspace = true
 
 [dev-dependencies]
-cogzilla-raster.workspace = true
-cogzilla-tiff = { workspace = true, features = ["test-util"] }
+rg-testkit.workspace = true
 flate2.workspace = true
 ruzstd.workspace = true
 serde_json = "1"

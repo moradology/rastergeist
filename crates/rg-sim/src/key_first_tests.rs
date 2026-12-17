@@ -2,7 +2,7 @@
 use super::*;
 use rg_core::Affine2D;
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
-use cogzilla_tiff::geotiff::*;
+use rg_testkit::geotiff::*;
 use rg_core::r32ui;
 use rg_exec::{CompositeOp, Config, MosaicScene};
 use rg_expr::{Expr, Program};
@@ -12,7 +12,7 @@ fn ranked_band_compressed(
     grid: Camera3857,
     tile: u32,
     sample: GeoTiffSample,
-    compression: cogzilla_tiff::Compression,
+    compression: rg_testkit::Compression,
     nodata: Option<&str>,
     pixel: impl Fn(u32, u32) -> f32,
 ) -> Vec<u8> {
@@ -63,7 +63,7 @@ fn ranked_band(
         grid,
         tile,
         sample,
-        cogzilla_tiff::Compression::None,
+        rg_testkit::Compression::None,
         nodata,
         pixel,
     )
@@ -736,7 +736,7 @@ fn two_phase_key_first_nodata_fallback_survives_16k_arena_and_no_warm_retention(
                 camera,
                 TILE,
                 GeoTiffSample::U16,
-                cogzilla_tiff::Compression::Deflate,
+                rg_testkit::Compression::Deflate,
                 None,
                 |_, _| 17.,
             ),
@@ -747,7 +747,7 @@ fn two_phase_key_first_nodata_fallback_survives_16k_arena_and_no_warm_retention(
                 camera,
                 TILE,
                 GeoTiffSample::U16,
-                cogzilla_tiff::Compression::Deflate,
+                rg_testkit::Compression::Deflate,
                 Some("65535"),
                 |x, y| {
                     if x % TILE == 0 && y % TILE == 0 {
@@ -764,7 +764,7 @@ fn two_phase_key_first_nodata_fallback_survives_16k_arena_and_no_warm_retention(
                 camera,
                 TILE,
                 GeoTiffSample::U8,
-                cogzilla_tiff::Compression::Deflate,
+                rg_testkit::Compression::Deflate,
                 None,
                 |_, _| 4.,
             ),
@@ -775,7 +775,7 @@ fn two_phase_key_first_nodata_fallback_survives_16k_arena_and_no_warm_retention(
                 camera,
                 TILE,
                 GeoTiffSample::U8,
-                cogzilla_tiff::Compression::Deflate,
+                rg_testkit::Compression::Deflate,
                 None,
                 |_, _| 4.,
             ),

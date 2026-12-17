@@ -15,8 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_tiff::Compression;
-use cogzilla_tiff::geotiff::{
+use rg_testkit::Compression;
+use rg_testkit::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     write_geotiff_with_options,
 };

@@ -1,13 +1,13 @@
 //! End-to-end byte-range oracle: the same input planes, as a TIFF and as
 //! independently constructed v3 shard objects, run through the real scheduler.
 use super::*;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_format::{StreamBlockDecoder, ZarrIndex, crc32c};
 use rg_kernel::ResampleMode;
 use rg_plan::InputBinding;
+use rg_testkit::GeoTiffBuilder;
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -116,7 +116,13 @@ impl Store {
                 (0..12).flat_map(move |x| (0..2).flat_map(move |b| sample(x, y, b).to_le_bytes()))
             })
             .collect::<Vec<_>>();
-        let tiff = GeoTiffBuilder::new(12, 4).build_raw_ifd(2, 16, 1, &raw);
+        let tiff = GeoTiffBuilder::new(12, 4)
+            .bands(2)
+            .bps(16)
+            .sample_format(1)
+            .geo_4326(0.0, 4.0, 1.0)
+            .pixels_bytes(raw.clone())
+            .build();
         Self {
             objects,
             ranges,
@@ -538,7 +544,12 @@ fn inner_crc32c_codec_matches_tiff_and_rejects_corrupt_chunks_with_zero_rows() {
     let samples: Vec<u16> = (0..16).map(|i| 100 + i * 17).collect();
     let raw_le: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let raw_be: Vec<u8> = samples.iter().flat_map(|v| v.to_be_bytes()).collect();
-    let tiff = GeoTiffBuilder::new(4, 4).build_raw_ifd(1, 16, 1, &raw_le);
+    let tiff = GeoTiffBuilder::new(4, 4)
+        .bps(16)
+        .sample_format(1)
+        .geo_4326(0.0, 4.0, 1.0)
+        .pixels_bytes(raw_le.clone())
+        .build();
 
     let make_query = || QuerySpec {
         inputs: vec![InputBinding::fixed(ID, 0, 0)],

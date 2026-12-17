@@ -3,7 +3,7 @@
 //! transparency, for fetched and warm reads, primary and secondary inputs.
 use super::*;
 use rg_core::Affine2D;
-use cogzilla_tiff::geotiff::*;
+use rg_testkit::geotiff::*;
 use rg_format::{
     CogIndex, Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
@@ -138,7 +138,7 @@ fn plain_cog() -> (CogIndex, Vec<u8>) {
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: cogzilla_tiff::Compression::Deflate,
+        compression: rg_testkit::Compression::Deflate,
         tile_size: Some(TILE),
         ..Default::default()
     };
@@ -153,7 +153,7 @@ fn plain_cog() -> (CogIndex, Vec<u8>) {
     (parse_cog(&file).unwrap(), file)
 }
 
-/// Real RGBA GeoTIFF (ExtraSamples = 2) with overviews, parsed by cogzilla.
+/// Real RGBA GeoTIFF (ExtraSamples = 2) with overviews.
 fn rgba_cog() -> (CogIndex, Vec<u8>) {
     let spec = GeoTiffSpec {
         width: SIDE,
@@ -169,7 +169,7 @@ fn rgba_cog() -> (CogIndex, Vec<u8>) {
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: cogzilla_tiff::Compression::Deflate,
+        compression: rg_testkit::Compression::Deflate,
         tile_size: Some(TILE),
         overviews: true,
         ..Default::default()
