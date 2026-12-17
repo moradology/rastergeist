@@ -272,8 +272,13 @@ mod tests {
             bytes.extend(red.to_le_bytes());
             bytes.extend(nir.to_le_bytes());
         }
-        let tiff =
-            cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 1).build_raw_ifd(2, 32, 3, &bytes);
+        let tiff = rg_testkit::GeoTiffBuilder::new(4, 1)
+            .bands(2)
+            .bps(32)
+            .sample_format(3)
+            .geo_4326(0.0, 1.0, 1.0)
+            .pixels_bytes(bytes)
+            .build();
         let mut source = &tiff[..];
         let (index, _) = snapshot(&mut source).unwrap();
         let (bands, names) = expression::bindings("red,nir").unwrap();

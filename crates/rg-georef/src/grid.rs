@@ -115,7 +115,7 @@ impl GeoGrid {
         {
             return Err("expected a nonempty affine grid");
         }
-        // cogzilla-tiff has already moved Point tiepoints from centers to edges,
+        // cog-header's parser has already moved Point tiepoints from centers to edges,
         // including both linear terms of a rotated affine. Never shift them again.
         // Larger or same-size sibling images are independent grids, not reduced images.
         let reference = cog

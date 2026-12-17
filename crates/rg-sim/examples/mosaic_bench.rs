@@ -21,17 +21,17 @@ mod header_pack;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_tiff::Compression;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-    write_geotiff_with_options,
-};
 use pure_proj::CrsModel;
 use rg_core::{FetchId, SourceId, TileCoord, WorkBudget};
 use rg_exec::{Action, Config, Engine, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::{CogIndex, parse_cog};
 use rg_plan::{Camera3857, InputBinding};
+use rg_testkit::Compression;
+use rg_testkit::geotiff::{
+    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+    write_geotiff_with_options,
+};
 
 const RTT_MS: f64 = 80.0;
 const BW_BYTES_PER_MS: f64 = 25_000.0; // 200 Mbps (25 MB/s) S3 link

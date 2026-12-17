@@ -63,12 +63,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder-lite"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
-
-[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -116,46 +110,6 @@ dependencies = [
  "libm",
  "pure-proj-core",
  "pure-proj-sensor",
- "thiserror",
-]
-
-[[package]]
-name = "cogzilla-codec"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74dcaa078346b9f2a37bbde82bd74f8e85c899f07847393890e280aedb179200"
-dependencies = [
- "cogzilla-raster",
- "cogzilla-rt",
- "crc32fast",
- "flate2",
- "image-webp",
- "ruzstd",
- "thiserror",
- "zune-jpeg",
-]
-
-[[package]]
-name = "cogzilla-raster"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a60ee1cc0ed841f228ff0f23e3ed4e2c4302f57091cdbd539e5d830b69dbfe1"
-
-[[package]]
-name = "cogzilla-rt"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65ebb50f276d7613e7a26b8fbef03698f949fe60985cd9031c37d9616f85971d"
-
-[[package]]
-name = "cogzilla-tiff"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42ef3abe814d9ec6ecfb77cd6a02823c06072165b67b17dc43bb229b4700e76d"
-dependencies = [
- "bytes",
- "cogzilla-codec",
- "cogzilla-raster",
  "thiserror",
 ]
 
@@ -240,16 +194,6 @@ name = "httpdate"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
-
-[[package]]
-name = "image-webp"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
-dependencies = [
- "byteorder-lite",
- "quick-error",
-]
 
 [[package]]
 name = "isoline"
@@ -365,12 +309,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick-error"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -469,13 +407,13 @@ name = "rg-index"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "cogzilla-tiff",
  "httpdate",
  "rg-core",
  "rg-expr",
  "rg-format",
  "rg-georef",
  "rg-kernel",
+ "rg-testkit",
  "serde_json",
 ]
 
@@ -534,7 +472,6 @@ dependencies = [
 name = "rg-session"
 version = "0.1.0"
 dependencies = [
- "cogzilla-tiff",
  "httpdate",
  "pure-proj",
  "rg-core",
@@ -543,14 +480,13 @@ dependencies = [
  "rg-format",
  "rg-kernel",
  "rg-plan",
+ "rg-testkit",
 ]
 
 [[package]]
 name = "rg-sim"
 version = "0.1.0"
 dependencies = [
- "cogzilla-raster",
- "cogzilla-tiff",
  "flate2",
  "pure-proj",
  "rg-core",
@@ -564,10 +500,22 @@ dependencies = [
  "rg-mosaic",
  "rg-plan",
  "rg-session",
+ "rg-testkit",
  "rg-wasm",
  "ruzstd",
  "serde_json",
  "zarr-virtual",
+]
+
+[[package]]
+name = "rg-testkit"
+version = "0.1.0"
+dependencies = [
+ "cog-header",
+ "flate2",
+ "rg-core",
+ "rg-format",
+ "weezl",
 ]
 
 [[package]]

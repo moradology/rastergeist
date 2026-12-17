@@ -9,6 +9,18 @@ pub const WORLD: f64 = 2.0 * CAP;
 /// Latitude (degrees) at which spherical Web Mercator reaches `±CAP`.
 pub const MAX_LAT: f64 = pure_proj_core::tiles::WEB_MERCATOR_MAX_LAT;
 
+/// `EPSG:3857` bounds `(min_x, min_y, max_x, max_y)` of XYZ tile `z/x/y`.
+///
+/// Same arithmetic as `cogzilla-raster` 0.15's `tile_bounds_3857` (`max_x = min_x + span`), so
+/// XYZ tiles keep the bit-exact extents they had before that dependency was dropped.
+pub fn xyz_tile_bounds(z: u8, x: u32, y: u32) -> (f64, f64, f64, f64) {
+    let origin_shift = std::f64::consts::PI * EARTH_RADIUS;
+    let span = (2.0 * origin_shift) / (1u64 << z) as f64;
+    let min_x = -origin_shift + f64::from(x) * span;
+    let max_y = origin_shift - f64::from(y) * span;
+    (min_x, max_y - span, min_x + span, max_y)
+}
+
 /// The copy of `x` (modulo `period`) nearest to `reference`.
 ///
 /// Tie rule: when `x` is already exactly half a period from `reference`, both

@@ -1,9 +1,6 @@
 //! Reprojection coordinates are shared only between inputs whose grids, CRS models
 //! and window origins match bit for bit. Values, nodata and masks stay per band.
 use super::*;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
-};
 use pure_proj::CrsModel;
 use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect};
@@ -12,6 +9,9 @@ use rg_expr::{Expr, Program};
 use rg_format::parse_cog;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, Plan, PlanKind, ReprojTarget, UnitKind};
+use rg_testkit::geotiff::{
+    GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
+};
 
 const SIDE: u32 = 256;
 const OUT: (u32, u32) = (200, 136);

@@ -1,8 +1,8 @@
 use super::*;
-use cogzilla_raster::{BandIndex, SampleValue};
-use cogzilla_tiff::geotiff::*;
 use rg_kernel::Histogram;
 use rg_plan::{ClipMask, MeshLevel};
+use rg_testkit::geotiff::*;
+use rg_testkit::oracle::{BandIndex, SampleValue};
 use std::collections::BTreeSet;
 
 type Bins = (f32, f32, usize);
@@ -126,7 +126,7 @@ impl Scene {
                     .sources
                     .iter()
                     .map(|(_, file)| {
-                        cogzilla_tiff::parse_cog(file)
+                        rg_testkit::oracle::parse_cog(file)
                             .unwrap()
                             .block(level, (tx, ty), BandIndex::new(1).unwrap())
                             .unwrap()
@@ -372,7 +372,7 @@ fn sentinel_band(nir: bool) -> Vec<u8> {
     };
     let options = GeoTiffWriteOptions {
         tile_size: Some(512),
-        compression: cogzilla_tiff::Compression::Deflate,
+        compression: rg_testkit::Compression::Deflate,
         ..Default::default()
     };
     write_geotiff_with_options(&spec, options, |out| {

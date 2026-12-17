@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 use pure_proj::CrsModel;
 use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect, SourceId};
@@ -19,6 +18,7 @@ use rg_format::parse_cog;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, Plan, PlanKind, ReprojTarget};
 use rg_sim::SimNet;
+use rg_testkit::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 
 const SIDE: u32 = 1024;
 const OUT: u32 = 1024;

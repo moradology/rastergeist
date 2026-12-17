@@ -1,6 +1,5 @@
 //! End-to-end pruning differentials. TIFF padding is deliberately non-observable.
 use super::*;
-use cogzilla_tiff::geotiff::*;
 use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{Camera3857, Config, MosaicScene, NativeQuerySpec, NativeTileSpec, OutputSpec};
@@ -8,6 +7,7 @@ use rg_expr::{AbsVal, Expr, Program, Prune, Validity3, decide};
 use rg_format::stats::BlockStatsTable;
 use rg_kernel::ResampleMode;
 use rg_plan::{InputBinding, ReprojTarget};
+use rg_testkit::geotiff::*;
 
 const W: u32 = 43;
 const H: u32 = 27;
@@ -53,7 +53,7 @@ fn file(band: usize) -> Vec<u8> {
         &spec,
         GeoTiffWriteOptions {
             tile_size: Some(TILE),
-            compression: cogzilla_tiff::Compression::Deflate,
+            compression: rg_testkit::Compression::Deflate,
             ..Default::default()
         },
         |buf| {
@@ -461,7 +461,7 @@ fn joint_sketch_requires_exact_bytecode_physical_band_order_and_coverage() {
             &spec,
             GeoTiffWriteOptions {
                 tile_size: Some(TILE),
-                compression: cogzilla_tiff::Compression::Deflate,
+                compression: rg_testkit::Compression::Deflate,
                 ..Default::default()
             },
             |buf| {
@@ -663,7 +663,7 @@ fn cold_packed_stats_emit_provisional_stretch_before_fetch_and_never_prune_stale
             &stale_spec,
             GeoTiffWriteOptions {
                 tile_size: Some(TILE),
-                compression: cogzilla_tiff::Compression::Deflate,
+                compression: rg_testkit::Compression::Deflate,
                 ..Default::default()
             },
             |buf| {
@@ -787,9 +787,9 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
                         TILE
                     }),
                     compression: if repeat || fixture == CoarseHoles {
-                        cogzilla_tiff::Compression::None
+                        rg_testkit::Compression::None
                     } else {
-                        cogzilla_tiff::Compression::Deflate
+                        rg_testkit::Compression::Deflate
                     },
                     overviews: n == 0 || fixture == CoarseHoles,
                     ..Default::default()

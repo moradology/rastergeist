@@ -2,10 +2,10 @@
 //! multiplexed connection readers have to park. With a single connection no
 //! parked stream may prevent the other three contributors reaching the band.
 use super::*;
-use cogzilla_tiff::{Compression as TiffCompression, Predictor as TiffPredictor};
 use rg_exec::{Camera3857, CompositeOp, Config, MosaicScene, Transport};
 use rg_expr::{Expr, Program};
 use rg_plan::InputBinding;
+use rg_testkit::{Compression as TiffCompression, Predictor as TiffPredictor};
 
 fn run(
     side: u32,

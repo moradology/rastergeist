@@ -265,7 +265,7 @@ fn reordered_anisotropic_levels_use_both_axis_decimations() {
     let mut bytes = synth_step_cog(128, 64, 32, [0., 0., 128., 64.], 3857, true, 1, 0.5);
     let mut ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     // Crop the two images without changing their physical tile counts. Both
-    // the on-disk order and cogzilla-tiff's x-resolution order now put the
+    // the on-disk order and cog-header's x-resolution order now put the
     // 8x overview (64x8) before the ~4.27x overview (32x15).
     for height in [64u32, 8, 15] {
         let n = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;

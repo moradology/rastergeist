@@ -37,7 +37,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use rg_core::Affine2D;
-use cogzilla_tiff::geotiff::*;
+use rg_testkit::geotiff::*;
 use rg_format::{
     CogIndex, Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
     fixture::{CogIndexBuilder, IfdMetaBuilder},
@@ -115,7 +115,7 @@ fn u16_cog(salt: u32, tile: Option<u32>, overviews: bool, nodata: bool) -> (CogI
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: cogzilla_tiff::Compression::Deflate,
+        compression: rg_testkit::Compression::Deflate,
         tile_size: tile,
         overviews,
         ..Default::default()
@@ -151,7 +151,7 @@ fn rgba_cog() -> (CogIndex, Vec<u8>) {
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: cogzilla_tiff::Compression::Deflate,
+        compression: rg_testkit::Compression::Deflate,
         tile_size: Some(TILE),
         overviews: true,
         ..Default::default()

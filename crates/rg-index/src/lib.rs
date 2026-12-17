@@ -367,9 +367,14 @@ mod tests {
                 pixels.extend(2f32.to_le_bytes());
             }
         }
-        let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(11, 7)
-            .nodata(Some(-9999.))
-            .build_raw_ifd(2, 32, 3, &pixels);
+        let bytes = rg_testkit::GeoTiffBuilder::new(11, 7)
+            .bands(2)
+            .bps(32)
+            .sample_format(3)
+            .nodata("-9999")
+            .geo_4326(0.0, 7.0, 1.0)
+            .pixels_bytes(pixels)
+            .build();
         let mut input = &bytes[..];
         let (cog, _) = snapshot(&mut input).unwrap();
         let stats = index_stats(&mut input, &cog, bytes.len() as u64, "\"x\"", 5).unwrap();

@@ -9,7 +9,6 @@ mod grid_regressions;
 pub(crate) mod shader;
 
 use super::*;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 use pure_proj::CrsModel;
 use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect};
@@ -21,6 +20,7 @@ use rg_plan::{
     Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget,
     ResolvedBinding, plan_native_view, resolve_common_grid,
 };
+use rg_testkit::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
 
 /// Decode a little-endian R32UI output word as a `(value, validity)` pair.
 fn texel(word: &[u8]) -> (f32, f32) {
@@ -141,7 +141,7 @@ fn synth_step_cog(
 }
 
 /// Build a synthetic `CogIndex` pyramid modeling 10m ArcticDEM (`10020x10020 -> 5010 -> 2505 -> 1253 -> 627`)
-/// in EPSG:3413 with 512x512 tiles, using the exact affine rules of `cogzilla-tiff`.
+/// in EPSG:3413 with 512x512 tiles, using the exact affine rules of the `rg-testkit` writer.
 fn synthetic_arcticdem_10020_index(raster_type: u16) -> CogIndex {
     let base_bytes = synth_step_cog(
         64,
@@ -822,7 +822,7 @@ fn rotated_fixture(point: bool) -> Vec<u8> {
 
 #[test]
 fn rotated_odd_overview_screen_matches_native_shader_sampling() {
-    use cogzilla_raster::{BandIndex, SampleValue};
+    use rg_testkit::oracle::{BandIndex, SampleValue};
     let readback_file = std::env::var_os("RG_REGISTRATION_HTML");
     let mut cases = Vec::new();
 
@@ -836,7 +836,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
         // Build the shader texture oracle from physical overview texels, excluding TIFF padding.
         let (w, h) = (ifd.width as usize, ifd.height as usize);
         let mut texture = vec![0.; w * h];
-        let oracle_cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+        let oracle_cog = rg_testkit::oracle::parse_cog(&bytes).unwrap();
         for ty in 0..ifd.tiles_down {
             for tx in 0..ifd.tiles_across {
                 let block = oracle_cog

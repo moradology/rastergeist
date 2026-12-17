@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use cogzilla_tiff::Compression as TiffCompression;
-use cogzilla_tiff::geotiff::*;
 use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_format::parse_cog;
+use rg_testkit::Compression as TiffCompression;
+use rg_testkit::geotiff::*;
 
 use super::*;
 

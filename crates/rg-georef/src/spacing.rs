@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn geographic_pixel_is_point_respects_normalized_edge_tiepoint() {
         // In GeoGrid, PixelIsPoint (raster_type = 2) tiepoints have already been shifted by
-        // cogzilla-tiff from pixel center to top-left edge: top_edge = center_lat + 0.5 * step.
+        // cog-header from pixel center to top-left edge: top_edge = center_lat + 0.5 * step.
         // Thus row 0's pixel center (v = 0.5) lands at exact center_lat = 40.0°.
         let step = 1.0 / 3600.0;
         let top_edge = 40.0 + 0.5 * step;

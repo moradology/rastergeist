@@ -1,9 +1,6 @@
 //! Source footprints in Web Mercator and exact `value @ cursor` inspection from the warm cache,
-//! checked against a dense independent projection oracle, rendered output, and cogzilla-tiff.
+//! checked against a dense independent projection oracle, rendered output, and rg-testkit's block oracle.
 use super::*;
-use cogzilla_raster::{BandIndex, SampleValue};
-use cogzilla_tiff::Compression;
-use cogzilla_tiff::geotiff::*;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, Rect};
 use rg_exec::{
@@ -13,6 +10,9 @@ use rg_expr::{Expr, Program};
 use rg_format::{CogIndex, parse_cog};
 use rg_kernel::ResampleMode;
 use rg_plan::{Camera3857, InputBinding};
+use rg_testkit::Compression;
+use rg_testkit::geotiff::*;
+use rg_testkit::oracle::{BandIndex, SampleValue};
 
 const SIZE: u32 = 512;
 const WORLD: f64 = 2.0 * MERCATOR_CAP;
@@ -448,7 +448,7 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
         );
         assert_eq!(fine_tiles, level.tiles_across * level.tiles_down);
 
-        // Readouts come from the streamed overview and match cogzilla-tiff's decoder exactly.
+        // Readouts come from the streamed overview and match the rg-testkit oracle exactly.
         let (tw, th) = (level.tile_width, level.tile_height);
         let mut valid = 0;
         for (px, py) in [
@@ -459,7 +459,7 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
             let (x, y) = pixel_center_3857(&cog, ifd, px, py);
             let hit: PointInspection = engine.inspect_point_3857(x, y).expect("resident overview");
             assert_eq!((hit.ifd as usize, hit.src_x, hit.src_y), (ifd, px, py));
-            let block = cogzilla_tiff::parse_cog(&bytes)
+            let block = rg_testkit::oracle::parse_cog(&bytes)
                 .unwrap()
                 .block(ifd, (px / tw, py / th), BandIndex::new(1).unwrap())
                 .unwrap()

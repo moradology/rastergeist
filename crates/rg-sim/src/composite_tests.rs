@@ -2,12 +2,12 @@
 //! transforms each destination pixel center to its input raster, then applies
 //! the reduction directly to the fixture formula in submitted scene order.
 use super::*;
-use cogzilla_tiff::geotiff::*;
 use pure_proj::CrsModel;
 use rg_core::{PixelFormat, r32ui};
 use rg_exec::{CompositeOp, Config, MosaicScene};
 use rg_expr::{Expr, Program};
 use rg_plan::{Camera3857, InputBinding};
+use rg_testkit::geotiff::*;
 
 const SIDE: u32 = 16;
 const IDS: [SourceId; 3] = [SourceId(11), SourceId(3), SourceId(7)];
@@ -67,7 +67,7 @@ impl Fixture {
                     },
                     GeoTiffWriteOptions {
                         tile_size: Some(SIDE),
-                        compression: cogzilla_tiff::Compression::Deflate,
+                        compression: rg_testkit::Compression::Deflate,
                         overviews: false,
                         ..Default::default()
                     },

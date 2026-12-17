@@ -11,8 +11,8 @@ fn fifty_scenes_fit_with_one_physical_read_each() {
         1024,
         1024,
         1024,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let cog = parse_cog(&file).unwrap();
     let budget = 32 << 20;
@@ -103,8 +103,8 @@ fn mean_reorders_cancelling_float_contributions_inside_its_window() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let index = parse_cog(&file).unwrap();
     let camera = Camera3857 {
@@ -177,8 +177,8 @@ fn viewport_sweep_reuses_blocks_shared_by_small_patches() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let index = parse_cog(&file).unwrap();
     let camera = Camera3857 {
@@ -257,8 +257,8 @@ fn published_composite_rejects_an_infeasible_budget_shrink_before_admission() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let source = SourceId(1);
     let mut engine = Engine::new(Config::default());
@@ -311,8 +311,8 @@ fn viewport_readout_accepts_the_canonical_coordinate_of_a_displayed_world_copy()
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let source = SourceId(1);
     let mut engine = Engine::new(Config::default());
@@ -362,8 +362,8 @@ fn warped_cells_cross_sparse_tiles_and_clipped_source_rows() {
         48,
         48,
         16,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     );
     let mut index = parse_cog(&file).unwrap();
     // Omit the middle physical tile. Output cells start three source columns
@@ -432,8 +432,8 @@ fn median_export(width: u32, height: u32, tile: u32, viewport: bool) -> usize {
         width,
         height,
         tile,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     ));
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config {
@@ -634,8 +634,8 @@ fn warm_whole_tiles_do_not_block_a_tighter_ring_plan() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     ));
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config::default());
@@ -692,8 +692,8 @@ fn fifty_scene_multiblock_zstd_without_content_size_fits_in_32_mib() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::None,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::None,
     );
     let mut index = parse_cog(&base).unwrap();
     let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
@@ -787,8 +787,8 @@ fn fifty_scene_calibrated_median_offsets_fit_in_32_mib() {
         side,
         side,
         side,
-        cogzilla_tiff::Compression::Deflate,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        rg_testkit::Compression::Deflate,
+        rg_testkit::Predictor::HorizontalInt,
     ));
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config {
