@@ -3,16 +3,34 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 WASM_DIR=target/wasm32-unknown-unknown/release
-# Shipped profiles come from scripts/wasm-profiles.json. RG_WASM_FEATURES, when explicitly
-# set, replaces only the display profile's features (a custom build for local experiments).
+# Shipped profiles come from scripts/wasm-profiles.json and are built with exactly their
+# features. Clients select one with init({ features }); an ambient RG_WASM_FEATURES would
+# silently ship a binary that no longer matches its profile's verified capability masks.
+if [[ -n "${RG_WASM_FEATURES:-}" ]]; then
+  echo "error: RG_WASM_FEATURES='$RG_WASM_FEATURES' cannot change a shipped profile." >&2
+  echo "  Select features at runtime with init(canvas, { features: [...] }), or add a profile" >&2
+  echo "  to scripts/wasm-profiles.json and js/host/wasm_profiles.js." >&2
+  exit 1
+fi
+# The runtime lookup must mirror the table (basenames, features, masks, order) and Cargo's
+# opt-in features must all be mapped.
+node --input-type=module -e '
+  import { readFileSync } from "node:fs";
+  import { WASM_FEATURES, WASM_PROFILES } from "./js/host/wasm_profiles.js";
+  const t = JSON.parse(readFileSync("scripts/wasm-profiles.json", "utf8"));
+  const want = JSON.stringify(Object.entries(t.profiles).map(([name, p]) => [name, p.basename, p.features, p.masks]));
+  const have = JSON.stringify(WASM_PROFILES.map((p) => [p.name, p.basename, p.features, p.masks]));
+  if (want !== have) throw new Error(`js/host/wasm_profiles.js disagrees with scripts/wasm-profiles.json:\n${have}\n${want}`);
+  if (JSON.stringify(Object.keys(t.features)) !== JSON.stringify(WASM_FEATURES)) throw new Error("WASM_FEATURES != wasm-profiles.json features");
+  const cargo = readFileSync("crates/rg-wasm/Cargo.toml", "utf8").split(/^\[features\]$/m)[1].split(/^\[/m)[0];
+  for (const [, f] of cargo.matchAll(/^([a-z0-9-]+)\s*=/gm)) if (f !== "default" && !(f in t.features)) throw new Error(`rg-wasm feature ${f} is not mapped in scripts/wasm-profiles.json`);'
 PROFILES=()
-while IFS=$'\t' read -r name base features; do
-  [[ "$name" == display && -n "${RG_WASM_FEATURES:-}" ]] && features="$RG_WASM_FEATURES"
+while IFS=$'\t' read -r base features; do
   ./scripts/build-wasm.sh "$WASM_DIR/$base" "$features"
   PROFILES+=("$WASM_DIR/$base")
 done < <(node -e '
   const t = JSON.parse(require("fs").readFileSync("scripts/wasm-profiles.json", "utf8"));
-  for (const [n, p] of Object.entries(t.profiles)) if (p.shipping) console.log([n, p.basename, p.features.join(",")].join("\t"));')
+  for (const p of Object.values(t.profiles)) if (p.shipping) console.log(p.basename + "\t" + p.features.join(","));')
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
@@ -28,7 +46,7 @@ cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplib
 cp js/host/{worker,decode_worker,decode_pool,jpeg_native}.js dist/host/
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
-cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/byte_cache.js js/host/byte_cache_idb.js js/host/byte_cache_opfs.js js/host/byte_cache_crc32.js js/host/redact.js js/host/request_context.js js/host/request_broker.js js/host/wasm_startup.js js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
+cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/byte_cache.js js/host/byte_cache_idb.js js/host/byte_cache_opfs.js js/host/byte_cache_crc32.js js/host/redact.js js/host/request_context.js js/host/request_broker.js js/host/wasm_startup.js js/host/wasm_profiles.js js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
 cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js js/host/gl/pixel_view.js js/host/gl/pass_context.js js/host/gl/gl_scope.js dist/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/mosaic_limits.js js/stac/mosaic_limits.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
@@ -36,10 +54,6 @@ cp "${PROFILES[@]}" dist/wasm/
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
-if [[ -n "${RG_WASM_FEATURES:-}" ]]; then
-  # Escape separators losslessly so distinct feature lists cannot alias.
-  VER+="-$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RG_WASM_FEATURES")"
-fi
 python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path
@@ -53,7 +67,7 @@ for p in [Path("dist/analysis.html"), Path("dist/index.html"), Path("dist/map.ht
     p.write_text(s)
 r = Path("dist/rastergeist.js")
 rs = r.read_text()
-for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./host/prefetch.js", "./host/decode_pool.js", "./host/wasm_startup.js", "./geo/mercator.js",
+for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./host/prefetch.js", "./host/decode_pool.js", "./host/wasm_startup.js", "./host/wasm_profiles.js", "./geo/mercator.js",
           "./host/request_context.js", "./host/redact.js"]:
     assert f'"{a}"' in rs, a
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
@@ -67,10 +81,10 @@ assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-m
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "gl/pixel_view.js", "gl/viewport_stats.js", "gl/coverage.js", "fetch_timing.mjs", "byte_cache.js", "request_context.js", "request_broker.js", "redact.js", "scheduler.js", "prefetch.js", "relay.js",
-               "quality.js", "frame_clock.js", "patches.js", "abi.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js", "wasm_startup.js"]:
+               "quality.js", "frame_clock.js", "patches.js", "abi.js", "wasm_profiles.js", "wasm_startup.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
-for asset in ["../wasm/rg_wasm.wasm", "../wasm/rg_analysis.wasm"]:
+for asset in ["../wasm/rg_wasm.wasm", "../wasm/rg_analysis.wasm", "../wasm/rg_full.wasm"]:
     assert f'new URL("{asset}", import.meta.url)' in ws, asset
     ws = ws.replace(f'"{asset}"', f'"{asset}?v={v}"')
 w.write_text(ws)

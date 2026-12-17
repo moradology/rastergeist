@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Check shipped WASM profiles against scripts/wasm-profiles.json. See docs/wasm-size.md.
+# Check shipped WASM profiles (size, validity, SIMD, ABI and capability masks) against
+# scripts/wasm-profiles.json. See docs/wasm-size.md.
 #   check-wasm-size.sh                      build every shipping profile, then check them
 #   check-wasm-size.sh --dir dist/wasm      check an existing directory (exact inventory)
 #   check-wasm-size.sh --profile display P  check one binary against one profile

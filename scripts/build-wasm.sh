@@ -2,7 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-FEATURES="${2:-${RG_WASM_FEATURES:-}}"
+# An explicit second argument (even "") is authoritative; RG_WASM_FEATURES applies only to
+# ad-hoc builds that pass no feature list.
+if (( $# >= 2 )); then FEATURES="$2"; else FEATURES="${RG_WASM_FEATURES:-}"; fi
 cargo build --locked -p rg-wasm --target wasm32-unknown-unknown --profile wasm-release ${FEATURES:+--features "$FEATURES"}
 
 WASM="target/wasm32-unknown-unknown/wasm-release/rg_wasm.wasm"

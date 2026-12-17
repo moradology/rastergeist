@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, appendFileSync, realpathSync } from "node:fs
 import { execFileSync } from "node:child_process";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WASM_ABI_VERSION, moduleMasks } from "../js/host/wasm_profiles.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const PROFILES_PATH = join(here, "wasm-profiles.json");
@@ -31,6 +32,34 @@ export function checkBudget(name, profile, raw, gzip9) {
   return errors;
 }
 
+/** Each profile's expected masks: base masks OR the bits of its features. Returns error strings. */
+export function checkProfileMasks(table) {
+  const errors = [];
+  for (const [name, p] of Object.entries(table.profiles)) {
+    const want = { ...table.baseMasks };
+    for (const f of p.features) {
+      const bits = table.features[f];
+      if (!bits) { errors.push(`${name}: unmapped feature ${f}`); continue; }
+      for (const [k, b] of Object.entries(bits)) want[k] |= b;
+    }
+    for (const k of Object.keys(table.baseMasks)) {
+      if (p.masks?.[k] !== want[k]) errors.push(`${name}: ${k} mask ${p.masks?.[k]} != ${want[k]} implied by its features`);
+    }
+  }
+  return errors;
+}
+
+/** Instantiate `bytes` (no imports) and compare its ABI version and masks with `profile`. */
+export async function checkModuleMasks(name, profile, bytes) {
+  const got = moduleMasks((await WebAssembly.instantiate(bytes, {})).instance.exports);
+  const errors = [];
+  if (got.abi !== WASM_ABI_VERSION) errors.push(`${name}: ABI version ${got.abi}, expected ${WASM_ABI_VERSION}`);
+  for (const k of ["analysis", "source", "target"]) {
+    if (got[k] !== profile.masks[k]) errors.push(`${name}: ${k} mask ${got[k]}, expected ${profile.masks[k]} (swapped or mis-built binary?)`);
+  }
+  return errors;
+}
+
 // Shell out to gzip so sizes match `gzip -9nc` baselines exactly (zlib output differs by KBs).
 export const gzip9Size = (bytes) =>
   execFileSync("gzip", ["-9nc"], { input: bytes, maxBuffer: 1 << 30 }).length;
@@ -40,12 +69,13 @@ const signed = (n) => (n >= 0 ? `+${n}` : `${n}`);
 
 export function renderTable(rows, table) {
   const lines = [
-    `| Profile | Binary | Metric | Bytes | vs ${table.baselineRevision} | vs ceiling | Ceiling |`,
+    "| Profile | Binary | Metric | Bytes | vs baseline | vs ceiling | Ceiling |",
     "|---|---|---|---:|---:|---:|---:|",
   ];
   for (const r of rows) {
     for (const [metric, key, actual] of [["raw", "raw", r.raw], ["gzip-9", "gzip9", r.gzip9]]) {
-      lines.push(`| ${r.name} | ${r.basename} | ${metric} | ${actual} | ${signed(actual - r.profile.baseline[key])} | ${signed(actual - r.profile.ceiling[key])} | ${r.profile.ceiling[key]} |`);
+      const rev = r.profile.baselineRevision ?? table.baselineRevision;
+      lines.push(`| ${r.name} | ${r.basename} | ${metric} | ${actual} | ${signed(actual - r.profile.baseline[key])} (${rev}) | ${signed(actual - r.profile.ceiling[key])} | ${r.profile.ceiling[key]} |`);
     }
   }
   return lines.join("\n");
@@ -64,7 +94,7 @@ function usage() {
   process.exit(2);
 }
 
-function main(argv) {
+async function main(argv) {
   const table = loadProfiles();
   let dir = "dist/wasm", profileName = null, path = null;
   for (let i = 0; i < argv.length; i++) {
@@ -72,7 +102,7 @@ function main(argv) {
     else if (argv[i] === "--profile" && argv[i + 2]) { profileName = argv[++i]; path = argv[++i]; }
     else usage();
   }
-  const errors = [];
+  const errors = checkProfileMasks(table);
   let targets;
   if (profileName) {
     const p = table.profiles[profileName];
@@ -97,6 +127,7 @@ function main(argv) {
       errors.push(`${name}: SIMD verification failed for ${file}: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
     }
     const raw = bytes.length, gzip9 = gzip9Size(bytes);
+    errors.push(...await checkModuleMasks(name, profile, bytes));
     errors.push(...checkBudget(name, profile, raw, gzip9));
     rows.push({ name, basename: basename(file), profile, raw, gzip9 });
   }
@@ -120,4 +151,4 @@ function isMain() {
   }
 }
 
-if (isMain()) main(process.argv.slice(2));
+if (isMain()) await main(process.argv.slice(2));

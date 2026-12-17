@@ -99,8 +99,14 @@ a factory receives `workerUrl`, or the unbundled default URL next to the module.
 
 Run `./scripts/build-pages.sh` and serve `dist/` on a server that supports
 HTTP ranges. Open `analysis.html` to select a polygon on the bundled raster.
-For a custom deployment, serve `wasm/rg_analysis.wasm` beside the default
-module. Select the module once when initializing the client.
+For a custom deployment, serve every `wasm/*.wasm` profile beside the default
+module. Select features once when initializing the client: `init()` loads the
+smallest profile that provides them (`display`, `analysis` or `full`; see
+[docs/wasm-size.md](docs/wasm-size.md)), verifies its capability masks, and
+reports `client.profile` and `client.features`. `{ analysis: true }` is an alias
+for `{ features: ["zonal-stats", "contours", "stencils"] }`; add
+`"format-virtual-zarr"` or `"pixel-grid"` for Kerchunk/Icechunk sources or
+PixelGrid2D rendering.
 
 ```js
 const client = new RastergeistClient();

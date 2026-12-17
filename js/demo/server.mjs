@@ -9,7 +9,10 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
 const FIXTURES = path.resolve(ROOT, "../cogzilla/benches/fixtures");
-const WASM_PATH = path.resolve(ROOT, "target/wasm32-unknown-unknown/release/rg_wasm.wasm");
+// Every profile in scripts/wasm-profiles.json, as built by scripts/build-pages.sh.
+const WASM_DIR = path.resolve(ROOT, "target/wasm32-unknown-unknown/release");
+const WASM_ROUTES = new Map(Object.values(JSON.parse(fs.readFileSync(path.join(ROOT, "scripts/wasm-profiles.json"), "utf8")).profiles)
+  .map(({ basename }) => [`/wasm/${basename}`, path.join(WASM_DIR, basename)]));
 const PORT = Number(process.env.PORT || 8787);
 
 const MIME = {
@@ -110,8 +113,8 @@ const server = http.createServer((req, res) => {
     const name = path.basename(urlPath);
     return serveFile(req, res, path.join(ROOT, "js/stac", name));
   }
-  if (urlPath === "/wasm/rg_wasm.wasm") {
-    return serveFile(req, res, WASM_PATH);
+  if (WASM_ROUTES.has(urlPath)) {
+    return serveFile(req, res, WASM_ROUTES.get(urlPath));
   }
   if (urlPath.startsWith("/fixtures/")) {
     const name = path.basename(urlPath);

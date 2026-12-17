@@ -1,8 +1,36 @@
 # Shipping WASM size
 
 `scripts/wasm-profiles.json` is the single source of truth for the shipped
-WASM profiles: basenames, Cargo features, baselines and inclusive ceilings.
-`build-pages.sh`, `check-wasm-size.sh`, CI and the Pages workflow all read it.
+WASM profiles: basenames, Cargo features, expected capability masks, baselines
+and inclusive ceilings. `build-pages.sh`, `check-wasm-size.sh`, the demo server,
+CI and the Pages workflow all read it; `js/host/wasm_profiles.js` is its runtime
+mirror (sizes omitted), and `build-pages.sh` and `js/tests/wasm_profiles.test.mjs`
+fail when the two disagree or when an opt-in `rg-wasm` Cargo feature is unmapped.
+
+## Selecting a profile
+
+`init(canvas, { features })` loads the first profile, in `display` ->
+`analysis` -> `full` order, whose features cover the request. `analysis: true`
+is an alias for `["zonal-stats", "contours", "stencils"]` and is unioned with
+`features`. Unknown names reject `init()` before the canvas is transferred.
+
+The worker checks the module before allocating an engine: `rg_abi_version()`
+must be 6 and the analysis, source and target masks must equal the profile's
+(an absent optional export reads as analysis 0, target 1). A swapped or
+mis-built binary fails startup; the worker never retries with `display`.
+`check-wasm-size.sh` applies the same check to every shipped binary.
+
+| Feature | Mask bits | Capability |
+|---|---|---|
+| `zonal-stats` | analysis `1` | `zonalStats` |
+| `contours` | analysis `2` | `contours` |
+| `stencils` | analysis `4` | `stencils` |
+| `format-virtual-zarr` | source `14` | `kerchunk` (`source & 3`), `icechunk` (`source & 13`) |
+| `pixel-grid` | target `2` | `pixelGrid` |
+
+`RG_WASM_FEATURES` no longer changes a shipped profile: `build-pages.sh` fails
+when it is set. It still applies to an ad-hoc `build-wasm.sh OUT` without a
+feature argument.
 
 ## Current shipping budget (baseline 27a3f53)
 
@@ -13,6 +41,11 @@ Ceilings are inclusive. Both raw and gzip-9 must pass for every profile.
 |---|---|---|---:|---:|---:|---:|
 | display | `rg_wasm.wasm` | none | 3,436,348 | 1,268,110 | 3,450,000 | 1,280,000 |
 | analysis | `rg_analysis.wasm` | `zonal-stats`, `contours`, `stencils` | 3,966,481 | 1,467,406 | 3,990,000 | 1,485,000 |
+| full | `rg_full.wasm` | `zonal-stats`, `contours`, `stencils`, `format-virtual-zarr`, `pixel-grid` | 4,497,184 | 1,674,292 | 4,520,000 | 1,692,000 |
+
+The `full` baseline was measured at 80ceccd (`baselineRevision` in its profile)
+with the same toolchain on macOS; the CI gate's step summary confirms the exact
+Linux bytes.
 
 ## Running the gate
 

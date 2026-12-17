@@ -1,8 +1,8 @@
 // Tests for Issue #54 PR 3: opt-in WASM and browser PixelGrid2D rendering.
 //
-// Run against default WASM, pixel-grid WASM, or both:
-//   RG_DEFAULT_WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm \
-//   RG_PIXEL_WASM=/tmp/rg_pixel.wasm \
+// Run against the default (display) WASM, the pixel-grid (full profile) WASM, or both. CI sets
+// RG_PIXEL_WASM=dist/wasm/rg_full.wasm:
+//   RG_DEFAULT_WASM=dist/wasm/rg_wasm.wasm RG_PIXEL_WASM=dist/wasm/rg_full.wasm \
 //   node --test js/tests/pixel_grid.test.mjs
 
 import assert from "node:assert/strict";
@@ -359,8 +359,8 @@ test("default WASM reports supportsPixelGrid=false and cleanly rejects pixel-gri
 
 test("pixel-grid WASM + PixelRenderer: Manifest v4, 0 CRS transforms, strip visibility, exclusive edge lookup, overview LOD, and inspectPixel", async (t) => {
   const wasmPath = resolveWasmPath("RG_PIXEL_WASM", [
-    "../../target/wasm32-unknown-unknown/release/rg_pixel.wasm",
-    "../../dist/wasm/rg_pixel.wasm",
+    "../../dist/wasm/rg_full.wasm",
+    "../../target/wasm32-unknown-unknown/release/rg_full.wasm",
     "../../target/wasm32-unknown-unknown/release/rg_wasm.wasm",
   ]);
   if (!wasmPath) return t.skip("pixel-grid WASM not built");

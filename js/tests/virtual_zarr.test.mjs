@@ -67,7 +67,7 @@ test("gzip-compressed Kerchunk manifest renders ranged, whole, inline and typed 
     for (let row = 0; row < height; row++)
       pixels.set(data.subarray(row * width * 4, (row+1) * width * 4), ((y+row)*8+x)*4);
   }};
-  await send({type:"init",canvas:{getContext: type => type === "2d" ? ctx : null}});
+  await send({type:"init",features:["format-virtual-zarr"],canvas:{getContext: type => type === "2d" ? ctx : null}});
   await send(render);
   await terminal.promise;
   verify(requests, pixels);
@@ -161,7 +161,7 @@ async function runWorkerMatrixCase(t, wasmBytes, tag, input, {
       }
     },
   };
-  await send({type: "init", canvas: {getContext: type => type === "2d" ? ctx : null}});
+  await send({type: "init", features: ["format-virtual-zarr"], canvas: {getContext: type => type === "2d" ? ctx : null}});
   await send({
     type: "run",
     inputs: [input],
@@ -345,7 +345,7 @@ test("dedicated browser worker publishes the same pixels to a transferred canvas
         if (data.type === "error") reject(Error(data.message));
         if (data.type === "done") resolve();
       };
-      worker.postMessage({type:"init",canvas:off},[off]);
+      worker.postMessage({type:"init",features:["format-virtual-zarr"],canvas:off},[off]);
     });
     const ctx = new OffscreenCanvas(8,8).getContext("2d");
     // Canvas presentation can lag the engine's terminal event.

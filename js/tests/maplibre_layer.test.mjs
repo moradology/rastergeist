@@ -3551,6 +3551,9 @@ test("worker relayResync updates GPU budget, tier, and effective native byte cap
   const fakeExports = new Proxy({
     memory: mem,
     rg_abi_version: () => 6,
+    // Display profile masks (the Proxy below answers every other export with 0).
+    rg_source_capabilities: () => 1,
+    rg_target_capabilities: () => 1,
     rg_alloc: (n) => { const p = nextAlloc; nextAlloc = (nextAlloc + n + 7) & ~7; return p; },
     rg_free: () => {},
     rg_engine_new: () => 1,

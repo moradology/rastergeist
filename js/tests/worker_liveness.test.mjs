@@ -47,6 +47,7 @@ async function createMockWorker(t, {
   const fakeWasm = {
     memory: mem,
     rg_abi_version: () => 6,
+    rg_source_capabilities: () => 1, // display profile: the worker verifies every capability mask
     rg_alloc(n) { const p = bump; bump = (bump + n + 15) & ~15; return p; },
     rg_free() {},
     rg_engine_new: () => 1,

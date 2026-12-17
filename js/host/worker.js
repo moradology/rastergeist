@@ -5,7 +5,6 @@
 
 import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
-import { PixelRenderer, pixelBoundsRegion } from "./gl/pixel_view.js";
 import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
@@ -20,7 +19,8 @@ import { FrameClock, LABEL_PERIOD_MS, IDLE_MS } from "./frame_clock.js";
 import { Patches } from "./patches.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
-import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
+import { Abi, AbiError, POLL } from "./abi.js";
+import { capabilityFlags, selectProfile, verifyModule } from "./wasm_profiles.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { RequestAgent } from "./request_broker.js";
@@ -1393,14 +1393,21 @@ const STARTUP_EXPORTS = [
   "rg_set_external_jpeg", "rg_decode_epoch", "rg_activate_decoder", "rg_decode_backlog",
 ];
 let wasmPromise = null, compiledModule = null;
+// The loaded profile (scripts/wasm-profiles.json), its verified capability flags, and the
+// PixelGrid2D view module, imported only for a pixel-grid profile.
+let wasmProfile = null, wasmCaps = null, pixelView = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
-      // Two literal URLs, not a ternary inside one: bundlers only emit static assets (#259).
-      const wasmUrl = decodeOptions?.analysis
-        ? new URL("../wasm/rg_analysis.wasm", import.meta.url)
-        : new URL("../wasm/rg_wasm.wasm", import.meta.url);
-      // Fails before either binary is fetched on a browser that cannot run it.
+      // `features` and the `analysis` alias pick the profile; a module that is not exactly that
+      // profile (ABI version or any capability mask) fails startup instead of falling back.
+      const profile = selectProfile({ features: decodeOptions?.features, analysis: decodeOptions?.analysis });
+      const wasmUrl = profile.name === "full"
+        ? new URL("../wasm/rg_full.wasm", import.meta.url)
+        : profile.name === "analysis"
+          ? new URL("../wasm/rg_analysis.wasm", import.meta.url)
+          : new URL("../wasm/rg_wasm.wasm", import.meta.url);
+      // Fails before any binary is fetched on a browser that cannot run it.
       await preflightWasm();
       const { instance, module } = await loadWasmModule(wasmUrl, {
         checkExports(ex) {
@@ -1415,14 +1422,19 @@ function ensureWasm() {
           if (missing.length) return `WASM ABI mismatch: missing exports ${missing.join(", ")}`;
         },
       });
-      compiledModule = module;
       const ex = instance.exports;
+      const caps = capabilityFlags(verifyModule(ex, profile));
+      const view = caps.pixelGrid ? await import("./gl/pixel_view.js") : null;
+      compiledModule = module;
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !eng) throw new Error("WASM scratch allocation failed");
       wasm = ex;
       memory = ex.memory;
       ingestPtr = iPtr;
+      wasmProfile = profile;
+      wasmCaps = caps;
+      pixelView = view;
       abi = new Abi(ex, eng);
       abi.onTerminal = ({ query, kind, outcome }) => {
         if (current.live && current.qid === query && current.kind === kind) current.to(outcome);
@@ -2196,7 +2208,8 @@ function restoreContext(restoring) {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, zonalStats: abi.supportsZonalStats, contours: abi.supportsContours, stencils: abi.supportsStencils, pixelGrid: abi.supportsPixelGrid},
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities: {...capabilities, ...wasmCaps},
+    profile: wasmProfile.name, features: [...wasmProfile.features],
     ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
@@ -2929,7 +2942,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         dropAllTiles("target grid changed", { renderer: false });
       }
       if (!native) {
-        const RendererCtor = isPixel ? PixelRenderer : NativeRenderer;
+        const RendererCtor = isPixel ? pixelView.PixelRenderer : NativeRenderer;
         setRenderer(relay ? new RelayForwarder(relay)
           : new RendererCtor(gl, createTex, capabilities, ledger, { panCache: !isPixel && !singleViewport, pagedNative: pagedActive(), privateUnpack: true, rawCpuMirror: !abi.supportsResidentLane }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
@@ -3211,7 +3224,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       return paintRects.some((rect) => rectsMeet(rect, view));
     }
     if (!paintStrips.size || !camera || !native?.stripVisible) return false;
-    const region = isPixel ? pixelBoundsRegion(camera) : boundsRegion(camera);
+    const region = isPixel ? pixelView.pixelBoundsRegion(camera) : boundsRegion(camera);
     return paintStrips.some((desc) => native.stripVisible(desc, region));
   };
   // Called after every presented frame of this run.

@@ -49,17 +49,20 @@ HDF5 links.
 
 ## Reproducing the virtual Zarr witness
 
-Build the optional flavor and run both the Node and Chromium checks with
-Playwright installed.
+The `full` WASM profile (`rg_full.wasm`) carries `format-virtual-zarr`. Build
+it and run both the Node and Chromium checks with Playwright installed. CI runs
+the same suites against `dist/wasm/rg_full.wasm`.
 
 ```sh
 cargo test --offline -p rg-sim --features format-virtual-zarr --lib virtual_store_tests
-./scripts/build-wasm.sh /tmp/virtual.wasm format-virtual-zarr
-RG_VIRTUAL_WASM=/tmp/virtual.wasm RG_VIRTUAL_BROWSER=1 \
+./scripts/build-pages.sh
+RG_VIRTUAL_WASM=dist/wasm/rg_full.wasm RG_VIRTUAL_BROWSER=1 \
   node --test js/tests/{source_reader,virtual_zarr}.test.mjs
 ```
 
-For Pages use `RG_WASM_FEATURES=format-virtual-zarr ./scripts/build-pages.sh`.
+Clients opt in with `init(canvas, { features: ["format-virtual-zarr"] })`;
+`client.supportsKerchunk` and `client.supportsIcechunk` report the verified
+capabilities.
 Pass an input such as `{url, sourceKind: "kerchunk", selection: "temp"}` or
 `{url, sourceKind: "icechunk", selection: "temp", branch: "main"}` (or `tag` / `snapshot`).
 Both Kerchunk v1 (inline, external, and consolidated hierarchy metadata) and

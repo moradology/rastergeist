@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { loadProfiles, checkInventory, checkBudget, isValidWasm } from "../../scripts/check-wasm-size.mjs";
+import { loadProfiles, checkInventory, checkBudget, checkProfileMasks, isValidWasm } from "../../scripts/check-wasm-size.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const table = loadProfiles();
@@ -37,7 +37,31 @@ test("profile table has the expected shipping profiles", () => {
   assert.deepEqual(profiles.map(([n, p]) => [n, p.basename, p.shipping]), [
     ["display", "rg_wasm.wasm", true],
     ["analysis", "rg_analysis.wasm", true],
+    ["full", "rg_full.wasm", true],
   ]);
+  assert.deepEqual(table.profiles.full.features, ["zonal-stats", "contours", "stencils", "format-virtual-zarr", "pixel-grid"]);
+  assert.deepEqual(table.profiles.full.masks, { analysis: 7, source: 15, target: 3 });
+});
+
+test("every profile's masks are exactly its features' bits over the base masks", () => {
+  assert.deepEqual(checkProfileMasks(table), []);
+  const swapped = structuredClone(table);
+  swapped.profiles.full.masks.target = 1;
+  assert.match(checkProfileMasks(swapped)[0], /full: target mask 1 != 3/);
+  const unmapped = structuredClone(table);
+  unmapped.profiles.analysis.features.push("mystery");
+  assert.match(checkProfileMasks(unmapped).join("\n"), /unmapped feature mystery/);
+});
+
+test("every opt-in rg-wasm Cargo feature is mapped in wasm-profiles.json", () => {
+  const cargo = readFileSync(join(root, "crates/rg-wasm/Cargo.toml"), "utf8");
+  const section = cargo.split(/^\[features\]$/m)[1].split(/^\[/m)[0];
+  const features = [...section.matchAll(/^([a-z0-9-]+)\s*=/gm)].map((m) => m[1]).filter((f) => f !== "default");
+  assert.ok(features.length >= 5, features.join());
+  assert.deepEqual([...features].sort(), Object.keys(table.features).sort());
+  // The largest profile provides every feature, so any feature subset is satisfiable.
+  const shipped = new Set(profiles.flatMap(([, p]) => p.features));
+  for (const f of features) assert.ok(shipped.has(f), `${f} ships in no profile`);
 });
 
 test("invalid wasm bytes fail WebAssembly.validate", () => {
@@ -50,7 +74,7 @@ test("docs/wasm-size.md shipping table matches wasm-profiles.json", () => {
   const doc = readFileSync(join(root, "docs/wasm-size.md"), "utf8");
   const section = doc.split("## Current shipping budget")[1].split("\n## ")[0];
   const num = (s) => Number(s.replace(/,/g, ""));
-  const rows = section.split("\n").filter((l) => /^\| (display|analysis) /.test(l)).map((l) => l.split("|").map((c) => c.trim()));
+  const rows = section.split("\n").filter((l) => new RegExp(`^\\| (${profiles.map(([n]) => n).join("|")}) `).test(l)).map((l) => l.split("|").map((c) => c.trim()));
   assert.equal(rows.length, profiles.length);
   for (const [name, p] of profiles) {
     const r = rows.find((c) => c[1] === name);
@@ -59,6 +83,7 @@ test("docs/wasm-size.md shipping table matches wasm-profiles.json", () => {
     assert.deepEqual(r.slice(4, 8).map(num), [p.baseline.raw, p.baseline.gzip9, p.ceiling.raw, p.ceiling.gzip9]);
   }
   assert.match(section, new RegExp(table.baselineRevision));
+  for (const [, p] of profiles) if (p.baselineRevision) assert.match(section, new RegExp(p.baselineRevision));
 });
 
 test("running the script through a symlink still executes main", () => {

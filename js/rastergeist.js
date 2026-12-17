@@ -43,6 +43,7 @@ import {
   REQUEST_KINDS,
 } from "./host/request_context.js";
 import { hasCredentials, redactUrl } from "./host/redact.js";
+import { requestedFeatures, selectProfile } from "./host/wasm_profiles.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay, STARTUP_ERROR };
 // Access scopes and source-level redaction (./host/request_context.js, ./host/redact.js).
@@ -711,6 +712,10 @@ export class RastergeistClient {
     this._supportsContours = false;
     this._supportsStencils = false;
     this._supportsPixelGrid = false;
+    this._supportsKerchunk = false;
+    this._supportsIcechunk = false;
+    this._profile = null;
+    this._features = Object.freeze([]);
     this.lastStyle = {};
     // The latest render, as one record (replaced on every submit; see `_beginRender`):
     //   id       its `viewportId`; render-scoped worker messages of any other id are dropped
@@ -767,6 +772,14 @@ export class RastergeistClient {
   get supportsStencils() { return this._supportsStencils; }
   /** Whether the initialized worker supports PixelGrid2D rendering and inspection. */
   get supportsPixelGrid() { return this._supportsPixelGrid; }
+  /** Whether the initialized worker reads Kerchunk v1 virtual Zarr sources. */
+  get supportsKerchunk() { return this._supportsKerchunk; }
+  /** Whether the initialized worker reads Icechunk virtual Zarr repositories. */
+  get supportsIcechunk() { return this._supportsIcechunk; }
+  /** Name of the loaded WASM profile ("display", "analysis", "full"), or null before `ready`. */
+  get profile() { return this._profile; }
+  /** Opt-in WASM features compiled into the loaded module (empty before `ready`). */
+  get features() { return this._features; }
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
 
@@ -812,6 +825,14 @@ export class RastergeistClient {
     try {
       if (opts.diskCache !== undefined) diskCache = normalizeDiskCache(opts.diskCache);
       if (opts.diskCacheBytes !== undefined) diskCacheBytes = normalizeDiskCacheBytes(opts.diskCacheBytes);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    // Unknown or unsatisfiable features reject here, before the canvas is transferred.
+    let features;
+    try {
+      features = requestedFeatures(opts);
+      selectProfile(opts);
     } catch (e) {
       return Promise.reject(e);
     }
@@ -872,6 +893,7 @@ export class RastergeistClient {
     }
     Object.assign(init,this._decodeBridge.options);
     if (opts.analysis) init.analysis = true;
+    if (features.length) init.features = features;
     if (opts.singleViewport) init.singleViewport = true;
     init.pagedNative = this._pagedNative;
     if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
@@ -961,6 +983,10 @@ export class RastergeistClient {
       this._supportsContours = m.capabilities?.contours === true;
       this._supportsStencils = m.capabilities?.stencils === true;
       this._supportsPixelGrid = m.capabilities?.pixelGrid === true;
+      this._supportsKerchunk = m.capabilities?.kerchunk === true;
+      this._supportsIcechunk = m.capabilities?.icechunk === true;
+      this._profile = typeof m.profile === "string" ? m.profile : null;
+      this._features = Object.freeze(Array.isArray(m.features) ? [...m.features] : []);
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
       // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()
@@ -1720,8 +1746,8 @@ export class RastergeistClient {
   async _analysis(operation, opts) {
     if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
     const zonal = operation === "zonal";
-    if (!zonal && !this.supportsContours) throw new Error(`Unsupported ${operation}: WASM lacks contours. Initialize with { analysis: true }`);
-    if (zonal && !this.supportsZonalStats) throw new Error("Unsupported zonalStats: WASM lacks zonal-stats. Initialize with { analysis: true }");
+    if (!zonal && !this.supportsContours) throw new Error(`Unsupported ${operation}: WASM lacks contours. Initialize with { features: ["contours"] } or { analysis: true }`);
+    if (zonal && !this.supportsZonalStats) throw new Error("Unsupported zonalStats: WASM lacks zonal-stats. Initialize with { features: ['zonal-stats'] } or { analysis: true }");
     const {signal, timeoutMs = 20000} = opts;
     signal?.throwIfAborted();
     const msg = zonal ? zonalRequest(opts) : vectorRequest(operation, opts);

@@ -5,10 +5,19 @@
     "binaryen": "version_134.a",
     "gzip": "gzip -9nc"
   },
+  "baseMasks": { "analysis": 0, "source": 1, "target": 1 },
+  "features": {
+    "zonal-stats": { "analysis": 1 },
+    "contours": { "analysis": 2 },
+    "stencils": { "analysis": 4 },
+    "format-virtual-zarr": { "source": 14 },
+    "pixel-grid": { "target": 2 }
+  },
   "profiles": {
     "display": {
       "basename": "rg_wasm.wasm",
       "features": [],
+      "masks": { "analysis": 0, "source": 1, "target": 1 },
       "shipping": true,
       "baseline": { "raw": 3436348, "gzip9": 1268110 },
       "ceiling": { "raw": 3450000, "gzip9": 1280000 }
@@ -16,9 +25,19 @@
     "analysis": {
       "basename": "rg_analysis.wasm",
       "features": ["zonal-stats", "contours", "stencils"],
+      "masks": { "analysis": 7, "source": 1, "target": 1 },
       "shipping": true,
       "baseline": { "raw": 3966481, "gzip9": 1467406 },
       "ceiling": { "raw": 3990000, "gzip9": 1485000 }
+    },
+    "full": {
+      "basename": "rg_full.wasm",
+      "features": ["zonal-stats", "contours", "stencils", "format-virtual-zarr", "pixel-grid"],
+      "masks": { "analysis": 7, "source": 15, "target": 3 },
+      "shipping": true,
+      "baselineRevision": "80ceccd",
+      "baseline": { "raw": 4497184, "gzip9": 1674292 },
+      "ceiling": { "raw": 4520000, "gzip9": 1692000 }
     }
   }
 }

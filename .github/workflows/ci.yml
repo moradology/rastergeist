@@ -100,7 +100,12 @@ jobs:
       # Every node:test suite (worker, wheel, fetch timing, geometry cache) drives the
       # built dist/ bundle and real WASM. Suites without a node:test import are WebGL2
       # page scripts for Playwright, so they are left out.
+      # The full profile enables the PixelGrid2D and virtual Zarr worker suites, which skip
+      # without these.
       - name: Run Node tests against the built bundle
+        env:
+          RG_PIXEL_WASM: dist/wasm/rg_full.wasm
+          RG_VIRTUAL_WASM: dist/wasm/rg_full.wasm
         run: |
           # Keep the planning clock independent of CPU-bound SwiftShader workers.
           node --test js/tests/mosaic_first_paint.test.mjs
@@ -152,6 +157,12 @@ jobs:
             node "js/tests/$suite.mjs" http://127.0.0.1:8787
             echo "::endgroup::"
           done
+      # The dedicated-worker virtual Zarr witness transfers a canvas to a real browser worker.
+      - name: Run the virtual Zarr browser worker witness
+        env:
+          RG_VIRTUAL_WASM: dist/wasm/rg_full.wasm
+          RG_VIRTUAL_BROWSER: "1"
+        run: node --test js/tests/virtual_zarr.test.mjs
 
   gate:
     name: CI Gate

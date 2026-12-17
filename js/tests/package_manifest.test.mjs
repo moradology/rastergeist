@@ -20,15 +20,21 @@ function targets(value) {
 
 test("every `files` entry exists", () => {
   assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0);
-  // `wasm/` holds build outputs (gitignored); `prepack` refuses to pack without them.
+  // `wasm/*.wasm` are build outputs (gitignored); `prepack` refuses to pack without them.
   for (const f of pkg.files) {
-    if (f === "wasm/") {
-      assert.match(pkg.scripts?.prepack ?? "", /wasm\/rg_wasm\.wasm/, "prepack guards wasm/");
-      continue;
-    }
+    if (f.startsWith("wasm/")) continue;
     assert.ok(existsSync(join(ROOT, f)), `files: ${f} is missing`);
   }
   assert.equal(new Set(pkg.files).size, pkg.files.length, "files has duplicates");
+});
+
+test("shipped WASM binaries are exactly the shipping profiles", () => {
+  const table = JSON.parse(readFileSync(join(ROOT, "../scripts/wasm-profiles.json"), "utf8"));
+  const shipping = Object.values(table.profiles).filter((p) => p.shipping).map((p) => `wasm/${p.basename}`);
+  assert.deepEqual(pkg.files.filter((f) => f.startsWith("wasm/")), shipping);
+  // prepack derives its guard from the shipped runtime table, not a hand-kept list.
+  assert.match(pkg.scripts?.prepack ?? "", /\.\/host\/wasm_profiles\.js/);
+  assert.doesNotMatch(pkg.scripts.prepack, /rg_\w+\.wasm/);
 });
 
 test("every `exports` target, `main` and `types` exists and is shipped", () => {

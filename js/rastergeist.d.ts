@@ -847,8 +847,20 @@ export interface PagedNativeOptions {
   maxTextureSize?: number;
 }
 
+/** Opt-in `rg-wasm` Cargo features a client can request at `init()`. */
+export type WasmFeature = "zonal-stats" | "contours" | "stencils" | "format-virtual-zarr" | "pixel-grid";
+/** Shipped WASM profiles (scripts/wasm-profiles.json), smallest first. */
+export type WasmProfile = "display" | "analysis" | "full";
+
 export interface InitOptions {
-  /** Load rg_analysis.wasm at startup. */
+  /**
+   * WASM features to load. Requests are deduplicated and `init()` loads the first profile, in
+   * `display` -> `analysis` -> `full` order, that provides all of them. An unknown name rejects
+   * `init()` before the canvas is transferred. The module is verified against the profile's ABI
+   * version and capability masks before `ready`; a mismatched binary fails `init()`.
+   */
+  features?: WasmFeature[];
+  /** Alias for `features: ["zonal-stats", "contours", "stencils"]` (unioned with `features`). */
   analysis?: boolean;
   /** Persistent L2 compressed-byte cache backend. Overrides constructor `diskCache`. */
   diskCache?: DiskCacheMode;
@@ -957,9 +969,13 @@ export interface GpuProfile {
 export interface Capabilities extends GpuProfile {
   zonalStats?: boolean;
   contours?: boolean;
-  pixelGrid?: boolean;
-  /** The WASM build supports spatial stencil (focal/terrain) expressions. */
+  /** Spatial stencil formulas (`stencils` feature). */
   stencils?: boolean;
+  pixelGrid?: boolean;
+  /** Kerchunk v1 virtual Zarr sources (`format-virtual-zarr`: source capability bits 0 and 1). */
+  kerchunk?: boolean;
+  /** Icechunk repositories (`format-virtual-zarr`: source capability bits 0, 2 and 3). */
+  icechunk?: boolean;
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
@@ -984,6 +1000,10 @@ export interface ReadyMessage extends GpuProfile {
   type: "ready";
   renderer: "webgl2" | "2d";
   capabilities: Capabilities;
+  /** The verified WASM profile the worker loaded. */
+  profile: WasmProfile;
+  /** Opt-in features compiled into that profile, in canonical order. */
+  features: WasmFeature[];
   generation: number;
 }
 export interface ProgressMessage {
@@ -1383,6 +1403,14 @@ export declare class RastergeistClient {
   /** True when the loaded WASM module includes the spatial `stencils` feature. */
   readonly supportsStencils: boolean;
   readonly supportsPixelGrid: boolean;
+  /** True when the loaded WASM module reads Kerchunk v1 virtual Zarr sources. */
+  readonly supportsKerchunk: boolean;
+  /** True when the loaded WASM module reads Icechunk repositories. */
+  readonly supportsIcechunk: boolean;
+  /** The verified WASM profile loaded by `init()`; null before `ready`. */
+  readonly profile: WasmProfile | null;
+  /** Opt-in features compiled into the loaded module; empty before `ready`. */
+  readonly features: readonly WasmFeature[];
   zonalStats(options: ZonalOptions): Promise<ZonalStats>;
   /** Read one sample per acquisition. RGB uses the first channel before styling. A fetching drill supersedes the active render on a cache miss. */
   inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
