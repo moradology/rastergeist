@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  RastergeistClientOptions, RequestContext, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
+  RastergeistClientOptions, RequestContext, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, RequestError, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -342,6 +342,8 @@ export interface RastergeistLayerEvents {
   /** A style change was applied by the worker (re-binned histogram, zero GETs). */
   styled: StyledMessage;
   error: LayerErrorEvent;
+  /** A read failed: redacted and typed (see `RequestError`). */
+  requestError: RequestError;
   telemetry: RastergeistTelemetry;
   context: LayerContextEvent;
 }

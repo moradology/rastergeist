@@ -394,6 +394,12 @@ export class DecodePool {
       if ((m.type === "strip" || m.type === "tee") && !m.jumbo) this.returnSlab(lane, m.slab);
     }
   }
+  /** Post an unsequenced control message (e.g. an origin `cooldown`) to every live lane. */
+  broadcast(message) {
+    for (const lane of this.lanes.values()) {
+      try { lane.port?.postMessage(message); } catch {}
+    }
+  }
   counters(plannerBudget, peakPlanner) {
     const ready = [...this.lanes.values()].filter((l) => l.ready);
     return {

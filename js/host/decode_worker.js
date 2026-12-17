@@ -1,8 +1,8 @@
 import { CreditPool, deadline, macrotask } from "./scheduler.js";
-import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
+import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 import { createByteCache } from "./byte_cache.js";
-import { diagnosticUrl, redactText } from "./redact.js";
+import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, requestErrorFor } from "./redact.js";
 import { decoderRequests } from "./request_broker.js";
 
 const CHUNK = 65536;
@@ -200,7 +200,15 @@ export function serveDecoder(port, env = globalThis) {
     const bypassL2 = Boolean(m.bypassL2 || m.noStore || diskCacheMode === "off");
     const tees = teeBlocks(b);
     let firstTee = 0, wire = start;
-    let started, ticket, headersAt, cause, writer = null, transportSource = "http";
+    let started, ticket, headersAt, cause, writer = null, transportSource = "http", diagnostic = null;
+    // One logical read: at most MAX_ATTEMPTS physical attempts across refresh, throttling and resume.
+    const budget = { used: 0, max: MAX_ATTEMPTS };
+    const http = m.http ?? null;
+    let phase = "headers";
+    const kind = m.auth?.kind ?? "raster";
+    const rejected = (status) => new RequestHttpError(
+      status === 200 ? "range-ignored" : status === 416 ? "range-unavailable" : status === 206 ? "range-invalid" : "http",
+      { status, phase: "headers", attempt: budget.used || 1, message: "range response rejected (" + status + ")" });
     const expire = (e) => ctrl.abort(e);
     async function ingestChunk(value, onAccepted) {
       let lastFlush = performance.now(), copied = -1;
@@ -279,25 +287,35 @@ export function serveDecoder(port, env = globalThis) {
         return;
       }
       started = performance.now();
-      const request = (headers, reason = "initial") => m.auth
+      const timed = (p) => deadline(p, m.headerMs, "headers", diag, expire);
+      const request = (headers, reason = "initial") => {
         // A protected route: signed per exact range (and again per suffix resume), no redirects,
-        // and a 401/403 never reaches the decoder.
-        ? auth.fetch(m.auth, { kind: m.auth.kind ?? "raster", url: href.href, method: "GET", mode: "range",
-          range: headers.Range, ifMatch: headers["If-Match"], reason }, {
-          fetch: (target, init) => env.fetch(target, init), engineHeaders: headers, init: {}, signal: ctrl.signal, fetchId: String(fetchId),
-        })
-        : env.fetch(href, {
-          headers,
-          // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
-          cache: "no-store",
-          signal: ctrl.signal,
-        });
-      const pending = request(rangeHeaders(start, end - 1n, m.validator, href.origin === env.location?.origin));
+        // and a 401/403 never reaches the decoder. A configured public route skips signing.
+        const req = { kind, url: href.href, method: "GET", mode: "range",
+          range: headers.Range, ifMatch: headers["If-Match"], reason };
+        const opts = { fetch: (target, init) => env.fetch(target, init), engineHeaders: headers, signal: ctrl.signal,
+          fetchId: String(fetchId), http, budget, attemptTimeout: timed, onDiscard: () => { m.measure = false; } };
+        if (m.auth) return auth.fetch(m.auth, req, { ...opts, init: {} });
+        if (http) return auth.direct(req, { ...opts, init: { cache: "no-store" } });
+        budget.used++;
+        // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
+        return timed(env.fetch(href, { headers, cache: "no-store", signal: ctrl.signal }));
+      };
+      const pending = request(rangeHeaders(start, end - 1n, m.validator,
+        href.origin === env.location?.origin || Boolean(http?.crossOriginIfMatch)));
       ticket = timings.track(href.href, started, performance.now());
-      const response = await deadline(pending, m.headerMs, "headers", diag, expire);
+      const response = await pending;
       if (requests.get(fetchId) !== r) return;
       headersAt = performance.now();
-      const headers = responseHeaders(response, fetchId, start, end - 1n);
+      // A readable 401/403/429/503 is classified before any header is parsed, the L2 cache is
+      // touched or the engine hears of it: never a validator change.
+      const denied = classifyResponse(response, budget.used,
+        parseRetryAfter(response.headers?.get?.("Retry-After") ?? null));
+      if (denied) {
+        try { await response.body?.cancel(); } catch {}
+        throw denied;
+      }
+      const headers = responseHeaders(response, fetchId, start, end - 1n, { strictRange: http?.rangeMode === "strict" });
       const { crStart, crEnd, len, validator } = headers;
       if (scope?.partition) byteCache.pin({ scope, revision: m.revision ?? null, validator, completeLength: headers.completeLength });
       if (response.status === 412 || (m.validator && validator && validator !== m.validator)) {
@@ -312,7 +330,7 @@ export function serveDecoder(port, env = globalThis) {
             crStart ?? 0n, crEnd ?? 0n, len != null, len ?? 0n, p, n)
         ) < 0
       )
-        throw new Error("range response rejected (" + response.status + ")");
+        throw rejected(response.status);
       const spanEnd = crEnd != null ? crEnd + 1n : end;
       const expectedBytes = len != null ? Number(len) : Number(spanEnd - start);
       let writtenBytes = 0;
@@ -334,10 +352,12 @@ export function serveDecoder(port, env = globalThis) {
           return;
         }
       }
+      phase = "body";
       const read = rangeReader(response, headers, ctrl.signal, {
         read: reader => deadline(reader.read(), m.idleMs, "body", diag, expire),
         resume(suffix) {
           m.measure = false;
+          phase = "resume";
           post({ type: "resumeGet", fetchId });
           return deadline(request(suffix, "resume"), m.headerMs, "headers", diag, expire);
         },
@@ -359,7 +379,9 @@ export function serveDecoder(port, env = globalThis) {
           }
         })) return;
       }
-      if (x.rg_dec_end(dec, fetchId, 1) < 0) throw new Error("truncated range response");
+      if (x.rg_dec_end(dec, fetchId, 1) < 0) {
+        throw new RequestHttpError("truncated", { phase, attempt: budget.used, message: "truncated range response" });
+      }
       if (writer) {
         const w = writer;
         writer = null;
@@ -371,7 +393,9 @@ export function serveDecoder(port, env = globalThis) {
       writer?.abort();
       writer = null;
       if (requests.get(fetchId) !== r) return;
-      cause = (ctrl.signal.reason ?? e)?.message ?? String(e);
+      const failure = ctrl.signal.reason ?? e;
+      cause = failure?.message ?? String(e);
+      diagnostic = requestErrorFor(failure, { phase, kind, method: "GET", attempt: budget.used || 1 });
       if (e instanceof TypeError) cause = "network or CORS error: " + cause;
       cause = redactText(cause, diag === "[protected]" ? new Set([href.origin + href.pathname]) : undefined);
       ctrl.abort();
@@ -402,6 +426,7 @@ export function serveDecoder(port, env = globalThis) {
           fetchId,
           ok: !cause,
           cause,
+          diagnostic,
           transportSource,
           sample,
           proto: transportSource === "l2" ? undefined : entry?.nextHopProtocol,
@@ -466,6 +491,8 @@ export function serveDecoder(port, env = globalThis) {
       post({ type: "ready", caps: await decoderCaps(env), memBytes: x.memory.buffer.byteLength });
     } else if (m.type === "authReply") {
       auth.receive(m);
+    } else if (m.type === "cooldown") {
+      auth.cooldown(m);
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
     } else if (m.type === "closeScope") {

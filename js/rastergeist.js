@@ -306,7 +306,7 @@ export function formatHashState(state = {}, { requests } = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["analysisResult", "replayStarted", "ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
+const EVENTS = ["analysisResult", "replayStarted", "ready", "restored", "quality", "context", "progress", "firstPaint", "done", "fallback", "error", "requestError", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   replayStarted: "replayStarted",
   ready: "ready",
@@ -941,6 +941,13 @@ export class RastergeistClient {
         }
       }
       this._emit("ready", m);
+      return;
+    }
+    // A redacted network diagnostic of a read: dropped when it belongs to a superseded or closed
+    // render (a late decoder report must not surface after its render was replaced).
+    if (m.type === "requestError") {
+      if (m.viewportId !== undefined && (m.viewportId !== this._render.id || RENDER_CLOSED.has(this._render.phase))) return;
+      if (m.error) this._emit("requestError", m.error);
       return;
     }
     // Render-scoped messages of a superseded render must not touch mode, dedup key, style acks or
