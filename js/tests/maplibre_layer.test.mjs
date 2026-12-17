@@ -3902,6 +3902,10 @@ describe("RequestContext binding", () => {
     };
     ask(first, 1);
     ask(second.requestPort, 2);
+    const deadline = Date.now() + 500;
+    while (replies.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(replies, [[2, "prepared"]], "only the live incarnation is served");
     assert.equal(signs, 1);
