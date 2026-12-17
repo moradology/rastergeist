@@ -108,7 +108,7 @@ export function normalizeHttp(http, id, secure = true) {
   if (http !== undefined && (http === null || typeof http !== "object" || Array.isArray(http))) {
     throw new TypeError(`Route "${id}" http must be an object`);
   }
-  const { maxTransientRetries = 2, maxWaitMs = 8000, rangeMode = secure ? "strict" : "compatible",
+  const { maxTransientRetries = 2, maxWaitMs = 8000, rangeMode = "compatible",
     crossOriginIfMatch = false } = http ?? {};
   if (maxTransientRetries !== 0 && maxTransientRetries !== 1 && maxTransientRetries !== 2) {
     throw new TypeError(`Route "${id}" http.maxTransientRetries must be 0, 1 or 2`);

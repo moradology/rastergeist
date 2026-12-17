@@ -160,7 +160,7 @@ describe("1. transient throttling (unit)", () => {
   });
 
   test("route policy defaults and validation", () => {
-    assert.deepEqual({ ...normalizeHttp(undefined, "p") }, { maxTransientRetries: 2, maxWaitMs: 8000, rangeMode: "strict", crossOriginIfMatch: false });
+    assert.deepEqual({ ...normalizeHttp(undefined, "p") }, { maxTransientRetries: 2, maxWaitMs: 8000, rangeMode: "compatible", crossOriginIfMatch: false });
     assert.equal(normalizeHttp({}, "p", false).rangeMode, "compatible", "a public route stays compatible");
     assert.equal(normalizeHttp({ maxTransientRetries: 0, maxWaitMs: 0, rangeMode: "compatible", crossOriginIfMatch: true }, "p").crossOriginIfMatch, true);
     for (const bad of [{ maxTransientRetries: 3 }, { maxTransientRetries: 1.5 }, { maxWaitMs: -1 }, { maxWaitMs: Infinity }, { rangeMode: "lax" }, { crossOriginIfMatch: "yes" }, null]) {
@@ -171,7 +171,7 @@ describe("1. transient throttling (unit)", () => {
       { id: "pub", origin: "https://q.test", access: "public", http: { maxTransientRetries: 1 } },
     ] });
     const [prot, pub] = ctx.wire().routes;
-    assert.equal(prot.http.rangeMode, "strict");
+    assert.equal(prot.http.rangeMode, "compatible");
     assert.deepEqual([pub.http.maxTransientRetries, pub.http.rangeMode], [1, "compatible"]);
     assert.throws(() => createRequestContext({ routes: [{ id: "bad", origin: "https://p.test", http: { maxTransientRetries: 9 } }] }), TypeError);
   });
