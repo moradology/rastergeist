@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Copies the runtime files rastergeist loads by URL (planner and decoder workers, their module
-// graph and both WASM variants) into a same-origin, versioned folder. Use it with bundlers that
+// graph and all WASM profiles) into a same-origin, versioned folder. Use it with bundlers that
 // do not follow `new Worker(new URL(...))`, such as esbuild, and pass the printed URLs to the
 // client:
 //
@@ -17,7 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DIRS = ["host", "geo", "stac", "wasm"];
-const REQUIRED = ["host/worker.js", "host/decode_worker.js", "wasm/rg_wasm.wasm", "wasm/rg_analysis.wasm"];
+const REQUIRED = ["host/worker.js", "host/decode_worker.js", "wasm/rg_wasm.wasm", "wasm/rg_analysis.wasm", "wasm/rg_full.wasm"];
 
 // A folder-name component must be a plain relative segment: no empty/`.`/`..`, separators,
 // drive letters, or control characters.

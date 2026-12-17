@@ -20,7 +20,7 @@ const client = new RastergeistClient({ prefetch: "off" });   // options go to th
 client.on("firstPaint", (m) => console.log("first pixels", m.firstPaintMs, "ms"));
 client.on("done", (m) => console.log(m.httpGets, "GETs"));
 client.on("error", (m) => console.error(m.message));
-await client.init(canvas, { analysis: true });                // ...the canvas goes to init()
+await client.init(canvas, { features: ["pixel-grid", "format-virtual-zarr"] }); // ...the canvas goes to init()
 
 const [cx, cy] = lonLatTo3857(13.22, 78.62);
 const opts: RenderOptions = {
@@ -113,7 +113,7 @@ supersede. Analysis calls accept `signal` and `timeoutMs`.
 
 ## 5. Feature builds
 
-**PixelGrid2D** (WASM built with `pixel-grid`; check `client.supportsPixelGrid`). Bounds are `[left, top, right, bottom]`
+**PixelGrid2D** (`init(canvas, { features: ["pixel-grid"] })`; check `client.supportsPixelGrid`). Bounds are `[left, top, right, bottom]`
 in **Y-down source pixel-edge** coordinates (not EPSG:3857). Restrictions: scalar only (no `rgb`), no `mosaic`, native mode,
 positive integer `width`/`height`, `left < right` and `top < bottom`.
 
@@ -123,7 +123,7 @@ client.render({ type: "pixelGrid2D", targetGrid: "pixel", bounds: [0, 0, 512, 51
 const px = await client.inspectPixelPoint(10.5, 20.5);   // (u, v) pixel-edge coordinates, resident data only
 ```
 
-**Virtual Zarr** (WASM built with `format-virtual-zarr`). Set `sourceKind` on an input. `selection` names the array path
+**Virtual Zarr** (`init(canvas, { features: ["format-virtual-zarr"] })`; check `client.supportsKerchunk` / `supportsIcechunk`). Set `sourceKind` on an input. `selection` names the array path
 (default: root). For Icechunk choose **one** of `branch` (default `"main"`), `tag` or `snapshot`.
 
 ```ts
@@ -136,15 +136,15 @@ inputs: [{ url: "https://example.com/store", sourceKind: "icechunk", selection: 
 | Item | Defaults / shape | Returns / emits |
 | --- | --- | --- |
 | `new RastergeistClient(opts)` | `prefetch: "off"`, `diskCache: "off"`, `diskCacheBytes` 256 MiB, `pagedNative: true` | client |
-| `client.init(canvas, { analysis, diskCache, pagedNative, gpuExpr, testHooks })` | canvas is `HTMLCanvasElement \| OffscreenCanvas` | `Promise<{ renderer }>` |
+| `client.init(canvas, { analysis, features, diskCache, pagedNative, gpuExpr, testHooks })` | canvas is `HTMLCanvasElement \| OffscreenCanvas` | `Promise<{ renderer }>` |
 | `render / requestRender / scheduleRender` | `RenderOptions`; `scheduleRender` takes options or a factory + delay | `boolean / RenderResult / Promise<RenderResult>` |
 | `setStyle / autoStretch / setMeshOverlay` | `StyleOptions` | merged style / `NormalizedStyle \| null` / `boolean` |
 | `inspect(x, y)` / `inspectPixelPoint(u, v)` / `inspectSeries` | EPSG:3857 / pixel-edge / series | `Promise<InspectResult \| null>` / `SeriesResult` |
 | `zonalStats / contours / isobands / polygonize` | `output: "geojson"` default, `"mvt"` optional | `ZonalStats` / collections or `Uint8Array` |
 | `cancel({ clear })`, `dispose()` | | `boolean`, `void` |
-| Client events | `ready restored quality context progress firstPaint done analysisResult fallback error renderError labels replayStarted styled view cancelled sketch statsError packInstalled packError provisionalStretch` | `on()` returns an unsubscribe function |
+| Client events | `ready restored quality context progress firstPaint done analysisResult fallback error renderError labels replayStarted styled view cancelled sketch statsError packInstalled packError provisionalStretch requestError` | `on()` returns an unsubscribe function |
 | `new RastergeistLayer(opts)` | `id: "rastergeist"`, `opacity: 1`, `range: "auto"` (scalar), hillshade off, `selfTest: true`, `arenaBytes` 32 MiB | layer; setters chain |
-| Layer events | `ready view progress firstPaint done styled error telemetry context` | `error.fatal: boolean`, `view.type: "nativeView"` |
+| Layer events | `ready view progress firstPaint done styled error requestError telemetry context` | `error.fatal: boolean`, `view.type: "nativeView"` |
 | `buildRastergeistMosaic(items, { assets, bandNames, filter })` | assets default `["red", "nir"]` | `{ mosaic, scenes, excluded, bounds3857, epsgCodes, formulaEnv, … }` |
 
 ## 7. Troubleshooting

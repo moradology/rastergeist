@@ -21,7 +21,7 @@ import { Patches } from "./patches.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
 import { ABI_VERSION, Abi, AbiError, POLL } from "./abi.js";
-import { capabilityFlags, selectProfile, verifyModule } from "./wasm_profiles.js";
+import { capabilityFlags, profileMismatch, selectProfile, verifyModule } from "./wasm_profiles.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { RequestAgent } from "./request_broker.js";
@@ -1421,6 +1421,8 @@ function ensureWasm() {
           // rather than as a TypeError inside configureDecoders().
           const missing = STARTUP_EXPORTS.filter((k) => typeof ex[k] !== "function");
           if (missing.length) return `WASM ABI mismatch: missing exports ${missing.join(", ")}`;
+          // Serving the wrong profile is classified as an ABI mismatch too.
+          return profileMismatch(ex, profile);
         },
       });
       const ex = instance.exports;

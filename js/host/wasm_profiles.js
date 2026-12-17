@@ -64,6 +64,15 @@ export function moduleMasks(ex) {
 }
 
 /** Throw unless `ex` is exactly `profile`'s module. Returns its masks. */
+/** `checkExports`-style wrapper: the mismatch message, or undefined when `ex` is exactly `profile`. */
+export function profileMismatch(ex, profile) {
+  try {
+    verifyModule(ex, profile);
+  } catch (err) {
+    return err?.message ?? String(err);
+  }
+}
+
 export function verifyModule(ex, profile) {
   const m = moduleMasks(ex);
   if (m.abi !== WASM_ABI_VERSION) {

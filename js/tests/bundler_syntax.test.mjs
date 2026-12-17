@@ -185,7 +185,7 @@ describe("copy-assets helper (esbuild and other non-worker-aware bundlers)", () 
     for (const dir of ["host", "geo", "stac"]) cpSync(join(ROOT, dir), join(from, dir), { recursive: true });
     cpSync(join(ROOT, "package.json"), join(from, "package.json"));
     mkdirSync(join(from, "wasm"));
-    for (const w of ["rg_wasm.wasm", "rg_analysis.wasm"]) writeFileSync(join(from, "wasm", w), "");
+    for (const w of ["rg_wasm.wasm", "rg_analysis.wasm", "rg_full.wasm"]) writeFileSync(join(from, "wasm", w), "");
 
     const out = join(tmp, "public");
     const r = copyRastergeistAssets({ out, base: "/static", from });
@@ -224,7 +224,7 @@ describe("copy-assets helper (esbuild and other non-worker-aware bundlers)", () 
     for (const dir of ["host", "geo", "stac"]) cpSync(join(ROOT, dir), join(from, dir), { recursive: true });
     cpSync(join(ROOT, "package.json"), join(from, "package.json"));
     mkdirSync(join(from, "wasm"));
-    for (const w of ["rg_wasm.wasm", "rg_analysis.wasm"]) writeFileSync(join(from, "wasm", w), "");
+    for (const w of ["rg_wasm.wasm", "rg_analysis.wasm", "rg_full.wasm"]) writeFileSync(join(from, "wasm", w), "");
     const out = join(tmp, "site", "public");
     mkdirSync(out, { recursive: true });
     const victim = join(tmp, "site", "keep.txt");

@@ -286,3 +286,13 @@ test("worker: the display profile rejects a richer module too",
   assert.deepEqual(fetched, ["rg_wasm.wasm"]);
   assert.equal(allocations(), 0);
 });
+
+test("serving the wrong profile fails startup with a classified WASM_ABI_MISMATCH", async () => {
+  const { loadWasmModule, StartupError, STARTUP_ERROR } = await import("../host/wasm_startup.js");
+  const { profileMismatch } = await import("../host/wasm_profiles.js");
+  const W = { instantiate: async () => ({ instance: { exports: MODULES.display }, module: {} }) };
+  const fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0), headers: { get: () => "application/wasm" } });
+  await assert.rejects(
+    loadWasmModule("x://rg_full.wasm", { fetch, W, checkExports: (ex) => profileMismatch(ex, byName.full) }),
+    (err) => err instanceof StartupError && err.code === STARTUP_ERROR.ABI_MISMATCH && /"full" WASM profile/.test(err.message));
+});

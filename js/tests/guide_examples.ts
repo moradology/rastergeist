@@ -17,7 +17,7 @@ export async function lifecycle(canvas: HTMLCanvasElement): Promise<void> {
   client.on("done", (m) => { void m.elapsedMs; });
   client.on("error", (m) => { const msg: string = m.message; void msg; });
   client.on("packError", (m) => { const t: "packError" = m.type; const msg: string = m.message; void t; void msg; });
-  const { renderer } = await client.init(canvas, { analysis: true });
+  const { renderer } = await client.init(canvas, { features: ["pixel-grid", "format-virtual-zarr"] });
   const caps: Capabilities | undefined = undefined as Capabilities | undefined;
   const stencils: boolean | undefined = caps?.stencils;
   void renderer; void stencils;
@@ -64,7 +64,7 @@ export async function featureBuilds(client: RastergeistClient): Promise<void> {
     });
     await client.inspectPixelPoint(10.5, 20.5);
   }
-  client.render({
+  if (client.supportsIcechunk) client.render({
     inputs: [{ url: "https://example.com/store", sourceKind: "icechunk", selection: "temperature", branch: "main" }],
     bounds: [0, 0, 1000, 1000], width: 256, height: 256, formula: "b0", env: { b0: 0 },
   });
