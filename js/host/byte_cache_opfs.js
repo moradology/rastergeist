@@ -1,6 +1,32 @@
+const DIR = "rastergeist-byte-cache-v1";
+
+function fileOps(dir) {
+  async function read(segmentId, position, length) {
+    const handle = await dir.getFileHandle(segmentId);
+    const file = await handle.getFile();
+    return new Uint8Array(await file.slice(position, position + length).arrayBuffer());
+  }
+
+  async function remove(segmentId) {
+    try { await dir.removeEntry(segmentId); }
+    catch (error) { if (error.name !== "NotFoundError") throw error; }
+  }
+  return { read, remove };
+}
+
+/**
+ * Read and remove access to segments other writers (the planner's `createWritable`, each
+ * decoder's `createSyncAccessHandle`) published, for a cache whose own OPFS writer is denied.
+ */
+export async function openOPFSReader(storage) {
+  const root = await storage.getDirectory();
+  return fileOps(await root.getDirectoryHandle(DIR));
+}
+
 export async function openOPFS(storage, writerMode = "async", id = crypto.randomUUID()) {
   const root = await storage.getDirectory();
-  const dir = await root.getDirectoryHandle("rastergeist-byte-cache-v1", { create: true });
+  const dir = await root.getDirectoryHandle(DIR, { create: true });
+  const { read, remove } = fileOps(dir);
 
   async function write(segmentId, bytes) {
     const file = await dir.getFileHandle(segmentId, { create: true });
@@ -26,17 +52,6 @@ export async function openOPFS(storage, writerMode = "async", id = crypto.random
         throw error;
       }
     }
-  }
-
-  async function read(segmentId, position, length) {
-    const handle = await dir.getFileHandle(segmentId);
-    const file = await handle.getFile();
-    return new Uint8Array(await file.slice(position, position + length).arrayBuffer());
-  }
-
-  async function remove(segmentId) {
-    try { await dir.removeEntry(segmentId); }
-    catch (error) { if (error.name !== "NotFoundError") throw error; }
   }
 
   const scratch = "probe-" + id;

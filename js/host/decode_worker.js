@@ -383,7 +383,7 @@ export function serveDecoder(port, env = globalThis) {
           transportSource,
           sample,
           proto: transportSource === "l2" ? undefined : entry?.nextHopProtocol,
-          l2: byteCache.stats(),
+          l2: byteCache.diagnostics(),
           used: fixedBytes + x.rg_dec_used(dec),
           peakUsed,
           reserved: x.rg_dec_reserved(dec),
@@ -401,7 +401,7 @@ export function serveDecoder(port, env = globalThis) {
     const removed = requests.delete(id);
     credits.wake();
     const freed = x.rg_dec_cancel(dec, id);
-    post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.stats() });
+    post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.diagnostics() });
     // Cancellation can retire the last request while its committed span is
     // awaiting the final drain (or after an earlier request committed).
     if (removed && !requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});

@@ -1619,3 +1619,257 @@ test("unvalidated header freshness: imagery ranges never resurrect no-cache, no-
     );
   }
 });
+
+// ---- Storage fallback and diagnostics (#268) ----
+
+// Wrap every OPFS file handle so a test can deny one writer kind independently.
+function denyWriters(env) {
+  const getDirectory = env.navigator.storage.getDirectory;
+  const deny = { createWritable: null, createSyncAccessHandle: null };
+  env.navigator.storage.getDirectory = async () => {
+    const root = await getDirectory();
+    return {
+      async getDirectoryHandle(name, o) {
+        const dir = await root.getDirectoryHandle(name, o);
+        return Object.assign(Object.create(dir), {
+          async getFileHandle(id, opts) {
+            const handle = await dir.getFileHandle(id, opts);
+            for (const method of Object.keys(deny)) {
+              const real = handle[method];
+              handle[method] = async (...args) => {
+                if (deny[method]) throw deny[method];
+                return real.apply(handle, args);
+              };
+            }
+            return handle;
+          },
+        });
+      },
+    };
+  };
+  return deny;
+}
+
+test("diagnostics name the planner createWritable and decoder createSyncAccessHandle writers", async () => {
+  const env = environment();
+  const planner = createByteCache({ writerMode: "async" }, env);
+  const decoder = createByteCache({ writerMode: "sync" }, env);
+  assert.equal(planner.diagnostics().writer, null);
+  assert.equal(planner.diagnostics().init, "uninit");
+  await put(planner, 0, 4);
+  await put(decoder, 4, 8);
+  await planner.flush();
+  await decoder.flush();
+  await hit(planner, 4, 8, "exact");
+  await hit(decoder, 0, 4, "exact");
+  const p = planner.diagnostics(), d = decoder.diagnostics();
+  assert.deepEqual([p.backend, p.writer, p.writerMode, p.fallbackReason, p.init], ["opfs", "createWritable", "async", null, "ready"]);
+  assert.deepEqual([d.backend, d.writer, d.writerMode, d.fallbackReason], ["opfs", "createSyncAccessHandle", "sync", null]);
+  assert.equal(p.l2Hits, 1);
+  assert.equal(p.l2WriteDrops, 0);
+  assert.equal(p.estimate, "missing", "the mock storage has no estimate()");
+  assert.equal(createByteCache({ mode: "off" }, env).diagnostics().fallbackReason, "mode-off");
+});
+
+for (const [denied, survivor] of [["createWritable", "createSyncAccessHandle"], ["createSyncAccessHandle", "createWritable"]]) {
+  test(`a denied ${denied} writer degrades only its own cache to IndexedDB and still reads OPFS`, async () => {
+    const env = environment();
+    const deny = denyWriters(env);
+    deny[denied] = new DOMException("The request is not allowed", "NotAllowedError");
+    const mode = (w) => (w === "createWritable" ? "async" : "sync");
+    const broken = createByteCache({ writerMode: mode(denied) }, env);
+    const working = createByteCache({ writerMode: mode(survivor) }, env);
+    await put(working, 0, 4);
+    await working.flush();
+    await put(broken, 4, 8);
+    await broken.flush();
+    const b = broken.diagnostics(), w = working.diagnostics();
+    assert.deepEqual([b.backend, b.writer, b.fallbackReason, b.opfsReadable], ["idb", "idb", "opfs-probe-failed", true]);
+    assert.match(b.opfsError, /NotAllowedError/);
+    assert.deepEqual([w.backend, w.writer, w.fallbackReason], ["opfs", survivor, null]);
+    assert.equal(b.l2WriteDrops, 0, "the denied writer's segment landed in IndexedDB");
+    assert.equal(env.rows("blobs").length, 1);
+    // Each reads the other's segment: OPFS file and IndexedDB blob.
+    assert.equal((await hit(broken, 0, 4, "exact")).backend, "opfs");
+    assert.equal((await hit(working, 4, 8, "exact")).backend, "idb");
+  });
+}
+
+test("an OPFS writer that starts failing after its probe is retired for IndexedDB, keeping OPFS reads", async () => {
+  const env = environment();
+  const deny = denyWriters(env);
+  const c = createByteCache({ writerMode: "async" }, env);
+  await put(c, 0, 4);
+  await c.flush();
+  deny.createWritable = new DOMException("permission revoked", "NotAllowedError");
+  await put(c, 4, 8);
+  await c.flush();
+  let d = c.diagnostics();
+  assert.equal(d.l2WriteDrops, 1, "the batch in flight is dropped, not retried forever");
+  assert.deepEqual([d.backend, d.writer, d.fallbackReason], ["idb", "idb", "opfs-writer-failed"]);
+  assert.match(d.lastWriteError, /NotAllowedError/);
+  assert.equal(env.rows("meta")[0].reservedBytes, 0, "the failed reservation is released");
+  await put(c, 4, 8);
+  await c.flush();
+  assert.equal((await hit(c, 0, 4, "exact")).backend, "opfs");
+  assert.equal((await hit(c, 4, 8, "exact")).backend, "idb");
+  d = c.diagnostics();
+  assert.equal(d.l2WriteDrops, 1);
+  assert.equal(d.l2Hits, 2);
+});
+
+test("a blocked IndexedDB open is reported as idb-blocked, backs off and recovers", async () => {
+  const env = environment();
+  const realOpen = env.indexedDB.open.bind(env.indexedDB);
+  let blocked = true, opens = 0, clock = 0;
+  env.indexedDB.open = (...args) => {
+    opens++;
+    if (!blocked) return realOpen(...args);
+    const req = {};
+    queueMicrotask(() => req.onblocked?.());
+    return req;
+  };
+  const c = createByteCache({ opTimeoutMs: 20, initRetryMs: 100, now: () => clock }, env);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await initSettled(c);
+  let d = c.diagnostics();
+  assert.deepEqual([d.init, d.backend, d.writer, d.fallbackReason], ["failed", "off", null, "idb-blocked"]);
+  assert.match(d.idbError, /IndexedDB open blocked/);
+  assert.equal(d.retryAt, 100);
+  assert.equal(await c.begin(input(0, 4)), null);
+  assert.equal(opens, 1, "no reopen inside the backoff");
+  blocked = false;
+  clock = 100;
+  await put(c, 0, 4);
+  await c.flush();
+  d = c.diagnostics();
+  assert.deepEqual([d.init, d.backend, d.fallbackReason, d.idbError], ["ready", "opfs", null, null]);
+  await hit(c, 0, 4, "exact");
+});
+
+test("no IndexedDB at all (private browsing) keeps the cache off with an explicit reason", async () => {
+  const env = environment();
+  delete env.indexedDB;
+  const c = createByteCache({}, env);
+  assert.equal(await c.begin(input(0, 4)), null);
+  assert.equal(await c.lookup(range(0, 4)), null);
+  await initSettled(c);
+  const d = c.diagnostics();
+  assert.deepEqual([d.backend, d.fallbackReason, d.init], ["off", "idb-unavailable", "failed"]);
+  assert.match(d.idbError, /IndexedDB is unavailable/);
+  await c.clear(); // nothing persisted, nothing to clear: resolves truthfully
+});
+
+test("estimate(): missing, stalled and failing degrade to maxBytes with a bounded backoff", async () => {
+  // Missing.
+  const missing = environment();
+  const m = createByteCache({}, missing);
+  await put(m, 0, 4);
+  await m.flush();
+  assert.equal(m.diagnostics().estimate, "missing");
+  await hit(m, 0, 4, "exact");
+  // Stalled, then failing: asked once per backoff window, writes keep landing.
+  for (const [kind, estimate] of [
+    ["stalled", () => new Promise(() => {})],
+    ["error", async () => { throw new DOMException("denied", "SecurityError"); }],
+  ]) {
+    const env = environment();
+    let calls = 0, clock = 0;
+    env.navigator.storage.estimate = () => { calls++; return estimate(); };
+    const c = createByteCache({ opTimeoutMs: 15, initRetryMs: 100, initRetryMaxMs: 400, maxSegmentRecords: 1, now: () => clock }, env);
+    await put(c, 0, 4);
+    assert.equal(calls, 1);
+    assert.equal(c.diagnostics().estimate, kind);
+    assert.equal(c.diagnostics().estimateRetryAt, 100);
+    await put(c, 4, 8);
+    assert.equal(calls, 1, "not asked again inside the backoff window");
+    clock = 100;
+    await put(c, 8, 12);
+    assert.equal(calls, 2);
+    assert.equal(c.diagnostics().estimateRetryAt, 300, "the backoff doubles");
+    await hit(c, 0, 12, "reconstructed");
+    assert.equal(c.diagnostics().l2WriteDrops, 0);
+    env.navigator.storage.estimate = async () => { calls++; return { quota: 1 << 30, usage: 0 }; };
+    clock = 300;
+    await put(c, 12, 16);
+    assert.equal(c.diagnostics().estimate, "ok");
+  }
+});
+
+for (const writerMode of ["sync", "async"]) {
+  test(`${writerMode} repeated QuotaExceededError backs off admission without retiring the writer`, async () => {
+    const env = environment();
+    let clock = 0;
+    const c = createByteCache({ writerMode, initRetryMs: 100, now: () => clock }, env);
+    await put(c, 0, 4);
+    await c.flush();
+    env.full = true;
+    for (const [a, b] of [[4, 8], [8, 12]]) {
+      await put(c, a, b);
+      await c.flush();
+    }
+    let d = c.diagnostics();
+    assert.equal(d.l2QuotaDrops, 2);
+    assert.equal(d.l2WriteDrops, 2);
+    assert.match(d.lastWriteError, /QuotaExceededError/);
+    assert.equal(d.quotaRetryAt, 100);
+    assert.deepEqual([d.backend, d.fallbackReason], ["opfs", null], "quota is not a writer failure");
+    assert.equal(env.rows("meta")[0].reservedBytes, 0);
+    assert.equal(env.locks.size, 0);
+    env.full = false;
+    assert.equal(await c.begin(input(12, 16)), null, "admission waits out the backoff");
+    assert.equal(c.diagnostics().l2WriteDrops, 3);
+    clock = 100;
+    await put(c, 12, 16);
+    await c.flush();
+    await hit(c, 12, 16, "exact");
+    await hit(c, 0, 4, "exact");
+    d = c.diagnostics();
+    assert.equal(d.l2QuotaDrops, 2);
+  });
+}
+
+test("a deleted backing file or blob is a counted miss that refetches and re-caches", async () => {
+  const env = environment();
+  const c = createByteCache({}, env);
+  await put(c, 0, 4);
+  await c.flush();
+  env.files.clear(); // site data cleared underneath IndexedDB
+  assert.equal(await c.lookup(range(0, 4)), null);
+  let d = c.diagnostics();
+  assert.equal(d.l2MissingSegments, 1);
+  assert.equal(d.l2Misses, 1);
+  assert.equal(env.rows("spans").length, 0, "the dangling span is dropped, not served");
+  await put(c, 0, 4);
+  await c.flush();
+  await hit(c, 0, 4, "exact");
+
+  const idbEnv = environment();
+  const i = createByteCache({ mode: "idb" }, idbEnv);
+  await put(i, 0, 4);
+  await i.flush();
+  idbEnv.rows("blobs")[0].bytes = null;
+  assert.equal(await i.lookup(range(0, 4)), null);
+  assert.equal(i.diagnostics().l2MissingSegments, 1);
+  assert.equal(i.diagnostics().fallbackReason, "mode-idb");
+});
+
+test("clearDiskCache is truthful: retained in-use files are reported and removed by the next clear", async () => {
+  const env = environment();
+  const c = createByteCache({}, env);
+  await put(c, 0, 4);
+  await c.flush();
+  const [segId] = env.files.keys();
+  env.locks.add(segId);
+  await c.clear();
+  assert.deepEqual(c.diagnostics().lastClear, { segments: 1, removed: 0, retained: 1 });
+  assert.equal(await c.lookup(range(0, 4)), null, "a retained file is never served");
+  env.locks.delete(segId);
+  await c.clear();
+  assert.deepEqual(c.diagnostics().lastClear, { segments: 1, removed: 1, retained: 0 });
+  assert.equal(env.files.size, 0);
+  // A blocked/unavailable database makes clear() reject rather than claim success.
+  const blocked = environment();
+  blocked.indexedDB.open = () => ({});
+  await assert.rejects(createByteCache({ opTimeoutMs: 20 }, blocked).clear(), /timed out|timeout/);
+});

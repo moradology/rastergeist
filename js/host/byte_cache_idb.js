@@ -57,6 +57,8 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
   const db = await new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
+    // Another connection holding an older version (a second tab mid-upgrade) blocks the open.
+    let blocked = false;
     const done = (fn, val) => {
       if (settled) {
         if (fn === resolve && val) try { val.close?.(); } catch {}
@@ -67,12 +69,14 @@ export async function openByteCacheDB(env = globalThis, openTimeoutMs = 500, onC
       fn(val);
     };
     if (openTimeoutMs > 0) {
-      timer = setTimeout(() => done(reject, new Error("IndexedDB open timed out")), openTimeoutMs);
+      timer = setTimeout(() => done(reject, new Error(blocked ? "IndexedDB open blocked" : "IndexedDB open timed out")),
+        openTimeoutMs);
       timer.unref?.();
     }
     open.onsuccess = () => done(resolve, open.result);
     open.onerror = () => done(reject, open.error ?? new Error("IndexedDB open failed"));
     open.onblocked = () => {
+      blocked = true;
       if (!(openTimeoutMs > 0)) done(reject, new Error("IndexedDB open blocked"));
     };
   });

@@ -1,6 +1,6 @@
 import { requesterPays } from "./prefetch.js";
 import { update } from "./byte_cache_crc32.js";
-import { openOPFS } from "./byte_cache_opfs.js";
+import { openOPFS, openOPFSReader } from "./byte_cache_opfs.js";
 import { hex64, openByteCacheDB } from "./byte_cache_idb.js";
 
 const sensitive = /^(x-amz-signature|x-goog-signature|sig|signature|policy|key-pair-id|awsaccesskeyid|token)$/i;
@@ -96,6 +96,10 @@ export const BYTE_CACHE_INIT = Object.freeze({ UNINIT: "uninit", OPENING: "openi
 // Segment states cancelReservation can observe after which no span refers to the file.
 const RETIRED = new Set(["cancelled", "retiring", "missing"]);
 
+const isQuota = (e) => e?.name === "QuotaExceededError" || e?.code === 22;
+const isTimeout = (e) => e?.message === "byte cache timeout";
+const describe = (e) => (e ? `${e.name ?? "Error"}: ${e.message ?? e}` : null);
+
 // begin and lookup are async. append copies synchronously, await commit for
 // backpressure and flush at idle to publish a partially filled segment.
 export function createByteCache(options = {}, env = globalThis) {
@@ -105,7 +109,20 @@ export function createByteCache(options = {}, env = globalThis) {
     headerFreshMs = DEFAULT_HEADER_FRESH_MS, now = Date.now } = options;
   const segmentCap = Math.min(maxSegmentBytes, maxBytes);
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
-    l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0 };
+    l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0,
+    l2MissingSegments: 0, l2QuotaDrops: 0 };
+  // What `diagnostics()` reports beyond the counters: why the backend is what it is.
+  //   writer          "createWritable" (planner) | "createSyncAccessHandle" (decoders) | "idb" | null
+  //   fallbackReason  why OPFS (or the whole cache) is not in use, else null
+  //   estimate        navigator.storage.estimate(): "unknown" | "ok" | "missing" | "stalled" | "error"
+  const diag = { writer: null, fallbackReason: mode === "off" ? "mode-off" : null, opfsError: null,
+    idbError: null, estimate: "unknown", lastWriteError: null, lastClear: null };
+  // An OPFS writer that fails (other than quota or a timeout) is retired for the session; new
+  // segments go to IndexedDB blobs while published OPFS segments stay readable.
+  let writerDemoted = false;
+  // Repeated quota exhaustion and a stalled/failing estimate() back off (bounded, exponential).
+  let quotaFailures = 0, quotaRetryAt = 0, estimateFailures = 0, estimateRetryAt = 0;
+  const backoff = (n) => Math.min(initRetryMaxMs, initRetryMs * 2 ** Math.min(n, 30));
   const keys = new Map();
   const pendingRemovals = new Set();
   let db, files, epoch = 0;
@@ -143,13 +160,23 @@ export function createByteCache(options = {}, env = globalThis) {
         init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
       }
     };
+    if (!env?.indexedDB) throw new Error("IndexedDB is unavailable");
     opened = await openByteCacheDB(env, opTimeoutMs, onClose);
-    let opfs, expired;
+    let opfs, reader, expired, fallbackReason = null, opfsError = null;
     try {
-      if (mode !== "idb") {
+      if (mode === "idb") fallbackReason = "mode-idb";
+      else if (typeof env.navigator?.storage?.getDirectory !== "function") fallbackReason = "opfs-unavailable";
+      else {
         try {
           opfs = await withTimeout(openOPFS(env.navigator.storage, writerMode, crypto.randomUUID()), opTimeoutMs);
-        } catch {}
+        } catch (e) {
+          fallbackReason = isTimeout(e) ? "opfs-open-timeout" : "opfs-probe-failed";
+          opfsError = describe(e);
+          // This writer is denied, others may not be: keep reading what they published.
+          try {
+            reader = await withTimeout(openOPFSReader(env.navigator.storage), opTimeoutMs);
+          } catch {}
+        }
       }
       expired = await withTimeout(opened.sweepExpiredReservations(), opTimeoutMs);
     } catch (error) {
@@ -162,8 +189,13 @@ export function createByteCache(options = {}, env = globalThis) {
       throw new Error("byte cache database closed during open");
     }
     db = opened;
-    files = opfs;
-    counters.backend = files ? "opfs" : "idb";
+    files = opfs ?? reader ?? null;
+    writerDemoted = !opfs;
+    counters.backend = opfs ? "opfs" : "idb";
+    Object.assign(diag, {
+      writer: opfs ? (writerMode === "sync" ? "createSyncAccessHandle" : "createWritable") : "idb",
+      fallbackReason, opfsError, idbError: null, opfsReadable: Boolean(files),
+    });
     const toRemove = pendingRemovals.size ? [...new Set([...expired, ...pendingRemovals])] : expired;
     await withTimeout(remove(toRemove), opTimeoutMs).catch(() => {});
     if (closedDuringOpen || opened.closed) {
@@ -191,9 +223,11 @@ export function createByteCache(options = {}, env = globalThis) {
     const opening = open().then(() => {
       init = { state: READY, failures: 0, retryAt: 0, opening: null };
       return true;
-    }, () => {
-      const delay = Math.min(initRetryMaxMs, initRetryMs * 2 ** Math.min(failures, 30));
+    }, (e) => {
+      const delay = backoff(failures);
       init = { state: FAILED, failures: failures + 1, retryAt: now() + delay, opening: null };
+      Object.assign(diag, { writer: null, idbError: describe(e),
+        fallbackReason: /blocked/i.test(e?.message ?? "") ? "idb-blocked" : "idb-unavailable" });
       return false;
     });
     init = { state: OPENING, failures, retryAt: 0, opening };
@@ -217,9 +251,27 @@ export function createByteCache(options = {}, env = globalThis) {
     return keys.get(key);
   }
 
+  // The admission cap: committed bytes plus a quarter of the origin's free quota. Without a
+  // usable estimate() (missing, stalled, failing) the cap is `maxBytes`; a stalled or failing
+  // estimate() is not asked again until its backoff expires.
   async function capacity() {
+    const storage = env.navigator?.storage;
+    if (typeof storage?.estimate !== "function") {
+      diag.estimate = "missing";
+      return maxBytes;
+    }
+    if (now() < estimateRetryAt) return maxBytes;
+    let quota, usage;
     try {
-      const { quota, usage } = await withTimeout(env.navigator.storage.estimate(), opTimeoutMs);
+      ({ quota, usage } = await withTimeout(storage.estimate(), opTimeoutMs));
+      diag.estimate = "ok";
+      estimateFailures = 0;
+    } catch (e) {
+      diag.estimate = isTimeout(e) ? "stalled" : "error";
+      estimateRetryAt = now() + backoff(estimateFailures++);
+      return maxBytes;
+    }
+    try {
       if (Number.isFinite(quota - usage)) {
         const { committedBytes } = await withTimeout(db.getBudget(), opTimeoutMs);
         return Math.min(maxBytes, committedBytes + Math.floor(Math.max(0, quota - usage) * 0.25));
@@ -228,17 +280,32 @@ export function createByteCache(options = {}, env = globalThis) {
     return maxBytes;
   }
 
+  function writeFailed(error, opfsWriteError, opfs) {
+    diag.lastWriteError = describe(error);
+    if (isQuota(error)) {
+      counters.l2QuotaDrops++;
+      // One exhausted write may be a burst; a second in a row backs admission off.
+      if (++quotaFailures >= 2) quotaRetryAt = now() + backoff(quotaFailures - 2);
+      return;
+    }
+    if (opfsWriteError && !isTimeout(opfsWriteError) && opfs && opfs === files && !writerDemoted) {
+      writerDemoted = true;
+      counters.backend = "idb";
+      Object.assign(diag, { writer: "idb", fallbackReason: "opfs-writer-failed", opfsError: describe(opfsWriteError) });
+    }
+  }
+
   async function seal() {
     if (!pending.length) return;
     const batch = pending, bytes = size;
     pending = [];
     size = 0;
     let id, reservation, writeP, writeSettled = false, publishCalled = false;
-    let targetDb, opfs;
+    let targetDb, opfs, error, opfsWriteError;
     try {
       if ((!db || db.closed) && !await ready()) throw new Error("cache not ready");
       targetDb = db;
-      opfs = files;
+      opfs = writerDemoted ? null : files;
       id = crypto.randomUUID();
       const records = batch.map(({ record }) => record);
       reservation = await withTimeout(
@@ -257,11 +324,21 @@ export function createByteCache(options = {}, env = globalThis) {
       if (opfs) {
         writeP = Promise.resolve(opfs.write(id, payload));
         writeP.then(() => { writeSettled = true; }, () => { writeSettled = true; });
-        await withTimeout(writeP, opTimeoutMs);
+        try {
+          await withTimeout(writeP, opTimeoutMs);
+        } catch (e) {
+          opfsWriteError = e;
+          throw e;
+        }
       }
       publishCalled = true;
-      if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, counters.backend, payload), opTimeoutMs)) return;
-    } catch {}
+      if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, opfs ? "opfs" : "idb", payload), opTimeoutMs)) {
+        quotaFailures = 0;
+        return;
+      }
+    } catch (e) {
+      error = e;
+    }
     if (reservation) {
       // The publish may have timed out here and still committed. The cancel runs after it in
       // IndexedDB's transaction order and reports what the segment became: its file is deleted
@@ -287,6 +364,7 @@ export function createByteCache(options = {}, env = globalThis) {
       }
     }
     counters.l2WriteDrops += batch.length;
+    if (error) writeFailed(error, opfsWriteError, opfs);
   }
 
   function enqueue(work, propagate = false) {
@@ -300,6 +378,10 @@ export function createByteCache(options = {}, env = globalThis) {
     const { start, end } = q;
     const length = Number(end - start);
     if (!(length > 0 && length <= Math.min(maxSpanBytes, segmentCap))) return null;
+    if (now() < quotaRetryAt) {
+      counters.l2WriteDrops++;
+      return null;
+    }
     // Accept the parsed range contract and the original Fetch Headers.
     const parsedResponse = q.responseHeaders && ("validator" in q.responseHeaders ||
       "crStart" in q.responseHeaders || "completeLength" in q.responseHeaders);
@@ -396,7 +478,12 @@ export function createByteCache(options = {}, env = globalThis) {
         if (seg) bytes = seg.subarray(r.position, r.position + r.length);
       }
       if (bytes?.length === r.length && update(0, bytes) === r.crc) return bytes;
-    } catch (e) { if (e.name !== "NotFoundError") return null; }
+      if (r.backend !== "opfs" && !bytes) counters.l2MissingSegments++;
+    } catch (e) {
+      if (e.name !== "NotFoundError") return null;
+      // The segment's backing file is gone (cleared site data, an evicted OPFS entry).
+      counters.l2MissingSegments++;
+    }
     counters.l2Corruptions++;
     await db.invalidateSpan([r.objectKey, r.versionKey, r.startHex, r.endHex], r.segmentId, r.position);
     return null;
@@ -478,6 +565,15 @@ export function createByteCache(options = {}, env = globalThis) {
     },
     flush: () => enqueue(seal),
     stats: () => ({ ...counters }),
+    /**
+     * Structured state for tests and support: the counters, the active backend and writer
+     * (`createWritable` on the planner, `createSyncAccessHandle` on decoders), why OPFS or the
+     * cache is not in use, and the storage-estimate, quota and last write/clear outcomes.
+     */
+    diagnostics: () => ({
+      mode, writerMode, ...counters, ...diag, init: init.state, initFailures: init.failures,
+      retryAt: init.retryAt, quotaRetryAt, estimateRetryAt,
+    }),
     /** The backend lifecycle state (BYTE_CACHE_INIT) and, when failed, the earliest retry time. */
     initState: () => ({ state: init.state, failures: init.failures, retryAt: init.retryAt }),
     clear() {
@@ -496,7 +592,14 @@ export function createByteCache(options = {}, env = globalThis) {
           try {
             const ids = await targetDb.clearAll();
             const toRemove = pendingRemovals.size ? [...new Set([...(ids ?? []), ...pendingRemovals])] : ids;
+            const before = counters.l2SegmentsRemoved;
             if (toRemove?.length) await remove(toRemove, targetDb);
+            // Removal of a file still in use (a decoder's open handle) is retried on a later
+            // open; its spans are gone, so nothing can be served from it.
+            const removed = counters.l2SegmentsRemoved - before;
+            diag.lastClear = { segments: toRemove?.length ?? 0, removed, retained: (toRemove?.length ?? 0) - removed };
+            quotaFailures = 0;
+            quotaRetryAt = 0;
           } finally {
             if (temporary) {
               try { targetDb.close?.(); } catch {}
