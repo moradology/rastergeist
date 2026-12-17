@@ -1721,6 +1721,27 @@ for (const mode of ["opfs", "idb"]) {
     if (mode === "opfs") assert.ok(env.files.size > 0 && [...env.files.keys()].every(id => !id.includes("acct") && !id.includes("example")));
     else assert.equal(c.stats().backend, "idb");
   });
+
+  test(`closing a scope during an in-progress flush under ${mode} never publishes its sealed batch`, async () => {
+    const env = environment();
+    const c = createByteCache({ mode: mode === "opfs" ? "auto" : "idb" }, env);
+    const a = scopeOf("session-a", "acct-a");
+    await putBytes(c, { ...input(0, 40), scope: a }, data(0, 40));
+    let release;
+    env.navigator.storage.estimate = () => new Promise((resolve) => { release = () => resolve({ quota: 1 << 30, usage: 0 }); });
+    const drops = c.stats().l2WriteDrops;
+    const flushing = c.flush();
+    for (let i = 0; i < 50 && !release; i++) await new Promise((r) => setTimeout(r, 1));
+    assert.ok(release, "flush() is waiting on storage.estimate()");
+    c.closeScope("session-a");
+    release();
+    await flushing;
+    assert.equal(c.stats().l2WriteDrops, drops + 1, "the closed scope's sealed record is dropped");
+    assert.equal(env.files.size, 0, "no segment file is written");
+    const a2 = scopeOf("session-a2", "acct-a");
+    assert.equal(c.pin({ scope: a2, validator: tag, completeLength: 1000n }), true);
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a2 }), null, "nothing was published");
+  });
 }
 
 test("managed signature rotation keeps a partitioned key; a new versionId separates it", async () => {

@@ -148,10 +148,17 @@ fn write_out(out: &mut [u8], bytes: &[u8]) -> i32 {
     bytes.len() as i32
 }
 
-/// Write an error message (truncated to fit; hosts decode it as lossy UTF-8) and return `code`.
+/// Write a NUL-terminated error message (truncated to `out.len() - 1` bytes; hosts decode it
+/// as lossy UTF-8 up to the first NUL) and return `code`. The terminator is always written so
+/// stale bytes from an earlier reply in the reused output buffer never leak into the message.
 fn write_err(out: &mut [u8], code: i32, msg: &str) -> i32 {
-    let n = msg.len().min(out.len());
-    out[..n].copy_from_slice(&msg.as_bytes()[..n]);
+    let Some(cap) = out.len().checked_sub(1) else {
+        return code;
+    };
+    let bytes = msg.as_bytes();
+    let n = bytes.iter().take(cap).position(|&b| b == 0).unwrap_or(bytes.len().min(cap));
+    out[..n].copy_from_slice(&bytes[..n]);
+    out[n] = 0;
     code
 }
 
@@ -718,6 +725,18 @@ pub extern "C" fn rg_action_info(h: *const EngineHandle, index: usize, out: *mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_err_nul_terminates_over_stale_output() {
+        let mut out = *b"https://stale.invalid/a.tif?sig=SECRET";
+        assert_eq!(write_err(&mut out, ERR_BAD_COMMAND, "bad"), ERR_BAD_COMMAND);
+        assert_eq!(&out[..4], b"bad\0");
+        let mut small = [0xffu8; 4];
+        write_err(&mut small, ERR_REJECTED, "too long message");
+        assert_eq!(&small, b"too\0");
+        let mut empty: [u8; 0] = [];
+        assert_eq!(write_err(&mut empty, ERR_REJECTED, "x"), ERR_REJECTED);
+    }
     use rg_session::{Cmd, Payload, PollRecord, PollTag, Submit, encode_cmd};
 
     /// `Ok(reply)` or `Err((code, message))`.

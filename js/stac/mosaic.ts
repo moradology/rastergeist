@@ -1150,7 +1150,16 @@ async function postSearch(
     }
     throw Object.assign(new Error(`STAC search failed (HTTP ${resp.status})`), { network: searchNetwork("POST", resp.status) });
   }
-  const payload = (await resp.json()) as Partial<StacFeatureCollection>;
+  let payload: Partial<StacFeatureCollection>;
+  try {
+    payload = (await resp.json()) as Partial<StacFeatureCollection>;
+  } catch (error) {
+    // A parser message quotes the malformed body, which may echo credentials or private data.
+    if ((error as { name?: unknown } | null)?.name === "SyntaxError") {
+      throw new Error("Invalid STAC search response: malformed JSON");
+    }
+    throw error;
+  }
   if (!payload || !Array.isArray(payload.features)) {
     throw new Error("Invalid STAC search response: missing features array");
   }

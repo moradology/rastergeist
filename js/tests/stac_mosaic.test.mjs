@@ -238,6 +238,16 @@ test("searchStac posts request body and surfaces HTTP errors", async () => {
   );
 });
 
+test("a malformed HTTP 200 STAC body never reaches the parser error message", async () => {
+  const SECRET = "sig=SENTINEL-stac-json";
+  await assert.rejects(
+    () => searchStac("https://example.test/v1/search", { collections: ["c"] },
+      async () => new Response(`{"features": [{"href": "https://x.test/a.tif?${SECRET}"`, { status: 200 })),
+    (error) => error.message === "Invalid STAC search response: malformed JSON" &&
+      !String(error.stack).includes("SENTINEL") && !String(error.cause ?? "").includes("SENTINEL"),
+  );
+});
+
 test("LazyStacCatalog avoids duplicate STAC calls on covered pans and culls off-screen items", async () => {
   const tahoeItem = makeItem({
     id: "S2A_TAHOE_10SGH",

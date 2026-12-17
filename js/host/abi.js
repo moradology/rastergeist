@@ -245,6 +245,18 @@ function decodeGeometry(dv) {
   return {type:"FeatureCollection", features};
 }
 
+/**
+ * Message for a failed `rg_command`. Only `ERR_REJECTED` (-1), `ERR_BAD_COMMAND` (-2) and
+ * `ERR_BAD_ARGS` (-4) write a NUL-terminated message; every other code (notably
+ * `ERR_OUT_TOO_SMALL`, -3) leaves the reused output buffer untouched, so it is never decoded.
+ */
+export function commandErrorText(buf, code) {
+  if (code === -3) return "ABI output buffer too small";
+  if (code !== -1 && code !== -2 && code !== -4) return `ABI command failed (${code})`;
+  const end = buf.indexOf(0);
+  return dec.decode(end < 0 ? new Uint8Array(0) : buf.subarray(0, end));
+}
+
 /** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
 export function decodePoll(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -414,12 +426,12 @@ export class Abi {
       this.inCap = nextCap;
     }
     new Uint8Array(this.memory.buffer, this.inPtr, bytes.length).set(bytes);
+    // Clear the reused reply buffer's first byte so an error code that writes no message
+    // decodes as empty instead of stale reply bytes (signed URLs, raster payloads).
+    if (this.outCap > 0) new Uint8Array(this.memory.buffer, this.outPtr, 1)[0] = 0;
     const n = this.x.rg_command(this.handle, this.inPtr, bytes.length, this.outPtr, this.outCap);
     const out = new Uint8Array(this.memory.buffer, this.outPtr, Math.max(n, 0));
-    if (n < 0) {
-      const text = dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, this.outCap));
-      throw new AbiError(text.replace(/\0[\s\S]*$/, ""), n);
-    }
+    if (n < 0) throw new AbiError(commandErrorText(new Uint8Array(this.memory.buffer, this.outPtr, this.outCap), n), n);
     const events = parseEvents(out.slice());
     // `Superseded` / `Cancelled` end a run without a poll: surface them to the host.
     if (this.onTerminal) for (const e of events) if (e.tag === EV.terminal) this.onTerminal(decodeTerminal(e.view));

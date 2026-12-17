@@ -270,6 +270,25 @@ export function isUnshareableUrl(url, requests) {
   }
 }
 
+/** Base for resolving relative `scene` references (the page URL, or a placeholder origin). */
+function sceneBase() {
+  const href = globalThis.location?.href;
+  try { return new URL(href).href; } catch { return "https://scene.invalid/"; }
+}
+
+/**
+ * True when a `scene` string must stay out of a share link. Credential detection applies to
+ * every string (relative `/a.tif?sig=…` and protocol-relative `//host/a.tif?sig=…` included);
+ * URL-shaped relative references are resolved against the page before route protection.
+ */
+function isUnshareableScene(v, requests) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return isUnshareableUrl(v, requests);
+  if (!/^[./?#]|[/?#@]/.test(v)) return false; // a bare scene name, not a URL
+  let resolved;
+  try { resolved = new URL(v, sceneBase()).href; } catch { return true; }
+  return isUnshareableUrl(resolved, requests);
+}
+
 /**
  * Inverse of `parseHashState`; `null`/`undefined` fields are omitted. Signed or protected URLs
  * (see `isUnshareableUrl`; pass `{ requests }` to apply its routes) are never serialized:
@@ -282,7 +301,7 @@ export function formatHashState(state = {}, { requests } = {}) {
     if (v === null || v === undefined) return;
     params.set(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
   };
-  const shareable = (v) => !(typeof v === "string" && /^[a-z][a-z0-9+.-]*:/i.test(v) && isUnshareableUrl(v, requests));
+  const shareable = (v) => !(typeof v === "string" && isUnshareableScene(v, requests));
   if (shareable(state.scene)) put("scene", state.scene);
   put("mode", state.mode);
   put("mesh", state.mesh);
@@ -797,8 +816,18 @@ export class RastergeistClient {
       return Promise.reject(e);
     }
     let offscreen = canvas;
+    if (!canvas || typeof canvas !== "object") {
+      return Promise.reject(new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas"));
+    }
+    // Spawn first: a worker that fails to start must not leave the canvas detached.
+    let worker;
     try {
-      if (canvas && typeof canvas.transferControlToOffscreen === "function") {
+      worker = this._spawnWorker();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    try {
+      if (typeof canvas.transferControlToOffscreen === "function") {
         try {
           offscreen = canvas.transferControlToOffscreen();
         } catch (e) {
@@ -809,10 +838,11 @@ export class RastergeistClient {
       if (!offscreen || typeof offscreen !== "object") {
         throw new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas");
       }
-      this._worker = this._spawnWorker();
     } catch (e) {
+      try { worker.terminate?.(); } catch { /* already gone */ }
       return Promise.reject(e);
     }
+    this._worker = worker;
     this._diskCache = diskCache;
     this._diskCacheBytes = diskCacheBytes;
     const testHooks = opts.testHooks ?? this._testHooks;
@@ -897,10 +927,19 @@ export class RastergeistClient {
     }
   }
 
-  /** Install an explicitly configured page before submitting its scenes. */
-  installHeaderPack(bytes, trust = "verified") {
-    return this._post({ type: "installHeaderPack", bytes, trust,
-      ...(this._requests ? { scopeId: this._requests.scopeId } : {}) });
+  /**
+   * Install an explicitly configured page before submitting its scenes. `originatingScope`
+   * (`{ scopeId }`, passed by `HeaderPackClient`) names the access scope the page was read
+   * under; a page read under another scope is rejected and never posted.
+   */
+  installHeaderPack(bytes, trust = "verified", originatingScope) {
+    const own = this._requests ? this._requests.scopeId : null;
+    const origin = originatingScope?.scopeId ?? null;
+    if (originatingScope !== undefined && origin !== own) {
+      throw new Error("Header pack belongs to another access scope");
+    }
+    const scopeId = origin ?? own;
+    return this._post({ type: "installHeaderPack", bytes, trust, ...(scopeId != null ? { scopeId } : {}) });
   }
 
   attachBlockStats(source, bytes, revision) {

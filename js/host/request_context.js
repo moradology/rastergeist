@@ -485,6 +485,12 @@ export async function authorizedFetch({
       ? await abortable(prepare(r), signal)
       : { url: request.url, headers: null, credentials: undefined, expiresAtMs: null };
     signal?.throwIfAborted();
+    // A 429/503 elsewhere may have opened (or extended) this origin's cooldown while an async
+    // signer ran: wait it out (re-signing afterwards) instead of sending this attempt now.
+    if (throttleable && cooldowns && secure) {
+      const cooling = cooldowns.remaining(origin);
+      if (cooling.ms > 0 && now() + cooling.ms > paidUntil) continue;
+    }
     spent.used++;
     let pending = fetch(prepared.url, secure ? {
       ...init,
@@ -890,7 +896,12 @@ export function createRequestContext(options = {}) {
           } else if (m.type === "refresh") {
             const status = m.status === 401 ? 401 : 403;
             const verdict = await refreshOn(route, req, status, String(m.gen), Boolean(m.evidence));
-            if (pending.get(requestId) === ctrl) post({ type: "refreshed", requestId, verdict, state: routeState(state.get(route.id)) });
+            const st = state.get(route.id);
+            // An object-scoped route also reports this object's generation, so a planner that
+            // missed the broadcast (attached later) re-signs at the current one.
+            const okey = route.refreshScope === "object" ? objectKey(req.url) : null;
+            if (pending.get(requestId) === ctrl) post({ type: "refreshed", requestId, verdict, state: okey === null ? routeState(st)
+              : { ...routeState(st), objectKey: okey, objectGen: st.objectGens.get(okey) ?? 0 } });
           }
         } catch (e) {
           if (pending.get(requestId) === ctrl) post({ type: "failed", requestId, error: RPC_ERROR_FIELDS(e) });
@@ -907,7 +918,10 @@ export function createRequestContext(options = {}) {
       return { scopeId, generation, providerTimeoutMs, routes: routes.map((r) => {
         const st = state.get(r.id);
         return { ...r, match: r.match ? [...r.match] : null, kinds: r.kinds ? [...r.kinds] : null,
-          headers: st.headers ? { ...st.headers } : null, gen: st.gen, expiresAtMs: st.expiresAtMs };
+          headers: st.headers ? { ...st.headers } : null, gen: st.gen, expiresAtMs: st.expiresAtMs,
+          // Object-scoped refresh generations already advanced in this scope (a new planner
+          // must not start at 0 while the broker holds a newer generation).
+          objectGens: st.objectGens.size ? Object.fromEntries(st.objectGens) : null };
       }) };
     },
     /**
