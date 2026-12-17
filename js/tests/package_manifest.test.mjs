@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
 const rel = (p) => normalize(p).replace(/^\.\//, "");
+// Staged into the package by scripts/pack-npm.sh (from the repo root / build outputs), not in js/.
+const STAGED = new Set(["LICENSE", "THIRD_PARTY_NOTICES.md", "RUZSTD_LICENSE"]);
 
 /** Every string target of an `exports` value (nested conditions included). */
 function targets(value) {
@@ -20,9 +22,13 @@ function targets(value) {
 
 test("every `files` entry exists", () => {
   assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0);
-  // `wasm/*.wasm` are build outputs (gitignored); `prepack` refuses to pack without them.
+  // Staged entries are not in js/; `prepack` refuses to pack without them (including 0-byte WASM).
   for (const f of pkg.files) {
-    if (f.startsWith("wasm/")) continue;
+    if (f.startsWith("wasm/")) continue; // build outputs, guarded via the shipped profile table
+    if (STAGED.has(f)) {
+      assert.ok(pkg.scripts?.prepack?.includes(f), `prepack guards ${f}`);
+      continue;
+    }
     assert.ok(existsSync(join(ROOT, f)), `files: ${f} is missing`);
   }
   assert.equal(new Set(pkg.files).size, pkg.files.length, "files has duplicates");
@@ -74,4 +80,16 @@ test("shipped modules and declarations only import shipped files", () => {
 
 test("package has zero runtime dependencies", () => {
   assert.deepEqual(pkg.dependencies ?? {}, {});
+});
+
+test("package metadata is publishable", () => {
+  assert.equal(pkg.license, "MIT");
+  assert.equal(pkg.repository?.url, "git+https://github.com/moradology/rastergeist.git");
+  assert.equal(pkg.repository?.directory, "js");
+  assert.ok(pkg.homepage && pkg.bugs?.url);
+  for (const f of ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "RUZSTD_LICENSE"]) assert.ok(pkg.files.includes(f), `files lacks ${f}`);
+  assert.match(pkg.scripts.prepack, /0x0061736d/, "prepack must validate WASM contents, not just existence");
+  const repo = join(ROOT, "..");
+  for (const f of ["LICENSE", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "vendor/ruzstd/LICENSE"]) assert.ok(existsSync(join(repo, f)), `${f} missing`);
+  assert.match(readFileSync(join(repo, "CHANGELOG.md"), "utf8"), new RegExp(`^## \\[${pkg.version.replace(/\./g, "\\.")}\\]`, "m"));
 });

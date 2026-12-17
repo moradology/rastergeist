@@ -11,6 +11,15 @@ export declare const DEFAULT_HILLSHADE: Readonly<Required<HillshadeOptions>>;
 /** Web Mercator latitude limit (degrees). */
 export declare const MAX_LAT: number;
 export declare const TELEMETRY_INTERVAL_MS: number;
+/** Texture units (0..14) the GL state guard tracks by default. */
+export declare const TEXTURE_UNITS: readonly number[];
+/** Minimal GLStateGuard scope computed for one MapLibre frame. */
+export interface FrameGuardScope {
+  units: readonly number[]; full: boolean; upload: boolean; draw: boolean; ubo: boolean;
+}
+export declare function frameGuardScope(
+  renderer: unknown, queue: readonly unknown[], queueHead: number, budgetBytes: number, sourceScenes?: boolean,
+): FrameGuardScope;
 /** Stretch for RGB sources without an explicit `range`. */
 export declare const RGB_DEFAULT_RANGE: readonly [number, number];
 export declare function normalizeHillshade(base: Required<HillshadeOptions>, value: boolean | HillshadeOptions | undefined): Required<HillshadeOptions>;
@@ -29,13 +38,13 @@ export declare const WORLD: number;
 
 /** WebGL2 state snapshot/restore used around every GL-touching section. */
 export declare class GLStateGuard {
-  constructor(gl: WebGL2RenderingContext, options?: { units?: number[] });
+  constructor(gl: WebGL2RenderingContext, options?: { units?: readonly number[] });
   readonly checks: number;
   readonly leaks: number;
   readonly lastLeak: string[] | null;
-  static snapshot(gl: WebGL2RenderingContext, units?: number[], full?: boolean): Record<string, unknown>;
-  static apply(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: number[]): void;
-  static diff(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: number[]): string[];
+  static snapshot(gl: WebGL2RenderingContext, units?: readonly number[], full?: boolean): Record<string, unknown>;
+  static apply(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: readonly number[]): void;
+  static diff(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: readonly number[]): string[];
   save(full?: boolean): void;
   restore(verify?: boolean): string[];
   run<T>(fn: () => T, options?: { full?: boolean; verify?: boolean }): T;

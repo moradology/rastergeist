@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+// Verify a packed `rastergeist` npm tarball: node scripts/verify-npm-tarball.mjs <file.tgz>
+//
+// Checks the archive itself (not the source tree): file set, zero runtime dependencies, license
+// files, no tests/demos/fixtures/cache-busted imports, and that both WASM binaries are real,
+// instantiate, report the expected ABI version and the expected analysis feature mask, and
+// still contain SIMD128 opcodes. Exits non-zero with every problem found.
+
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ABI_VERSION_RE = /export const ABI_VERSION\s*=\s*(\d+)\s*;/;
+const WASM = { "wasm/rg_wasm.wasm": 0, "wasm/rg_analysis.wasm": 7 }; // expected rg_analysis_features()
+const REQUIRED = ["package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "RUZSTD_LICENSE", "host/abi.js", ...Object.keys(WASM)];
+const FORBIDDEN = /(^|\/)(tests?|demos?|fixtures?|node_modules|\.git)(\/|$)|\.(tiff?|map|test\.m?js)$|(^|\/)\.env/;
+
+export async function verifyTarball(tgz) {
+  const problems = [];
+  const fail = (m) => problems.push(m);
+  const listing = execFileSync("tar", ["-tzf", tgz], { encoding: "utf8", maxBuffer: 1 << 26 }).split("\n").filter(Boolean);
+  for (const e of listing) {
+    if (!e.startsWith("package/") || e.split("/").includes("..") || e.startsWith("/")) fail(`unsafe archive entry: ${e}`);
+  }
+  if (problems.length) return problems;
+
+  const dir = mkdtempSync(join(tmpdir(), "rg-verify-"));
+  try {
+    execFileSync("tar", ["-xzf", tgz, "-C", dir]);
+    const root = join(dir, "package");
+    const files = walk(root).sort();
+
+    for (const f of REQUIRED) if (!files.includes(f)) fail(`missing required file: ${f}`);
+    for (const f of files) {
+      if (FORBIDDEN.test(f)) fail(`forbidden file in tarball: ${f}`);
+      if (f.startsWith("wasm/") && !(f in WASM)) fail(`unexpected file in wasm/: ${f}`);
+    }
+
+    let pkg = null;
+    try { pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); } catch { fail("package.json missing or not JSON"); }
+    if (pkg) {
+      for (const k of ["dependencies", "peerDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies"]) {
+        const v = pkg[k];
+        if (v && (Array.isArray(v) ? v.length : Object.keys(v).length)) fail(`package.json has non-empty ${k}`);
+      }
+      if (pkg.license !== "MIT") fail(`license is ${pkg.license}, expected MIT`);
+      if (!/moradology\/rastergeist/.test(JSON.stringify(pkg.repository ?? {}))) fail("repository missing/incorrect");
+    }
+
+    // Shipped JS must be pristine: no Pages cache-busting query strings on relative imports.
+    for (const f of files) {
+      if (!/\.(m?js|d\.ts)$/.test(f)) continue;
+      if (/\b(?:from|import)\s*\(?\s*["']\.{1,2}\/[^"']*\?v=/.test(readFileSync(join(root, f), "utf8"))) fail(`cache-busted import in ${f}`);
+    }
+
+    let abi = null;
+    try { abi = Number(ABI_VERSION_RE.exec(readFileSync(join(root, "host/abi.js"), "utf8"))?.[1]); } catch { /* reported above */ }
+    if (!Number.isInteger(abi)) fail("could not read ABI_VERSION from host/abi.js");
+
+    const simd = fileURLToPath(new URL("./verify_simd.py", import.meta.url));
+    for (const [rel, expectedFeatures] of Object.entries(WASM)) {
+      if (!files.includes(rel)) continue;
+      const path = join(root, rel);
+      const bytes = readFileSync(path);
+      if (bytes.length < 8 || bytes.readUInt32BE(0) !== 0x0061736d) { fail(`${rel}: empty or not a WebAssembly binary`); continue; }
+      let ex;
+      try {
+        ({ instance: { exports: ex } } = await WebAssembly.instantiate(bytes, {}));
+      } catch (e) { fail(`${rel}: does not instantiate: ${e.message}`); continue; }
+      const got = typeof ex.rg_abi_version === "function" ? ex.rg_abi_version() : undefined;
+      if (got !== abi) fail(`${rel}: rg_abi_version() = ${got}, expected ${abi}`);
+      const features = ex.rg_analysis_features?.() ?? 0;
+      if (features !== expectedFeatures) fail(`${rel}: rg_analysis_features() = ${features}, expected ${expectedFeatures} (swapped or wrong build?)`);
+      try {
+        execFileSync("python3", ["-I", simd, path], { stdio: "pipe" });
+      } catch (e) { fail(`${rel}: SIMD128 check failed: ${String(e.stderr || e.message).trim().split("\n").pop()}`); }
+    }
+    return problems;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function walk(root, rel = "") {
+  return readdirSync(join(root, rel)).flatMap((n) => {
+    const r = rel ? `${rel}/${n}` : n;
+    return statSync(join(root, r)).isDirectory() ? walk(root, r) : [r];
+  });
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const tgz = process.argv[2];
+  if (!tgz || process.argv.length > 3) { console.error("usage: verify-npm-tarball.mjs <file.tgz>"); process.exit(2); }
+  const problems = await verifyTarball(tgz).catch((e) => [`verification crashed: ${e.message}`]);
+  if (problems.length) {
+    console.error(`FAIL ${tgz}`);
+    for (const p of problems) console.error(`  - ${p}`);
+    process.exit(1);
+  }
+  console.log(`OK ${tgz}`);
+}

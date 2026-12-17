@@ -51,6 +51,7 @@ cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/ho
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/mosaic_limits.js js/stac/mosaic_limits.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp "${PROFILES[@]}" dist/wasm/
+cp LICENSE dist/LICENSE
 cp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)

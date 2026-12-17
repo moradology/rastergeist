@@ -1,72 +1,14 @@
 // Type declarations for the Rastergeist embeddable ES module (`rastergeist.js`).
 
-// ----- Expression builder (re-exported from ./host/expr.js) -----
+// ----- Expression builder (canonical declarations live in ./host/expr.d.ts) -----
 
-export declare class ExprRef {
-
-  readonly id: number;
-  add(other: ExprRef | number): ExprRef;
-  sub(other: ExprRef | number): ExprRef;
-  mul(other: ExprRef | number): ExprRef;
-  div(other: ExprRef | number): ExprRef;
-  gt(other: ExprRef | number): ExprRef;
-  lt(other: ExprRef | number): ExprRef;
-  abs(): ExprRef;
-  sqrt(): ExprRef;
-  log10(): ExprRef;
-  clamp(lo: number, hi: number): ExprRef;
-  coalesce(other: ExprRef | number): ExprRef;
-  focalMean(window: number): ExprRef;
-  focalMin(window: number): ExprRef;
-  focalMax(window: number): ExprRef;
-  focalStd(window: number): ExprRef;
-  slope(): ExprRef;
-  aspect(): ExprRef;
-  tri(): ExprRef;
-  tpi(window: number): ExprRef;
-  roughness(): ExprRef;
-  lee(window: number, looks: number): ExprRef;
-  gammaMap(window: number, looks: number): ExprRef;
-}
-
-export declare class ExprBuilder {
-  nodes: unknown[][];
-  band(inputIdx: number, scale?: number, addOffset?: number): ExprRef;
-  const(val: number): ExprRef;
-  add(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  sub(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  mul(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  div(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  abs(x: ExprRef | number): ExprRef;
-  sqrt(x: ExprRef | number): ExprRef;
-  log10(x: ExprRef | number): ExprRef;
-  clamp(x: ExprRef | number, lo: number, hi: number): ExprRef;
-  gt(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  lt(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  where(cond: ExprRef | number, thenV: ExprRef | number, elseV: ExprRef | number): ExprRef;
-  coalesce(a: ExprRef | number, b: ExprRef | number): ExprRef;
-  isValid(x: ExprRef | number): ExprRef;
-  focalMean(x: ExprRef | number, window: number): ExprRef;
-  focalMin(x: ExprRef | number, window: number): ExprRef;
-  focalMax(x: ExprRef | number, window: number): ExprRef;
-  focalStd(x: ExprRef | number, window: number): ExprRef;
-  slope(x: ExprRef | number): ExprRef;
-  aspect(x: ExprRef | number): ExprRef;
-  tri(x: ExprRef | number): ExprRef;
-  tpi(x: ExprRef | number, window: number): ExprRef;
-  roughness(x: ExprRef | number): ExprRef;
-  lee(x: ExprRef | number, window: number, looks: number): ExprRef;
-  gammaMap(x: ExprRef | number, window: number, looks: number): ExprRef;
-  /** Encode all nodes into Rastergeist's compact little-endian binary IR. */
-  encode(): Uint8Array;
-}
+import type { FormulaBinding } from "./host/expr.js";
+export { ExprBuilder, ExprRef, compileFormula } from "./host/expr.js";
+export type { FormulaBinding, Operand } from "./host/expr.js";
 
 /** Band binding: a bare input index, or an index with linear scale/offset. */
-export type BandSpec = number | { idx: number; scale?: number; addOffset?: number };
+export type BandSpec = number | FormulaBinding;
 export type FormulaEnv = Record<string, BandSpec>;
-
-/** Compile e.g. `(nir - red) / (nir + red)` into binary IR. Throws on syntax/unknown-band errors. */
-export declare function compileFormula(src: string, env: FormulaEnv): Uint8Array;
 
 /** Adaptive wheel-zoom submit delay in ms (re-exported from ./host/wheel.js). */
 export declare function wheelMotion(gapMs: number, deltaHistory?: number[]): "notch" | "continuous";

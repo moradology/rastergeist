@@ -1,0 +1,138 @@
+name: Release (npm)
+
+# Push a `v<version>` tag (matching js/package.json and a CHANGELOG.md entry) to publish.
+# The tarball is built, packed and verified once; the publish job uploads that exact .tgz.
+#
+# One-time maintainer setup: bootstrap-publish 0.1.0 manually (npm 2FA), then on npmjs.com configure
+# a Trusted Publisher for `rastergeist` -> repo moradology/rastergeist, workflow `release.yml`,
+# environment `npm`. No long-lived npm token is used.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      npm_tag: ${{ steps.v.outputs.npm_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $TAG"; exit 1; }
+          VERSION="${TAG#v}"
+          PKG=$(node -p 'require("./js/package.json").version')
+          CARGO=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' Cargo.toml | head -1)
+          [[ "$PKG" == "$VERSION" ]] || { echo "js/package.json is $PKG, tag is $VERSION"; exit 1; }
+          [[ "$CARGO" == "$VERSION" ]] || { echo "Cargo.toml workspace version is $CARGO, tag is $VERSION"; exit 1; }
+          grep -qE "^## \[$VERSION\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$VERSION] entry"; exit 1; }
+          # Releases come from main only.
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then echo "npm_tag=next" >> "$GITHUB_OUTPUT"; else echo "npm_tag=latest" >> "$GITHUB_OUTPUT"; fi
+
+  build:
+    name: Build, pack and verify tarball
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Pack and verify tarball
+        run: ./scripts/pack-npm.sh --out "$RUNNER_TEMP/npm"
+      - name: Checksum
+        working-directory: ${{ runner.temp }}/npm
+        run: sha256sum rastergeist-*.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: |
+            ${{ runner.temp }}/npm/rastergeist-*.tgz
+            ${{ runner.temp }}/npm/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish to npm
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC); only this job gets it
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: npm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish the verified tarball
+        working-directory: npm
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          NPM_TAG: ${{ needs.check.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          # Trusted publishing needs npm >= 11.5.1.
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); if (a<11||(a===11&&(b<5||(b===5&&c<1)))) { console.error("npm too old: "+process.argv[1]); process.exit(1) }' "$(npm -v)"
+          npm publish "./rastergeist-${VERSION}.tgz" --access public --provenance --tag "$NPM_TAG"
+
+  github-release:
+    name: GitHub Release
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: npm
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd npm && sha256sum -c SHA256SUMS)
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          PRE=(); [[ "$VERSION" == *-* ]] && PRE=(--prerelease)
+          gh release create "$TAG" "npm/rastergeist-${VERSION}.tgz" npm/SHA256SUMS \
+            --title "rastergeist $VERSION" --notes-file notes.md --verify-tag "${PRE[@]}"
