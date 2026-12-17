@@ -981,7 +981,7 @@ export class RastergeistClient {
     }
     const want = capabilityFlags(e.masks), got = m.capabilities ?? {};
     for (const k of Object.keys(want)) {
-      if (got[k] !== want[k]) return `capability ${k} ${got[k]}, expected ${want[k]}`;
+      if ((got[k] === true) !== want[k]) return `capability ${k} ${got[k]}, expected ${want[k]}`;
     }
     return null;
   }
