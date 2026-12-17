@@ -6,7 +6,7 @@
 import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
 import { PixelRenderer, pixelBoundsRegion } from "./gl/pixel_view.js";
-import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader } from "./fetch_timing.mjs";
+import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, overviewView, rectsMeet } from "./gl/coverage.js";
@@ -24,7 +24,7 @@ import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { RequestAgent } from "./request_broker.js";
-import { diagnosticUrl, redactText, redactUrl } from "./redact.js";
+import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, redactUrl, requestErrorFor } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
 
@@ -92,6 +92,35 @@ function requestKind(id) {
 function decoderAuth(id, url) {
   const route = requestAgent?.route(url, requestKind(id));
   return route ? { routeId: route.id, kind: requestKind(id) } : undefined;
+}
+/** The `http` policy of the configured route (public or protected) owning a read, or undefined. */
+function decoderHttp(id, url) {
+  return requestAgent?.anyRoute(url, requestKind(id))?.http ?? undefined;
+}
+let requestSerial = 0;
+/**
+ * The render a read is issued for: captured when a fetch starts (or a decoder read is dispatched),
+ * so a late failure is attributed to its own render and dropped by the client/layer filter once
+ * a newer render superseded it.
+ */
+function requestStamp() {
+  return { viewportId: current?.viewportId, qid: current?.qid };
+}
+/**
+ * Report a failed read as a redacted, typed `RequestError` to the client. `fields` come from
+ * `requestErrorFor` (here or in a decode worker); the planner stamps the identity of the read
+ * and `stamp` (from `requestStamp()` at issue time) names the render it belongs to.
+ * Never called for stale reads or speculative fetches.
+ */
+function reportRequestError(fields, { url, kind, method = "GET", protectedRead = false, stamp }) {
+  if (!fields) return;
+  let origin;
+  try { origin = new URL(url, self.location.href).origin; } catch {}
+  const error = { ...fields, requestId: `rq${++requestSerial}`, kind: fields.kind ?? kind,
+    method: fields.method ?? method, sourceRef: diagnosticUrl(url, protectedRead ? "protected" : "public") };
+  if (origin) error.origin = origin;
+  if (stamp?.qid !== undefined) error.queryId = stamp.qid;
+  self.postMessage({ type: "requestError", viewportId: stamp?.viewportId, error });
 }
 const ZARRISH = /\.zarr\/?$|\/zarr\.json$/i;
 
@@ -1296,6 +1325,9 @@ function configureDecoders() {
           else {
             abi.fetchFail(id,redactMessage(m.cause));
             abi.remoteCancelled({...m, freed:0});
+            // Stale generations never reach here (the pool fences them): forward the typed cause.
+            reportRequestError(m.diagnostic, { url: route.url, kind: requestKind(route.source), stamp: route.stamp,
+              protectedRead: sourceMeta.get(sourceOwner(route.source))?.access === "protected" || Boolean(requestAgent?.route(route.url, requestKind(route.source))) });
           }
           break;
       }
@@ -1899,8 +1931,10 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
             revision: sourceMeta.get(owner)?.revision ?? null,
             scope: l2Scope(sourceMeta.get(owner)),
             auth: decoderAuth(rec.source, fetchUrl(rec.source)),
+            http: decoderHttp(rec.source, fetchUrl(rec.source)),
             bypassL2: cacheOffSources.has(owner),
             onHttpGet,
+            stamp: requestStamp(),
             measure: true,
             ...fetchTimeouts,
           });
@@ -2310,6 +2344,7 @@ self.onmessage = async (ev) => {
       scope = { scopeId: msg.scope.scopeId, generation: msg.scope.generation ?? 1, routes: msg.scope.routes ?? [] };
       requestAgent?.close();
       requestAgent = new RequestAgent({ scope: msg.scope, port: msg.requestPort ?? null, workerGen: msg.workerGen ?? 1 });
+      requestAgent.broadcast = (m) => decodePool?.broadcast(m);
     }
     diskCacheOptions = {
       diskCache: msg.diskCache ?? "off",
@@ -3605,9 +3640,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         revision,
         scope: l2Scope(meta),
         auth: decoderAuth(rec.source, url),
+        http: decoderHttp(rec.source, url),
         noStore: cold || msg.noStore,
         bypassL2,
         onHttpGet,
+        stamp: requestStamp(),
         measure,
         ...fetchTimeouts,
       });
@@ -3728,6 +3765,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground", { mode, bypassL2 = false, onHttpGet = null } = {}) {
   const handle = abi.handle;
   const url = fetchUrl(sourceId);
+  const stamp = requestStamp();
   const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
@@ -3744,6 +3782,11 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   let writer = null;
   let diag = "[protected]";
   const transfer = { measure: measureNetwork };
+  // One logical read: at most MAX_ATTEMPTS physical attempts across refresh, throttle retries
+  // and suffix resume, with one retry count, wait allowance and refresh shared by the resume;
+  // `phase` tracks where a failure happened for `RequestError.phase`.
+  const budget = { used: 0, max: MAX_ATTEMPTS, transient: 0, waited: 0, refreshed: false };
+  let phase = "headers";
   try {
     const href = new URL(url, self.location.href);
     href.hash = "";
@@ -3756,6 +3799,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const kind = requestKind(sourceId);
     // A protected route owns this read: it is signed, never redirected and 401/403-intercepted.
     const authRoute = requestAgent?.route(href.href, kind) ?? null;
+    // Any configured route (public or protected) carries the `http` policy; unrouted reads keep
+    // their single attempt and compatible range handling.
+    const policyRoute = authRoute ?? requestAgent?.anyRoute(href.href, kind) ?? null;
+    const policy = policyRoute?.http ?? null;
     const isProtected = meta?.access === "protected" || Boolean(authRoute);
     diag = diagnosticUrl(url, isProtected ? "protected" : meta?.access);
     if (isVirtual) {
@@ -3841,36 +3888,54 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     // Keep the validator-aware L2 policy independent of the browser cache.
     const bypassHttpCache = !head || noStore || isProtected;
     const parentUrl = kind === "child" ? redactUrl(fetchUrl(sourceOwner(sourceId))) : undefined;
-    const request = (headers, reason = "initial") => authRoute
-      ? requestAgent.fetch(authRoute, {
+    // Only foreground reads of a configured route retry a 429/503.
+    const timed = (p) => deadline(p, headerMs, "headers", diag, expire);
+    const request = (headers, reason = "initial") => policyRoute
+      ? requestAgent.fetch(policyRoute, {
         kind, url: href.href, parentUrl, method: head ? "HEAD" : "GET", mode: whole ? "whole" : head ? "head" : "range",
         range: headers.Range, ifMatch: headers["If-Match"], reason,
       }, {
         fetch: (target, init) => fetch(target, init),
         engineHeaders: headers,
-        init: fetchClass === "speculative" ? { priority: "low" } : {},
+        init: authRoute
+          ? (fetchClass === "speculative" ? { priority: "low" } : {})
+          : { ...(fetchClass === "speculative" ? { priority: "low" } : {}),
+            cache: bypassHttpCache ? "no-store" : "default", ...(isVirtual ? { redirect: "error" } : {}) },
         signal: ctrl.signal,
         fetchId,
+        http: fetchClass === "speculative" ? null : policy,
+        budget,
+        // Backoff, provider and discarded attempts say nothing about the network's speed.
+        onDiscard: () => { transfer.measure = false; },
+        attemptTimeout: timed,
       })
-      : fetch(href, {
+      : (budget.used++, timed(fetch(href, {
         method: head ? "HEAD" : "GET",
         ...(fetchClass === "speculative" ? { priority: "low" } : {}),
         headers,
         cache: bypassHttpCache ? "no-store" : "default",
         ...(isVirtual ? { redirect: "error" } : {}),
         signal: ctrl.signal,
-      });
+      })));
     const last = offset + len - 1n;
-    const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator,
-      href.origin === self.location.origin));
+    const sameOriginMatch = href.origin === self.location.origin || Boolean(policy?.crossOriginIfMatch);
+    const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator, sameOriginMatch));
     ticket = timings.track(href.href, started, performance.now());
-    const resp = await deadline(pending, headerMs, "headers", diag, expire);
+    const resp = await pending;
     if (ctrl.signal.aborted) return;
     const headersAt = performance.now();
+    // A readable 401/403/429/503 is classified before any header is parsed, the L2 cache is
+    // touched or the engine hears of it: never a replaced object or a stale header pack.
+    const denied = classifyResponse(resp, budget.used,
+      parseRetryAfter(resp.headers?.get?.("Retry-After") ?? null));
+    if (denied) {
+      try { await resp.body?.cancel(); } catch {}
+      throw denied;
+    }
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceOwner(sourceId), fetchId);
-    const headers = responseHeaders(resp, fetchId, offset, last, { strictRange: isVirtual });
+    const headers = responseHeaders(resp, fetchId, offset, last, { strictRange: isVirtual || policy?.rangeMode === "strict" });
     if (l2?.partition && meta && !head) {
       // A live network read in this scope pins (or unpins) the object for partitioned L2 reads.
       const pinned = byteCache.pin({ scope: l2, revision, validator: headers.validator, completeLength: headers.completeLength });
@@ -3896,7 +3961,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       cause = whole ? "Whole object rejected: " + err.message : resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
         : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : err.message || "Range response rejected";
-      throw Error("Range response rejected");
+      const rangeCode = resp.status === 200 ? "range-ignored" : resp.status === 416 ? "range-unavailable"
+        : resp.status === 206 ? "range-invalid" : "http";
+      throw new RequestHttpError(rangeCode, { status: resp.status, phase: "headers", attempt: budget.used,
+        message: "Range response rejected" });
     }
 
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
@@ -3934,8 +4002,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       read: reader => deadline(reader.read(), idleMs, "body", diag, expire),
       resume(suffix) {
         transfer.measure = false;
+        phase = "resume";
         onHttpGet?.();
-        return deadline(request(suffix, "resume"), headerMs, "headers", diag, expire);
+        return request(suffix, "resume");
       },
       changed: meta => {
         writer?.abort();
@@ -3945,6 +4014,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       },
     });
     ctrl.streaming = true;
+    if (phase !== "resume") phase = "body";
     const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
     while (!stale()) {
       if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
@@ -4048,6 +4118,11 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
     else if (err?.name === "TypeError") cause = `network or CORS error: ${err.message}`;
     else cause ||= err?.message ?? String(err);
+    if (fetchClass !== "speculative") {
+      reportRequestError(requestErrorFor(timeout ?? err, { phase, kind: requestKind(sourceId),
+        method: len === 0n && mode !== "whole" ? "HEAD" : "GET", attempt: budget.used || 1 }),
+      { url, kind: requestKind(sourceId), method: len === 0n && mode !== "whole" ? "HEAD" : "GET", protectedRead: diag === "[protected]", stamp });
+    }
     ctrl.abort();
     failFetch(fetchId, `${diag}: ${redactMessage(cause)}`);
     current.pump?.();

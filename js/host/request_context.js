@@ -36,11 +36,23 @@
 // Callbacks run on this (the caller's) thread: worker trees reach them through a MessagePort
 // broker (`openBroker`), and requests on routes without `transformRequest` need no round trip.
 //
+// HTTP policy (`http`, every route). Configured routes retry a transient 429/503 on a foreground
+// GET/HEAD at most `maxTransientRetries` (default 2) times, honoring a visible `Retry-After`
+// (seconds or HTTP-date) or else capped exponential backoff with full jitter, within `maxWaitMs`
+// (default 8000) of total waiting: a longer `Retry-After` fails the read with `retryAfterMs`
+// instead of being shortened. Every 429/503 (retried or not) also opens a cooldown shared by every
+// read of that (scope, origin): caller-thread reads, every attached planner and its decoders. One logical read spends at most 4 physical attempts across auth refresh,
+// throttle retries and suffix resume. `rangeMode: "strict"` (the default of protected routes)
+// requires a `Content-Range` on every 206; unconfigured reads stay single-attempt and
+// "compatible". `crossOriginIfMatch` opts into sending a strong `If-Match` cross-origin where the
+// server's CORS preflight allows it.
+//
 // `close()` is decisive: new work is rejected, `signal` aborts, every bound resource tears down
 // (workers retired, GPU bands released, catalog/pack/footer caches cleared, MapLibre re-adds
 // suppressed) and `generation` advances so late replies and cache writes are fenced.
 
-import { hasCredentials, identityKey, logicalUrl } from "./redact.js";
+import { MAX_ATTEMPTS, OriginCooldowns, backoffMs, parseRetryAfter, sleepAbortable } from "./fetch_timing.mjs";
+import { RequestHttpError, hasCredentials, identityKey, logicalUrl, withNetwork } from "./redact.js";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ACCESS = ["public", "protected"];
@@ -87,6 +99,26 @@ export class RequestAuthError extends Error {
     this.name = "RequestAuthError";
     this.status = status;
   }
+}
+
+const RANGE_MODES = ["compatible", "strict"];
+
+/** Default HTTP policy of a configured route (`rangeMode` is strict for protected routes). */
+export function normalizeHttp(http, id, secure = true) {
+  if (http !== undefined && (http === null || typeof http !== "object" || Array.isArray(http))) {
+    throw new TypeError(`Route "${id}" http must be an object`);
+  }
+  const { maxTransientRetries = 2, maxWaitMs = 8000, rangeMode = "compatible",
+    crossOriginIfMatch = false } = http ?? {};
+  if (maxTransientRetries !== 0 && maxTransientRetries !== 1 && maxTransientRetries !== 2) {
+    throw new TypeError(`Route "${id}" http.maxTransientRetries must be 0, 1 or 2`);
+  }
+  if (typeof maxWaitMs !== "number" || !Number.isFinite(maxWaitMs) || maxWaitMs < 0) {
+    throw new TypeError(`Route "${id}" http.maxWaitMs must be a non-negative finite number`);
+  }
+  if (!RANGE_MODES.includes(rangeMode)) throw new TypeError(`Route "${id}" http.rangeMode must be "compatible" or "strict"`);
+  if (typeof crossOriginIfMatch !== "boolean") throw new TypeError(`Route "${id}" http.crossOriginIfMatch must be a boolean`);
+  return Object.freeze({ maxTransientRetries, maxWaitMs, rangeMode, crossOriginIfMatch });
 }
 
 /** True for errors that must stop discovery outright (no fallback backend, no retry). */
@@ -176,7 +208,7 @@ function normalizeRouteSpecs(routes = []) {
   return routes.map((route, i) => {
     if (!route || typeof route !== "object") throw new TypeError(`Route ${i} must be an object`);
     const { id, match, origin, pathPrefix, kinds, access = "protected", cachePartition, credentials,
-      headers, transformRequest, refresh, refreshScope = "route", prefetch } = route;
+      headers, transformRequest, refresh, refreshScope = "route", prefetch, http } = route;
     if (typeof id !== "string" || !ID.test(id) || id === "signed" || id === "public") {
       throw new TypeError(`Route ${i} needs an opaque \`id\` (1-128 of [A-Za-z0-9._:-]; "signed" and "public" are reserved)`);
     }
@@ -223,6 +255,7 @@ function normalizeRouteSpecs(routes = []) {
       refreshScope,
       // Speculative prefetch would spend a grant (or a requester-pays bill) on guesses.
       prefetch: prefetch ?? !secure,
+      http: normalizeHttp(http, id, secure),
     });
     return { wire, headers: routeHeaders, transformRequest, refresh };
   });
@@ -381,29 +414,79 @@ async function requestBody(request) {
 }
 
 /**
- * Run one protected request: prepare (sign) it, fetch it without following redirects, and
- * intercept a readable 401/403 before anything downstream sees headers or bytes. Each request
- * replays at most once, after its route's shared refresh approved it.
+ * Run one request on a configured route: prepare (sign) it, fetch it, and classify a readable
+ * 401/403/429/503 before anything downstream sees headers or bytes. A protected route (`secure`)
+ * never follows redirects and replays a 401/403 at most once, after its route's shared refresh
+ * approved it. With an `http` policy, a 429/503 on a GET/HEAD is retried (see the module header);
+ * every physical attempt, throttle retry, millisecond of waiting and the one refresh are charged to
+ * `budget` (shared with suffix resumes), and `transformRequest` re-runs after each sleep. Failures reject with `RequestAuthError` / `RequestHttpError`.
  *
  * @param {{ request: object, engineHeaders?: Record<string,string>, init?: RequestInit,
- *   prepare: (r: object) => Promise<{ url: string, headers: Record<string,string>|null,
+ *   prepare?: (r: object) => Promise<{ url: string, headers: Record<string,string>|null,
  *     credentials: RequestCredentials, expiresAtMs: number|null, gen: string }>,
- *   refresh: (r: object, status: 401|403, prepared: object, evidence: boolean) => Promise<"retry"|"deny">,
- *   fetch: (url: string, init: RequestInit) => Promise<Response>, signal?: AbortSignal }} o
+ *   refresh?: (r: object, status: 401|403, prepared: object, evidence: boolean) => Promise<"retry"|"deny">,
+ *   fetch: (url: string, init: RequestInit) => Promise<Response>, signal?: AbortSignal,
+ *   secure?: boolean, http?: object|null,
+ *   budget?: { used: number, max: number, transient?: number, waited?: number, refreshed?: boolean },
+ *   cooldowns?: OriginCooldowns|null, onDiscard?: (why: string) => void,
+ *   attemptTimeout?: (p: Promise<Response>) => Promise<Response>,
+ *   sleep?: Function, now?: () => number, rng?: () => number }} o
  */
-export async function authorizedFetch({ request, engineHeaders = {}, init = {}, prepare, refresh, fetch, signal }) {
+export async function authorizedFetch({
+  request, engineHeaders = {}, init = {}, prepare, refresh, fetch, signal, secure = true, http = null,
+  budget = null, cooldowns = null, onDiscard = null, attemptTimeout = null,
+  sleep = sleepAbortable, now = Date.now, rng = Math.random,
+}) {
   const method = request.method ?? "GET";
   // A POST replays only for read-only STAC searches; everything else here is GET/HEAD.
   const replayable = (method !== "POST" || request.kind === "stac-search") &&
     (init.body === undefined || init.body === null || typeof init.body === "string");
+  // One logical read (initial request + suffix resume) shares attempts, throttle retries, waiting
+  // and its single refresh: a resume never starts a fresh retry or wait allowance.
+  const spent = budget ?? { used: 0, max: MAX_ATTEMPTS };
+  spent.transient ??= 0;
+  spent.waited ??= 0;
+  spent.refreshed ??= false;
+  const throttleable = Boolean(http) && http.maxTransientRetries > 0 && (method === "GET" || method === "HEAD");
+  let origin = "";
+  try { origin = new URL(request.url).origin; } catch {}
   let attempt = request.attempt ?? 0;
   let reason = request.reason ?? "initial";
+  // Wall-clock time up to which this read's waiting is already charged (its own throttle sleep).
+  let paidUntil = -Infinity;
+  const failure = (status, retryAfterMs) => new RequestHttpError(status === 429 ? "rate-limited" : "unavailable",
+    { status, retryAfterMs, attempt: spent.used });
   for (;;) {
     signal?.throwIfAborted();
+    // Another read of this origin was told to back off: wait it out instead of piling on, and
+    // recheck after every wake (a concurrent 429/503 may have extended it meanwhile).
+    while (throttleable && cooldowns) {
+      const cooling = cooldowns.remaining(origin);
+      if (!(cooling.ms > 0)) break;
+      const t = now();
+      const until = t + cooling.ms;
+      // Nothing past this read's own throttle sleep (timer skew): it already waited that out.
+      if (until <= paidUntil) break;
+      // Only the part past what this read already paid for is charged again.
+      const charge = until - Math.max(t, paidUntil);
+      if (spent.waited + charge > http.maxWaitMs) throw failure(cooling.status || 429, Math.ceil(cooling.ms));
+      await sleep(cooling.ms, signal);
+      spent.waited += charge;
+      paidUntil = Math.max(paidUntil, until);
+      signal?.throwIfAborted();
+    }
+    if (spent.used >= spent.max) {
+      const resume = reason === "resume";
+      throw new RequestHttpError(resume ? "truncated" : "http", { attempt: spent.used, phase: resume ? "resume" : "headers",
+        message: "request attempt budget exhausted" });
+    }
     const r = { ...request, method, attempt, reason };
-    const prepared = await abortable(prepare(r), signal);
+    const prepared = secure
+      ? await abortable(prepare(r), signal)
+      : { url: request.url, headers: null, credentials: undefined, expiresAtMs: null };
     signal?.throwIfAborted();
-    const response = await fetch(prepared.url, {
+    spent.used++;
+    let pending = fetch(prepared.url, secure ? {
       ...init,
       method,
       headers: { ...engineHeaders, ...(prepared.headers ?? {}) },
@@ -411,31 +494,63 @@ export async function authorizedFetch({ request, engineHeaders = {}, init = {}, 
       redirect: "error",
       cache: "no-store",
       ...(signal ? { signal } : {}),
-    });
-    if (response.redirected || response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-      await cancelBody(response);
-      throw new RequestRejectedError("redirect", "Request rejected: protected requests never follow redirects");
-    }
-    if (response.url) {
-      let landed = null;
-      try { landed = new URL(response.url); } catch {}
-      const sent = new URL(prepared.url);
-      if (landed && (landed.origin !== sent.origin || landed.pathname !== sent.pathname)) {
+    } : { ...init, method, headers: engineHeaders, ...(signal ? { signal } : {}) });
+    if (attemptTimeout) pending = attemptTimeout(pending);
+    const response = await pending;
+    if (secure) {
+      if (response.redirected || response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
         await cancelBody(response);
         throw new RequestRejectedError("redirect", "Request rejected: protected requests never follow redirects");
       }
+      if (response.url) {
+        let landed = null;
+        try { landed = new URL(response.url); } catch {}
+        const sent = new URL(prepared.url);
+        if (landed && (landed.origin !== sent.origin || landed.pathname !== sent.pathname)) {
+          await cancelBody(response);
+          throw new RequestRejectedError("redirect", "Request rejected: protected requests never follow redirects");
+        }
+      }
     }
-    if (response.status !== 401 && response.status !== 403) return response;
     const status = response.status;
+    if (status === 429 || status === 503) {
+      // Classified before any header is parsed or cached: never a validator change.
+      await cancelBody(response);
+      const asked = parseRetryAfter(response.headers?.get?.("Retry-After") ?? null, now());
+      const remaining = throttleable ? http.maxWaitMs - spent.waited : 0;
+      // A server-requested delay is never shortened: wait it out or fail with it. Without one,
+      // an exhausted wait budget fails instead of spinning zero-delay retries.
+      const retry = throttleable && replayable && spent.transient < http.maxTransientRetries &&
+        spent.used < spent.max && (asked != null ? asked <= remaining : remaining > 0);
+      const delay = asked ?? backoffMs(spent.transient, rng, retry ? remaining : undefined);
+      const until = now() + delay;
+      // Every 429/503 tells this origin's other reads to back off, whether or not this one retries.
+      cooldowns?.note(origin, until, status);
+      if (!retry) throw failure(status, asked ?? undefined);
+      onDiscard?.("throttle");
+      await sleep(delay, signal);
+      spent.waited += delay;
+      paidUntil = Math.max(paidUntil, until);
+      spent.transient++;
+      attempt++;
+      reason = "retry";
+      continue;
+    }
+    if (status !== 401 && status !== 403) return response;
     // Nothing of a rejected response is read: it may echo the credential.
     await cancelBody(response);
-    if (attempt > (request.attempt ?? 0) || !replayable) throw new RequestAuthError(status);
+    if (!secure) throw new RequestHttpError(status === 401 ? "unauthorized" : "forbidden", { status, attempt: spent.used });
+    if (spent.refreshed || !replayable || spent.used >= spent.max) {
+      throw Object.assign(new RequestAuthError(status), { attempt: spent.used });
+    }
     const evidence = status === 401 ||
       (prepared.expiresAtMs != null && prepared.expiresAtMs <= Date.now() + EXPIRY_SKEW_MS);
     // Waiters share one refresh; a cancelled waiter leaves it at once, the others keep waiting.
+    onDiscard?.("refresh");
     const verdict = await abortable(refresh(r, status, prepared, evidence), signal);
     signal?.throwIfAborted();
-    if (verdict !== "retry") throw new RequestAuthError(status);
+    if (verdict !== "retry") throw Object.assign(new RequestAuthError(status), { attempt: spent.used });
+    spent.refreshed = true;
     attempt++;
     reason = "refresh";
   }
@@ -506,13 +621,19 @@ export function createRequestContext(options = {}) {
   }]));
   const refreshes = new Map();
   const brokers = new Set();
+  // Shared by every caller-thread read (STAC search, GeoParquet, header packs) of this scope and,
+  // through the brokers, by every planner (and its decoder lanes) attached to it.
+  const cooldowns = new OriginCooldowns();
   let generation = 1;
   let closed = false;
   let closing = null;
+  let requestSerial = 0;
 
   const genOf = (st, url) => st.spec.wire.refreshScope === "object"
     ? `${st.gen}.${st.objectGens.get(objectKey(url)) ?? 0}` : `${st.gen}`;
-  const broadcast = (msg) => { for (const b of brokers) b.post(msg); };
+  const broadcast = (msg, except = null) => { for (const b of brokers) if (b !== except) b.post(msg); };
+  const cooldownMsg = (origin, until, status) => ({ type: "cooldown", origin, until, status });
+  cooldowns.onNote = (origin, until, status) => broadcast(cooldownMsg(origin, until, status));
   const routeState = (st) => ({ type: "routeState", routeId: st.spec.wire.id, headers: st.headers, gen: st.gen,
     expiresAtMs: st.expiresAtMs });
 
@@ -669,9 +790,10 @@ export function createRequestContext(options = {}) {
         const raw = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url ?? input);
         let href;
         try { href = parseHref(raw).href; } catch { return fetchImpl(input, init); }
-        const route = routeFor(href, kind);
+        const route = findRoute(routes, href, kind);
         if (!route) return fetchImpl(input, init);
         const gen = generation;
+        const secure = route.access === "protected";
         // Fetch `Request` inheritance: whatever `init` leaves out comes from a `Request` input.
         const from = typeof Request === "function" && input instanceof Request ? input : null;
         const { headers: initHeaders, method: initMethod, body: initBody, signal: initSignal,
@@ -685,18 +807,28 @@ export function createRequestContext(options = {}) {
         const range = headerValue(engineHeaders, "Range");
         const request = { kind, url: href, method, mode: method === "POST" ? "json" : method === "HEAD" ? "head" : range ? "range" : "whole",
           range, ifMatch: headerValue(engineHeaders, "If-Match"), body: typeof body === "string" ? body : undefined };
-        const response = await authorizedFetch({
-          request, engineHeaders, init: { ...rest, ...(body !== undefined && body !== null ? { body } : {}) }, signal,
-          prepare: (r) => prepareOn(route, r, signal),
-          refresh: (r, status, prepared, evidence) => refreshOn(route, r, status, prepared.gen, evidence),
-          fetch: (url, opts) => fetchImpl(url, opts),
-        });
-        // A response completing after close() (e.g. from a fetch that ignored the signal) is dropped.
-        if (!context.isCurrent(gen)) {
-          await cancelBody(response);
-          throw new RequestContextClosedError();
+        try {
+          const response = await authorizedFetch({
+            request, engineHeaders,
+            init: { ...rest, ...(body !== undefined && body !== null ? { body } : {}) },
+            signal, secure, http: route.http, cooldowns,
+            ...(secure ? {
+              prepare: (r) => prepareOn(route, r, signal),
+              refresh: (r, status, prepared, evidence) => refreshOn(route, r, status, prepared.gen, evidence),
+            } : {}),
+            fetch: (url, opts) => fetchImpl(url, opts),
+          });
+          // A response completing after close() (e.g. from a fetch that ignored the signal) is dropped.
+          if (!context.isCurrent(gen)) {
+            await cancelBody(response);
+            throw new RequestContextClosedError();
+          }
+          return response;
+        } catch (error) {
+          let origin;
+          try { origin = new URL(href).origin; } catch {}
+          throw withNetwork(error, { kind, method, phase: "headers", origin, requestId: `ct-${scopeId.slice(-8)}-${++requestSerial}` });
         }
-        return response;
       };
     },
     /**
@@ -721,9 +853,19 @@ export function createRequestContext(options = {}) {
         try { port1.close(); } catch {}
       };
       const off = context.onClose(close);
+      // A newly attached planner starts with the origin cooldowns this scope already knows.
+      for (const c of cooldowns.active()) post(cooldownMsg(c.origin, c.until, c.status));
       port1.onmessage = async ({ data: m }) => {
         if (!m || typeof m !== "object" || !open) return;
         const key = m.key;
+        if (m.type === "cooldown") {
+          // A planner (or one of its decoders) was throttled: pause this origin for caller-thread
+          // reads and every other attached planner (the sender already knows).
+          if (!key || key.scopeId !== scopeId || key.workerGen !== workerGen) return;
+          if (typeof m.origin !== "string" || !Number.isFinite(m.until) || (m.status !== 429 && m.status !== 503)) return;
+          if (cooldowns.note(m.origin, m.until, m.status, true)) broadcast(cooldownMsg(m.origin, m.until, m.status), broker);
+          return;
+        }
         if (m.type === "cancel") {
           pending.get(m.requestId)?.abort(new RequestRejectedError("cancelled", "Request cancelled"));
           pending.delete(m.requestId);

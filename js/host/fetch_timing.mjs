@@ -1,3 +1,5 @@
+import { RequestHttpError, classifyResponse } from "./redact.js";
+
 // A Range header is not exposed in PerformanceResourceTiming. Only attribute a
 // fetch if its synchronous issue window identifies exactly one resource entry.
 export function matchFetchTiming(entries, started, issued, sharedStart = false, sharedEnd = false) {
@@ -117,6 +119,15 @@ export function parseHttpDateSecs(raw) {
 
 /** Fields used by the same Rust range contract on both sides of dispatch. */
 export function responseHeaders(response, fetchId, start, end, { strictRange = false } = {}) {
+  try {
+    return parseResponseHeaders(response, fetchId, start, end, strictRange);
+  } catch (error) {
+    if (error?.name === "RequestHttpError") throw error;
+    throw new RequestHttpError("range-invalid", { status: response.status, message: error?.message });
+  }
+}
+
+function parseResponseHeaders(response, fetchId, start, end, strictRange) {
   const h = response.headers;
   const raw = h.get("Content-Range");
   const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(raw ?? "");
@@ -161,15 +172,27 @@ export function rangeReader(response, initial, signal, { read, resume, changed }
       retried = true;
       const next = await resume(rangeHeaders(cursor, initial.crEnd, initial.validator, true));
       signal.throwIfAborted();
+      // A 401/403/429/503 is never a validator change: classify it before reading any header.
+      const denied = classifyResponse(next, 2, parseRetryAfter(next.headers?.get?.("Retry-After") ?? null));
+      if (denied) {
+        try { await next.body?.cancel(); } catch {}
+        denied.phase = "resume";
+        throw denied;
+      }
       const h = responseHeaders(next, initial.fetchId, cursor, initial.crEnd);
       if (h.status === 412 || (h.status === 206 &&
           (h.validator !== initial.validator || h.completeLength !== initial.completeLength))) {
         changed(h);
-        throw new Error("source changed during range resume");
+        throw new RequestHttpError("source-changed", { status: h.status, phase: "resume", attempt: 2,
+          message: "source changed during range resume" });
       }
       if (h.status !== 206 || h.crStart !== cursor || h.crEnd !== initial.crEnd ||
-          (h.len != null && h.len !== h.crEnd - cursor + 1n))
-        throw new Error("invalid resumed Content-Range");
+          (h.len != null && h.len !== h.crEnd - cursor + 1n)) {
+        try { await next.body?.cancel(); } catch {}
+        const code = h.status === 200 ? "range-ignored" : h.status === 416 ? "range-unavailable" : "range-invalid";
+        throw new RequestHttpError(code, { status: h.status, phase: "resume", attempt: 2,
+          ...(code === "range-invalid" ? { message: "invalid resumed Content-Range" } : {}) });
+      }
       reader = next.body.getReader();
       part = await read(reader);
     }
@@ -192,4 +215,82 @@ export function wholeReader(response, maxBytes, read) {
     }
     return part;
   };
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Transient throttling (429/503): Retry-After, backoff and per-origin cooldowns
+// ---------------------------------------------------------------------------------------------
+
+/** Physical attempts one logical read may spend across auth refresh, throttle retries and resume. */
+export const MAX_ATTEMPTS = 4;
+const BACKOFF_BASE_MS = 250;
+const BACKOFF_CAP_MS = 4000;
+
+/**
+ * The delay (ms) a visible `Retry-After` asks for: delta-seconds or an HTTP-date. `null` when the
+ * header is hidden (CORS), missing or invalid; a date in the past is `0`.
+ */
+export function parseRetryAfter(raw, nowMs = Date.now()) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (/^\d{1,9}$/.test(s)) return Number(s) * 1000;
+  const secs = parseHttpDateSecs(s);
+  return secs == null ? null : Math.max(0, Number(secs) * 1000 - nowMs);
+}
+
+/** Capped exponential backoff with full jitter for the `n`th (0-based) transient retry. */
+export function backoffMs(n, rng = Math.random, capMs = BACKOFF_CAP_MS) {
+  return Math.floor(rng() * Math.min(Math.max(0, capMs), BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** n));
+}
+
+/** Sleep `ms`, rejecting with the signal's reason (and freeing the timer) as soon as it aborts. */
+export function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Shared per-origin cooldowns of one access scope. A 429/503 on an origin pauses every
+ * configured read of that origin (planner and decoders alike) without stalling other origins.
+ * `onNote(origin, untilMs, status)` fires when a cooldown is extended (not for `silent` notes).
+ */
+export class OriginCooldowns {
+  constructor(now = Date.now) {
+    this.now = now;
+    this.entries = new Map();
+    this.onNote = null;
+  }
+  note(origin, untilMs, status, silent = false) {
+    const prev = this.entries.get(origin);
+    if (prev && prev.until >= untilMs) return false;
+    this.entries.set(origin, { until: untilMs, status });
+    if (!silent) this.onNote?.(origin, untilMs, status);
+    return true;
+  }
+  /** `{ ms, status }` still to wait for `origin` (`ms` is 0 when it is not cooling down). */
+  remaining(origin) {
+    const entry = this.entries.get(origin);
+    if (!entry) return { ms: 0, status: 0 };
+    const ms = entry.until - this.now();
+    if (ms <= 0) { this.entries.delete(origin); return { ms: 0, status: 0 }; }
+    return { ms, status: entry.status };
+  }
+  /** `[{ origin, until, status }]` of every origin still cooling down (to seed a new peer). */
+  active() {
+    const t = this.now();
+    const out = [];
+    for (const [origin, { until, status }] of this.entries) {
+      if (until > t) out.push({ origin, until, status });
+      else this.entries.delete(origin);
+    }
+    return out;
+  }
+  clear() {
+    this.entries.clear();
+  }
 }

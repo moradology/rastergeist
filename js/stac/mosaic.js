@@ -783,16 +783,38 @@ export async function searchStac(endpoint, req, fetchImpl = fetch, opts = {}) {
         outer?.removeEventListener("abort", onAbort);
     }
 }
+function searchNetwork(method, status, error) {
+    const code = error instanceof TypeError ? "network-or-cors"
+        : status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 429 ? "rate-limited"
+            : status === 503 ? "unavailable" : "http";
+    const network = { name: "RequestError", code, requestId: `cat-stac-${++searchSerial}`, kind: "stac-search", phase: "headers",
+        method, attempt: 1, message: code === "network-or-cors" ? "network or CORS error: the request failed before a response was readable"
+            : `HTTP ${status}` };
+    if (status !== undefined && code !== "network-or-cors")
+        network.status = status;
+    return network;
+}
+let searchSerial = 0;
 async function postSearch(endpoint, req, fetchImpl, signal) {
-    const resp = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            Accept: "application/geo+json, application/json",
-        },
-        body: JSON.stringify(req),
-        ...(signal ? { signal } : {}),
-    });
+    let resp;
+    try {
+        resp = await fetchImpl(endpoint, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/geo+json, application/json",
+            },
+            body: JSON.stringify(req),
+            ...(signal ? { signal } : {}),
+        });
+    }
+    catch (error) {
+        // The scope's fetcher already attached a typed `network` to its own failures.
+        if (error instanceof TypeError && !error.network) {
+            error.network = searchNetwork("POST", undefined, error);
+        }
+        throw error;
+    }
     if (!resp.ok) {
         // Never surface the server's body: it can echo credentials, tokens or private item data.
         try {
@@ -801,7 +823,7 @@ async function postSearch(endpoint, req, fetchImpl, signal) {
         catch {
             // The body is discarded either way.
         }
-        throw new Error(`STAC search failed (HTTP ${resp.status})`);
+        throw Object.assign(new Error(`STAC search failed (HTTP ${resp.status})`), { network: searchNetwork("POST", resp.status) });
     }
     const payload = (await resp.json());
     if (!payload || !Array.isArray(payload.features)) {

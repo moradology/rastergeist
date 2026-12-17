@@ -394,6 +394,12 @@ export class DecodePool {
       if ((m.type === "strip" || m.type === "tee") && !m.jumbo) this.returnSlab(lane, m.slab);
     }
   }
+  /** Post an unsequenced control message (e.g. an origin `cooldown`) to every live lane. */
+  broadcast(message) {
+    for (const lane of this.lanes.values()) {
+      try { lane.port?.postMessage(message); } catch {}
+    }
+  }
   counters(plannerBudget, peakPlanner) {
     const ready = [...this.lanes.values()].filter((l) => l.ready);
     return {
@@ -492,7 +498,8 @@ export class DecodePool {
     if (!lane?.ready || rec.epoch !== this.epoch) throw new Error("inactive decode lane");
     for (const table of rec.tables)
       lane.port.postMessage({ type: "tables", epoch: rec.epoch, ...table }, [table.bytes]);
-    const { onHttpGet, ...fetchOptions } = options;
+    // `stamp` (the render this read is for) stays on the planner with the route.
+    const { onHttpGet, stamp, ...fetchOptions } = options;
     const desc = rec.blob.buffer;
     this.routes.set(rec.fetchId, {
       lane,
@@ -501,6 +508,7 @@ export class DecodePool {
       url: fetchOptions.url,
       cursor: new DataView(desc).getBigUint64(24, true),
       onHttpGet,
+      stamp,
       httpCounted: false,
     });
     lane.port.postMessage({ type: "fetch", fetchId: rec.fetchId, epoch: rec.epoch, desc, ...fetchOptions }, [

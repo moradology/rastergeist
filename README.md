@@ -7,6 +7,8 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 
 Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 response, including the full object size (`bytes start-end/total`). To enable conditional reads and one automatic resume after a disconnect, expose a strong `ETag` and allow `If-Match` in the CORS preflight. When only `Last-Modified` is available, the worker checks it on subsequent responses and stops on disconnect.
 
+See the [CORS deployment checklist](docs/cors.md) for S3, GCS, Azure/Planetary Computer and STAC gateways, the bounded `429`/`503` retry policy of a route (`http`) and the redacted `requestError` diagnostics.
+
 ## Highlights
 
 - **Push-incremental sub-block streaming:** Monotone row-watermark decoders (`Uncompressed`, streaming `DEFLATE` + TIFF Predictors 2 & 3, `Zstd`) start computing and emitting fragments *before* compressed tiles or HTTP responses finish downloading.

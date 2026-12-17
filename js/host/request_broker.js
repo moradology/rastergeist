@@ -12,6 +12,7 @@
 // (`decoderRequests`), handled by `RequestAgent.serveDecoder` outside the lane's serialized
 // strip queue, so a slow signer never blocks slab returns or cancellations.
 
+import { OriginCooldowns } from "./fetch_timing.mjs";
 import {
   PROVIDER_TIMEOUT_MS, RequestContextClosedError, RequestRejectedError, authorizedFetch, checkTarget, findRoute,
   objectKey, requestFields, rpcError,
@@ -35,6 +36,17 @@ export class RequestAgent {
     this.nextId = 1;
     this.pending = new Map();
     this.refreshes = new Map();
+    // One cooldown per origin of this scope, shared with every decoder lane (`broadcast`) and,
+    // through the broker, with the caller thread and every other planner of the scope.
+    this.cooldowns = new OriginCooldowns();
+    this.broadcast = null;
+    this.cooldowns.onNote = (origin, until, status) => {
+      this.broadcast?.({ type: "cooldown", origin, until, status });
+      if (this.closed || !this.port) return;
+      try {
+        this.port.postMessage({ type: "cooldown", key: { scopeId: this.scopeId, workerGen: this.workerGen }, origin, until, status });
+      } catch {}
+    };
     // Current static headers and credential generation per route (updated by the broker).
     this.state = new Map(this.routes.map((r) => [r.id, {
       headers: r.headers ?? null, gen: r.gen ?? 1, expiresAtMs: r.expiresAtMs ?? null, objectGens: new Map(),
@@ -52,6 +64,11 @@ export class RequestAgent {
     return route && route.access === "protected" ? route : null;
   }
 
+  /** The route (public or protected) owning `url` for `kind`: its `http` policy applies. */
+  anyRoute(url, kind) {
+    return findRoute(this.routes, url, kind);
+  }
+
   /** True when speculative reads may spend this URL's credentials (protected routes opt in). */
   allowsPrefetch(url) {
     const route = findRoute(this.routes, url, "raster");
@@ -62,6 +79,15 @@ export class RequestAgent {
     if (!m || typeof m !== "object") return;
     if (m.type === "routeState") {
       this.applyState(m);
+      return;
+    }
+    if (m.type === "cooldown") {
+      // Another reader of this scope was throttled: pause the origin here and in every lane,
+      // without echoing it back to the broker.
+      if (typeof m.origin === "string" && Number.isFinite(m.until) &&
+          this.cooldowns.note(m.origin, m.until, m.status, true)) {
+        this.broadcast?.({ type: "cooldown", origin: m.origin, until: m.until, status: m.status });
+      }
       return;
     }
     const entry = this.pending.get(m.requestId);
@@ -172,12 +198,20 @@ export class RequestAgent {
     });
   }
 
-  /** `authorizedFetch` for a planner-side read on `route`. */
-  fetch(route, request, { fetch, engineHeaders, init, signal, fetchId = 0 }) {
+  /**
+   * `authorizedFetch` for a planner-side read on `route` (protected or a public route with an
+   * `http` policy). `http` overrides the route's policy (null: never retry); `budget` is the
+   * logical read's shared attempt budget.
+   */
+  fetch(route, request, { fetch, engineHeaders, init, signal, fetchId = 0, http = route.http, budget, onDiscard, attemptTimeout }) {
+    const secure = route.access === "protected";
     return authorizedFetch({
-      request, engineHeaders, init, signal, fetch,
-      prepare: (r) => this.prepare(route, r, { signal, fetchId }),
-      refresh: (r, status, prepared, evidence) => this.refresh(route, r, status, prepared.gen, evidence, { signal, fetchId }),
+      request, engineHeaders, init, signal, fetch, secure, http, budget, onDiscard, attemptTimeout,
+      cooldowns: this.cooldowns,
+      ...(secure ? {
+        prepare: (r) => this.prepare(route, r, { signal, fetchId }),
+        refresh: (r, status, prepared, evidence) => this.refresh(route, r, status, prepared.gen, evidence, { signal, fetchId }),
+      } : {}),
     });
   }
 
@@ -187,6 +221,11 @@ export class RequestAgent {
    */
   serveDecoder(m, reply, lane) {
     lane.authPending ??= new Map();
+    if (m.op === "cooldown") {
+      // A decoder was throttled: pause this origin for the planner and every other lane.
+      if (typeof m.origin === "string" && Number.isFinite(m.until)) this.cooldowns.note(m.origin, m.until, m.status);
+      return;
+    }
     if (m.op === "cancel") {
       lane.authPending.get(m.id)?.abort();
       lane.authPending.delete(m.id);
@@ -235,6 +274,9 @@ export function decoderRequests(post) {
   let nextId = 1;
   const pending = new Map();
   let closed = false;
+  // Origin cooldowns this decoder shares with the planner (and through it, every other lane).
+  const cooldowns = new OriginCooldowns();
+  cooldowns.onNote = (origin, until, status) => post({ type: "auth", op: "cooldown", origin, until, status });
   function call(body, signal) {
     if (closed) return Promise.reject(new RequestContextClosedError());
     if (signal?.aborted) return Promise.reject(abortError(signal));
@@ -255,6 +297,11 @@ export function decoderRequests(post) {
     });
   }
   return {
+    cooldowns,
+    /** Apply a planner `cooldown` broadcast. */
+    cooldown(m) {
+      if (typeof m.origin === "string" && Number.isFinite(m.until)) cooldowns.note(m.origin, m.until, m.status, true);
+    },
     receive(m) {
       const settle = pending.get(m.id);
       if (!settle) return;
@@ -262,13 +309,17 @@ export function decoderRequests(post) {
       settle(m);
     },
     /** `authorizedFetch` for a decoder read; `auth` is the planner's `{ routeId }` for it. */
-    fetch(auth, request, { fetch, engineHeaders, init, signal, fetchId }) {
+    fetch(auth, request, { fetch, engineHeaders, init, signal, fetchId, http = null, budget, onDiscard, attemptTimeout }) {
       return authorizedFetch({
-        request, engineHeaders, init, signal, fetch,
+        request, engineHeaders, init, signal, fetch, http, budget, onDiscard, attemptTimeout, cooldowns,
         prepare: (r) => call({ op: "prepare", routeId: auth.routeId, fetchId, request: requestFields(r) }, signal),
         refresh: (r, status, prepared, evidence) => call({ op: "refresh", routeId: auth.routeId, fetchId,
           request: requestFields(r), status, gen: prepared.gen, evidence }, signal),
       });
+    },
+    /** A configured public route: no signing round trip, same policy, budget and cooldowns. */
+    direct(request, { fetch, engineHeaders, init, signal, http = null, budget, onDiscard, attemptTimeout }) {
+      return authorizedFetch({ request, engineHeaders, init, signal, fetch, secure: false, http, budget, onDiscard, attemptTimeout, cooldowns });
     },
     close() {
       closed = true;

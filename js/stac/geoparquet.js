@@ -2,7 +2,7 @@
 // snapshot identity, I/O and STAC semantics so injected readers obey the same search contract.
 import { parseDatetimeInterval, stacRowMatcher } from "./mosaic.js";
 import { embeddedHeaderPack, scopedSignal } from "./header-pack.js";
-import { diagnosticUrl } from "../host/redact.js";
+import { catalogFailure, classifyResponse, diagnosticUrl, httpFailure } from "../host/redact.js";
 
 // Auth denials and route rejections stop a search: falling back to another backend would retry
 // the same private data anonymously or through a different route.
@@ -187,18 +187,28 @@ class PartitionFile {
   }
   async read({ start, end, requests }) {
     try {
-      const response = await this.fetchImpl(this.url, { signal: this.signal, headers: { Range: `bytes=${start}-${end-1}` },
-        ...(this.noStore ? { cache: "no-store" } : {}) });
+      let response;
+      try {
+        response = await this.fetchImpl(this.url, { signal: this.signal, headers: { Range: `bytes=${start}-${end-1}` },
+          ...(this.noStore ? { cache: "no-store" } : {}) });
+      } catch (error) {
+        throw catalogFailure(error, { kind: "parquet-range", method: "GET" });
+      }
+      const denied = classifyResponse(response);
+      if (denied) {
+        await response.body?.cancel().catch(() => {});
+        throw catalogFailure(denied, { kind: "parquet-range", method: "GET" });
+      }
       const expected = `bytes ${start}-${end-1}/${this.byteLength}`;
       if (!(response.status === 206 && response.headers.get("Content-Range") === expected ||
             response.status === 200 && start === 0 && end === this.byteLength)) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw new Error("Unexpected Parquet Content-Range on " + this.label);
       }
       const etag = response.headers.get("ETag"), modified = response.headers.get("Last-Modified");
       const validator = etag && !etag.startsWith("W/") ? etag : modified;
       if (this.validator && this.validator !== etag && this.validator !== modified) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw new Error("Parquet partition validator changed for " + this.label);
       }
       this.validator ??= validator;
@@ -301,9 +311,16 @@ export class GeoParquetBackend {
     signal?.throwIfAborted();
     if (typeof this.manifest !== "string") return this.manifest.partitions;
     const noStore = Boolean(this.requests?.isProtected?.(this.manifest));
-    const response = await raceAbort(this.manifestFetch(this.manifest, { signal, ...(noStore ? { cache: "no-store" } : {}) }), signal);
+    let response;
+    try {
+      response = await raceAbort(this.manifestFetch(this.manifest, { signal, ...(noStore ? { cache: "no-store" } : {}) }), signal);
+    } catch (error) {
+      throw catalogFailure(error, { kind: "parquet-manifest", method: "GET" });
+    }
     signal?.throwIfAborted();
-    if (!response.ok) throw new Error("Cannot load partition manifest: HTTP " + response.status);
+    if (!response.ok) {
+      throw httpFailure("Cannot load partition manifest: HTTP " + response.status, response.status, { kind: "parquet-manifest", method: "GET" });
+    }
     const base = response.url || new URL(this.manifest, globalThis.location?.href).href;
     const { partitions } = await raceAbort(response.json(), signal);
     signal?.throwIfAborted();

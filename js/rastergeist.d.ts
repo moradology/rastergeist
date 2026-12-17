@@ -322,6 +322,70 @@ export interface RequestRoute {
   refresh?: (request: RasterRequest, status: 401 | 403) => Promise<"retry" | "deny">;
   /** Allow speculative prefetch on this route (default: true for public routes, false for protected ones). */
   prefetch?: boolean;
+  /**
+   * HTTP policy of reads this route owns (see docs/cors.md). Unrouted reads keep one attempt per
+   * request (plus the existing conditional suffix resume) and compatible range handling.
+   */
+  http?: RequestHttpPolicy;
+}
+
+/**
+ * Transient throttling and range policy of a configured route. One logical read spends at most
+ * four physical attempts across credential refresh, throttle retries and suffix resume.
+ */
+export interface RequestHttpPolicy {
+  /**
+   * Retries of a `429`/`503` on a foreground `GET`/`HEAD` (never `POST`, `404`, `412`, `416` or a
+   * changed pin). A visible `Retry-After` (seconds or HTTP-date) is honored, else capped exponential
+   * backoff with full jitter; the origin cools down for every read of this scope. `transformRequest`
+   * runs again after each wait. Default `2`.
+   */
+  maxTransientRetries?: 0 | 1 | 2;
+  /**
+   * Total time (ms) one read may wait on throttling. A `Retry-After` longer than what remains fails
+   * the read with `retryAfterMs` instead of being shortened. Default `8000`.
+   */
+  maxWaitMs?: number;
+  /**
+   * `"strict"` requires a `Content-Range` on every `206` (default for protected routes);
+   * `"compatible"` tolerates a CORS-hidden one when the whole requested body arrives (default for public routes).
+   */
+  rangeMode?: "compatible" | "strict";
+  /** Send a strong `If-Match` on cross-origin range reads. Needs `Access-Control-Allow-Headers: If-Match`. Default `false`. */
+  crossOriginIfMatch?: boolean;
+}
+
+/** Why a read failed, as classified without ever reading a server body. */
+export type RequestErrorCode =
+  | "unauthorized" | "forbidden" | "rate-limited" | "unavailable" | "network-or-cors" | "timeout" | "provider"
+  | "range-ignored" | "range-unavailable" | "range-invalid" | "truncated" | "source-changed" | "http";
+
+/**
+ * A redacted network diagnostic: no URL query, header, validator or body ever appears in it.
+ * An opaque Fetch `TypeError` is `"network-or-cors"` and never carries a guessed `status`.
+ */
+export interface RequestError {
+  name: "RequestError";
+  /** A fixed phrase for `code`. */
+  message: string;
+  code: RequestErrorCode;
+  /** Opaque id of the logical read. */
+  requestId: string;
+  kind: RequestKind;
+  phase: "prepare" | "headers" | "body" | "resume";
+  method: "GET" | "HEAD" | "POST";
+  /** Only for a status the server actually sent. */
+  status?: number;
+  /** Physical attempts spent so far (1-based). */
+  attempt: number;
+  /** The visible `Retry-After` in ms, e.g. when it exceeded the remaining `maxWaitMs`. */
+  retryAfterMs?: number;
+  /** Origin of the request (never a path or query). */
+  origin?: string;
+  /** Redacted source: origin + path, or `"[protected]"`. */
+  sourceRef?: string;
+  queryId?: number;
+  seq?: number;
 }
 
 /** Classification of one URL under a `RequestContext`. */
@@ -1098,6 +1162,8 @@ export interface RastergeistEventMap {
   /** The client's `mode` is already `"patches"` when this fires. */
   fallback: [FallbackMessage];
   error: [ErrorMessage];
+  /** A read failed: redacted and typed. Stale renders' reports are dropped. */
+  requestError: [RequestError];
   renderError: [RenderErrorMessage];
   /** Payload is the label array itself; the raw worker message is the second argument. */
   labels: [TileLabel[], ManifestLabelsMessage];

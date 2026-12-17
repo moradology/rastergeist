@@ -1,5 +1,5 @@
 // Collection header packs are opt-in. A single prefix usually contains the whole directory.
-import { identityKey } from "../host/redact.js";
+import { catalogFailure, classifyResponse, identityKey } from "../host/redact.js";
 
 const PREFIX = 16 * 1024, MAX_PAGE = 64 * 1024 * 1024, MAX_TABLE = 16 * 1024 * 1024;
 const table = Uint32Array.from({ length: 256 }, (_, byte) => {
@@ -205,8 +205,19 @@ export class HeaderPackClient {
   async range(start, length, signal, pin) {
     const end = start + BigInt(length) - 1n;
     const noStore = Boolean(this.requests?.isProtected?.(this.url));
-    const response = await this.fetchImpl(this.url, { headers: { Range: `bytes=${start}-${end}` }, signal,
-      ...(noStore ? { cache: "no-store" } : {}) });
+    let response;
+    try {
+      response = await this.fetchImpl(this.url, { headers: { Range: `bytes=${start}-${end}` }, signal,
+        ...(noStore ? { cache: "no-store" } : {}) });
+    } catch (error) {
+      throw catalogFailure(error, { kind: "header-pack", method: "GET" });
+    }
+    // A readable 401/403/429/503 is an access or availability failure, never a changed pack.
+    const denied = classifyResponse(response);
+    if (denied) {
+      await response.body?.cancel().catch(() => {});
+      throw catalogFailure(denied, { kind: "header-pack", method: "GET" });
+    }
     const reader = response.body?.getReader();
     check(reader);
     try {
