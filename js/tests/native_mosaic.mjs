@@ -81,7 +81,8 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const warmPan = await request("done", panned);
   if (warmPan.httpGets || warmPan.fragsEmitted) throw Error("Expected resident pan control");
   const before = await frame();
-  const bottom = { ...scenes[0], url: scenes[0].url + "?inserted=1" };
+  // Use a distinct path rather than a query string because `fetchedUrls` strips query params.
+  const bottom = { ...scenes[0], url: scenes[0].url.replace(/\/fixtures\/([^/]+)$/, "/fixtures/inserted/$1") };
   const inserted = await request("done", { ...panned, scenes: [bottom, ...scenes] });
   // The copy lies beneath identical valid data in resident textures, so
   // dynamic coverage may cancel any of its tiles before they are fetched.

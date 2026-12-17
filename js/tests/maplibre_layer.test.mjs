@@ -3845,3 +3845,52 @@ test("MapLibre a failed plan does not cover the camera: the next sub-pixel move 
   h.worker.emit({ type: "error", message: "restyle threw" });
   assert.equal(h.layer._lastPlan.status, "posted");
 });
+
+// ==========================================================================================
+// Access scopes (#264)
+// ==========================================================================================
+
+describe("RequestContext binding", () => {
+  test("routes reach the worker; closing the scope retires worker and GPU bands and fails the layer", async (t) => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const requests = createRequestContext({ routes: [{ id: "tenant", match: "https://example.test/", cachePartition: "acct" }] });
+    const h = setup(t, { layer: { requests } });
+    assert.equal(h.init.scope.scopeId, requests.scopeId);
+    assert.deepEqual(h.init.scope.routes.map((r) => r.id), ["tenant"]);
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+    h.mirror.flush(h.worker);
+    drain(h);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    const pending = h.layer.getSourceBounds();
+    await requests.close();
+    assert.equal(h.worker.posted.at(-1).type, "closeScope");
+    assert.equal(h.worker.terminated, true, "the worker tree is retired");
+    assert.equal(await pending, null, "a waiter is never satisfied after close");
+    assert.equal(errors.at(-1)?.error?.name, "RequestContextClosedError");
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    const posted = h.worker.posted.length;
+    // A late relay batch paints nothing and posts nothing.
+    h.worker.onmessage?.({ data: { type: "done", viewportId: 1 } });
+    h.layer.setSource({ url: "https://example.test/other.tif" });
+    assert.equal(h.worker.posted.length, posted);
+    assert.equal(h.workers.length, 1);
+  });
+
+  test("closing the scope while the context is lost suppresses the MapLibre re-add", async (t) => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const requests = createRequestContext();
+    const h = setup(t, { layer: { requests } });
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.layer.onRemove(h.map, h.gl); // MapLibre v5 destroys the style on loss and would re-add on restore
+    await requests.close();
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    assert.equal(h.map.added, undefined, "a closed scope is never re-added");
+    assert.equal(h.workers.length, 1, "no fresh worker is started");
+    assert.equal(h.layer.map, null);
+    assert.throws(() => new RastergeistLayer({ id: "again", url: "https://example.test/dem.tif", requests }),
+      { name: "RequestContextClosedError" });
+  });
+});

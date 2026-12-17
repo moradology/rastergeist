@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HeaderPackClient, discoverHeaderPack, urlKey } from "../stac/header-pack.js";
+import { HeaderPackClient, discoverHeaderPack, embeddedHeaderPack, urlKey } from "../stac/header-pack.js";
+import { createRequestContext } from "../host/request_context.js";
 import { LazyStacCatalog } from "../stac/mosaic.js";
 import { responseHeaders } from "../host/fetch_timing.mjs";
 
@@ -819,4 +820,65 @@ test("#16c P2: A->B->A revision cycle starts a fresh install instead of joining 
   releaseStaleAPage();
   assert.equal(await pA1, 0);
   assert.deepEqual(installedRevs, [2, 1]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Access scopes and versioned identity (#264)
+// ---------------------------------------------------------------------------------------------
+
+const packedUrl = pack => {
+  const v = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
+  return new TextDecoder().decode(pack.subarray(192 + 80, 192 + 80 + v.getUint16(192 + 52, true)));
+};
+
+test("versioned assets keep their version selector in the claim key; signatures never enter it", () => {
+  assert.equal(urlKey("https://b/k.tif?X-Amz-Signature=SECRET&versionId=2#f"), "https://b/k.tif?versionId=2");
+  assert.equal(urlKey("https://b/k.tif?sig=s&snapshot=t&generation=7"), "https://b/k.tif?generation=7&snapshot=t");
+  assert.equal(urlKey("https://b/k.tif?VersionId=3&se=x"), "https://b/k.tif?VersionId=3");
+  const item = (href) => ({ id: "item", assets: { data: { href } } });
+  const header = { payload: new Uint8Array(16), size: 4096, validator: '"e"' };
+  const v1 = embeddedHeaderPack(item("https://b/k.tif?versionId=1&X-Amz-Signature=SECRET"), "data", header);
+  const v2 = embeddedHeaderPack(item("https://b/k.tif?versionId=2&X-Amz-Signature=SECRET"), "data", header);
+  const plain = embeddedHeaderPack(item("https://b/k.tif?X-Amz-Signature=SECRET"), "data", header);
+  assert.equal(packedUrl(v1), "https://b/k.tif?versionId=1");
+  assert.equal(packedUrl(v2), "https://b/k.tif?versionId=2");
+  assert.equal(packedUrl(plain), "https://b/k.tif");
+  for (const pack of [v1, v2, plain]) assert.ok(!new TextDecoder().decode(pack).includes("SECRET"));
+});
+
+test("a scoped pack client installs with its scope, bypasses the HTTP cache when protected, and closes decisively", async () => {
+  const bytes = directory(), inits = [], installed = [];
+  let gate = Promise.resolve();
+  const fetchImpl = async (_url, init) => {
+    inits.push(init);
+    const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range);
+    const start = Number(s), end = Math.min(Number(e), bytes.length - 1);
+    if (start) await gate;
+    return new Response(bytes.slice(start, end + 1), { status: 206, headers: {
+      "Content-Range": `bytes ${start}-${end}/${bytes.length}`, ETag: '"v1"' } });
+  };
+  const requests = createRequestContext({ routes: [{ id: "tenant", match: "https://private.example/" }] });
+  const client = new HeaderPackClient("https://private.example/pack", { fetchImpl, requests,
+    install: (b, trust, scope) => installed.push({ trust, scope }) });
+  // First read completes: the install carries the scope id; every request bypasses the HTTP cache.
+  assert.equal(await client.read(viewport, { datetime }), 1);
+  assert.deepEqual(installed, [{ trust: "verified", scope: { scopeId: requests.scopeId } }]);
+  assert.ok(inits.every(init => init.cache === "no-store"));
+  assert.ok(client.pageCache.size > 0);
+
+  // A read stalled mid-page when the scope closes rejects, caches nothing and installs nothing.
+  let stall;
+  gate = new Promise(resolve => { stall = resolve; });
+  const pending = client.read([-4, -4, 4, 4], { datetime, forceRefresh: true });
+  const settled = pending.then(() => "resolved", e => e.name);
+  await new Promise(r => setImmediate(r));
+  const closing = requests.close();
+  stall();
+  assert.notEqual(await settled, "resolved");
+  await closing;
+  assert.equal(client.pageCache.size, 0);
+  assert.equal(installed.length, 1);
+  await assert.rejects(client.read(viewport, { datetime }), { name: "RequestContextClosedError" });
+  assert.throws(() => new HeaderPackClient("https://private.example/pack", { fetchImpl, requests, install() {} }),
+    { name: "RequestContextClosedError" });
 });

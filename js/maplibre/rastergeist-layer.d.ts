@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  RastergeistClientOptions, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
+  RastergeistClientOptions, RequestContext, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -173,6 +173,11 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   workerFactory?: (url: string | URL) => WorkerLike;
   /** Throttled telemetry callback (≤ 4 Hz plus state changes). */
   onTelemetry?: (telemetry: RastergeistTelemetry) => void;
+  /**
+   * Access scope from `createRequestContext()`. Closing it retires the worker tree and GPU bands,
+   * fails the layer with `RequestContextClosedError` and suppresses the context-restore re-add.
+   */
+  requests?: RequestContext;
 }
 
 export interface WorkerLike {

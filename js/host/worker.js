@@ -22,6 +22,8 @@ import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
 import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 import { createByteCache } from "./byte_cache.js";
+import { classifyUrl } from "./request_context.js";
+import { diagnosticUrl, redactText, redactUrl } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
 
@@ -75,13 +77,46 @@ let memory = null;
 let abi = null; // typed rg_command / rg_poll wrapper; `abi.handle` is the live engine
 let ingestPtr = 0;
 
-// Source ids come from the engine's registry (URL + revision -> SourceId).
+// The access scope this worker tree belongs to (`RequestContext.wire()`, see
+// request_context.js). One worker never serves two scopes: a closed scope retires it.
+let scope = { scopeId: null, generation: 0, routes: [] };
+const ZARRISH = /\.zarr\/?$|\/zarr\.json$/i;
+
+// Source ids come from the engine's registry (URL + revision -> SourceId). A source of a
+// protected route registers under its logical URL (path + version selectors), so a rotated
+// managed signature keeps its source id and warm blocks; `wireUrl` is what goes on the wire.
 const sourceMeta = new Map();
 function sourceOwner(id) {
   return sourceMeta.has(id) ? id : (abi?.sourceParent(id) || id);
 }
+/** The URL to request for `id`: the current wire URL of a managed source, else the engine's. */
+function fetchUrl(id) {
+  return sourceMeta.get(id)?.wireUrl ?? abi.sourceUrl(id);
+}
+/** The L2 scope of a source (`undefined` for public sources: the unscoped policy applies). */
+function l2Scope(meta) {
+  if (meta?.access !== "protected") return undefined;
+  return { access: "protected", scopeId: scope.scopeId, routeId: meta.routeId, logicalUrl: meta.logicalUrl,
+    partition: meta.partition ?? null, pin: meta.pin ?? null };
+}
+/**
+ * Strip every URL from a diagnostic: known protected URLs become "[protected]", any other URL
+ * keeps only its origin and path (see redact.js).
+ */
+function redactMessage(text) {
+  const out = String(text ?? "");
+  if (!out.includes("://")) return out;
+  const protectedUrls = new Set();
+  for (const meta of sourceMeta.values()) {
+    if (meta.access === "protected" && meta.rawUrl) protectedUrls.add(redactUrl(meta.rawUrl));
+  }
+  return redactText(out, protectedUrls);
+}
 const resolveSource = (url, revision, descriptor) => {
-  const id = abi.resolveSource(url, revision, descriptor);
+  const access = classifyUrl(scope.routes, url, self.location?.href);
+  const path = String(url).split(/[?#]/, 1)[0];
+  const managed = access.managed && access.logicalUrl && !descriptor?.sourceKind && !ZARRISH.test(path);
+  const id = abi.resolveSource(managed ? access.logicalUrl : url, revision, descriptor);
   const prev = sourceMeta.get(id);
   const isVirtual = Boolean(descriptor?.sourceKind ?? prev?.virtual);
   let virtualOrigin = prev?.virtualOrigin ?? null;
@@ -92,11 +127,19 @@ const resolveSource = (url, revision, descriptor) => {
     }
     virtualOrigin = parsed.origin;
   }
+  const samePin = prev && prev.logicalUrl === access.logicalUrl && prev.revision === (revision ?? null);
   sourceMeta.set(id, {
     revision: revision ?? null,
     cacheOff: Boolean(prev?.cacheOff || isVirtual),
     virtual: isVirtual,
     virtualOrigin,
+    access: access.access,
+    routeId: access.routeId,
+    partition: access.partition,
+    logicalUrl: access.logicalUrl,
+    rawUrl: String(url),
+    wireUrl: managed ? String(url) : null,
+    pin: samePin ? prev.pin ?? null : null,
   });
   return id;
 };
@@ -405,7 +448,7 @@ function scheduleSample(render) {
     } catch (error) {
       if (!signal.aborted && lastRender === render) {
         render.grid = null;
-        self.postMessage({ type: "statsError", viewportId: render.viewportId, qid: render.qid, message: error.message });
+        self.postMessage({ type: "statsError", viewportId: render.viewportId, qid: render.qid, message: redactMessage(error.message) });
       }
     } finally {
       if (sampleJob === job) sampleJob = null;
@@ -1231,7 +1274,7 @@ function configureDecoders() {
             abi.observeFetch(id,m.sample.rtt,m.sample.start,m.sample.end);
           if (m.ok) abi.fetchEnd(id,true);
           else {
-            abi.fetchFail(id,m.cause);
+            abi.fetchFail(id,redactMessage(m.cause));
             abi.remoteCancelled({...m, freed:0});
           }
           break;
@@ -1648,7 +1691,7 @@ async function probe(msg) {
   const series = msg.type === "inspectSeries";
   const started = performance.now();
   const ready = new Set();
-  const fail = (message) => self.postMessage({ type: series ? "seriesError" : "probeError", seq: msg.seq, message });
+  const fail = (message) => self.postMessage({ type: series ? "seriesError" : "probeError", seq: msg.seq, message: redactMessage(message) });
   try {
     if (!wasm) await ensureWasm();
     if (contextOf().name !== "active") throw Error("WebGL context lost");
@@ -1751,7 +1794,7 @@ async function probe(msg) {
 
 function analyze(msg) {
   clearReplanTimer();
-  const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message});
+  const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message: redactMessage(message)});
   try {
     if (msg.operation === "zonal") {
       if (!abi?.supportsZonalStats) throw Error("Unsupported analysis: WASM lacks zonal-stats");
@@ -1832,8 +1875,9 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
           const owner = sourceOwner(rec.source);
           decodePool.dispatch(rec, {
             validator: abi.fetchValidator(rec.fetchId),
-            url: abi.sourceUrl(rec.source),
+            url: fetchUrl(rec.source),
             revision: sourceMeta.get(owner)?.revision ?? null,
+            scope: l2Scope(sourceMeta.get(owner)),
             bypassL2: cacheOffSources.has(owner),
             onHttpGet,
             measure: true,
@@ -1896,7 +1940,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
     clearReplanTimer();
     replayToken = null;
     submittedQid = 0;
-    self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
+    self.postMessage({ type: "error", message: redactMessage(err.message), qid: 0, viewportId: msg.viewportId });
     return;
   }
   const kind = queryKind(msg);
@@ -1939,7 +1983,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
     if (stale(epoch)) return;
     retire("abort");
     rollbackSubmit(submitted);
-    self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
+    self.postMessage({ type: "error", message: redactMessage(err.message), qid: 0, viewportId: msg.viewportId });
   }
 }
 
@@ -1955,7 +1999,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "q
     // rejected submission replaced: left live it would keep streaming into a view the host
     // was told failed.
     retire("abort");
-    self.postMessage({ type: "error", message: reason, fallback: true, ...(claimTarget && { claimTarget }), ...stamp });
+    self.postMessage({ type: "error", message: redactMessage(reason), fallback: true, ...(claimTarget && { claimTarget }), ...stamp });
     return;
   }
   // Screen Patches composite one source set; a mosaic has no patch fallback.
@@ -1973,7 +2017,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "q
         sizeNative(Infinity, { defer: true });
         requestDraw();
       }
-      self.postMessage({ type: "error", message, ...stamp });
+      self.postMessage({ type: "error", message: redactMessage(message), ...stamp });
       return;
     }
     // Otherwise release what an earlier, larger budget kept resident, native tiles or Screen
@@ -1987,7 +2031,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "q
       sizeNative();
       clearDrawable();
     }
-    self.postMessage({ type: "error", message, ...stamp });
+    self.postMessage({ type: "error", message: redactMessage(message), ...stamp });
     return;
   }
   // PixelGrid2D has no Mercator Screen Patches fallback: fail explicitly.
@@ -2156,6 +2200,8 @@ self.onmessage = async (ev) => {
     try {
       await ensureWasm();
       if (msg.type === "installHeaderPack") {
+        // Packs claim sources by path + version only: a pack read under another scope never installs here.
+        if (msg.scopeId != null && msg.scopeId !== scope.scopeId) throw new Error("Header pack belongs to another access scope");
         const entries = abi.installHeaderPack(msg.bytes, msg.trust);
         self.postMessage({ type: "packInstalled", entries });
       } else {
@@ -2165,7 +2211,7 @@ self.onmessage = async (ev) => {
     } catch (e) {
       self.postMessage({
         type: msg.type === "installHeaderPack" ? "packError" : "statsError",
-        message: e?.message ?? String(e),
+        message: redactMessage(e?.message ?? String(e)),
       });
     }
     return;
@@ -2201,6 +2247,22 @@ self.onmessage = async (ev) => {
     refreshReaders();
     return;
   }
+  if (msg.type === "closeScope") {
+    // The host closed this worker's access scope: fence every late reply and cache write.
+    // The host terminates the worker tree next; until then nothing may run or persist.
+    if (msg.scopeId !== scope.scopeId) return;
+    scope = { ...scope, generation: Infinity, closed: true };
+    replayToken = null;
+    retire("abort");
+    byteCache.closeScope?.(msg.scopeId);
+    decodePool?.closeScope?.(msg.scopeId);
+    for (const ctrl of activeControllers.values()) ctrl.abort();
+    activeControllers.clear();
+    sourceMeta.clear();
+    self.postMessage({ type: "scopeClosed", scopeId: msg.scopeId });
+    return;
+  }
+  if (scope.closed) return;
   if (msg.type === "clearDiskCache") {
     const errors = [];
     try {
@@ -2222,6 +2284,9 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "init") {
     decodeOptions = msg;
+    if (msg.scope && typeof msg.scope.scopeId === "string") {
+      scope = { scopeId: msg.scope.scopeId, generation: msg.scope.generation ?? 1, routes: msg.scope.routes ?? [] };
+    }
     diskCacheOptions = {
       diskCache: msg.diskCache ?? "off",
       diskCacheBytes: msg.diskCacheBytes ?? (256 << 20),
@@ -2623,7 +2688,7 @@ self.onmessage = async (ev) => {
 
 // Fail a fetch in the engine, carrying the host's cause when there is one.
 function failFetch(fetchId, reason) {
-  if (reason) abi.fetchFail(fetchId, reason);
+  if (reason) abi.fetchFail(fetchId, redactMessage(reason));
   else abi.fetchEnd(fetchId, false);
 }
 
@@ -3471,7 +3536,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         });
         // The client accepts analytics only for the completed query.
         if (sampleError) self.postMessage({ type: "statsError", viewportId: msg.viewportId,
-          qid: rec.query, message: sampleError.message });
+          qid: rec.query, message: redactMessage(sampleError.message) });
         break;
       } else if (code === 4) {
         // More CPU work (a planning step or decoding) is ready. Keep going
@@ -3494,16 +3559,18 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   };
 
   function issueFetch(rec) {
-    const url = abi.sourceUrl(rec.source);
+    const url = fetchUrl(rec.source);
     const metadata = wasm.rg_fetch_is_metadata(abi.handle, rec.fetchId) === 1;
+    const owner = sourceOwner(rec.source);
+    const meta = sourceMeta.get(owner);
+    // Diagnostics name public objects by origin + path only and omit protected ones.
+    const shown = meta?.access === "protected" ? null : redactUrl(url);
     const onHttpGet = rec.class !== "speculative" ? () => {
       if (metadata) headerGets++;
       httpGets++;
       totals.httpGets++;
-      fetchedUrls.add(url);
+      if (shown) fetchedUrls.add(shown);
     } : null;
-    const owner = sourceOwner(rec.source);
-    const meta = sourceMeta.get(owner);
     const bypassL2 = cold || Boolean(msg.noStore) || cacheOffSources.has(owner) || Boolean(meta?.cacheOff);
     const revision = meta?.revision ?? null;
     const measure = slowMo === "off" && !(throttleMbps > 0);
@@ -3512,6 +3579,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         validator: abi.fetchValidator(rec.fetchId),
         url,
         revision,
+        scope: l2Scope(meta),
         noStore: cold || msg.noStore,
         bypassL2,
         onHttpGet,
@@ -3546,13 +3614,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         } catch (err) {
           retire("abort");
           rollbackSubmit(token.epoch);
-          self.postMessage({ type: "error", message: err.message, qid: failedQid, viewportId: msg.viewportId });
+          self.postMessage({ type: "error", message: redactMessage(err.message), qid: failedQid, viewportId: msg.viewportId });
         }
       });
       return;
     }
     if (!overview && run.viewed) { dropAllTiles("run failed"); requestDraw(); }
-    self.postMessage({ type: "error", message, qid: failedQid, viewportId: msg.viewportId });
+    self.postMessage({ type: "error", message: redactMessage(message), qid: failedQid, viewportId: msg.viewportId });
   }
 
   // While a manifest installs across turns, keep the network busy: zero-budget
@@ -3579,11 +3647,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   // the run: Failed, then the tiles of the half-installed view are dropped on both sides of the
   // ledger and the error is reported with the failed query. Nothing retries or re-plans.
   function failAllocation(err) {
-    if (run.live) run.to("failed", { message: err.message });
+    if (run.live) run.to("failed", { message: redactMessage(err.message) });
     retire("abort");
     if (!overview) dropAllTiles("allocation failed");
     requestDraw();
-    self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId, gpu: true });
+    self.postMessage({ type: "error", message: redactMessage(err.message), qid, viewportId: msg.viewportId, gpu: true });
   }
 
   const pump = () => {
@@ -3598,7 +3666,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         dropAllTiles("run error");
         requestDraw();
       }
-      self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId });
+      self.postMessage({ type: "error", message: redactMessage(err.message), qid, viewportId: msg.viewportId });
     }
   };
 
@@ -3634,7 +3702,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 // deadline aborts the request and fails it through `Cmd::FetchFail` with the cause.
 async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground", { mode, bypassL2 = false, onHttpGet = null } = {}) {
   const handle = abi.handle;
-  const url = abi.sourceUrl(sourceId);
+  const url = fetchUrl(sourceId);
   const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
@@ -3649,6 +3717,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   activeControllers.set(fetchId, ctrl);
   let ticket;
   let writer = null;
+  let diag = "[protected]";
   const transfer = { measure: measureNetwork };
   try {
     const href = new URL(url, self.location.href);
@@ -3658,6 +3727,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const meta = sourceMeta.get(sourceOwner(sourceId));
     const revision = meta?.revision ?? null;
     const isVirtual = Boolean(meta?.virtual);
+    const l2 = l2Scope(meta);
+    const isProtected = meta?.access === "protected";
+    diag = diagnosticUrl(url, meta?.access);
     if (isVirtual) {
       if ((href.protocol !== "http:" && href.protocol !== "https:") ||
           href.username || href.password ||
@@ -3674,6 +3746,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       const hit = await byteCache.lookup({
         url: href.href,
         revision,
+        scope: l2,
         start: offset,
         end: offset + len,
         validator: reqValidator,
@@ -3738,7 +3811,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     if (!head) onHttpGet?.();
     // Chromium can serialize same-URL ranges behind its HTTP cache entry.
     // Keep the validator-aware L2 policy independent of the browser cache.
-    const bypassHttpCache = !head || noStore;
+    const bypassHttpCache = !head || noStore || isProtected;
     const request = headers => fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
@@ -3751,21 +3824,25 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator,
       href.origin === self.location.origin));
     ticket = timings.track(href.href, started, performance.now());
-    const diagUrl = isVirtual ? `${href.origin}${href.pathname}` : href.href;
-    const resp = await deadline(pending, headerMs, "headers", diagUrl, expire);
+    const resp = await deadline(pending, headerMs, "headers", diag, expire);
     if (ctrl.signal.aborted) return;
     const headersAt = performance.now();
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceOwner(sourceId), fetchId);
     const headers = responseHeaders(resp, fetchId, offset, last, { strictRange: isVirtual });
+    if (l2?.partition && meta && !head) {
+      // A live network read in this scope pins (or unpins) the object for partitioned L2 reads.
+      const pinned = byteCache.pin({ scope: l2, revision, validator: headers.validator, completeLength: headers.completeLength });
+      meta.pin = pinned ? { etag: headers.validator, completeLength: headers.completeLength } : null;
+    }
     // Fetch decodes the body, but Content-Length counts encoded bytes and CORS
     // can hide Content-Encoding. Bound Whole reads by the reader's limit.
     if (whole) headers.len = null;
     if (!sourceCacheOff && diskCacheOptions.diskCache !== "off" &&
         (resp.status === 412 || (reqValidator && headers.validator && headers.validator !== reqValidator) ||
          (noStore && offset === 0n))) {
-      await byteCache.expire?.({ url: href.href, revision });
+      await byteCache.expire?.({ url: href.href, revision, scope: l2 });
       if (stale()) return;
     }
     try {
@@ -3798,6 +3875,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       writer = await byteCache.begin({
         url: href.href,
         revision,
+        scope: l2,
         start: offset,
         end: spanEnd,
         headers: resp.headers,
@@ -3812,17 +3890,17 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       }
     }
     const read = whole ? wholeReader(resp, len, reader =>
-      deadline(reader.read(), idleMs, "body", href.href, expire)) : rangeReader(resp, headers, ctrl.signal, {
-      read: reader => deadline(reader.read(), idleMs, "body", href.href, expire),
+      deadline(reader.read(), idleMs, "body", diag, expire)) : rangeReader(resp, headers, ctrl.signal, {
+      read: reader => deadline(reader.read(), idleMs, "body", diag, expire),
       resume(suffix) {
         transfer.measure = false;
         onHttpGet?.();
-        return deadline(request(suffix), headerMs, "headers", href.href, expire);
+        return deadline(request(suffix), headerMs, "headers", diag, expire);
       },
       changed: meta => {
         writer?.abort();
         writer = null;
-        void byteCache.expire?.({ url: href.href, revision });
+        void byteCache.expire?.({ url: href.href, revision, scope: l2 });
         abi.responseHeaders(meta);
       },
     });
@@ -3931,7 +4009,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     else if (err?.name === "TypeError") cause = `network or CORS error: ${err.message}`;
     else cause ||= err?.message ?? String(err);
     ctrl.abort();
-    failFetch(fetchId, `${url}: ${cause}`);
+    failFetch(fetchId, `${diag}: ${redactMessage(cause)}`);
     current.pump?.();
   } finally {
     writer?.abort();

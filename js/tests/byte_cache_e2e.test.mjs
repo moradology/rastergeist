@@ -9,6 +9,7 @@ import { Abi, POLL } from "../host/abi.js";
 import { DecodePool } from "../host/decode_pool.js";
 import { serveDecoder } from "../host/decode_worker.js";
 import { gpu } from "./gl_mock.mjs";
+import { createRequestContext } from "../host/request_context.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
 const wasmBytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url));
@@ -152,7 +153,7 @@ async function waitFor(predicate, timeoutMs = 5000) {
   throw new Error("Timed out waiting for condition");
 }
 
-async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64 << 20 } = {}) {
+async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64 << 20, accessScope } = {}) {
   const events = [];
   const scope = { location: workerUrl, postMessage: msg => events.push(msg) };
   globalThis.self = scope;
@@ -166,6 +167,7 @@ async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64
     testHooks: true,
     diskCache,
     diskCacheBytes,
+    ...(accessScope ? { scope: accessScope } : {}),
   });
   await waitFor(() => events.find(e => e.type === "ready"));
 
@@ -180,11 +182,11 @@ async function spawnFreshWorker(t, tag, { diskCache = "idb", diskCacheBytes = 64
     });
   }
 
-  async function renderAndWait(bounds, extra = {}) {
+  async function renderAndWait(bounds, extra = {}, sources = ["https://tiles.example.test/svalbard.tif"]) {
     const before = events.length;
     await send({
       type: "nativeTiles3857",
-      sources: ["https://tiles.example.test/svalbard.tif"],
+      sources,
       irBytes: compileFormula("b0", { b0: 0 }),
       bounds,
       width: 128,
@@ -258,7 +260,7 @@ function mockSvalbardCache(t) {
     const [, startStr, lastStr] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
     const start = Number(startStr);
     const end = Math.min(Number(lastStr) + 1, svalbardTiff.length);
-    requests.push({ start, end, ifMatch: options.headers["If-Match"] ?? null });
+    requests.push({ start, end, ifMatch: options.headers["If-Match"] ?? null, url: String(url) });
     return Promise.resolve(new Response(svalbardTiff.subarray(start, end), {
       status: 206,
       headers: {
@@ -772,4 +774,118 @@ test("412 or changed validator on HTTP imagery GET expires cached L2 header so n
   assert.ok(requests.filter(r => r.start === 0).length > 0, "w3 must re-fetch header over HTTP after validator mismatch expiry");
   await waitFor(() => mem.rows("objects").some(o => o.validator === '"rot-v2"'));
   await w3.shutdown();
+});
+
+// ---------------------------------------------------------------------------------------------
+// Access scopes (#264): protected defaults, opt-in partitions, managed signatures, redaction
+// ---------------------------------------------------------------------------------------------
+
+const SENTINEL = "SENTINELsig264";
+const PRIVATE = "https://tiles.example.test/svalbard.tif";
+const signed = (sig, extra = "") => `${PRIVATE}?X-Amz-Signature=${SENTINEL}${sig}${extra}`;
+const json = value => JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v);
+
+function countIdbOpens() {
+  const opens = { n: 0 };
+  const idb = globalThis.indexedDB;
+  globalThis.indexedDB = { open(...args) { opens.n++; return idb.open(...args); } };
+  return opens;
+}
+
+async function boundsOf(t) {
+  const { requests } = mockSvalbardCache(t);
+  const w = await spawnFreshWorker(t, "bounds", { diskCache: "off" });
+  const probed = await w.probe(1);
+  await w.shutdown();
+  requests.length = 0;
+  return probed.bounds[0].slice(0, 4);
+}
+
+test("protected default: zero L2 reads and writes (header included), no-store fetches, nothing protected in done", async t => {
+  const bounds = await boundsOf(t);
+  const { mem, requests } = mockSvalbardCache(t);
+  const opens = countIdbOpens();
+  const ctx = createRequestContext({ routes: [{ id: "tenant", match: "https://tiles.example.test/" }] });
+  const w = await spawnFreshWorker(t, "protected-default", { diskCache: "auto", accessScope: ctx.wire() });
+  const done = await w.renderAndWait(bounds, {}, [signed("a")]);
+  assert.ok(requests.length > 0 && requests.some(r => r.start === 0));
+  assert.ok(requests.every(r => r.url.includes(SENTINEL)), "the wire URL carries the managed signature");
+  await flush();
+  assert.equal(opens.n, 0, "a protected default never opens IndexedDB");
+  assert.equal(mem.rows("segments").length + mem.rows("objects").length, 0);
+  assert.equal(done.stats.l2Hits, 0);
+  assert.deepEqual(done.fetchedUrls, [], "protected URLs are omitted from fetchedUrls");
+  assert.ok(!json(w.events).includes(SENTINEL));
+});
+
+test("cachePartition: two accounts on one URL/ETag/length never share L2; a new session needs a live header pin", async t => {
+  const bounds = await boundsOf(t);
+  const { mem, requests } = mockSvalbardCache(t);
+  const account = partition => createRequestContext({ routes: [{ id: "tenant", match: "https://tiles.example.test/",
+    cachePartition: partition }] });
+  // Account A, first session: everything over the network, persisted under A's partition.
+  const a1 = await spawnFreshWorker(t, "acct-a1", { diskCache: "idb", accessScope: account("acct-a").wire() });
+  const doneA1 = await a1.renderAndWait(bounds, {}, [signed("a1")]);
+  assert.ok(requests.some(r => r.start > 0));
+  assert.equal(doneA1.stats.l2Hits, 0);
+  await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
+  await a1.shutdown();
+  const rows = json(mem.rows("objects")) + json(mem.rows("spans")) + json(mem.rows("segments"));
+  assert.ok(!rows.includes(SENTINEL) && !rows.includes("tiles.example.test"), "cache metadata holds only opaque keys");
+
+  // Account B, same URL, ETag and length: no L2 hit, every byte from the network.
+  requests.length = 0;
+  const b = await spawnFreshWorker(t, "acct-b", { diskCache: "idb", accessScope: account("acct-b").wire() });
+  const doneB = await b.renderAndWait(bounds, {}, [signed("b")]);
+  assert.equal(doneB.stats.l2Hits, 0, "account B never reads account A's partition");
+  assert.ok(requests.some(r => r.start === 0) && requests.some(r => r.start > 0));
+  await b.shutdown();
+
+  // Account A, new session (new scope, same partition): the header must come from the network
+  // (no unvalidated offset-0 bootstrap); once it pins the strong ETag + length, imagery is warm.
+  requests.length = 0;
+  const a2 = await spawnFreshWorker(t, "acct-a2", { diskCache: "idb", accessScope: account("acct-a").wire() });
+  const doneA2 = await a2.renderAndWait(bounds, {}, [signed("a2")]);
+  assert.ok(requests.some(r => r.start === 0), "the first header read is a live network pin");
+  assert.equal(requests.filter(r => r.start > 0).length, 0, "pinned imagery is served from the partition");
+  assert.ok(doneA2.stats.l2Hits > 0);
+  assert.deepEqual(doneA2.fetchedUrls, []);
+});
+
+test("managed signature rotation keeps the source and warm blocks; a new versionId does not", async t => {
+  const bounds = await boundsOf(t);
+  const { requests } = mockSvalbardCache(t);
+  const ctx = createRequestContext({ routes: [{ id: "tenant", match: "https://tiles.example.test/" }] });
+  const w = await spawnFreshWorker(t, "rotation", { diskCache: "off", accessScope: ctx.wire() });
+  await w.renderAndWait(bounds, {}, [signed("one", "&versionId=1")]);
+  assert.ok(requests.length > 0);
+  requests.length = 0;
+  // Same object, rotated signature: no header refetch and no imagery refetch (same source id).
+  const rotated = await w.renderAndWait(bounds, {}, [signed("two", "&versionId=1")]);
+  assert.equal(requests.length, 0, `rotation refetched ${json(requests.map(r => r.start))}`);
+  assert.equal(rotated.httpGets, 0);
+  // Another version of the same path is a different object: its header is fetched again with
+  // the current wire signature.
+  const versioned = await w.renderAndWait(bounds, {}, [signed("three", "&versionId=2")]);
+  assert.ok(requests.some(r => r.start === 0), "a new versionId must not reuse version 1");
+  assert.ok(requests.every(r => r.url.includes("three") && r.url.includes("versionId=2")));
+  assert.ok(versioned.httpGets > 0);
+});
+
+test("public diagnostics: fetchedUrls keep origin and path only; failures never echo signed URLs", async t => {
+  const bounds = await boundsOf(t);
+  const { requests } = mockSvalbardCache(t);
+  const w = await spawnFreshWorker(t, "public-diag", { diskCache: "off" });
+  const done = await w.renderAndWait(bounds, {}, [`${PRIVATE}?tile=1#frag`]);
+  assert.deepEqual(done.fetchedUrls, [PRIVATE]);
+  assert.ok(requests.length > 0);
+  // An unrouted signed URL is protected: a failing request reports no URL, query or body.
+  t.mock.method(globalThis, "fetch", () => Promise.reject(new TypeError(`fetch failed for ${signed("boom")}`)));
+  const before = w.events.length;
+  await w.send({ type: "nativeTiles3857", sources: [signed("boom", "&versionId=9")], irBytes: compileFormula("b0", { b0: 0 }),
+    bounds, width: 64, height: 64, arenaBytes: 1 << 24, bandRows: 16, vmin: 0, vmax: 256, rampKind: 0,
+    slowMo: "off", sliceMs: 5000 });
+  const error = await waitFor(() => w.events.slice(before).find(e => e.type === "error"));
+  assert.ok(!error.message.includes(SENTINEL), error.message);
+  assert.ok(!error.message.includes("svalbard.tif?"), error.message);
 });

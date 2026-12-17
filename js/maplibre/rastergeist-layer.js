@@ -21,7 +21,7 @@
 
 import { Abi } from "../host/abi.js";
 import { DecodeWorkerBridge } from "../host/decode_pool.js";
-import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
+import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, normalizeResample, isRequestContext, RequestContextClosedError } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import { StripCoverage, drawnCopy, gridRect, keepNewest, worldRectMeets } from "../host/gl/coverage.js";
 import {
@@ -127,6 +127,16 @@ export class RastergeistLayer {
     this._gpuExpr = o.gpuExpr ?? true;
     this._pagedNative = o.pagedNative ?? true;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
+    // The access scope (`createRequestContext`). Closing it retires the worker tree and GPU
+    // bands, fails the layer and suppresses the context-restore re-add.
+    this._requests = null;
+    this._scopeClosed = false;
+    if (o.requests !== undefined && o.requests !== null) {
+      if (!isRequestContext(o.requests)) throw new TypeError("`requests` must come from createRequestContext()");
+      o.requests.assertOpen();
+      this._requests = o.requests;
+      this._requestsOff = o.requests.onClose(() => this._closeScope());
+    }
     this._listeners = new Map();
     this._source = null;
     this._sourceRev = 0; // advanced whenever a source change is accepted, even while context-lost
@@ -286,6 +296,10 @@ export class RastergeistLayer {
     this._gl = gl;
     if (!gl || typeof gl.texStorage2D !== "function" || typeof gl.bindVertexArray !== "function") {
       this._fail(new Error("RastergeistLayer requires a WebGL2 context (MapLibre GL JS v3+)"));
+      return;
+    }
+    if (this._requests?.closed) {
+      this._fail(new RequestContextClosedError());
       return;
     }
     this._guard = new GLStateGuard(gl);
@@ -823,11 +837,23 @@ export class RastergeistLayer {
     this._requestRepaint();
   }
 
+  /** The bound access scope closed: fence and retire the worker tree, release GPU bands, fail. */
+  _closeScope() {
+    if (this._scopeClosed) return;
+    this._scopeClosed = true;
+    this._post({ type: "closeScope", scopeId: this._requests?.scopeId });
+    clearTimeout(this._planTimer);
+    if (this._state !== "detached" && !this._failed) this._fail(new RequestContextClosedError());
+    else this._terminateWorker();
+    this._disposeGpu();
+  }
+
   _scheduleReAdd(map, beforeId) {
+    const closed = () => this._scopeClosed || Boolean(this._requests?.closed);
     const readd = () => {
-      if (this.map) return;
+      if (this.map || closed()) return;
       const tryAdd = () => {
-        if (this.map) return;
+        if (this.map || closed()) return;
         if (map.isStyleLoaded && !map.isStyleLoaded()) {
           map.once("styledata", tryAdd);
           return;
@@ -1170,6 +1196,7 @@ export class RastergeistLayer {
     };
     init.gpuExpr = this._gpuExpr;
     init.pagedNative = this._pagedNative;
+    if (this._requests) init.scope = this._requests.wire();
     worker.postMessage(init);
   }
 
@@ -1190,7 +1217,8 @@ export class RastergeistLayer {
 
   /** Install an explicitly configured page before submitting its scenes. */
   installHeaderPack(bytes, trust = "verified") {
-    return this._post({ type: "installHeaderPack", bytes, trust });
+    return this._post({ type: "installHeaderPack", bytes, trust,
+      ...(this._requests ? { scopeId: this._requests.scopeId } : {}) });
   }
 
   attachBlockStats(source, bytes, revision) {
@@ -1198,7 +1226,7 @@ export class RastergeistLayer {
   }
 
   _post(msg, transfer) {
-    if (!this._worker) return false;
+    if (!this._worker || (this._requests?.closed && msg?.type !== "closeScope")) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
     else this._worker.postMessage(msg);
     return true;
@@ -1272,7 +1300,7 @@ export class RastergeistLayer {
   }
 
   _onWorkerMessage(m) {
-    if (!m || typeof m !== "object" || !this.map) return;
+    if (!m || typeof m !== "object" || !this.map || this._scopeClosed) return;
     const t = this._t;
     if (this._decodeBridge.handle(m,this._worker)) return;
     switch (m.type) {

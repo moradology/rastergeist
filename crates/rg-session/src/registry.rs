@@ -89,12 +89,12 @@ impl Registry {
         if let Some(&id) = self.sources.get(&(url.to_owned(), revision.to_owned())) {
             return id;
         }
-        let key = url.split(['?', '#']).next().unwrap_or(url);
+        let key = identity_key(url);
         let id = self
             .packed
-            .remove(key)
+            .remove(&key)
             .unwrap_or_else(|| SourceId(self.urls.len() as u32 + 1));
-        self.latest.insert(key.to_owned(), id);
+        self.latest.insert(key, id);
         self.sources
             .insert((url.to_owned(), revision.to_owned()), id);
         self.urls.insert(id.0, url.to_owned());
@@ -116,13 +116,13 @@ impl Registry {
     }
 
     pub(crate) fn pack_source(&mut self, url: &str) -> SourceId {
-        let key = url.split(['?', '#']).next().unwrap_or(url);
-        if let Some(id) = self.latest.get(key).or_else(|| self.packed.get(key)) {
+        let key = identity_key(url);
+        if let Some(id) = self.latest.get(&key).or_else(|| self.packed.get(&key)) {
             return *id;
         }
         let id = SourceId(self.urls.len() as u32 + 1);
-        self.packed.insert(key.to_owned(), id);
-        self.urls.insert(id.0, key.to_owned());
+        self.packed.insert(key.clone(), id);
+        self.urls.insert(id.0, key);
         id
     }
 
@@ -206,6 +206,31 @@ impl Registry {
     }
 }
 
+/// Query parameters that name a distinct object version: S3 `versionId`, Azure
+/// `versionid`/`snapshot` and GCS `generation` (matched case-insensitively).
+const VERSION_PARAMS: [&str; 3] = ["versionid", "generation", "snapshot"];
+
+/// Logical identity of a packed or claimed object: the path plus its sorted version
+/// selectors. Signatures and every other query parameter stay out of the key, so a
+/// rotated signature keeps its claim while two versions of one path can never claim
+/// each other's packed metadata. Mirrors `urlKey` in `js/stac/header-pack.js`.
+pub(crate) fn identity_key(url: &str) -> String {
+    let url = &url[..url.find('#').unwrap_or(url.len())];
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("");
+            VERSION_PARAMS.iter().any(|v| name.eq_ignore_ascii_case(v))
+        })
+        .collect();
+    if kept.is_empty() {
+        return path.to_owned();
+    }
+    kept.sort_unstable();
+    format!("{path}?{}", kept.join("&"))
+}
+
 pub(crate) fn zarr_base(url: &str) -> String {
     let (path, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
     let path = path.trim_end_matches('/');
@@ -213,6 +238,35 @@ pub(crate) fn zarr_base(url: &str) -> String {
         "{}{suffix}",
         path.strip_suffix("/zarr.json").unwrap_or(path)
     )
+}
+
+#[test]
+fn packed_claims_keep_version_selectors_and_drop_signatures() {
+    assert_eq!(
+        identity_key("https://b/k.tif?X-Amz-Signature=s&versionId=2#f"),
+        "https://b/k.tif?versionId=2"
+    );
+    assert_eq!(
+        identity_key("https://b/k.tif?sig=a&snapshot=t&generation=7"),
+        "https://b/k.tif?generation=7&snapshot=t"
+    );
+    assert_eq!(identity_key("https://b/k.tif?sig=a"), "https://b/k.tif");
+
+    let mut r = Registry::default();
+    let packed_v1 = r.pack_source("https://b/k.tif?versionId=1");
+    let packed_plain = r.pack_source("https://b/k.tif");
+    assert_ne!(packed_v1, packed_plain);
+    // A rotated signature claims the same packed identity.
+    let signed = r.source("https://b/k.tif?versionId=1&sig=one", "null");
+    assert_eq!(signed, packed_v1);
+    assert_eq!(r.pack_source("https://b/k.tif?versionId=1"), packed_v1);
+    // Another version of the same path never claims version 1's pack.
+    let v2 = r.source("https://b/k.tif?versionId=2&sig=two", "null");
+    assert_ne!(v2, packed_v1);
+    assert_ne!(v2, packed_plain);
+    assert_ne!(r.pack_source("https://b/k.tif?versionId=2"), packed_v1);
+    let plain = r.source("https://b/k.tif?sig=three", "null");
+    assert_eq!(plain, packed_plain);
 }
 
 #[test]

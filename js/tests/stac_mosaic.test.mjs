@@ -233,7 +233,8 @@ test("searchStac posts request body and surfaces HTTP errors", async () => {
           },
         }),
       ),
-    /503 Service Unavailable/,
+    // The status survives; the server's body never reaches the error (#264).
+    (error) => error.message === "STAC search failed (HTTP 503)" && !error.message.includes("upstream busy"),
   );
 });
 

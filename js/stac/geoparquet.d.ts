@@ -1,5 +1,5 @@
 import type { SearchStacOptions, StacFeatureCollection, StacSearchBackend, StacSearchRequest } from "./mosaic.js";
-import type { PackInstaller, PackTrust } from "./header-pack.js";
+import type { PackInstaller, PackTrust, RequestScope } from "./header-pack.js";
 
 export interface Partition {
   url: string;
@@ -52,6 +52,12 @@ export interface GeoParquetOptions {
   footerTailBytes?: number;
   /** Maximum number of partitions read concurrently. Default 4. */
   concurrency?: number;
+  /**
+   * Access scope (`createRequestContext`). Closing it clears the footer cache and aborts and
+   * refuses searches; protected manifests and partitions bypass the HTTP cache and never
+   * appear in error messages.
+   */
+  requests?: RequestScope;
 }
 export declare class GeoParquetBackend implements StacSearchBackend {
   constructor(options: GeoParquetOptions);

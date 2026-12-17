@@ -1,7 +1,8 @@
 // A Parquet reader supplies decoded footer statistics and row windows. The backend owns
 // snapshot identity, I/O and STAC semantics so injected readers obey the same search contract.
 import { parseDatetimeInterval, stacRowMatcher } from "./mosaic.js";
-import { embeddedHeaderPack } from "./header-pack.js";
+import { embeddedHeaderPack, scopedSignal } from "./header-pack.js";
+import { diagnosticUrl } from "../host/redact.js";
 
 const baseColumns = new Set(["id", "collection", "bbox", "geometry", "datetime", "start_datetime",
   "end_datetime", "eo:cloud_cover", "assets", "raster:bands", "grid:code", "s2:nodata_pixel_percentage"]);
@@ -144,8 +145,11 @@ function feature(row) {
 // A file is scoped to one search. All concurrently requested overlapping or adjacent
 // slices are satisfied by a single absolute HTTP range; readers retain an AsyncBuffer API.
 class PartitionFile {
-  constructor(partition, fetchImpl, signal) {
+  constructor(partition, fetchImpl, signal, requests) {
     this.url = partition.url;
+    // Errors name a partition by origin + path at most, and a protected one not at all.
+    this.label = diagnosticUrl(partition.url, requests?.isProtected?.(partition.url) ? "protected" : "public");
+    this.noStore = Boolean(requests?.isProtected?.(partition.url));
     this.byteLength = partition.size;
     this.validator = partition.validator;
     this.fetchImpl = fetchImpl;
@@ -178,18 +182,19 @@ class PartitionFile {
   }
   async read({ start, end, requests }) {
     try {
-      const response = await this.fetchImpl(this.url, { signal: this.signal, headers: { Range: `bytes=${start}-${end-1}` } });
+      const response = await this.fetchImpl(this.url, { signal: this.signal, headers: { Range: `bytes=${start}-${end-1}` },
+        ...(this.noStore ? { cache: "no-store" } : {}) });
       const expected = `bytes ${start}-${end-1}/${this.byteLength}`;
       if (!(response.status === 206 && response.headers.get("Content-Range") === expected ||
             response.status === 200 && start === 0 && end === this.byteLength)) {
         await response.body?.cancel();
-        throw new Error("Unexpected Parquet Content-Range on " + this.url);
+        throw new Error("Unexpected Parquet Content-Range on " + this.label);
       }
       const etag = response.headers.get("ETag"), modified = response.headers.get("Last-Modified");
       const validator = etag && !etag.startsWith("W/") ? etag : modified;
       if (this.validator && this.validator !== etag && this.validator !== modified) {
         await response.body?.cancel();
-        throw new Error("Parquet partition validator changed for " + this.url);
+        throw new Error("Parquet partition validator changed for " + this.label);
       }
       this.validator ??= validator;
       const bytes = await response.arrayBuffer();
@@ -265,7 +270,12 @@ export class GeoParquetBackend {
     packTrust = "verified",
     footerTailBytes = DEFAULT_FOOTER_TAIL_BYTES,
     concurrency = DEFAULT_CONCURRENCY,
+    requests,
   }) {
+    if (requests?.closed) throw Object.assign(new Error("RequestContext is closed"), { name: "RequestContextClosedError" });
+    // A bound access scope: closing it clears the footer cache, aborts searches and refuses new ones.
+    this.requests = requests ?? null;
+    this._requestsOff = requests?.onClose?.(() => this.footers.clear()) ?? null;
     this.manifest = manifest;
     this.reader = reader;
     this.fetchImpl = fetchImpl;
@@ -282,7 +292,8 @@ export class GeoParquetBackend {
   async partitions(signal) {
     signal?.throwIfAborted();
     if (typeof this.manifest !== "string") return this.manifest.partitions;
-    const response = await raceAbort(this.fetchImpl(this.manifest, { signal }), signal);
+    const noStore = Boolean(this.requests?.isProtected?.(this.manifest));
+    const response = await raceAbort(this.fetchImpl(this.manifest, { signal, ...(noStore ? { cache: "no-store" } : {}) }), signal);
     signal?.throwIfAborted();
     if (!response.ok) throw new Error("Cannot load partition manifest: HTTP " + response.status);
     const base = response.url || new URL(this.manifest, globalThis.location?.href).href;
@@ -325,13 +336,13 @@ export class GeoParquetBackend {
     signal?.throwIfAborted();
     checkFooter(footer);
     signal?.throwIfAborted();
-    if (file.validator) this.footers.set(file.url, { validator: file.validator, size: file.byteLength, footer });
+    if (file.validator && !this.requests?.closed) this.footers.set(file.url, { validator: file.validator, size: file.byteLength, footer });
     return footer;
   }
 
   async readPartition(part, reader, req, time, cap, local, predicate, sort, wantHeaders, signal) {
     signal?.throwIfAborted();
-    const file = new PartitionFile(part, this.fetchImpl, signal);
+    const file = new PartitionFile(part, this.fetchImpl, signal, this.requests);
     if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
     const footer = await this.footer(file, reader, signal);
     signal?.throwIfAborted();
@@ -367,9 +378,11 @@ export class GeoParquetBackend {
   }
 
   async search(req, opts = {}) {
-    const signal = opts.timeoutMs > 0 && Number.isFinite(opts.timeoutMs)
-      ? AbortSignal.any([...(opts.signal ? [opts.signal] : []), AbortSignal.timeout(opts.timeoutMs)]) : opts.signal;
+    if (this.requests?.closed) throw Object.assign(new Error("RequestContext is closed"), { name: "RequestContextClosedError" });
+    const signal = scopedSignal(opts.timeoutMs > 0 && Number.isFinite(opts.timeoutMs)
+      ? AbortSignal.any([...(opts.signal ? [opts.signal] : []), AbortSignal.timeout(opts.timeoutMs)]) : opts.signal, this.requests);
     signal?.throwIfAborted();
+    const scopeMeta = this.requests ? [{ scopeId: this.requests.scopeId }] : [];
     if (req.intersects) {
       if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
       throw new RangeError("GeoParquet searches support bbox spatial queries");
@@ -427,7 +440,7 @@ export class GeoParquetBackend {
         signal?.throwIfAborted();
         const bytes = embeddedHeaderPack(item, assetKey, value);
         if (bytes) {
-          await raceAbort(install(bytes, opts.packTrust ?? this.trust), signal);
+          await raceAbort(install(bytes, opts.packTrust ?? this.trust, ...scopeMeta), signal);
           signal?.throwIfAborted();
         }
       }

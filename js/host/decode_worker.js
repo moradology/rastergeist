@@ -2,6 +2,7 @@ import { CreditPool, deadline, macrotask } from "./scheduler.js";
 import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader } from "./fetch_timing.mjs";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 import { createByteCache } from "./byte_cache.js";
+import { diagnosticUrl, redactText } from "./redact.js";
 
 const CHUNK = 65536;
 const text = new TextEncoder();
@@ -52,6 +53,8 @@ async function decoderCaps(env) {
 
 /** Bind a dedicated worker or a handed-off MessagePort to a private WASM instance. */
 export function serveDecoder(port, env = globalThis) {
+  // Access scopes the planner closed: their fetches fail at once and never touch L2.
+  const closedScopes = new Set();
   let x,
     dec,
     scratch,
@@ -236,12 +239,17 @@ export function serveDecoder(port, env = globalThis) {
       }
       return true;
     }
+    // Protected objects appear in no diagnostic; public ones by origin + path only.
+    const diag = diagnosticUrl(href.href, m.scope?.access);
+    const scope = m.scope && closedScopes.has(m.scope.scopeId) ? { ...m.scope, partition: null } : m.scope;
     try {
+      if (m.scope && closedScopes.has(m.scope.scopeId)) throw new Error("access scope closed");
       let hit = null;
       if (!bypassL2) {
         hit = await byteCache.lookup({
           url: href.href,
           revision: m.revision ?? null,
+          scope,
           start,
           end,
           validator: m.validator,
@@ -269,19 +277,20 @@ export function serveDecoder(port, env = globalThis) {
       started = performance.now();
       const request = headers => env.fetch(href, {
         headers,
-        // Avoid Chromium HTTP cache locking across same-URL ranges.
+        // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
         cache: "no-store",
         signal: ctrl.signal,
       });
       const pending = request(rangeHeaders(start, end - 1n, m.validator, href.origin === env.location?.origin));
       ticket = timings.track(href.href, started, performance.now());
-      const response = await deadline(pending, m.headerMs, "headers", href.href, expire);
+      const response = await deadline(pending, m.headerMs, "headers", diag, expire);
       if (requests.get(fetchId) !== r) return;
       headersAt = performance.now();
       const headers = responseHeaders(response, fetchId, start, end - 1n);
       const { crStart, crEnd, len, validator } = headers;
+      if (scope?.partition) byteCache.pin({ scope, revision: m.revision ?? null, validator, completeLength: headers.completeLength });
       if (response.status === 412 || (m.validator && validator && validator !== m.validator)) {
-        await byteCache.expire?.({ url: href.href, revision: m.revision ?? null });
+        await byteCache.expire?.({ url: href.href, revision: m.revision ?? null, scope });
         if (requests.get(fetchId) !== r) return;
       }
       const proto = performance.getEntriesByName?.(href.href, "resource")?.at(-1)?.nextHopProtocol;
@@ -300,6 +309,7 @@ export function serveDecoder(port, env = globalThis) {
         writer = await byteCache.begin({
           url: href.href,
           revision: m.revision ?? null,
+          scope,
           start,
           end: spanEnd,
           headers: response.headers,
@@ -314,16 +324,16 @@ export function serveDecoder(port, env = globalThis) {
         }
       }
       const read = rangeReader(response, headers, ctrl.signal, {
-        read: reader => deadline(reader.read(), m.idleMs, "body", href.href, expire),
+        read: reader => deadline(reader.read(), m.idleMs, "body", diag, expire),
         resume(suffix) {
           m.measure = false;
           post({ type: "resumeGet", fetchId });
-          return deadline(request(suffix), m.headerMs, "headers", href.href, expire);
+          return deadline(request(suffix), m.headerMs, "headers", diag, expire);
         },
         changed: meta => {
           writer?.abort();
           writer = null;
-          void byteCache.expire?.({ url: href.href, revision: m.revision ?? null });
+          void byteCache.expire?.({ url: href.href, revision: m.revision ?? null, scope });
           post({ type: "headers", ...meta, transportSource: "http", proto, t: performance.now() + performance.timeOrigin - plannerOrigin });
         },
       });
@@ -352,6 +362,7 @@ export function serveDecoder(port, env = globalThis) {
       if (requests.get(fetchId) !== r) return;
       cause = (ctrl.signal.reason ?? e)?.message ?? String(e);
       if (e instanceof TypeError) cause = "network or CORS error: " + cause;
+      cause = redactText(cause, diag === "[protected]" ? new Set([href.origin + href.pathname]) : undefined);
       ctrl.abort();
       x.rg_dec_cancel(dec, fetchId);
     } finally {
@@ -444,6 +455,11 @@ export function serveDecoder(port, env = globalThis) {
       post({ type: "ready", caps: await decoderCaps(env), memBytes: x.memory.buffer.byteLength });
     } else if (m.type === "credit") {
       for (const slab of m.slabs) credits.put(slab);
+    } else if (m.type === "closeScope") {
+      // Fence a closed access scope: no pin survives, no late write lands, nothing streams on.
+      closedScopes.add(m.scopeId);
+      byteCache?.closeScope?.(m.scopeId);
+      for (const id of [...requests.keys()]) cancel(id, epoch);
     } else if (m.type === "clearDiskCache") {
       try {
         if (diskCacheMode !== "off") await byteCache.clear();

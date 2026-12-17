@@ -1626,6 +1626,123 @@ test("unvalidated header freshness: imagery ranges never resurrect no-cache, no-
   }
 });
 
+// ---------------------------------------------------------------------------------------------
+// Access scopes (#264): protected defaults and opt-in partitions, under OPFS and IDB separately
+// ---------------------------------------------------------------------------------------------
+
+function instrumented(env) {
+  const counts = { opens: 0, dirs: 0 };
+  const open = env.indexedDB.open.bind(env.indexedDB);
+  env.indexedDB = { open(...args) { counts.opens++; return open(...args); } };
+  const getDirectory = env.navigator.storage.getDirectory;
+  env.navigator.storage.getDirectory = async () => { counts.dirs++; return getDirectory(); };
+  return counts;
+}
+const scopeOf = (scopeId, partition = null, logical = url) =>
+  ({ access: "protected", scopeId, routeId: "tenant", logicalUrl: logical, partition });
+const other = (a, b) => Uint8Array.from({ length: b - a }, (_, i) => 255 - ((i + a) & 255));
+async function putBytes(cache, q, bytes) {
+  const writer = await cache.begin(q);
+  assert.ok(writer, "a live partitioned response is admitted");
+  writer.append(bytes);
+  await writer.commit();
+}
+
+for (const mode of ["opfs", "idb"]) {
+  test(`protected default under ${mode}: zero L2 reads and writes, header included, even with a validator`, async () => {
+    const env = environment();
+    const counts = instrumented(env);
+    const c = createByteCache({ mode: mode === "opfs" ? "auto" : "idb" }, env);
+    const scope = scopeOf("account-a");
+    for (const start of [0, 10]) {
+      const q = { ...input(start, start + 20), scope };
+      assert.equal(await c.begin(q), null);
+      assert.equal(await c.begin({ ...q, responseHeaders: new Headers({ "Cache-Control": "no-store" }) }), null);
+      assert.equal(await c.lookup({ ...range(start, start + 20), scope }), null);
+      assert.equal(await c.lookup({ ...range(start, start + 20, null), validator: undefined, allowUnvalidated: true, scope }), null);
+      await c.expire({ url, scope });
+    }
+    assert.equal(c.pin({ scope, validator: tag, completeLength: 1000n }), false);
+    await c.flush();
+    assert.deepEqual(counts, { opens: 0, dirs: 0 }, "neither IndexedDB nor OPFS is touched");
+    assert.equal(env.files.size, 0);
+    assert.equal(env.reads.length, 0);
+    assert.equal(c.stats().backend, "off");
+  });
+
+  test(`cachePartition under ${mode}: live pin required, partitions isolated, vetoes respected`, async () => {
+    const env = environment();
+    const counts = instrumented(env);
+    const c = createByteCache({ mode: mode === "opfs" ? "auto" : "idb" }, env);
+    const a = scopeOf("session-a", "acct-a"), b = scopeOf("session-b", "acct-b");
+    // No live pin: a read never opens storage (and an unvalidated offset-0 read never bootstraps).
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a }), null);
+    assert.equal(await c.lookup({ ...range(0, 40, null), validator: undefined, allowUnvalidated: true, scope: a }), null);
+    assert.deepEqual(counts, { opens: 0, dirs: 0 });
+    // Weak or Last-Modified validators and an unknown length cannot pin or write.
+    assert.equal(await c.begin({ ...input(0, 40, lm), scope: a }), null);
+    assert.equal(await c.begin({ ...input(0, 40, 'W/"weak"'), scope: a }), null);
+    assert.equal(await c.begin({ ...range(0, 40), headers: { validator: tag }, scope: a }), null);
+    // Every existing veto still holds for partitioned writes.
+    for (const extra of [{ responseHeaders: new Headers({ "Cache-Control": "private" }) },
+      { responseHeaders: new Headers({ "Cache-Control": "no-store" }) },
+      { responseHeaders: new Headers({ Vary: "Cookie" }) }, { responseHeaders: new Headers({ Vary: "*" }) },
+      { url: "https://user:pass@example.org/a.tif" }, { url: url + "?x-amz-request-payer=requester" },
+      { noStore: true }, { bypass: true }, { coldReload: true }])
+      assert.equal(await c.begin({ ...input(0, 40), scope: a, ...extra }), null, json(extra));
+    // Account A writes over a live response: the write pins it and A reads its bytes back.
+    await putBytes(c, { ...input(0, 40), scope: a }, data(0, 40));
+    // Account B: same URL, ETag and length, different bytes. Without its own pin it sees nothing.
+    assert.equal(await c.lookup({ ...range(0, 40), scope: b }), null);
+    await putBytes(c, { ...input(0, 40), scope: b }, other(0, 40));
+    await c.flush();
+    assert.deepEqual((await c.lookup({ ...range(0, 40), scope: a })).bytes, data(0, 40));
+    assert.deepEqual((await c.lookup({ ...range(0, 40), scope: b })).bytes, other(0, 40));
+    // A public read of the same URL never sees partitioned bytes.
+    assert.equal(await c.lookup(range(0, 40)), null);
+    // A new session of account A needs its own live pin, matching ETag and length.
+    const a2 = scopeOf("session-a2", "acct-a");
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a2 }), null);
+    assert.equal(c.pin({ scope: a2, validator: tag, completeLength: 999n }), true);
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a2 }), null, "length mismatch");
+    assert.equal(c.pin({ scope: a2, validator: '"v2"', completeLength: 1000n }), true);
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a2 }), null, "pin ETag must equal the request validator");
+    assert.equal(c.pin({ scope: a2, validator: tag, completeLength: 1000n }), true);
+    assert.deepEqual((await c.lookup({ ...range(0, 40), scope: a2 })).bytes, data(0, 40));
+    // A pin carried from the planner (same worker tree) is honoured by a decoder's cache.
+    const decoder = createByteCache({ mode: mode === "opfs" ? "auto" : "idb" }, env);
+    assert.equal(await decoder.lookup({ ...range(0, 40), scope: a2 }), null);
+    assert.deepEqual((await decoder.lookup({ ...range(0, 40),
+      scope: { ...a2, pin: { etag: tag, completeLength: 1000n } } })).bytes, data(0, 40));
+    // Closing a scope drops its pins and refuses its later reads and writes.
+    c.closeScope("session-a2");
+    assert.equal(await c.lookup({ ...range(0, 40), scope: a2 }), null);
+    assert.equal(await c.begin({ ...input(0, 40), scope: a2 }), null);
+    if (mode === "opfs") assert.ok(env.files.size > 0 && [...env.files.keys()].every(id => !id.includes("acct") && !id.includes("example")));
+    else assert.equal(c.stats().backend, "idb");
+  });
+}
+
+test("managed signature rotation keeps a partitioned key; a new versionId separates it", async () => {
+  const { logicalUrl } = await import("../host/redact.js");
+  const env = environment(), c = createByteCache({}, env);
+  const wire = (sig, version) => `${url}?X-Amz-Signature=${sig}&X-Amz-Date=2026${sig}&versionId=${version}`;
+  const scopeFor = wireUrl => scopeOf("session", "acct", logicalUrl(wireUrl));
+  assert.equal(logicalUrl(wire("one", 1)), logicalUrl(wire("two", 1)));
+  assert.notEqual(logicalUrl(wire("one", 1)), logicalUrl(wire("one", 2)));
+  await putBytes(c, { ...input(0, 20), url: wire("one", 1), scope: scopeFor(wire("one", 1)) }, data(0, 20));
+  await c.flush();
+  const rotated = await c.lookup({ ...range(0, 20), url: wire("two", 1), scope: scopeFor(wire("two", 1)) });
+  assert.deepEqual(rotated.bytes, data(0, 20), "a rotated signature reads the same warm block");
+  const v2 = scopeFor(wire("one", 2));
+  assert.equal(c.pin({ scope: v2, validator: tag, completeLength: 1000n }), true);
+  assert.equal(await c.lookup({ ...range(0, 20), url: wire("one", 2), scope: v2 }), null, "another version is another object");
+  // Unrouted signed inputs keep the public veto.
+  assert.equal(await c.begin({ ...input(0, 20), url: wire("one", 1) }), null);
+});
+
+const json = value => JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v instanceof Headers ? [...v] : v);
+
 // ---- Storage fallback and diagnostics (#268) ----
 
 // Wrap every OPFS file handle so a test can deny one writer kind independently.

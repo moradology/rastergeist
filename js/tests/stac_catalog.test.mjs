@@ -2200,3 +2200,80 @@ test("seams alone use the full point budget and alternate east then west on trun
   assert.ok(east.length && east.every(([x]) => x >= 40));
   assert.ok(west.length && west.every(([x]) => x < 40));
 });
+
+// ---------------------------------------------------------------------------------------------
+// Access scopes and redaction (#264)
+// ---------------------------------------------------------------------------------------------
+
+describe("access scopes and redaction", () => {
+  const SENTINEL = "SENTINELbody264";
+
+  test("a failed STAC search never surfaces the server body", async () => {
+    let cancelled = false;
+    const fetchImpl = async () => ({ ok: false, status: 403, statusText: `Forbidden ${SENTINEL}`,
+      text: async () => `token=${SENTINEL}`, body: { cancel: async () => { cancelled = true; } } });
+    await assert.rejects(searchStac("https://e.test/search?token=" + SENTINEL, { limit: 1 }, fetchImpl, {}), (error) => {
+      assert.equal(error.message, "STAC search failed (HTTP 403)");
+      return true;
+    });
+    assert.ok(cancelled, "the body is discarded unread");
+  });
+
+  test("closing the scope mid-search rejects waiters, clears every cache and refuses later calls", async () => {
+    const { createRequestContext } = await import("../host/request_context.js");
+    const requests = createRequestContext();
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ endpoint: "https://e.test/search", fetchImpl, requests });
+    const warm = catalog.ensureCoverage(TAHOE);
+    await flush();
+    calls.at(-1).respond([makeItem("warm")]);
+    await warm;
+    assert.equal(catalog.size, 1);
+    const pending = catalog.ensureCoverage(shift(TAHOE, 5e5));
+    const outcome = pending.then(() => "resolved", (e) => e.name);
+    await flush();
+    await requests.close();
+    calls.at(-1).respond([makeItem("late")]);
+    assert.notEqual(await outcome, "resolved");
+    assert.equal(catalog.size, 0, "no item survives the close");
+    assert.equal(catalog.regionCount, 0);
+    await assert.rejects(catalog.ensureCoverage(TAHOE), { name: "RequestContextClosedError" });
+    assert.throws(() => new LazyStacCatalog({ fetchImpl, requests }), { name: "RequestContextClosedError" });
+  });
+
+  test("GeoParquet errors omit partition URLs and queries; closing clears footers and refuses searches", async () => {
+    const { GeoParquetBackend } = await import("../stac/geoparquet.js");
+    const { createRequestContext } = await import("../host/request_context.js");
+    const size = 4096, bytes = new Uint8Array(size);
+    bytes.set([80, 65, 82, 49]); bytes.set([80, 65, 82, 49], size - 4);
+    new DataView(bytes.buffer).setUint32(size - 8, 8, true);
+    const signedUrl = `https://catalog.example/items.parquet?sig=${SENTINEL}`;
+    const headerUrl = "https://private.example/items.parquet";
+    let bad = true;
+    const inits = [];
+    const fetchImpl = async (href, init) => {
+      inits.push({ href, cache: init.cache });
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range);
+      return new Response(bytes.slice(Number(a), Number(b) + 1), { status: 206, headers: { ETag: '"p1"',
+        "Content-Range": bad ? `bytes 0-1/${size}` : `bytes ${a}-${b}/${size}` } });
+    };
+    const reader = { readFooter: () => ({ columns: ["id"], rowGroups: [] }), readRows: async () => [] };
+    const requests = createRequestContext({ routes: [{ id: "tenant", match: "https://private.example/" }] });
+    for (const url of [signedUrl, headerUrl]) {
+      const backend = new GeoParquetBackend({ manifest: { partitions: [{ url, size, validator: '"p1"' }] }, reader, fetchImpl, requests });
+      await assert.rejects(backend.search({ bbox: [-2, -2, 2, 2] }), (error) => {
+        assert.ok(!error.message.includes(SENTINEL) && !error.message.includes("items.parquet"), error.message);
+        assert.match(error.message, /\[protected\]/);
+        return true;
+      });
+    }
+    assert.ok(inits.filter((i) => i.href === headerUrl).every((i) => i.cache === "no-store"));
+    bad = false;
+    const backend = new GeoParquetBackend({ manifest: { partitions: [{ url: headerUrl, size, validator: '"p1"' }] }, reader, fetchImpl, requests });
+    await backend.search({ bbox: [-2, -2, 2, 2] });
+    assert.equal(backend.footers.size, 1);
+    await requests.close();
+    assert.equal(backend.footers.size, 0);
+    await assert.rejects(backend.search({ bbox: [-2, -2, 2, 2] }), { name: "RequestContextClosedError" });
+  });
+});

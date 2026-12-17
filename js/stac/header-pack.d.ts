@@ -4,11 +4,26 @@ export interface PackCollection {
 }
 export type HeaderPackOption = string | ((collection?: PackCollection) => string | undefined);
 export type PackTrust = "verified" | "unverified";
-export type PackInstaller = (bytes: Uint8Array, trust: PackTrust) => unknown;
+/** The access scope a pack was read under; a worker of another scope refuses the pack. */
+export interface PackScope { scopeId: string }
+export type PackInstaller = (bytes: Uint8Array, trust: PackTrust, scope?: PackScope) => unknown;
+/**
+ * The part of a `RequestContext` (rastergeist.js `createRequestContext`) catalog caches bind to.
+ * Closing it clears directory, page and footer caches, aborts in-flight reads and refuses new ones.
+ */
+export interface RequestScope {
+  readonly scopeId: string;
+  readonly closed: boolean;
+  readonly signal: AbortSignal;
+  onClose(fn: () => unknown): () => void;
+  isProtected(url: string): boolean;
+}
+/** Path plus version selectors (`versionId`, `generation`, `snapshot`); signatures and other query parameters are dropped. */
 export declare function urlKey(href: string): string;
+export declare function scopedSignal(signal: AbortSignal | undefined, requests?: RequestScope | null): AbortSignal | undefined;
 export declare function discoverHeaderPack(option?: HeaderPackOption, collection?: PackCollection): string | undefined;
 export declare class HeaderPackClient {
-  constructor(url: string, options?: {fetchImpl?: typeof fetch; install?: PackInstaller; trust?: PackTrust; revision?: string; session?: unknown});
+  constructor(url: string, options?: {fetchImpl?: typeof fetch; install?: PackInstaller; trust?: PackTrust; revision?: string; session?: unknown; requests?: RequestScope});
   invalidate(): void;
   read(bbox: readonly [number,number,number,number], options?: {datetime?: string; signal?: AbortSignal; install?: PackInstaller; revision?: string; session?: unknown; forceRefresh?: boolean}): Promise<number>;
 }
