@@ -178,7 +178,7 @@ impl SpacingModel {
                 crs,
             } => {
                 let (x, y) = grid.project_edge(0.5, f64::from(absolute_row) + 0.5);
-                let (_, lat_deg) = crs.to_lonlat_deg(x, y);
+                let (_, lat_deg) = crs.to_lonlat_deg_raw(x, y);
                 if !lat_deg.is_finite() || lat_deg.abs() >= 90.0 {
                     return Err(SpacingError::InvalidLatitude(lat_deg));
                 }
@@ -205,7 +205,7 @@ impl SpacingModel {
             Self::Projected { .. } => None,
             Self::WebMercator { grid, crs, .. } => {
                 let (x, y) = grid.project_edge(0.5, f64::from(absolute_row) + 0.5);
-                let (_, lat_deg) = crs.to_lonlat_deg(x, y);
+                let (_, lat_deg) = crs.to_lonlat_deg_raw(x, y);
                 lat_deg.is_finite().then_some(lat_deg)
             }
             Self::Geographic { grid, .. } => {
@@ -320,7 +320,7 @@ fn resolve_ellipsoid(geo_keys: &GeoKeys, crs: &CrsModel) -> Ellipsoid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::{Affine2D, SampleType};
+    use rg_core::{Affine2D, SampleType};
     use rg_format::SourceIndex;
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 
@@ -543,7 +543,7 @@ mod tests {
     fn web_mercator_applies_local_cosine_latitude_scale() {
         // Place row 0 near 45°N in Web Mercator.
         let crs = CrsModel::from_epsg(3857).unwrap();
-        let (_, y45) = crs.from_lonlat_deg(0.0, 45.0);
+        let (_, y45) = crs.from_lonlat_deg_raw(0.0, 45.0);
         let affine = Affine2D {
             a: 100.0,
             b: 0.0,

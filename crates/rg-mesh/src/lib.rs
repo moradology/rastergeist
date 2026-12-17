@@ -161,7 +161,10 @@ impl<'a> Projection<'a> {
             *x = cx;
             *y = cy;
         }
-        self.src
+        // Points that fail to project come back as NaN; callers treat non-finite output as
+        // unprojectable, the batch counterpart of `forward` returning `None`.
+        let _converted = self
+            .src
             .transformer_to(&CrsModel::WEB_MERCATOR)
             .points_soa(&mut xs[..n], &mut ys[..n]);
     }
@@ -846,7 +849,7 @@ impl NativeView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::Affine2D;
+    use rg_core::Affine2D;
     use rg_georef::Trace;
 
     #[test]

@@ -13,7 +13,6 @@ pixel-grid = []
 [dependencies]
 rg-core.workspace = true
 rg-format.workspace = true
-cogzilla-raster.workspace = true
 pure-proj.workspace = true
 thiserror.workspace = true
 

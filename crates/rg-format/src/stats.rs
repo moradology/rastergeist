@@ -1,7 +1,7 @@
 //! Checked, borrowed RGBS level, block and sketch tables.
 use crate::wire::*;
 pub mod program;
-use cogzilla_raster::SampleType;
+use rg_core::SampleType;
 
 /// Version of the JPEG pixel decoding path. Update when a codec change can
 /// change decoded samples. Lossless records do not depend on this value.

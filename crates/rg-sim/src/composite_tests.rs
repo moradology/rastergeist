@@ -67,7 +67,7 @@ impl Fixture {
                     },
                     GeoTiffWriteOptions {
                         tile_size: Some(SIDE),
-                        compression: rg_format::TiffCompression::Deflate,
+                        compression: cogzilla_tiff::Compression::Deflate,
                         overviews: false,
                         ..Default::default()
                     },
@@ -390,7 +390,7 @@ fn native_and_cross_utm_order_statistics_are_permutation_invariant() {
 
 #[test]
 fn count_reads_only_internal_mask_ranges_and_matches_warm_inspection() {
-    use cogzilla_raster::Affine2D;
+    use rg_core::Affine2D;
     use rg_format::{
         Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
         fixture::{CogIndexBuilder, IfdMetaBuilder},
@@ -743,7 +743,7 @@ fn uncalibrated_first_valid_with_force_viewport_emits_viewport_fragment() {
 
 #[test]
 fn internal_mask_ifd_enforced_across_all_composite_reductions_and_expressions() {
-    use cogzilla_raster::Affine2D;
+    use rg_core::Affine2D;
     use rg_format::{
         Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
         fixture::{CogIndexBuilder, IfdMetaBuilder},

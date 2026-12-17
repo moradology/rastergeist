@@ -2,7 +2,7 @@
 //! submit/response/poll protocol. Synthetic arrival boundaries expose races
 //! a completed-cache-only test would miss.
 use super::*;
-use cogzilla_codec::Compression;
+use rg_format::Compression;
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 use rg_transport::ShareSink;
 

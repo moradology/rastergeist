@@ -409,11 +409,11 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::{Compression, PlanarConfig, Predictor};
-    use cogzilla_raster::{Affine2D, SampleType};
+    use rg_core::{Affine2D, SampleType};
     use rg_core::{BlockKey, PixelFormat, Rect, SourceId};
     use rg_expr::{CompiledExpr, SpatialDag, Stencil};
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::{Compression, PlanarConfig, Predictor};
     use rg_format::{IfdMeta, MaskBlockLayout, MaskIfdMeta, SourceIndex};
     use rg_georef::{IfdChoice, InputBinding, NativeTileMode};
     use std::collections::BTreeSet;

@@ -130,7 +130,7 @@ impl VectorPort {
         let [x, y, right, top] = g.bounds;
         let target = ReprojTarget {
             dst_crs: CrsModel::WEB_MERCATOR,
-            dst_pixel_to_crs: cogzilla_raster::Affine2D::from_gdal([
+            dst_pixel_to_crs: rg_core::Affine2D::from_gdal([
                 x,
                 (right - x) / g.width as f64,
                 0.,

@@ -56,8 +56,8 @@ impl<'a> ScalarGrid<'a> {
         let bbox = bbox.into();
         let nodata = nodata.filter(|v| !v.is_nan());
         let node_grid = match layout {
-            GridLayout::PixelCenters => NodeGrid::pixel_centers_f32(bbox, width, height, values)?,
-            GridLayout::Vertices => NodeGrid::vertices_f32(bbox, width, height, values)?,
+            GridLayout::PixelCenters => NodeGrid::pixel_centers(bbox, width, height, values)?,
+            GridLayout::Vertices => NodeGrid::vertices(bbox, width, height, values)?,
         };
         let node_grid = match nodata {
             Some(nd) => node_grid.with_nodata(nd),
@@ -182,7 +182,7 @@ impl<'a> ScalarGrid<'a> {
 
     /// Borrow as an `isoline::CellGrid<'_, f32>` for discrete class polygonization.
     pub fn as_cell_grid(&self) -> CellGrid<'_, f32> {
-        let grid = CellGrid::from_f32(
+        let grid = CellGrid::new(
             self.node_grid.bbox(),
             self.node_grid.width(),
             self.node_grid.height(),

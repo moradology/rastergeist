@@ -921,7 +921,7 @@ fn failed_calibrated_replacement_preserves_displayed_inspect_readout_and_cache()
     let spec = rg_format::BlockSpec {
         width: 256,
         height: 256,
-        sample_type: cogzilla_raster::SampleType::Uint8,
+        sample_type: rg_core::SampleType::Uint8,
         layout: rg_format::SampleLayout::Interleaved { spp: 1 },
         band_layout: rg_format::BandLayout::Together,
         encoding: rg_format::BlockEncoding::Raw,

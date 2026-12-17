@@ -17,11 +17,10 @@ rg-kernel.workspace = true
 rg-plan.workspace = true
 rg-mosaic.workspace = true
 rg-exec.workspace = true
-cogzilla-codec.workspace = true
-cogzilla-raster.workspace = true
 pure-proj.workspace = true
 
 [dev-dependencies]
+cogzilla-raster.workspace = true
 cogzilla-tiff = { workspace = true, features = ["test-util"] }
 flate2.workspace = true
 ruzstd.workspace = true

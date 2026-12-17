@@ -1305,7 +1305,7 @@ mod tests {
             .tile_size(side, side)
             .offsets_and_counts(vec![4096], vec![5000])
             .build();
-        ifd.compression = cogzilla_codec::Compression::Deflate;
+        ifd.compression = rg_format::Compression::Deflate;
         ifd.sample_type = rg_core::SampleType::Uint16;
         let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
         let sources: BTreeMap<_, _> = (0..4)
@@ -1345,7 +1345,7 @@ mod tests {
             .tile_size(side, side)
             .offsets_and_counts(vec![4096], vec![5000])
             .build();
-        ifd.compression = cogzilla_codec::Compression::Zstd;
+        ifd.compression = rg_format::Compression::Zstd;
         let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
         let sources: BTreeMap<_, _> = (0..12)
             .map(|t| (SourceId(t), SourceIndex::Tiff(cog.clone())))

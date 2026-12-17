@@ -12,6 +12,8 @@ pub mod probe;
 mod sink;
 #[cfg(feature = "metadata")]
 pub mod source;
+#[cfg(feature = "metadata")]
+mod tiff_layout;
 pub mod zarr;
 #[cfg(feature = "metadata")]
 pub use source::*;
@@ -31,13 +33,13 @@ pub use cog::{
 };
 pub use sink::{DecodedBlock, SinkMode, undo_float_predictor, undo_horizontal_predictor};
 
-use cogzilla_raster::SampleType;
+use rg_core::SampleType;
 use thiserror::Error;
 
 #[cfg(feature = "metadata")]
 pub use cog::{CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation};
 #[cfg(feature = "metadata")]
-pub use cogzilla_codec::{
+pub use tiff_layout::{
     ByteOrder as TiffByteOrder, Compression, Compression as TiffCompression, MaskBlockLayout,
     PlanarConfig, Predictor, Predictor as TiffPredictor,
 };
@@ -64,8 +66,9 @@ pub enum FormatError {
     UnsupportedPredictor(u16),
     #[error("tile coordinates out of range: tx={tx}, ty={ty}, band={band}")]
     TileOutOfRange { tx: u32, ty: u32, band: u16 },
-    #[error("codec error: {0}")]
-    Codec(#[from] cogzilla_codec::CodecError),
+    /// JPEG block decode failure (message from `zune-jpeg` or the shape checks around it).
+    #[error("codec error: JPEG decompression failed: {0}")]
+    Codec(String),
     #[error("DEFLATE decompression error: {0}")]
     Deflate(#[from] flate2::DecompressError),
     #[error("TIFF block dimensions exceed available memory")]

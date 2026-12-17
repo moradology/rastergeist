@@ -1,7 +1,7 @@
 use super::{BlockAddress, LocatedBlock, ObjectId};
 use crate::{BandLayout, BlockSpec, CogIndex, TileLocation, tile_block_index};
 pub(super) fn opaque(cog: &CogIndex) -> bool {
-    use cogzilla_raster::SampleType::*;
+    use rg_core::SampleType::*;
     cog.nodata.is_none()
         && cog.nodata_f64.is_none()
         && cog.nodata_i64.is_none()

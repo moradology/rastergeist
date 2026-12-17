@@ -10,11 +10,14 @@
 
 use crate::DdSketch;
 pub use exactcover::{
-    Affine2D, BandStats, COV_EPS, CellAreas, CellWeight, CoverageScratch, Error as ZonalError,
-    GeomKind, GeomMeasure, Grid, GridKind, PIXEL_SET_EPS, PolygonMask, ProjectedMask,
-    Result as ZonalResult, StatCount, StatScalar, StreamingZonalAcc, Weighting, Window,
-    ZoneGeometry,
+    Affine2D, BandStats, CellAreas, CellWeight, CoverageScratch, Error as ZonalError, GeomKind,
+    GeomMeasure, Grid, GridKind, PIXEL_SET_EPS, PolygonMask, ProjectedMask, Result as ZonalResult,
+    StatCount, StatScalar, StreamingZonalAcc, Weighting, Window, ZoneGeometry,
 };
+
+/// Coverage at or below this contributes nothing, matching `exactcover`'s documented cutoff
+/// (crate-private since exactcover 0.3).
+const COV_EPS: f64 = 1e-12;
 
 /// Result of a completed [`StripZonalPort`] accumulation.
 #[derive(Debug, Clone, PartialEq)]
@@ -501,7 +504,6 @@ mod tests {
             &mask,
             &band,
             &StatsOptions::default().with_weighting(Weighting::Area),
-            None,
         )
         .expect("reference zonal_stats_band");
 
@@ -806,7 +808,6 @@ mod tests {
             &mask,
             &band,
             &StatsOptions::default().with_weighting(Weighting::Area),
-            None,
         )
         .unwrap();
 
@@ -865,7 +866,6 @@ mod tests {
             &mask,
             &band,
             &StatsOptions::default().with_weighting(Weighting::Area),
-            None,
         )
         .unwrap();
         let ref_area = match ref_stats.measure {

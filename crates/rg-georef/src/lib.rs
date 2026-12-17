@@ -17,7 +17,7 @@ mod spacing;
 #[cfg(feature = "pixel-grid")]
 pub use camera::PixelCamera;
 pub use camera::{TargetCamera, TargetGrid};
-pub use crs::{crs_from_geo_keys, pure_affine};
+pub use crs::crs_from_geo_keys;
 #[cfg(feature = "pixel-grid")]
 pub use point::point_block_at_pixel;
 pub use point::{PointBlock, PointRead, point_block};

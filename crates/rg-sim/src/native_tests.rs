@@ -1,11 +1,12 @@
 //! Native output is compared with cogzilla-tiff's whole-block decoder and scalar expressions.
 use super::*;
-use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
+use cogzilla_raster::{BandIndex, SampleValue};
+use cogzilla_tiff::Compression;
 use cogzilla_tiff::geotiff::*;
+use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
-use rg_format::TiffCompression as Compression;
 use rg_format::{CogIndex, parse_cog};
 use rg_plan::NativeTileMode;
 use rg_plan::{InputBinding, PlanError, resolve_common_grid};
@@ -2453,7 +2454,7 @@ pub(super) fn jpeg_fixture() -> Vec<u8> {
 fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
     let tiff = jpeg_fixture();
     let cog = parse_cog(&tiff).expect("parse JPEG COG with JPEGTables");
-    assert_eq!(cog.full_res().compression, Compression::Jpeg);
+    assert_eq!(cog.full_res().compression, rg_format::TiffCompression::Jpeg);
     assert!(cog.full_res().jpeg_tables.is_some());
 
     let mut sources = BTreeMap::new();

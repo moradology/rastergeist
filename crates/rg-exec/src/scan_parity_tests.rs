@@ -4,8 +4,8 @@
 //! and every test drives both and compares victims, GETs and prefetch stats.
 use super::prefetch_tests::{SOURCE, block, cached, engine, index, moving, response, submit};
 use super::*;
-use cogzilla_codec::Compression;
 use prefetch::ReplaySlab;
+use rg_format::Compression;
 use rg_plan::predict::CameraForecast;
 
 const INGEST_SLAB_BYTES: usize = 65536;

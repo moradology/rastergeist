@@ -1125,8 +1125,7 @@ mod tests {
             ifd.tiles_across = w.div_ceil(tw);
             ifd.tiles_down = h.div_ceil(th);
         }
-        ifd.pixel_to_crs =
-            cogzilla_raster::Affine2D::from_gdal([corner[0], res, 0., corner[1], 0., -res]);
+        ifd.pixel_to_crs = rg_core::Affine2D::from_gdal([corner[0], res, 0., corner[1], 0., -res]);
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
         let cog = SourceIndex::Tiff(cog);
         let grids = SourceGrids::new(&cog);

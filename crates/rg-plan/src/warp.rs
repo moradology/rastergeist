@@ -1,6 +1,5 @@
 use super::*;
 use pure_proj::Warp;
-use rg_georef::pure_affine;
 
 /// Casting just below an integer can round onto the next texel, even after
 /// subtracting a small window origin. Preserve the owning texel at that tie.
@@ -117,13 +116,8 @@ impl ReprojPlanMeta {
         // falls below Warp's threshold. Keep canonical unprojection for that case.
         let in_crs = warp.is_none();
         let warp = warp.unwrap_or_else(|| {
-            Warp::new(
-                src,
-                &pure_proj::Affine2D::IDENTITY,
-                &self.dst_crs,
-                &pure_affine(dst),
-            )
-            .expect("identity affine is invertible")
+            Warp::new(src, &pure_proj::Affine2D::IDENTITY, &self.dst_crs, &dst)
+                .expect("identity affine is invertible")
         });
         let (mut cols, mut rows) = ([0.; 256], [0.; 256]);
         let mut index = 0;
@@ -262,13 +256,7 @@ mod tests {
             );
 
             // Also verify direct `Warp::row` vs `Warp::row_from` bit-identity.
-            let warp = Warp::new(
-                &src_crs,
-                &pure_affine(src_affine),
-                &dst_crs,
-                &pure_affine(dst_affine),
-            )
-            .expect("valid warp");
+            let warp = Warp::new(&src_crs, &src_affine, &dst_crs, &dst_affine).expect("valid warp");
             let mut raw_full_cols = vec![0.0f64; full_w];
             let mut raw_full_rows = vec![0.0f64; full_w];
             let _ = warp.row(10, &mut raw_full_cols, &mut raw_full_rows);

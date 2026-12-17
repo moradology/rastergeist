@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use crate::{BandLayout, BlockEncoding, SampleEncoding, SampleInterpretation};
-use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
+use rg_core::SampleType;
 pub use zarr_virtual::{
     ArrayMeta, ArrayOrder, ByteRange, Bytes, ChunkKeyEncoding, ChunkLocation, ChunkResolver,
     CodecSpec, EndpointPolicy, IcechunkStore, KerchunkStore, LocalTargets, MemoryStore, Origin,
@@ -41,7 +41,7 @@ impl<const N: usize> KerchunkViewport<'_, N> {
 /// Convert a `zarr-virtual` [`ByteRange`] into a standard half-open `Range<u64>`.
 #[inline]
 pub fn byte_range_to_std(range: ByteRange) -> Range<u64> {
-    range.offset()..range.end()
+    range.start()..range.end()
 }
 
 /// Resolved byte location for a single virtual Zarr chunk.
@@ -591,7 +591,7 @@ mod tests {
 
         let hierarchy = block_on(store.open_hierarchy()).unwrap();
         let meta = hierarchy.array("temp").expect("temp array");
-        let layout = VirtualArrayLayout::from_array_meta("temp", meta).unwrap();
+        let layout = VirtualArrayLayout::from_array_meta("temp", meta.meta()).unwrap();
 
         assert_eq!(layout.version(), ZarrVersion::V2);
         assert_eq!(layout.width(), 8);
@@ -682,7 +682,7 @@ mod tests {
             .unwrap();
         let f_hier = block_on(f_store.open_hierarchy()).unwrap();
         let f_meta = f_hier.array("f_arr").unwrap();
-        assert!(VirtualArrayLayout::from_array_meta("f_arr", f_meta).is_err());
+        assert!(VirtualArrayLayout::from_array_meta("f_arr", f_meta.meta()).is_err());
 
         // Zarr v3 array inside Kerchunk v1 manifest
         let v3_manifest = json!({
@@ -711,7 +711,7 @@ mod tests {
             .unwrap();
         let v3_hier = block_on(v3_store.open_hierarchy()).unwrap();
         let v3_meta = v3_hier.array("").unwrap();
-        let layout = VirtualArrayLayout::from_array_meta("", v3_meta).unwrap();
+        let layout = VirtualArrayLayout::from_array_meta("", v3_meta.meta()).unwrap();
         assert_eq!(layout.version(), ZarrVersion::V3);
         assert_eq!(layout.layout(), SampleLayout::PlaneSequential { planes: 3 });
         assert_eq!(layout.codec().compression, ChunkCompression::Blosc);
@@ -751,7 +751,7 @@ mod tests {
             let hier = block_on(store.open_hierarchy()).unwrap();
             let meta = hier.array("").unwrap();
             assert!(
-                VirtualArrayLayout::from_array_meta("", meta).is_err(),
+                VirtualArrayLayout::from_array_meta("", meta.meta()).is_err(),
                 "uint8 fill_value {bad} must be rejected"
             );
         }
@@ -777,7 +777,7 @@ mod tests {
             .unwrap();
         let hex_hier = block_on(hex_store.open_hierarchy()).unwrap();
         let hex_layout =
-            VirtualArrayLayout::from_array_meta("", hex_hier.array("").unwrap()).unwrap();
+            VirtualArrayLayout::from_array_meta("", hex_hier.array("").unwrap().meta()).unwrap();
         assert_eq!(hex_layout.fill_value(), Some(1.5));
 
         // v2 null fill_value is preserved as None
@@ -802,7 +802,7 @@ mod tests {
             .unwrap();
         let v2_hier = block_on(v2_store.open_hierarchy()).unwrap();
         let v2_layout =
-            VirtualArrayLayout::from_array_meta("a", v2_hier.array("a").unwrap()).unwrap();
+            VirtualArrayLayout::from_array_meta("a", v2_hier.array("a").unwrap().meta()).unwrap();
         assert_eq!(v2_layout.fill_value(), None);
     }
 }

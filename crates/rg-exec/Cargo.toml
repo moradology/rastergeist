@@ -23,11 +23,9 @@ rg-kernel = { workspace = true, default-features = false }
 rg-plan.workspace = true
 rg-mosaic = { workspace = true, default-features = false }
 rg-transport.workspace = true
-cogzilla-raster.workspace = true
 pure-proj.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-cogzilla-codec.workspace = true
 rg-mosaic = { workspace = true, features = ["test-util"] }
 rg-format = { workspace = true, features = ["test-util"] }

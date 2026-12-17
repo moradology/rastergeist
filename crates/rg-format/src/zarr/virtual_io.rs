@@ -340,7 +340,7 @@ impl ProbeStore {
                 if let (Some(r), Some(limit)) = (&res, opts.max_bytes)
                     && r.bytes.len() as u64 > limit
                 {
-                    return Err(ZvError::new_limit(
+                    return Err(ZvError::limit(
                         "response bytes",
                         r.bytes.len() as u64,
                         limit,
@@ -352,7 +352,7 @@ impl ProbeStore {
                 if let Some(limit) = opts.max_bytes
                     && range.len() > limit
                 {
-                    return Err(ZvError::new_limit("range bytes", range.len(), limit));
+                    return Err(ZvError::limit("range bytes", range.len(), limit));
                 }
                 if range.is_empty() {
                     return Ok(Some(GetResult::new(Bytes::new())));
@@ -360,7 +360,7 @@ impl ProbeStore {
                 let req = ReadRequest {
                     object,
                     mode: FetchMode::Range,
-                    offset: range.offset(),
+                    offset: range.start(),
                     len: range.len(),
                 };
                 let res = self.await_request(req, optional, true).await?;
@@ -401,7 +401,7 @@ impl ProbeStore {
                 if let Some(limit) = opts.max_bytes
                     && len > limit
                 {
-                    return Err(ZvError::new_limit("suffix bytes", len, limit));
+                    return Err(ZvError::limit("suffix bytes", len, limit));
                 }
                 if len == 0 {
                     return Ok(Some(head));

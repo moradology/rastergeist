@@ -2,9 +2,9 @@
 //! multiplexed connection readers have to park. With a single connection no
 //! parked stream may prevent the other three contributors reaching the band.
 use super::*;
+use cogzilla_tiff::{Compression as TiffCompression, Predictor as TiffPredictor};
 use rg_exec::{Camera3857, CompositeOp, Config, MosaicScene, Transport};
 use rg_expr::{Expr, Program};
-use rg_format::{TiffCompression, TiffPredictor};
 use rg_plan::InputBinding;
 
 fn run(
@@ -132,7 +132,7 @@ fn bounded_zstd_frame_prefix_is_used_for_planning_and_decode() {
         frame.extend_from_slice(&header.to_le_bytes()[..3]);
         frame.push(1);
     }
-    ifd.compression = TiffCompression::Zstd;
+    ifd.compression = rg_format::TiffCompression::Zstd;
     ifd.tile_offsets[0] = 32;
     ifd.tile_byte_counts[0] = frame.len() as u32;
     let mut file = vec![0; 32];

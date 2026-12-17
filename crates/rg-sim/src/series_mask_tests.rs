@@ -2,7 +2,7 @@
 //! TIFF masks and source alpha gate drill validity exactly where render shows
 //! transparency, for fetched and warm reads, primary and secondary inputs.
 use super::*;
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use cogzilla_tiff::geotiff::*;
 use rg_format::{
     CogIndex, Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
@@ -138,7 +138,7 @@ fn plain_cog() -> (CogIndex, Vec<u8>) {
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: rg_format::TiffCompression::Deflate,
+        compression: cogzilla_tiff::Compression::Deflate,
         tile_size: Some(TILE),
         ..Default::default()
     };
@@ -169,7 +169,7 @@ fn rgba_cog() -> (CogIndex, Vec<u8>) {
         epsg: 3857,
     };
     let options = GeoTiffWriteOptions {
-        compression: rg_format::TiffCompression::Deflate,
+        compression: cogzilla_tiff::Compression::Deflate,
         tile_size: Some(TILE),
         overviews: true,
         ..Default::default()

@@ -9,7 +9,7 @@
 //! pixels), which must not change with the implementation.
 use super::prefetch_tests::{SOURCE, block, cached, index, moving, response, submit};
 use super::*;
-use cogzilla_codec::Compression;
+use rg_format::Compression;
 use std::hint::black_box;
 use std::time::Instant;
 

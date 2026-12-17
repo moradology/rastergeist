@@ -316,9 +316,9 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::{Compression, Predictor};
     use rg_core::SampleType;
     use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_format::{Compression, Predictor};
     use rg_format::{MaskBlockLayout, MaskIfdMeta};
 
     const SIDE: u32 = 8;
@@ -333,9 +333,9 @@ mod tests {
             .sample_type(SampleType::Uint8)
             .bands(spp)
             .planar(if planar {
-                cogzilla_codec::PlanarConfig::Planar
+                rg_format::PlanarConfig::Planar
             } else {
-                cogzilla_codec::PlanarConfig::Chunky
+                rg_format::PlanarConfig::Chunky
             })
             .extra_samples(extra)
             .pixel_to_crs(Affine2D {

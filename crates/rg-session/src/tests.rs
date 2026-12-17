@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
+use cogzilla_tiff::Compression as TiffCompression;
 use cogzilla_tiff::geotiff::*;
 use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
-use rg_format::TiffCompression;
 use rg_format::parse_cog;
 
 use super::*;
@@ -1944,7 +1944,7 @@ fn cancelled_held_external_decode_discards_its_spliced_attachment() {
     for cancelled in [false, true] {
         let mut index = parse_cog(&file).unwrap();
         let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
-        ifd.compression = TiffCompression::Jpeg;
+        ifd.compression = rg_format::TiffCompression::Jpeg;
         ifd.predictor = rg_format::TiffPredictor::None;
         ifd.sample_type = rg_core::SampleType::Uint8;
         let mut s = session();

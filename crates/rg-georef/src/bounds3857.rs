@@ -82,7 +82,9 @@ pub fn footprint_3857(cog: &SourceIndex) -> Option<SourceBounds3857> {
             ys[base + i] = y;
         }
     }
-    src.transformer_to(&CrsModel::WGS84)
+    // Failed points come back as NaN; the perimeter walk below skips non-finite samples.
+    let _converted = src
+        .transformer_to(&CrsModel::WGS84)
         .points_soa(&mut xs, &mut ys);
 
     // Walk the closed perimeter, unwrapping longitude so antimeridian crossings stay continuous.

@@ -14,7 +14,7 @@ use zstd::ZstdDecoder;
 pub use zstd::{zstd_frame_window, zstd_scratch_bytes};
 
 use crate::{BlockEncoding, SampleEncoding};
-use cogzilla_raster::SampleType;
+use rg_core::SampleType;
 
 use crate::sink::RowSink;
 use crate::{BlockSpec, DecodedBlock, FormatError, SinkMode};

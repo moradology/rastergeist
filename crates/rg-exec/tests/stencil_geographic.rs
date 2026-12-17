@@ -1,7 +1,7 @@
 //! Geographic DEM slope & aspect acceptance tests (`#63`, `design_63.md` §10A).
 #![cfg(feature = "stencils")]
 
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect, SampleType, SourceId, WorkBudget};
 use rg_exec::{Action, Config, Engine, OutputSpec};
 use rg_expr::{CompiledExpr, SpatialDag, Stencil};

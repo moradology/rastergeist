@@ -1701,7 +1701,7 @@ impl Engine {
                     camera.intersects(camera.bounds)?;
                     rg_plan::CompositeGrid::Viewport(ReprojTarget {
                         dst_crs: CrsModel::WEB_MERCATOR,
-                        dst_pixel_to_crs: cogzilla_raster::Affine2D {
+                        dst_pixel_to_crs: rg_core::Affine2D {
                             a: (right - left) / f64::from(camera.width),
                             b: 0.,
                             c: left,

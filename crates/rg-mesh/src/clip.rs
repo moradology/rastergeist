@@ -655,7 +655,7 @@ fn monotone_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::Affine2D;
+    use rg_core::Affine2D;
     use rg_core::Rect;
     use std::borrow::Cow;
 

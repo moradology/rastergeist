@@ -2,11 +2,11 @@
 //! `Command`/`poll` produces the same pixels and histogram as driving `Engine` directly
 //! over `SimNet`, and reports exactly one terminal.
 use super::*;
+use cogzilla_tiff::Compression as TiffCompression;
 use cogzilla_tiff::geotiff::*;
 use rg_core::{FragToken, PixelFormat, QueryId, Rect};
 use rg_exec::{Config, OutputSpec};
 use rg_expr::{Expr, Program};
-use rg_format::TiffCompression;
 use rg_kernel::{ColorRamp, ResampleMode};
 use rg_plan::InputBinding;
 use rg_session::{Cmd, Event, Outcome, Payload, PollTag, Session, SessionConfig, Submit};

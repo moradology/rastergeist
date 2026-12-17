@@ -1,6 +1,6 @@
 use crate::{BlockEncoding, SampleEncoding};
-use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
+use rg_core::SampleType;
 
 use crate::{BlockSpec, FormatError};
 
@@ -125,7 +125,7 @@ pub fn undo_horizontal_predictor(
     let width = (row.len() / bps) / spp;
     if width > 0 {
         let layout = deltiff::Layout::row(width, spp).map_err(|_| FormatError::BlockTooLarge)?;
-        deltiff::predictor2::RowCodec::new(layout, sample_width, deltiff_byte_order(byte_order))
+        deltiff::Predictor2::new(layout, sample_width, deltiff_byte_order(byte_order))
             .decode_row_in_place(row)
             .map_err(|_| FormatError::BlockTooLarge)?;
     }
@@ -144,7 +144,7 @@ pub enum SinkMode {
 /// SampleEncoding reversal applied to each row as it completes.
 pub(crate) enum PredictorState {
     None,
-    Horizontal(deltiff::predictor2::RowCodec),
+    Horizontal(deltiff::Predictor2),
     Float {
         codec: deltiff::predictor3::ChunkyRowCodec,
         scratch: Box<[u8]>,
@@ -264,9 +264,7 @@ impl RowSink {
                             })?;
                         let layout = deltiff::Layout::row(spec.width as usize, spp)
                             .map_err(|_| FormatError::BlockTooLarge)?;
-                        PredictorState::Horizontal(deltiff::predictor2::RowCodec::new(
-                            layout, width, order,
-                        ))
+                        PredictorState::Horizontal(deltiff::Predictor2::new(layout, width, order))
                     }
                     SampleEncoding::FloatingPoint => {
                         let width = deltiff::FloatWidth::from_bytes(spec.bytes_per_sample())
@@ -470,10 +468,9 @@ impl RowSink {
                     let layout =
                         deltiff::Layout::new(codec.width(), count, codec.samples_per_pixel())
                             .map_err(|_| FormatError::BlockTooLarge)?;
-                    deltiff::predictor3::decode_chunky_into(
+                    deltiff::Predictor3::new(layout).decode(
                         rows,
                         dst,
-                        layout,
                         codec.float_width(),
                         codec.byte_order(),
                         scratch,

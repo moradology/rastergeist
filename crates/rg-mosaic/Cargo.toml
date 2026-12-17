@@ -18,9 +18,7 @@ rg-format.workspace = true
 rg-georef.workspace = true
 rg-mesh.workspace = true
 rg-plan.workspace = true
-cogzilla-codec.workspace = true
 pure-proj.workspace = true
-cogzilla-raster.workspace = true
 parqour = { workspace = true, optional = true }
 thiserror.workspace = true
 

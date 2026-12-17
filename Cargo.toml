@@ -41,41 +41,39 @@ rg-exec = { path = "crates/rg-exec" }
 rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
 
-# Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT),
-# moradology/pure-proj (MIT), moradology/rastermath (MIT), and moradology/cmaps
-# (MIT code; default `catalog` feature embeds third-party colormap data under
+# Standalone pure-Rust leaf crates from moradology (MIT): cog-header (TIFF/COG headers),
+# pure-proj / pure-proj-core (CRS, affine, tile math), rastermath, exactcover, isoline, and
+# cmaps (MIT code; default `catalog` feature embeds third-party colormap data under
 # BSD-3-Clause, Apache-2.0, PSF-2.0, CC-BY-SA-3.0, and LicenseRef-Yorick — see
 # THIRD_PARTY_NOTICES.md).
-cmaps = { git = "https://github.com/moradology/cmaps", rev = "98d1eba" }
-cog-header = { git = "https://github.com/moradology/cog-header", rev = "46525f1" }
-cogzilla-raster = "0.15"
-exactcover = { git = "https://github.com/moradology/exactcover", rev = "0b01f99", default-features = false }
-isoline = { git = "https://github.com/moradology/isoline", rev = "d7580c2" }
-pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-rastermath = { git = "https://github.com/moradology/rastermath", rev = "ef1fcba" }
-cogzilla-tiff = { version = "0.15", default-features = false }
-cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
+cmaps = "0.3"
+cog-header = "0.5"
+exactcover = { version = "0.3.1", default-features = false }
+isoline = "0.2"
+pure-proj = "0.2"
+pure-proj-core = { version = "0.2", default-features = false }
+rastermath = "0.3"
 zune-jpeg = "0.4"
 
+# Test-only: cogzilla-tiff's GeoTIFF writer and decode oracle build rg-sim, rg-index and
+# rg-session fixtures. Neither crate is in any shipped dependency graph.
+cogzilla-raster = "0.15"
+cogzilla-tiff = { version = "0.15", default-features = false }
+
 # Minimal external deps
-blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "60c8e6f" }
-deltiff = { git = "https://github.com/moradology/deltiff", rev = "a0c54d3" }
+blosc-decode = "0.3"
+deltiff = "0.4"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-parqour = { git = "https://github.com/moradology/parqour", rev = "5bf425f" }
+parqour = "0.2"
 thiserror = "2"
-tifflzw = { git = "https://github.com/moradology/tifflzw", rev = "7a37550" }
+tifflzw = "0.1.2"
 ruzstd = { version = "=0.9.1", path = "vendor/ruzstd", default-features = false, features = ["std"] }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
-zarr-virtual = { git = "https://github.com/moradology/zarr-virtual", rev = "1e95d0d" }
+zarr-virtual = "0.3"
 
-# Share the same decoder (including cogzilla-codec's whole-block path) and unify
-# transitive pure-proj / isoline deps with workspace git revisions.
+# Share the vendored decoder with transitive ruzstd users.
 [patch.crates-io]
 ruzstd = { path = "vendor/ruzstd" }
-pure-proj = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-pure-proj-core = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-pure-proj-sensor = { git = "https://github.com/moradology/pure-proj", rev = "e7b0a9d" }
-isoline = { git = "https://github.com/moradology/isoline", rev = "d7580c2" }
 
 [profile.release]
 opt-level = 3
@@ -110,9 +108,6 @@ opt-level = "s"
 [profile.wasm-release.package.rg-transport]
 opt-level = "s"
 
-[profile.wasm-release.package.cogzilla-codec]
-opt-level = 3
-
 [profile.wasm-release.package.flate2]
 opt-level = 3
 
@@ -134,6 +129,10 @@ opt-level = "s"
 opt-level = 3
 
 [profile.wasm-release.package.rg-exec]
+opt-level = "z"
+
+# COG header parsing runs once per source; size matters more than speed there.
+[profile.wasm-release.package.cog-header]
 opt-level = "z"
 
 [profile.wasm-release.package.rg-session]

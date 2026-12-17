@@ -1,6 +1,6 @@
 use crate::FormatError;
-use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
+use rg_core::SampleType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Crc32c {

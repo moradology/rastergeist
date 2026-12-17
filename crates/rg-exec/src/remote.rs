@@ -59,7 +59,7 @@ pub(super) fn bitmap_layer(
     };
     ifd.encoding.is_jpeg()
         && ifd.samples_per_pixel() == 3
-        && ifd.sample_type == cogzilla_raster::SampleType::Uint8
+        && ifd.sample_type == rg_core::SampleType::Uint8
         && ifd.band_layout == rg_format::BandLayout::Together
         && cog.mask(level).is_none()
         && ifd.nodata.is_none()
@@ -194,7 +194,7 @@ impl Engine {
         if spec.nodata.is_some()
             || cog.mask(key.ifd).is_some()
             || spec.samples_per_pixel() != 3
-            || spec.sample_type != cogzilla_raster::SampleType::Uint8
+            || spec.sample_type != rg_core::SampleType::Uint8
             || !spec.encoding.is_jpeg()
         {
             return None;

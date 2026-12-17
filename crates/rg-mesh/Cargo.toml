@@ -16,7 +16,6 @@ rg-georef.workspace = true
 pure-proj.workspace = true
 
 [dev-dependencies]
-cogzilla-raster.workspace = true
 rg-format = { workspace = true, features = ["test-util"] }
 
 [[bench]]

@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_raster::SampleType;
+use rg_core::SampleType;
 use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
 
 const ID: SourceId = SourceId(1);

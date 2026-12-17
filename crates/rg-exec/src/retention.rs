@@ -777,7 +777,7 @@ mod tests {
     }
 
     fn streaming_block(engine: &mut Engine, key: BlockKey, split: bool) {
-        use cogzilla_raster::SampleType;
+        use rg_core::SampleType;
         use rg_format::{BandLayout, BlockEncoding, SampleEncoding};
         use rg_format::{BlockSpec, StreamBlockDecoder};
         let spec = BlockSpec {

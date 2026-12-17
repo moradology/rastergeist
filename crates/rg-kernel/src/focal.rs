@@ -8,7 +8,7 @@
 
 use rg_core::Summary;
 
-use rastermath::math_fast::{fast_atan_f32, fast_atan2_f32};
+use crate::math_fast::{fast_atan_f32, fast_atan2_f32};
 pub use rastermath::{
     BufferRole, EvalError, Gradient, PlaneScratch, PlaneSize, Radius, SpatialOp, SpatialProgram,
     WindowStat,
@@ -158,8 +158,8 @@ pub fn nan_to_mask_plane(
 /// without extra heap allocations.
 ///
 /// Uses `rastermath`'s cancellation-resistant Sobel `Dx`/`Dy` kernels divided by
-/// [`TerrainSpacing::dx_m`] and [`TerrainSpacing::dy_m`], and `rastermath::math_fast`
-/// `atan` / `atan2`.
+/// [`TerrainSpacing::dx_m`] and [`TerrainSpacing::dy_m`], and the fast `atan` / `atan2`
+/// kernels in `math_fast`.
 pub fn eval_slope_aspect(
     dem: &[f32],
     padded_w: usize,

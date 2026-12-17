@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use cogzilla_raster::Affine2D;
+use rg_core::Affine2D;
 use rg_core::{PixelFormat, Rect, SampleType, SourceId, WorkBudget};
 use rg_exec::{Action, Config, Engine, OutputSpec};
 use rg_expr::{CompiledExpr, F32Bits, SpatialDag, SpatialProgram, Stencil};

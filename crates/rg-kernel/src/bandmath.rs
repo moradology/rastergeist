@@ -17,10 +17,10 @@
 //! rejects only exact zero (`denom == 0.0`). Callers needing exact-zero IEEE division should
 //! keep using `rg-expr` / `Frame` or [`NumexprProgram`].
 
+pub use rastermath::wire::{Arithmetic, Backend, OpBudget, Precision};
 pub use rastermath::{
-    Arithmetic, Backend, Band, CompileError, CompileErrorKind, CompileOptions, EvalError,
-    ExprDialect, NumexprProgram, OpBudget, PlaneScratch, PlaneSize, PointwiseProgram, Precision,
-    Program, RowScratch, SpatialProgram, math_fast, wire,
+    Band, CompileError, CompileErrorKind, CompileOptions, EvalError, ExprDialect, NumexprProgram,
+    PlaneScratch, PlaneSize, PointwiseProgram, Program, RowScratch, SpatialProgram, wire,
 };
 
 #[cfg(test)]

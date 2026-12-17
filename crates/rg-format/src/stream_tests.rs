@@ -153,10 +153,8 @@ fn chunk_parity_across_predictors_orders_and_channels() {
                     let bytes = encode(codec, &filtered);
                     let mut reference = vec![0; filtered.len()];
                     let n = match codec {
-                        BlockEncoding::Lzw => cogzilla_codec::lzw::LzwDecoder::new()
-                            .decode(&bytes, &mut reference)
-                            .unwrap(),
-                        _ => cogzilla_codec::zstd_into(&bytes, &mut reference).unwrap(),
+                        BlockEncoding::Lzw => lzw_oracle(&bytes, &mut reference).unwrap(),
+                        _ => ::zstd::bulk::decompress_to_buffer(&bytes, &mut reference).unwrap(),
                     };
                     assert_eq!(n, raw.len());
                     assert_eq!(reference, filtered);
@@ -613,13 +611,33 @@ fn lzw_zero_run_expands_long_grouped_phrases() {
     }
 }
 
+/// Independent whole-buffer TIFF LZW oracle (MSB-first, early change): decodes into `dst`,
+/// stopping when it is full, and returns the bytes written.
+fn lzw_oracle(src: &[u8], dst: &mut [u8]) -> Result<usize, weezl::LzwError> {
+    let mut decoder = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+    let (mut read, mut written) = (0, 0);
+    // `decode_bytes` may return before filling `dst` (e.g. after a clear code); keep going
+    // until the stream ends, the input runs out, or `dst` is full.
+    while written < dst.len() {
+        let result = decoder.decode_bytes(&src[read..], &mut dst[written..]);
+        read += result.consumed_in;
+        written += result.consumed_out;
+        match result.status? {
+            weezl::LzwStatus::Done | weezl::LzwStatus::NoProgress => break,
+            weezl::LzwStatus::Ok if result.consumed_in == 0 && result.consumed_out == 0 => break,
+            weezl::LzwStatus::Ok => {}
+        }
+    }
+    Ok(written)
+}
+
 // The LZW oracle stops at destination capacity. One extra byte distinguishes
 // an overflowing stream from an exact tile.
 fn reference_filtered(codec: BlockEncoding, bytes: &[u8], size: usize) -> Option<Vec<u8>> {
     match codec {
         BlockEncoding::Lzw => {
             let mut dst = vec![0; size + 1];
-            let n = cogzilla_codec::lzw::LzwDecoder::new().decode(bytes, &mut dst).ok()?;
+            let n = lzw_oracle(bytes, &mut dst).ok()?;
             dst.truncate(n);
             Some(dst)
         }
