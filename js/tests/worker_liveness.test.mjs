@@ -22,7 +22,10 @@ function encodeSeries(samples) {
   return new Uint8Array(buf);
 }
 
-async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = null } = {}) {
+async function createMockWorker(t, {
+  warmSamples = [], gl = null, onSubmit = null, canvas = null, wasmResponse = null, instantiate = "mock",
+  expectReady = true, init = {}, imageData = true, exports = {},
+} = {}) {
   const mem = new WebAssembly.Memory({ initial: 16 });
   let bump = 65536;
   const enc = new TextEncoder();
@@ -132,6 +135,11 @@ async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = nul
       return 16;
     },
   };
+  // `exports` overrides the fake planner exports; an `undefined` value removes one.
+  for (const [k, v] of Object.entries(exports)) {
+    if (v === undefined) delete fakeWasm[k];
+    else fakeWasm[k] = v;
+  }
 
   const prevSelf = globalThis.self;
   const prevFetch = globalThis.fetch;
@@ -154,9 +162,27 @@ async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = nul
   globalThis.cancelAnimationFrame = (id) => {
     rafQueue[id - 1] = null;
   };
-  WebAssembly.instantiateStreaming = async () => ({ module: {}, instance: { exports: fakeWasm } });
+  if (instantiate === "mock") {
+    WebAssembly.instantiateStreaming = async () => ({ module: {}, instance: { exports: fakeWasm } });
+  }
+  // "buffered" / "buffered-real": a runtime with only WebAssembly.instantiate (restored below).
+  const bufferedInputs = [];
+  if (instantiate === "buffered" || instantiate === "buffered-real") {
+    delete WebAssembly.instantiateStreaming;
+    const real = WebAssembly.instantiate;
+    t.mock.method(WebAssembly, "instantiate", async (bytes, imports) => {
+      bufferedInputs.push(bytes);
+      if (instantiate === "buffered-real") return real.call(WebAssembly, bytes, imports);
+      return { module: {}, instance: { exports: fakeWasm } };
+    });
+  }
+  const wasmFetches = [];
   globalThis.fetch = async (url) => {
-    if (String(url).endsWith(".wasm")) return new Response(new Uint8Array(0), { status: 200 });
+    if (String(url).endsWith(".wasm")) {
+      wasmFetches.push(String(url));
+      if (wasmResponse) return wasmResponse();
+      return new Response(new Uint8Array(0), { status: 200 });
+    }
     return new Response(new Uint8Array(0), { status: 404 });
   };
 
@@ -167,6 +193,13 @@ async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = nul
     globalThis.cancelAnimationFrame = prevCAF;
     WebAssembly.instantiateStreaming = prevInstantiate;
   });
+
+  // The 2D present path needs the ImageData constructor (Node has none).
+  const ownImageData = imageData && typeof globalThis.ImageData !== "function";
+  if (ownImageData) {
+    globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
+    t.after(() => { delete globalThis.ImageData; });
+  }
 
   const workerUrl = new URL("../host/worker.js", import.meta.url);
   await import(`${workerUrl}?liveness=${Math.random()}`);
@@ -182,22 +215,23 @@ async function createMockWorker(t, { warmSamples = [], gl = null, onSubmit = nul
 
   await send({
     type: "init",
-    canvas: {
+    canvas: canvas ?? {
       width: 16,
       height: 16,
       getContext: (kind) => (kind === "webgl2" ? gl : kind === "2d" ? ctx2d : null),
       addEventListener() {},
     },
     diskCache: "off",
+    ...init,
   });
-  assert.ok(events.some((e) => e.type === "ready"));
+  if (expectReady) assert.ok(events.some((e) => e.type === "ready"));
 
   const flushRaf = () => {
     const pending = rafQueue.splice(0, rafQueue.length);
     for (const cb of pending) cb?.(performance.now());
   };
 
-  return { send, events, fills, rafQueue, flushRaf };
+  return { send, events, fills, rafQueue, flushRaf, wasmFetches, ctx2d, bufferedInputs };
 }
 
 test("hidden cancel({ clear: true }) schedules a blank draw on visibility restoration", async (t) => {
@@ -302,3 +336,252 @@ test("failed final Patches.swap() fails the active render instead of emitting do
     `expected render error on failed swap, got: ${JSON.stringify(w.events)}`
   );
 });
+
+// ---- Startup faults (#268): no false `ready`, one classified error, no WASM fetch when the
+// browser cannot run it. ----
+
+import { CONTROL_MODULE, SIMD_MODULE, STARTUP_ERROR, preflightWasm, loadWasmModule } from "../host/wasm_startup.js";
+
+const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+// memory + `rg_abi_version() -> abi`, nothing else.
+const abiModule = (abi) => Uint8Array.of(
+  ...WASM_HEADER,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  0x03, 0x02, 0x01, 0x00,
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  0x07, 0x1b, 0x02,
+  0x06, ...new TextEncoder().encode("memory"), 0x02, 0x00,
+  0x0e, ...new TextEncoder().encode("rg_abi_version"), 0x00, 0x00,
+  0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, abi, 0x0b,
+);
+// Imports `env.f`: a build for another host.
+const importingModule = Uint8Array.of(
+  ...WASM_HEADER,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x66, 0x00, 0x00,
+);
+const wasmResponse = (bytes, type = "application/wasm", status = 200) => () =>
+  new Response(bytes, { status, headers: type ? { "Content-Type": type } : {} });
+
+function startupErrors(w) {
+  return w.events.filter((e) => e.type === "error");
+}
+function assertStartupFailure(w, code, pattern) {
+  assert.equal(w.events.some((e) => e.type === "ready"), false, "no false ready");
+  const errors = startupErrors(w);
+  assert.equal(errors.length, 1, `exactly one startup error: ${JSON.stringify(w.events)}`);
+  assert.equal(errors[0].code, code);
+  assert.equal(errors[0].fatal, true);
+  assert.equal(errors[0].startup, true);
+  if (pattern) assert.match(errors[0].message, pattern);
+  return errors[0];
+}
+
+test("preflight modules: the control and SIMD128 modules validate on this runtime", async () => {
+  assert.equal(WebAssembly.validate(CONTROL_MODULE), true);
+  assert.equal(WebAssembly.validate(SIMD_MODULE), true);
+  await preflightWasm();
+  assert.equal(WebAssembly.validate(abiModule(5)), true);
+  assert.equal(WebAssembly.validate(importingModule), true);
+});
+
+test("preflight distinguishes missing WebAssembly, a broken runtime, no SIMD128 and blocked compile", async () => {
+  const real = WebAssembly;
+  const fake = (over) => ({ validate: (b) => real.validate(b), compile: (b) => real.compile(b), instantiate() {}, ...over });
+  const code = async (W) => (await preflightWasm(W).then(() => null, (e) => e))?.code ?? null;
+  assert.equal(await code(null), STARTUP_ERROR.WASM_UNAVAILABLE);
+  assert.equal(await code({}), STARTUP_ERROR.WASM_UNAVAILABLE);
+  assert.equal(await code(fake({ validate: () => false })), STARTUP_ERROR.WASM_UNAVAILABLE, "a runtime rejecting everything is not 'no SIMD'");
+  assert.equal(await code(fake({ validate: () => { throw new Error("boom"); } })), STARTUP_ERROR.WASM_UNAVAILABLE);
+  assert.equal(await code(fake({ validate: (b) => b !== SIMD_MODULE })), STARTUP_ERROR.SIMD_UNSUPPORTED);
+  const csp = new WebAssembly.CompileError("Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source");
+  const blocked = await preflightWasm(fake({ compile: async () => { throw csp; } })).catch((e) => e);
+  assert.equal(blocked.code, STARTUP_ERROR.COMPILE_BLOCKED);
+  assert.match(blocked.message, /wasm-unsafe-eval/);
+  assert.equal(blocked.cause, csp);
+  assert.equal(await code(fake({})), null);
+});
+
+test("loadWasmModule keeps network, HTTP, MIME, corrupt and ABI failures distinguishable", async () => {
+  const load = (resp, opts = {}) => loadWasmModule("https://app.test/rg_wasm.wasm", {
+    fetch: typeof resp === "function" ? resp : async () => resp, ...opts,
+  }).then(() => null, (e) => e);
+  const network = await load(async () => { throw new TypeError("Failed to fetch"); });
+  assert.equal(network.code, STARTUP_ERROR.FETCH_FAILED);
+  const missing = await load(new Response("not found", { status: 404, statusText: "Not Found" }));
+  assert.equal(missing.code, STARTUP_ERROR.HTTP_STATUS);
+  assert.equal(missing.status, 404);
+  assert.match(missing.message, /HTTP 404 Not Found/);
+  const html = await load(new Response(abiModule(6), { headers: { "Content-Type": "text/html; charset=utf-8" } }));
+  assert.equal(html.code, STARTUP_ERROR.MIME_TYPE);
+  assert.match(html.message, /"text\/html".*application\/wasm/);
+  const untyped = await load(new Response(abiModule(6)));
+  assert.equal(untyped.code, STARTUP_ERROR.MIME_TYPE);
+  const corrupt = await load(new Response(Uint8Array.of(...WASM_HEADER, 0xff, 0xff), { headers: { "Content-Type": "application/wasm" } }));
+  assert.equal(corrupt.code, STARTUP_ERROR.INVALID_MODULE);
+  const html404 = await load(new Response("<html>", { headers: { "Content-Type": "application/wasm" } }));
+  assert.equal(html404.code, STARTUP_ERROR.INVALID_MODULE);
+  const linked = await load(new Response(importingModule, { headers: { "Content-Type": "application/wasm" } }));
+  assert.equal(linked.code, STARTUP_ERROR.ABI_MISMATCH);
+  const stale = await load(new Response(abiModule(5), { headers: { "Content-Type": "application/wasm" } }), {
+    checkExports: (ex) => ex.rg_abi_version() !== 6 && `expected 6, got ${ex.rg_abi_version()}`,
+  });
+  assert.equal(stale.code, STARTUP_ERROR.ABI_MISMATCH);
+  assert.match(stale.message, /expected 6, got 5/);
+  const codes = [network, missing, html, corrupt, stale].map((e) => e.code);
+  assert.equal(new Set(codes).size, codes.length, "every fault has its own code");
+});
+
+for (const [name, getContext] of [
+  ["both context requests return null", () => null],
+  ["both context requests throw", () => { throw new DOMException("context creation failed", "InvalidStateError"); }],
+  ["webgl2 is null and 2d is not a real 2D context", (kind) => (kind === "2d" ? {} : null)],
+]) {
+  test(`${name}: one no-drawing-surface error, no ready, no WASM fetch`, async (t) => {
+    const w = await createMockWorker(t, {
+      expectReady: false,
+      canvas: { width: 8, height: 8, getContext, addEventListener() {} },
+    });
+    assertStartupFailure(w, STARTUP_ERROR.NO_DRAWING_SURFACE, /Neither a WebGL2 nor a 2D context/);
+    assert.deepEqual(w.wasmFetches, []);
+  });
+}
+
+test("a missing canvas fails startup with no-drawing-surface", async (t) => {
+  const w = await createMockWorker(t, { expectReady: false, init: { canvas: undefined } });
+  assertStartupFailure(w, STARTUP_ERROR.NO_DRAWING_SURFACE);
+  assert.deepEqual(w.wasmFetches, []);
+});
+
+test("a throwing webgl2 request falls back to a real 2D context and reports renderer 2d", async (t) => {
+  let ctx2d;
+  const w = await createMockWorker(t, {
+    canvas: {
+      width: 8, height: 8, addEventListener() {},
+      getContext(kind) {
+        if (kind === "webgl2") throw new Error("GPU process unavailable");
+        return (ctx2d = { fillStyle: "", fillRect() {}, putImageData() {} });
+      },
+    },
+  });
+  const ready = w.events.filter((e) => e.type === "ready");
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].renderer, "2d");
+  assert.ok(ctx2d);
+  assert.equal(startupErrors(w).length, 0);
+});
+
+for (const [name, mock, code] of [
+  ["unsupported SIMD128", { validate: (b) => b !== SIMD_MODULE && b.length > 0 }, STARTUP_ERROR.SIMD_UNSUPPORTED],
+  ["missing WebAssembly validation", { validate: () => false }, STARTUP_ERROR.WASM_UNAVAILABLE],
+  ["CSP-blocked compilation", { compile: async () => { throw new WebAssembly.CompileError("Refused to compile"); } }, STARTUP_ERROR.COMPILE_BLOCKED],
+]) {
+  test(`${name} fails startup cleanly before fetching either WASM binary`, async (t) => {
+    for (const [key, fn] of Object.entries(mock)) t.mock.method(WebAssembly, key, fn);
+    const w = await createMockWorker(t, { expectReady: false });
+    assertStartupFailure(w, code, /^WASM init failed: /);
+    assert.deepEqual(w.wasmFetches, [], "no WASM binary was fetched");
+  });
+}
+
+test("SIMD preflight failure in analysis mode also skips the analysis binary", async (t) => {
+  t.mock.method(WebAssembly, "validate", (b) => b !== SIMD_MODULE);
+  const w = await createMockWorker(t, { expectReady: false, init: { analysis: true } });
+  assertStartupFailure(w, STARTUP_ERROR.SIMD_UNSUPPORTED);
+  assert.deepEqual(w.wasmFetches, []);
+});
+
+for (const [name, response, code, pattern] of [
+  ["404", wasmResponse("missing", "text/html", 404), STARTUP_ERROR.HTTP_STATUS, /HTTP 404/],
+  ["wrong MIME", wasmResponse(abiModule(6), "text/plain"), STARTUP_ERROR.MIME_TYPE, /application\/wasm/],
+  ["corrupt bytes", wasmResponse(Uint8Array.of(...WASM_HEADER, 0x0b, 0x01)), STARTUP_ERROR.INVALID_MODULE, /not a valid WebAssembly module/],
+  ["ABI version mismatch", wasmResponse(abiModule(5)), STARTUP_ERROR.ABI_MISMATCH, /expected 6, got 5/],
+  ["missing engine exports", wasmResponse(abiModule(6)), STARTUP_ERROR.ABI_MISMATCH, /missing exports rg_alloc/],
+  ["unsatisfiable imports", wasmResponse(importingModule), STARTUP_ERROR.ABI_MISMATCH, /imports/],
+]) {
+  test(`worker startup: ${name} is reported as ${code} after the preflight`, async (t) => {
+    const w = await createMockWorker(t, { expectReady: false, instantiate: "real", wasmResponse: response });
+    const error = assertStartupFailure(w, code, pattern);
+    assert.equal(w.wasmFetches.length, 1, "exactly one fetch of the planner binary");
+    if (code === STARTUP_ERROR.HTTP_STATUS) assert.equal(error.status, 404);
+  });
+}
+
+// ---- Startup review follow-ups (#268) ----
+
+test("loadWasmModule instantiates from a buffered body when instantiateStreaming is absent", async () => {
+  const real = WebAssembly;
+  const inputs = [];
+  const W = {
+    instantiate: (bytes, imports) => { inputs.push(bytes); return real.instantiate(bytes, imports); },
+    CompileError: real.CompileError,
+    LinkError: real.LinkError,
+  };
+  const load = (resp, opts = {}) => loadWasmModule("https://app.test/rg_wasm.wasm", {
+    fetch: async () => resp, W, ...opts,
+  }).then((r) => r, (e) => e);
+  // The buffered path does not depend on the Content-Type.
+  const ok = await load(new Response(abiModule(6), { headers: { "Content-Type": "application/octet-stream" } }));
+  assert.equal(ok.instance.exports.rg_abi_version(), 6);
+  assert.ok(inputs[0] instanceof ArrayBuffer, "instantiate receives the response body");
+  const corrupt = await load(new Response(Uint8Array.of(...WASM_HEADER, 0xff, 0xff)));
+  assert.equal(corrupt.code, STARTUP_ERROR.INVALID_MODULE);
+  const linked = await load(new Response(importingModule));
+  assert.equal(linked.code, STARTUP_ERROR.ABI_MISMATCH);
+  const missing = await load(new Response("not found", { status: 404 }));
+  assert.equal(missing.code, STARTUP_ERROR.HTTP_STATUS);
+  const truncated = await load({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => { throw new TypeError("network error"); } });
+  assert.equal(truncated.code, STARTUP_ERROR.FETCH_FAILED);
+  assert.match(truncated.message, /network error/);
+  // A runtime with neither entry point is rejected by the preflight before any fetch.
+  const none = await preflightWasm({ validate: () => true, compile: async () => {} }).catch((e) => e);
+  assert.equal(none.code, STARTUP_ERROR.WASM_UNAVAILABLE);
+});
+
+test("worker startup on an instantiate-only runtime reaches ready through the buffered loader", async (t) => {
+  const w = await createMockWorker(t, { instantiate: "buffered" });
+  assert.equal(typeof WebAssembly.instantiateStreaming, "undefined");
+  assert.equal(w.events.filter((e) => e.type === "ready").length, 1);
+  assert.equal(startupErrors(w).length, 0);
+  assert.equal(w.wasmFetches.length, 1);
+  assert.equal(w.bufferedInputs.length, 1);
+  assert.ok(w.bufferedInputs[0] instanceof ArrayBuffer);
+});
+
+test("worker startup on an instantiate-only runtime still classifies a stale binary", async (t) => {
+  const w = await createMockWorker(t, { expectReady: false, instantiate: "buffered-real", wasmResponse: wasmResponse(abiModule(5)) });
+  assertStartupFailure(w, STARTUP_ERROR.ABI_MISMATCH, /expected 6, got 5/);
+});
+
+for (const [name, exports, pattern] of [
+  ["no rg_abi_version", { rg_abi_version: undefined }, /missing export rg_abi_version/],
+  ["rg_abi_version not a function", { rg_abi_version: 6 }, /missing export rg_abi_version/],
+  ["no rg_set_external_jpeg", { rg_set_external_jpeg: undefined }, /missing exports rg_set_external_jpeg/],
+  ["no rg_decode_epoch", { rg_decode_epoch: undefined }, /missing exports rg_decode_epoch/],
+  ["no rg_activate_decoder or rg_decode_backlog", { rg_activate_decoder: undefined, rg_decode_backlog: undefined },
+    /missing exports rg_activate_decoder, rg_decode_backlog/],
+  ["no rg_free", { rg_free: undefined }, /missing exports rg_free/],
+]) {
+  test(`worker startup: ${name} is wasm-abi-mismatch before decoders are configured`, async (t) => {
+    const w = await createMockWorker(t, { expectReady: false, exports });
+    assertStartupFailure(w, STARTUP_ERROR.ABI_MISMATCH, pattern);
+  });
+}
+
+for (const [name, opts] of [
+  ["a 2D context without fillRect", { ctx: { putImageData() {} } }],
+  ["a 2D context without putImageData", { ctx: { fillRect() {} } }],
+  ["a worker scope without ImageData", { ctx: { fillRect() {}, putImageData() {} }, imageData: false }],
+]) {
+  test(`${name} is no-drawing-surface, with no ready and no WASM fetch`, async (t) => {
+    const hadImageData = typeof globalThis.ImageData === "function";
+    const w = await createMockWorker(t, {
+      expectReady: false,
+      imageData: opts.imageData ?? true,
+      canvas: { width: 8, height: 8, addEventListener() {}, getContext: (kind) => (kind === "2d" ? opts.ctx : null) },
+    });
+    if (!hadImageData && opts.imageData === false) assert.equal(typeof globalThis.ImageData, "undefined");
+    assertStartupFailure(w, STARTUP_ERROR.NO_DRAWING_SURFACE, /fillRect\/putImageData\/ImageData/);
+    assert.deepEqual(w.wasmFetches, []);
+  });
+}

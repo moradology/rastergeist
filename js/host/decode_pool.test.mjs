@@ -807,3 +807,279 @@ test("throwing lost callback in drop() does not abort reset() or shrink() for re
   assert.deepEqual(shrinkLost, [0, 1], "lane 1 lost callback must still run when lost(0) throws");
   assert.deepEqual(shrinkLane1Msgs.slice(-2), ["reset", "bye"]);
 });
+
+// ---- Bounded transport fallback (#268) ----
+
+// A decoder endpoint: answers `hello` with `ready` unless told to fail in a given way.
+function decoderPort(behavior = "ready", log = []) {
+  const port = {
+    closed: 0,
+    terminated: 0,
+    close() { this.closed++; },
+    terminate() { this.terminated++; },
+    postMessage(msg) {
+      log.push(msg.type);
+      if (msg.type !== "hello") return;
+      queueMicrotask(() => {
+        if (behavior === "ready") this.onmessage?.({ data: { type: "ready", epoch: 1 } });
+        else if (behavior === "import-error") this.onerror?.(new Event("error"));
+        else if (behavior === "messageerror") this.onmessageerror?.(new Event("messageerror"));
+        else if (behavior === "lost") this.onmessage?.({ data: { type: "lost", cause: "decoder ABI mismatch" } });
+        // "silent": never answers (a lost port or a hung import).
+      });
+    },
+  };
+  return port;
+}
+
+function transportPool({ nested, bridge, ...opts }) {
+  const calls = { nested: 0, bridge: 0 }, admitted = [], ports = [];
+  const transport = (kind, behavior) => ({
+    kind,
+    spawn() {
+      calls[kind]++;
+      const b = typeof behavior === "function" ? behavior(calls[kind]) : behavior;
+      if (b === "throw") throw new DOMException("Worker constructor is not allowed here", "SecurityError");
+      if (b === "reject") return Promise.reject(new Error("decoder worker unavailable"));
+      const port = decoderPort(b);
+      ports.push(port);
+      return port;
+    },
+  });
+  const pool = new DecodePool({
+    cap: 2,
+    epoch: 1,
+    startTimeoutMs: 20,
+    transports: [transport("nested", nested), transport("bridge", bridge)],
+    activate(w) { admitted.push(w); return true; },
+    lost() {},
+    ...opts,
+  });
+  return { pool, calls, admitted, ports };
+}
+
+test("nested Worker constructor throw falls back to the bridge once and remembers it", async (t) => {
+  const h = transportPool({ nested: "throw", bridge: "ready" });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "one nested attempt, then the bridge in the same prime");
+  assert.deepEqual(h.admitted, [0]);
+  assert.equal(h.pool.transport, "bridge");
+  assert.deepEqual(h.pool.transportState(), {
+    transport: "bridge", proven: true, plannerOnly: false,
+    failures: [{ transport: "nested", reason: "spawn: Worker constructor is not allowed here" }],
+  });
+  // Growth keeps using the remembered transport and never retries the nested constructor.
+  await h.pool.prime(2, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 2 });
+  assert.deepEqual(h.admitted, [0, 1]);
+  assert.equal(h.pool.counters(0, 0).transport, "bridge");
+});
+
+for (const fault of ["import-error", "messageerror", "lost", "silent"]) {
+  test(`nested startup ${fault} falls back to the bridge exactly once`, async (t) => {
+    const h = transportPool({ nested: fault, bridge: "ready" });
+    t.after(() => h.pool.shrink());
+    await h.pool.prime(1, 1000);
+    assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+    assert.deepEqual(h.admitted, [0]);
+    assert.equal(h.pool.transport, "bridge");
+    assert.equal(h.pool.lanes.size, 1);
+    const failed = h.ports[0];
+    assert.equal(failed.closed + failed.terminated > 0, true, "the failed nested child is released");
+    assert.equal(h.pool.transportState().failures[0].transport, "nested");
+  });
+}
+
+test("nested and bridge startup failures leave the pool planner-only and it never respawns", async () => {
+  const h = transportPool({ nested: "throw", bridge: "reject" });
+  await h.pool.prime(2, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.transport, "none");
+  assert.deepEqual(h.pool.transportState().failures.map((f) => f.transport), ["nested", "bridge"]);
+  // Neither priming, adaptive growth nor a direct start spawns anything again.
+  await h.pool.prime(2, 1000);
+  h.pool.charge(1000, () => true);
+  let started;
+  await h.pool.start((ok) => { started = ok; });
+  await turn();
+  assert.equal(started, false);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.lanes.size, 0, "no leaked lanes");
+  assert.equal(h.pool.routes.size, 0, "no leaked routes");
+  assert.equal(h.pool.counters(0, 0).K, 0);
+  // reset() and shrink() do not resurrect a failed transport within the session.
+  h.pool.reset(2);
+  h.pool.shrink();
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+});
+
+test("a silent bridge after a nested failure times out once, then stays planner-only", async () => {
+  const h = transportPool({ nested: "import-error", bridge: "silent" });
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.lanes.size, 0);
+  // A late `ready` from the dropped bridge port is fenced: no admission, no lane.
+  h.ports[1].onmessage?.({ data: { type: "ready", epoch: 1 } });
+  await turn();
+  assert.deepEqual(h.admitted, []);
+  assert.equal(h.pool.lanes.size, 0);
+});
+
+test("a proven transport is kept: a crash after admission or a later failed start never switches", async (t) => {
+  const h = transportPool({ nested: (n) => (n === 2 ? "throw" : "ready"), bridge: "ready" });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 1000);
+  assert.equal(h.pool.transport, "nested");
+  // Admitted lane crashes.
+  h.ports[0].onmessageerror();
+  assert.equal(h.pool.lanes.size, 0);
+  assert.equal(h.pool.transport, "nested");
+  // The next start throws on the proven nested transport: still nested (retried later).
+  await h.pool.prime(1, 1000);
+  assert.equal(h.pool.transport, "nested");
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 3, bridge: 0 });
+  assert.deepEqual(h.admitted, [0, 0]);
+});
+
+test("memory-admission refusal backs off without counting as a transport failure", async (t) => {
+  let time = 0;
+  const h = transportPool({ nested: "ready", bridge: "ready", now: () => time, activate: () => false });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 1000);
+  assert.equal(h.pool.transport, "nested", "a decoder answered: the transport works");
+  assert.equal(h.pool.transportState().proven, true);
+  assert.equal(h.pool.activateBackoffMs, 1000);
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 0 }, "backoff suppresses respawn");
+  time = 1001;
+  await h.pool.prime(1, 1000);
+  assert.deepEqual(h.calls, { nested: 2, bridge: 0 });
+});
+
+test("decodeWorkers: 0 never touches any transport", async () => {
+  const h = transportPool({ nested: "throw", bridge: "throw", cap: 0 });
+  await h.pool.prime(4, 1000);
+  h.pool.charge(1000, () => true);
+  await turn();
+  assert.deepEqual(h.calls, { nested: 0, bridge: 0 });
+  assert.equal(h.pool.plannerOnly, false);
+});
+
+test("an explicit spawn (no transports) keeps retrying a failed start", async () => {
+  let spawns = 0;
+  const pool = new DecodePool({
+    cap: 1, epoch: 1, startTimeoutMs: 20,
+    spawn() { spawns++; throw new Error("factory failed"); },
+    activate: () => true, lost() {},
+  });
+  await pool.prime(1, 1000);
+  await pool.prime(1, 1000);
+  assert.equal(spawns, 2);
+  assert.equal(pool.transport, "spawn");
+  assert.equal(pool.plannerOnly, false);
+});
+
+test("equal prime and lane deadlines: a hung nested worker still falls back to the bridge", async (t) => {
+  // prime() and each lane share one 20 ms deadline; the nested child never answers.
+  const h = transportPool({ nested: "silent", bridge: "ready", startTimeoutMs: 20 });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 20);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "the bridge is attempted inside the same prime");
+  assert.deepEqual(h.admitted, [0]);
+  assert.equal(h.pool.transport, "bridge");
+  assert.equal(h.pool.transportState().proven, true);
+  assert.deepEqual(h.pool.transportState().failures, [{ transport: "nested", reason: "start timeout" }]);
+  assert.ok(h.ports[0].closed + h.ports[0].terminated > 0, "the hung nested child is released");
+});
+
+test("equal prime and lane deadlines: a hung bridge gets its own bounded window, then planner-only", async () => {
+  const h = transportPool({ nested: "silent", bridge: "silent", startTimeoutMs: 20 });
+  const t0 = performance.now();
+  await h.pool.prime(1, 20);
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.lanes.size, 0);
+  assert.ok(elapsed >= 30, `the bridge had its own deadline (${elapsed.toFixed(1)} ms)`);
+  assert.ok(elapsed < 1000, `startup stays bounded (${elapsed.toFixed(1)} ms)`);
+  assert.deepEqual(h.pool.transportState().failures.map((f) => f.transport), ["nested", "bridge"]);
+});
+
+test("a prime deadline shorter than the lane deadline still tries the bridge once", async (t) => {
+  const h = transportPool({ nested: "silent", bridge: "ready", startTimeoutMs: 5000 });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 20);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.deepEqual(h.admitted, [0]);
+  assert.equal(h.pool.transport, "bridge");
+});
+
+for (const fault of ["throw", "reject", "import-error", "silent"]) {
+  test(`adaptive growth (charge) falls back to the bridge at once after a nested ${fault}`, async (t) => {
+    const h = transportPool({ nested: fault, bridge: "ready", cap: 1 });
+    t.after(() => h.pool.shrink());
+    h.pool.charge(200, () => true);
+    // A throwing constructor drops its lane synchronously; the others are still starting.
+    if (fault !== "throw") assert.equal(h.pool.lanes.size, 1, "the nested lane starts synchronously");
+    const deadline = Date.now() + 1000;
+    while (!h.admitted.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 2));
+    assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "one nested attempt, then the bridge, without another charge");
+    assert.deepEqual(h.admitted, [0]);
+    assert.equal(h.pool.transport, "bridge");
+    assert.equal(h.pool.transportState().proven, true);
+    assert.equal(h.pool.lanes.size, 1);
+  });
+}
+
+test("adaptive growth with both transports failing ends planner-only after one attempt each", async () => {
+  const h = transportPool({ nested: "throw", bridge: "throw", cap: 1 });
+  h.pool.charge(200, () => true);
+  await turn();
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.lanes.size, 0);
+  h.pool.nextSpawn = 0;
+  h.pool.charge(200, () => true);
+  await turn();
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "no respawn once planner-only");
+});
+
+test("decoder disk-cache diagnostics after an async flush and a clear ack replace the lane's", async (t) => {
+  const posted = [];
+  let port;
+  const pool = new DecodePool({
+    cap: 1,
+    epoch: 1,
+    spawn() {
+      port = {
+        postMessage(msg) {
+          posted.push(msg);
+          if (msg.type === "hello") queueMicrotask(() => this.onmessage({ data: { type: "ready", epoch: 1 } }));
+          if (msg.type === "clearDiskCache") {
+            queueMicrotask(() => this.onmessage({
+              data: { type: "diskCacheCleared", seq: msg.seq, epoch: 1, l2: { backend: "idb", l2Hits: 0, lastClear: { segments: 2, removed: 2, retained: 0 } } },
+            }));
+          }
+        },
+      };
+      return port;
+    },
+    activate: () => true,
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+  await pool.prime(1, 1000);
+  assert.deepEqual(pool.l2Diagnostics(), []);
+  port.onmessage({ data: { type: "diskCacheDiagnostics", epoch: 1, l2: { backend: "opfs", l2WriteDrops: 1, l2QuotaDrops: 1 } } });
+  await turn();
+  assert.deepEqual(pool.l2Diagnostics(), [{ worker: 0, backend: "opfs", l2WriteDrops: 1, l2QuotaDrops: 1 }]);
+  await pool.clearDiskCache(1000);
+  assert.deepEqual(pool.l2Diagnostics(), [
+    { worker: 0, backend: "idb", l2Hits: 0, lastClear: { segments: 2, removed: 2, retained: 0 } },
+  ]);
+});

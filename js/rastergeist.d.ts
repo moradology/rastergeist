@@ -72,6 +72,50 @@ export declare function compileFormula(src: string, env: FormulaEnv): Uint8Array
 export declare function wheelMotion(gapMs: number, deltaHistory?: number[]): "notch" | "continuous";
 export declare function wheelSubmitDelay(gapMs: number): number;
 
+/**
+ * Stable `code`s on the error an `init()` rejects with (and on the worker's startup `error`
+ * message). Browser capability failures (`wasm-unavailable`, `wasm-simd-unsupported`,
+ * `wasm-compile-blocked`) are detected before any WASM binary is fetched; deployment faults
+ * (`wasm-http-status`, `wasm-mime-type`, `wasm-invalid-module`, `wasm-abi-mismatch`) after.
+ */
+export declare const STARTUP_ERROR: Readonly<{
+  WASM_UNAVAILABLE: "wasm-unavailable";
+  SIMD_UNSUPPORTED: "wasm-simd-unsupported";
+  COMPILE_BLOCKED: "wasm-compile-blocked";
+  FETCH_FAILED: "wasm-fetch-failed";
+  HTTP_STATUS: "wasm-http-status";
+  MIME_TYPE: "wasm-mime-type";
+  INVALID_MODULE: "wasm-invalid-module";
+  ABI_MISMATCH: "wasm-abi-mismatch";
+  NO_DRAWING_SURFACE: "no-drawing-surface";
+  CANVAS_TRANSFER: "canvas-transfer-failed";
+}>;
+export type StartupErrorCode = (typeof STARTUP_ERROR)[keyof typeof STARTUP_ERROR];
+
+/** One disk-cache instance's state (`proof.l2Diagnostics`). */
+export interface DiskCacheDiagnostics {
+  mode: "off" | "idb" | "auto" | "opfs";
+  writerMode: "async" | "sync";
+  backend: "off" | "opfs" | "idb";
+  /** `createWritable` (planner), `createSyncAccessHandle` (decoders), `idb` blobs, or null when off. */
+  writer: "createWritable" | "createSyncAccessHandle" | "idb" | null;
+  /** Why OPFS or the whole cache is not in use, e.g. "opfs-probe-failed", "idb-blocked". */
+  fallbackReason: string | null;
+  opfsError: string | null;
+  idbError: string | null;
+  estimate: "unknown" | "ok" | "missing" | "stalled" | "error";
+  lastWriteError: string | null;
+  lastClear: { segments: number; removed: number; retained: number } | null;
+  init: "uninit" | "opening" | "ready" | "failed";
+  l2Hits: number;
+  l2Misses: number;
+  l2WriteDrops: number;
+  l2QuotaDrops: number;
+  l2MissingSegments: number;
+  l2Corruptions: number;
+  [key: string]: unknown;
+}
+
 // ----- Constants & helpers -----
 
 export declare const ORIGIN_SHIFT: 20037508.342789244;
@@ -643,6 +687,8 @@ export interface ProofCounters {
   l2Misses?: number;
   l2Corruptions?: number;
   l2Backend?: "off" | "opfs" | "idb";
+  /** Planner and per-decoder disk-cache state (writers, backend, fallback reason, drops). */
+  l2Diagnostics?: { planner: DiskCacheDiagnostics; decoders: Array<DiskCacheDiagnostics & { worker: number }> };
   [key: string]: unknown;
 }
 
@@ -720,6 +766,8 @@ export interface RunStats {
   l2Misses?: number;
   l2Corruptions?: number;
   l2Backend?: "off" | "opfs" | "idb";
+  /** Planner and per-decoder disk-cache state (writers, backend, fallback reason, drops). */
+  l2Diagnostics?: { planner: DiskCacheDiagnostics; decoders: Array<DiskCacheDiagnostics & { worker: number }> };
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {
