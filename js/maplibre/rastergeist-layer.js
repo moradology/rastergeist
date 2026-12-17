@@ -836,7 +836,7 @@ export class RastergeistLayer {
           this._t.contextRestores++;
     this._analyticsFails = 0;
         } catch (error) {
-          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error });
+          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error, fatal: false });
         }
       };
       tryAdd();
@@ -877,7 +877,7 @@ export class RastergeistLayer {
   _onRenderError(error) {
     this._t.errors++;
     this._t.lastError = error.message;
-    this._emit("error", { message: error.message, error });
+    this._emit("error", { message: error.message, error, fatal: false });
     // A replayed manifest alone cannot reset the attempt count (see `_noteHealthy`).
     // Consecutive null analytics readbacks are tracked separately so drawing composite pixels
     // between failures cannot reset the retry counter indefinitely.
@@ -1288,7 +1288,7 @@ export class RastergeistLayer {
         this._trackPaint(m.qid ?? null);
         this._markPlan("viewed");
         t.inFlight = true;
-        this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
+        this._emit("view", { type: "nativeView", viewportId: m.viewportId, rowStreaming: m.rowStreaming, proof: m.proof });
         break;
       case "progress":
         if (!this._isCurrent(m, false)) return;

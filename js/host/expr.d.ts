@@ -33,7 +33,7 @@ export declare class ExprBuilder {
   constructor();
   /** Raw IR nodes in push order. */
   nodes: number[][];
-  /** Input band `inputIdx`, decoded as `value * scale + addOffset`. */
+  /** Input band `inputIdx`, decoded as `(raw + addOffset) * scale` (STAC `offset / scale` gives `addOffset`). */
   band(inputIdx: number, scale?: number, addOffset?: number): ExprRef;
   const(val: number): ExprRef;
   add(a: Operand, b: Operand): ExprRef;

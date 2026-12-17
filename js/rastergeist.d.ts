@@ -645,6 +645,8 @@ export interface Capabilities extends GpuProfile {
   zonalStats?: boolean;
   contours?: boolean;
   pixelGrid?: boolean;
+  /** The WASM build supports spatial stencil (focal/terrain) expressions. */
+  stencils?: boolean;
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
@@ -855,6 +857,8 @@ export interface RastergeistEventMap {
   cancelled: [CancelledMessage];
   sketch: [SketchEvent];
   statsError: [{ type: "statsError"; message: string; viewportId?: number; qid?: number }];
+  /** Header-pack install failed in the worker. */
+  packError: [{ type: "packError"; message: string }];
   packInstalled: [{ type: "packInstalled"; entries: ("Installed" | "Partial" | "Rejected")[] }];
   provisionalStretch: [{ type: "provisionalStretch"; qid: number; viewportId?: number; p02: number; p98: number; approx: "block-footprint" }];
 }

@@ -885,3 +885,15 @@ test("filtered multiband build replaces band-scaling drops and reports binding-b
   assert.equal(reasons("band-scaling"), 10);
   assert.equal(reasons("binding-budget"), 4);
 });
+
+test("STAC raster:bands scale/offset calibrate as (raw + addOffset) * scale", () => {
+  // Sentinel-2 L2A: reflectance = raw * 0.0001 - 0.1, i.e. STAC offset -0.1 / scale 0.0001.
+  const built = buildRastergeistMosaic([makeItem({ id: "cal" })], { assets: ["red", "nir"] });
+  const { scale, addOffset } = built.formulaEnv.red;
+  assert.equal(scale, 0.0001);
+  assert.equal(addOffset, -1000, "addOffset = offset / scale");
+  const raw = 2000;
+  assert.ok(Math.abs((raw + addOffset) * scale - 0.1) < 1e-12);
+  assert.ok(Math.abs((raw * scale + addOffset) - (-999.8)) < 1e-9, "the retired value*scale+addOffset reading would give -999.8");
+  assert.equal(built.scenes[0].inputs[0].offset, -0.1, "rich scene fields keep the STAC offset");
+});

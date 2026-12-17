@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "rastergeist": ["../rastergeist.d.ts"],
+      "rastergeist/maplibre": ["../maplibre/rastergeist-layer.d.ts"],
+      "rastergeist/stac": ["../stac/mosaic.d.ts"],
+      "rastergeist/expr": ["../host/expr.d.ts"]
+    }
+  },
+  "files": ["guide_examples.ts"]
+}

@@ -102,6 +102,22 @@ describe("RastergeistClient lifecycle", () => {
     client.dispose();
   });
 
+  test("packError payload is exactly { type, message } and capabilities.stencils reaches ready listeners", async () => {
+    const { client, worker } = makeClient();
+    const packErrors = [];
+    const ready = [];
+    client.on("packError", (m) => packErrors.push(m));
+    client.on("ready", (m) => ready.push(m));
+    const initPromise = client.init(new MockHtmlCanvas());
+    worker.emit({ type: "ready", renderer: "webgl2", capabilities: { tested: true, reason: null, stencils: true } });
+    await initPromise;
+    worker.emit({ type: "packError", message: "bad pack" });
+    assert.deepEqual(packErrors, [{ type: "packError", message: "bad pack" }]);
+    assert.equal(ready[0].capabilities.stencils, true);
+    assert.equal(client.supportsStencils, true);
+    client.dispose();
+  });
+
   test("init with HTMLCanvasElement transfers control and resolves on ready", async () => {
     const { client, worker } = makeClient({ testHooks: true });
     const canvas = new MockHtmlCanvas();
