@@ -577,10 +577,26 @@ const CLIENT_TRANSITIONS = {
 };
 
 export class RastergeistClient {
+  /**
+   * Planner worker. The default branch must stay a literal `new Worker(new URL(...), { type: "module" })`:
+   * Vite, Webpack 5 and Turbopack only bundle workers written exactly that way.
+   */
+  _spawnWorker() {
+    if (this._workerFactory) {
+      // Factories still receive a URL. The base is wrapped in String() so bundlers do not
+      // treat this as a second, unbundled asset reference to the worker.
+      return this._workerFactory(this._workerUrl ?? new URL("./host/worker.js", String(import.meta.url)));
+    }
+    if (this._workerUrl) return new Worker(this._workerUrl, { type: "module" });
+    return new Worker(new URL("./host/worker.js", import.meta.url), { type: "module" });
+  }
+
   constructor(options = {}) {
-    this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
+    // Overrides are kept as given; the default planner is spawned by a static
+    // `new Worker(new URL(...))` in _spawnWorker() so bundlers can emit it (#259).
+    this._workerUrl = options.workerUrl ?? null;
     this._decodeBridge = new DecodeWorkerBridge(options);
-    this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    this._workerFactory = options.workerFactory ?? null;
     this._testHooks = Boolean(options.testHooks);
     // Single views and mosaics default to the GPU page pool (Manifest v4) on verified
     // devices. Pass false to fall back to screen patches, or { pageSize,
@@ -713,7 +729,7 @@ export class RastergeistClient {
         offscreen = canvas.transferControlToOffscreen();
       }
       if (!offscreen) throw new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas");
-      this._worker = this._workerFactory(this._workerUrl);
+      this._worker = this._spawnWorker();
     } catch (e) {
       return Promise.reject(e);
     }

@@ -167,7 +167,7 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   pagedNative?: boolean | PagedNativeOptions;
   /** Evaluate eligible expressions over native band textures. Default true. */
   gpuExpr?: boolean;
-  /** Worker module URL (default `../host/worker.js` next to this module). */
+  /** Worker module URL. Default: a statically bundled `new Worker(new URL("../host/worker.js", import.meta.url))`. */
   workerUrl?: string | URL;
   /** Worker constructor override (tests, bundlers). */
   workerFactory?: (url: string | URL) => WorkerLike;

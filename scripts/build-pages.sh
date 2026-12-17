@@ -62,8 +62,9 @@ for module in ["gl_native.js", "gl/pixel_view.js", "gl/viewport_stats.js", "gl/c
                "quality.js", "frame_clock.js", "patches.js", "abi.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
-ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
-ws = ws.replace('"../wasm/rg_analysis.wasm"', f'"../wasm/rg_analysis.wasm?v={v}"')
+for asset in ["../wasm/rg_wasm.wasm", "../wasm/rg_analysis.wasm"]:
+    assert f'new URL("{asset}", import.meta.url)' in ws, asset
+    ws = ws.replace(f'"{asset}"', f'"{asset}?v={v}"')
 w.write_text(ws)
 # Nested modules: every relative import of the shared Mercator math and the host/gl
 # submodules is cache-busted, and must exist (a renamed import fails the build here).
@@ -88,7 +89,7 @@ for path, modules in [
     (Path("dist/host/gl/coverage.js"), ["../../geo/mercator.js"]),
     (Path("dist/host/gl/pixel_view.js"), ["../gl_native.js", "./programs.js"]),
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
-    (Path("dist/maplibre/rastergeist-layer.js"), ["../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../host/gl/coverage.js", "../rastergeist.js", "./internals.js"]),
+    (Path("dist/maplibre/rastergeist-layer.js"), ["../host/worker.js", "../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../host/gl/coverage.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/geoparquet.js"), ["./mosaic.js", "./header-pack.js"]),
     (Path("dist/stac/mosaic.js"), ["../geo/mercator.js", "./header-pack.js"]),
 ]:
@@ -97,6 +98,18 @@ for path, modules in [
         assert f'"{module}"' in text, (path, module)
         text = text.replace(f'"{module}"', f'"{module}?v={v}"')
     path.write_text(text)
+# Default workers and WASM stay static `new Worker(new URL("<literal>", import.meta.url), ...)` /
+# `new URL("<literal>", import.meta.url)` expressions after versioning, so bundlers and Pages
+# resolve the same files (#259).
+for path, needle in [
+    ("dist/rastergeist.js", 'new Worker(new URL("./host/worker.js?v={v}", import.meta.url), {{ type: "module" }})'),
+    ("dist/maplibre/rastergeist-layer.js", 'new Worker(new URL("../host/worker.js?v={v}", import.meta.url), {{ type: "module" }})'),
+    ("dist/host/worker.js", 'new Worker(new URL("./decode_worker.js?v={v}", import.meta.url), {{ type: "module" }})'),
+    ("dist/host/decode_pool.js", 'new Worker(new URL("./decode_worker.js?v={v}", import.meta.url), {{ type: "module" }})'),
+    ("dist/host/worker.js", 'new URL("../wasm/rg_wasm.wasm?v={v}", import.meta.url)'),
+    ("dist/host/worker.js", 'new URL("../wasm/rg_analysis.wasm?v={v}", import.meta.url)'),
+]:
+    assert needle.format(v=v) in Path(path).read_text(), (path, needle)
 # No bundled module may import a sibling without the version: a module left out of the lists
 # above would be served from the HTTP cache next to freshly versioned importers.
 import re

@@ -17,7 +17,18 @@ Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 
 
 ## Quick Embed
 
-`js/rastergeist.js` is a zero-dependency ES module (types in `rastergeist.d.ts`). Serve it next to `host/` and `wasm/rg_wasm.wasm` (e.g. the `dist/` bundle):
+`js/rastergeist.js` is a zero-dependency ES module (types in `rastergeist.d.ts`). Without a bundler, serve it next to its
+whole runtime tree, keeping the relative layout (the `dist/` bundle from `./scripts/build-pages.sh` already does):
+
+```text
+rastergeist.js
+host/            planner worker, decoder worker and their modules (incl. host/gl/)
+geo/             shared Mercator math imported by host/
+stac/            stac/admission.js is imported by host/gl/overview.js
+wasm/            rg_wasm.wasm, plus rg_analysis.wasm for init(canvas, { analysis: true })
+maplibre/        only for the MapLibre layer
+```
+
 
 ```html
 <canvas id="map" style="width:800px;height:600px"></canvas>
@@ -45,6 +56,40 @@ Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 
 ```
 
 Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCamera(...)`, and debounce refetches with `scheduleRender(() => opts)`.
+
+### Bundlers
+
+The default planner and decoder workers are spawned with literal
+`new Worker(new URL("…", import.meta.url), { type: "module" })` expressions, and each WASM variant has its own literal
+`new URL("../wasm/….wasm", import.meta.url)`. Bundlers that follow that syntax emit the workers and both WASM files
+with no configuration:
+
+- **Vite:** works in `vite build`. For `vite dev`, keep the package out of dependency pre-bundling, which rewrites
+  `import.meta.url`: `optimizeDeps: { exclude: ["rastergeist"] }`.
+- **Webpack 5:** works as is (`new Worker(new URL(…))` and `asset/resource` for `.wasm` are built in).
+- **Next.js (Turbopack or Webpack):** works as is. Create the client or layer in a `"use client"` component, after
+  mount (it needs `Worker` and a canvas).
+- **esbuild** (and other bundlers that do not follow `new Worker(new URL(…))`): copy the runtime tree to a
+  same-origin, versioned folder and pass its URLs. The package ships a zero-dependency helper:
+
+  ```sh
+  npx rastergeist-copy-assets --out public --base /
+  # copies host/, geo/, stac/ and wasm/ to public/rastergeist/<version>/ and prints the URLs
+  ```
+
+  ```js
+  const client = new RastergeistClient({
+    workerUrl: "/rastergeist/0.1.0/host/worker.js",
+    decodeWorkerUrl: "/rastergeist/0.1.0/host/decode_worker.js",
+  });
+  ```
+
+  The same helper is importable as `copyRastergeistAssets({ out, base, prefix, version })` from
+  `rastergeist/copy-assets` for build scripts. The worker resolves the WASM next to itself, so no other
+  option is needed. Bump the folder with the package version so caches never mix releases.
+
+`workerUrl` / `workerFactory` (and `decodeWorkerUrl` / `decodeWorkerFactory`) override the defaults in every setup;
+a factory receives `workerUrl`, or the unbundled default URL next to the module.
 
 ## Polygon statistics
 

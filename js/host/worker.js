@@ -1109,7 +1109,7 @@ function requestDecodePort(url, _worker, signal) {
         reject(err);
       },
     });
-    self.postMessage({ type: "requestDecodePort", token, url: String(url) });
+    self.postMessage({ type: "requestDecodePort", token, url: url == null ? undefined : String(url) });
   });
 }
 // Decoded strips go straight into their reserved block rows. Only compressed
@@ -1146,8 +1146,12 @@ function configureDecoders() {
   wasm.rg_set_external_jpeg(abi.handle, native ? 1 : 0);
   localJpeg = new JpegFallback();
   decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
-    url:o.decodeWorkerUrl ?? new URL("./decode_worker.js", import.meta.url),
-    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort : undefined,
+    url:o.decodeWorkerUrl ?? null,
+    // Default decoders: keep this a literal `new Worker(new URL(...), { type: "module" })`
+    // so Vite, Webpack 5 and Turbopack emit decode_worker.js as a bundled worker (#259).
+    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort
+      : o.decodeWorkerUrl ? undefined
+        : () => new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" }),
     caps:o.decoders, diskCache:diskCacheOptions.diskCache, diskCacheBytes:diskCacheOptions.diskCacheBytes,
     busy:() => current.live,
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
@@ -1240,7 +1244,10 @@ let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
-      const wasmUrl = new URL(decodeOptions?.analysis ? "../wasm/rg_analysis.wasm" : "../wasm/rg_wasm.wasm", import.meta.url);
+      // Two literal URLs, not a ternary inside one: bundlers only emit static assets (#259).
+      const wasmUrl = decodeOptions?.analysis
+        ? new URL("../wasm/rg_analysis.wasm", import.meta.url)
+        : new URL("../wasm/rg_wasm.wasm", import.meta.url);
       const resp = await fetch(wasmUrl);
       const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
       compiledModule = module;

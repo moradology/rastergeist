@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "main": "./rastergeist.js",
+  "bin": {
+    "rastergeist-copy-assets": "./scripts/copy-assets.mjs"
+  },
   "types": "./rastergeist.d.ts",
   "exports": {
     ".": {
@@ -39,6 +42,7 @@
     },
     "./decode-worker": "./host/decode_worker.js",
     "./worker": "./host/worker.js",
+    "./copy-assets": "./scripts/copy-assets.mjs",
     "./package.json": "./package.json",
     "./stac/header-pack": {
       "types": "./stac/header-pack.d.ts",
@@ -105,6 +109,7 @@
     "stac/mosaic.d.ts",
     "stac/viewport-controller.js",
     "stac/viewport-controller.d.ts",
+    "scripts/copy-assets.mjs",
     "wasm/"
   ],
   "scripts": {

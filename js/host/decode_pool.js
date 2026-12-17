@@ -10,7 +10,9 @@ export function decodeWorkerCap({ hardwareConcurrency = 2, mobile, coarse, devic
 export class DecodePool {
   constructor({
     module,
-    url = new URL("./decode_worker.js", import.meta.url),
+    // The planner passes `spawn` (and `url` only for a decodeWorkerUrl override); the
+    // static default decoder Worker lives in worker.js configureDecoders() (#259).
+    url = null,
     cap,
     epoch,
     spawn = (url) => new Worker(url, { type: "module" }),
@@ -544,7 +546,15 @@ export class DecodePool {
 /** The UI thread only constructs the Worker and hands off the two endpoints. */
 export class DecodeWorkerBridge {
   constructor(options) {
-    this.factory = options.decodeWorkerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    const factory = options.decodeWorkerFactory;
+    // The planner only sends a URL for a decodeWorkerUrl override. The default branch must
+    // stay a literal `new Worker(new URL(...), { type: "module" })` so bundlers emit it (#259);
+    // custom factories still receive a URL (String() keeps it from being a bundler asset).
+    this.factory = factory
+      ? (url) => factory(url ?? new URL("./decode_worker.js", String(import.meta.url)).href)
+      : (url) => url
+        ? new Worker(url, { type: "module" })
+        : new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" });
     this.workers = new Map();
     this.options = {};
     if (options.decodeWorkers != null) this.options.decodeWorkers = options.decodeWorkers;
