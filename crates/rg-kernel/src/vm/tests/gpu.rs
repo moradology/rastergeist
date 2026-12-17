@@ -46,7 +46,9 @@ fn differential(op: Op<u8>, arity: usize, palette: &[f32]) -> usize {
                         summaries /= 3;
                     }
                 }
-                let out = frame.eval_chunk(&p, &rows(&values[..arity], &masks[..arity]), 0, len);
+                let out = frame
+                    .eval_chunk(&p, &rows(&values[..arity], &masks[..arity]), 0, len)
+                    .unwrap();
                 for i in 0..len {
                     let inputs: [_; 3] =
                         std::array::from_fn(|r| Lane::new(values[r][i], masks[r][i] != 0));
@@ -296,7 +298,7 @@ fn randomized_facts_enclose_every_vm_definition() {
         let facts = analyze(&p, &bands);
         for (pc, i) in code.iter().enumerate() {
             let prefix = Program::new(code[..=pc].to_vec(), i.dst, 3, 3).unwrap();
-            let out = frame.eval_chunk(&prefix, &inputs, 0, LEN);
+            let out = frame.eval_chunk(&prefix, &inputs, 0, LEN).unwrap();
             let f = facts.instructions[pc].result;
             for k in 0..LEN {
                 let x = lane(&frame, out, k);
@@ -362,7 +364,7 @@ fn bilinear_outliers_survive_vm_and_signature_analysis() {
         let taps = bytes.len() / sample_type.bytes_per_sample();
         let (mut decoded, mut masks) = ([0.; LANES], [255; LANES]);
         assert_eq!(
-            load_band_chunk(raw, 0, taps, 1., 0., &mut decoded, &mut masks),
+            load_band_chunk(raw, 0, taps, 1., 0., &mut decoded, &mut masks).unwrap(),
             Summary::AllValid
         );
         let mut window = SourceWindow::new(0, 0, 2, taps / 2);
@@ -396,15 +398,17 @@ fn bilinear_outliers_survive_vm_and_signature_analysis() {
         }
         let p = Program::compile(&expr).unwrap();
         let mut frame = Frame::new();
-        let out = frame.eval_chunk(
-            &p,
-            &[RowView::ResampledF32 {
-                values: &values,
-                valid: &valid,
-            }],
-            0,
-            1,
-        );
+        let out = frame
+            .eval_chunk(
+                &p,
+                &[RowView::ResampledF32 {
+                    values: &values,
+                    valid: &valid,
+                }],
+                0,
+                1,
+            )
+            .unwrap();
         let observed = lane(&frame, out, 0);
         if dtype == GpuDtype::U8 {
             assert!(observed.is_some_and(f32::is_nan));

@@ -485,6 +485,7 @@ dependencies = [
  "rastermath",
  "rg-core",
  "rg-expr",
+ "thiserror",
 ]
 
 [[package]]

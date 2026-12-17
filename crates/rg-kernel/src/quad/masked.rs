@@ -2,7 +2,7 @@ use super::{
     ByteOrder, SampleType, V, and, exact_f32, ne, ops, packed_mask, select, splat, store_values,
     validity, values,
 };
-use crate::load::{BandSamples, decode_sample_f64, nodata_matches};
+use crate::load::{BandSamples, SampleError, decode_sample_f64, nodata_matches};
 
 type Plane<'a> = (BandSamples<'a>, SampleType, ByteOrder);
 
@@ -14,8 +14,12 @@ pub fn load_masked_row(
     nodata: Option<f64>,
     out: &mut [f32],
     valid: &mut [u8],
-) {
-    assert_eq!(out.len(), valid.len());
+) -> Result<(), SampleError> {
+    if out.len() != valid.len() {
+        return Err(SampleError::InvalidLayout);
+    }
+    value.0.validate(value.1, 0, out.len())?;
+    mask.0.validate(mask.1, 0, out.len())?;
     let (v, ty, order) = value;
     let (m, mt, _) = mask;
     let mut done = 0;
@@ -46,8 +50,8 @@ pub fn load_masked_row(
     }
     // Strided, wide and big-endian samples, plus the final 0..3 pixels.
     for i in done..out.len() {
-        let raw = if sample(mask, i) != 0.0 {
-            Some(sample(value, i))
+        let raw = if sample(mask, i)? != 0.0 {
+            Some(sample(value, i)?)
         } else {
             None
         };
@@ -55,9 +59,10 @@ pub fn load_masked_row(
         out[i] = keep.unwrap_or(0.0) as f32;
         valid[i] = u8::from(keep.is_some()).wrapping_neg();
     }
+    Ok(())
 }
 
-fn sample((band, ty, order): Plane<'_>, i: usize) -> f64 {
+fn sample((band, ty, order): Plane<'_>, i: usize) -> Result<f64, SampleError> {
     let size = ty.bytes_per_sample();
     let start = band.byte_offset(i, size);
     decode_sample_f64(&band.bytes[start..start + size], ty, order)
@@ -153,9 +158,9 @@ mod tests {
                     ] {
                         let mut out = vec![-1.; width];
                         let mut valid = vec![42; width];
-                        load_masked_row(plane, mask, nd, &mut out, &mut valid);
+                        load_masked_row(plane, mask, nd, &mut out, &mut valid).unwrap();
                         for i in 0..width {
-                            let raw = sample(plane, i);
+                            let raw = sample(plane, i).unwrap();
                             let keep = masks[i] != 0
                                 && !nd.is_some_and(|x| x == raw || (x.is_nan() && raw.is_nan()));
                             let expected = if keep { raw as f32 } else { 0. };
@@ -193,7 +198,8 @@ mod tests {
             Some(3.),
             &mut out,
             &mut valid,
-        );
+        )
+        .unwrap();
         assert_eq!(out, [258., 0., 0., 4.]);
         assert_eq!(valid, [255, 0, 0, 255]);
     }

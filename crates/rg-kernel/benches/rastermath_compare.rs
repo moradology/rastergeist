@@ -51,7 +51,7 @@ pub fn run_mode(mode: u32) -> f32 {
         0 => {
             let prog = RgProgram::compile(&Expr::norm_diff(Expr::band(1), Expr::band(0))).unwrap();
             for _ in 0..ITERS {
-                let reg = frame.eval_chunk(&prog, &views, 0, len);
+                let reg = frame.eval_chunk(&prog, &views, 0, len).unwrap();
                 acc += black_box(frame.f[reg].0[0]);
             }
         }
@@ -67,7 +67,7 @@ pub fn run_mode(mode: u32) -> f32 {
         2 => {
             let prog = RgProgram::compile(&Expr::log10(Expr::band(0))).unwrap();
             for _ in 0..ITERS {
-                let reg = frame.eval_chunk(&prog, &views, 0, len);
+                let reg = frame.eval_chunk(&prog, &views, 0, len).unwrap();
                 acc += black_box(frame.f[reg].0[0]);
             }
         }

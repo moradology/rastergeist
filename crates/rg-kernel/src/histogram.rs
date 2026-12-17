@@ -611,7 +611,7 @@ mod tests {
             while x < w {
                 let end = (x + LANES).min(w);
                 let len = end - x;
-                let reg = frame.eval_chunk(&prog, &views, x, len);
+                let reg = frame.eval_chunk(&prog, &views, x, len).unwrap();
                 let chunk_spans = spans
                     .iter()
                     .filter(|s| s.end > x && s.start < end)

@@ -145,9 +145,9 @@ impl Engine {
             }
         };
         self.arena.charge(out_size);
-        let (qid, out_rect, format, deps_keys, unit_hist, unit_sketch) = {
-            let q = self.query.as_ref()?;
-            let run = q.phase.run()?;
+        let q = self.query.as_ref()?;
+        let run = q.phase.run()?;
+        let evaluated = (|| -> Result<_, rg_kernel::SampleError> {
             let (plan, analytics) = (&run.plan, &run.analytics);
             let unit = &plan.units[unit_id.0 as usize];
             let w = unit.output_rect.width() as usize;
@@ -209,14 +209,17 @@ impl Engine {
             let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
             let mut evaluated_lanes = 0u64;
-            let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
+            let mut evaluate = |views: &[RowView<'_>],
+                                x0: usize,
+                                row: &mut [u8]|
+             -> Result<(), rg_kernel::SampleError> {
                 if fill_reg.is_none() {
                     evaluated_lanes += (row.len() / bpp) as u64;
                 }
                 if fused.as_ref().is_some_and(|p| {
                     p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
                 }) {
-                    return;
+                    return Ok(());
                 }
                 for (chunk, dst) in row.chunks_mut(LANES * bpp).enumerate() {
                     let len = dst.len() / bpp;
@@ -224,8 +227,10 @@ impl Engine {
                     match &q.program {
                         QueryProgram::Scalar(prog)
                         | QueryProgram::Composite { value: prog, .. } => {
-                            let reg = fill_reg
-                                .unwrap_or_else(|| self.frame.eval_chunk(prog, views, cx0, len));
+                            let reg = match fill_reg {
+                                Some(reg) => reg,
+                                None => self.frame.eval_chunk(prog, views, cx0, len)?,
+                            };
                             if let Some(hist) = &mut unit_hist {
                                 self.frame.accumulate_histogram(reg, len, hist);
                             }
@@ -243,19 +248,19 @@ impl Engine {
                                 .program
                                 .rgb_at(usize::from(unit.scene.0))
                                 .expect("validated RGB scene");
-                            let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len);
+                            let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len)?;
                             let (r_f, r_m, r_s) = (
                                 self.frame.f[reg_r],
                                 self.frame.m[reg_r],
                                 self.frame.s[reg_r],
                             );
-                            let reg_g = self.frame.eval_chunk(&programs[1], views, cx0, len);
+                            let reg_g = self.frame.eval_chunk(&programs[1], views, cx0, len)?;
                             let (g_f, g_m, g_s) = (
                                 self.frame.f[reg_g],
                                 self.frame.m[reg_g],
                                 self.frame.s[reg_g],
                             );
-                            let reg_b = self.frame.eval_chunk(&programs[2], views, cx0, len);
+                            let reg_b = self.frame.eval_chunk(&programs[2], views, cx0, len)?;
                             let (b_f, b_m, b_s) = (
                                 self.frame.f[reg_b],
                                 self.frame.m[reg_b],
@@ -270,6 +275,7 @@ impl Engine {
                         QueryProgram::Spatial(_) => unreachable!("spatial unit handled by stencil executor"),
                     }
                 }
+                Ok(())
             };
 
             let companions = unit.deps.iter().any(|d| d.role != rg_plan::DepRole::Value);
@@ -322,14 +328,15 @@ impl Engine {
                     &mut self.native_stats,
                     |y, views, alpha| {
                         let row = &mut out[y * w * bpp..(y + 1) * w * bpp];
-                        evaluate(views, 0, row);
+                        evaluate(views, 0, row)?;
                         if let (PixelFormat::Rgba8, Some(a)) = (q.output.format, alpha) {
                             rg_kernel::apply_opacity(row, a);
                         }
                         #[cfg(feature = "contours")]
                         analysis::mask_transparent(analyzing, row, alpha);
+                        Ok(())
                     },
-                );
+                )?;
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
                 // A mosaic scene's slots can alias one physical binding, which the
                 // query's deduplicated input list holds only once: size by slot index,
@@ -427,7 +434,7 @@ impl Engine {
                                 band.view(spec.sample_type, spec.byte_order, spec.nodata);
                         }
                         let row_views = if companions {
-                            read_aligned(&mut windows, &self.blocks, &unit.deps, local_y);
+                            read_aligned(&mut windows, &self.blocks, &unit.deps, local_y)?;
                             masked.extend(windows.iter().map(InputWindow::view));
                             &masked
                         } else if !mirrored.is_empty() {
@@ -478,9 +485,10 @@ impl Engine {
                             if fill_reg.is_none() {
                                 evaluated_lanes += len as u64;
                             }
-                            let reg = fill_reg.unwrap_or_else(|| {
-                                self.frame.eval_chunk(program, row_views, x, len)
-                            });
+                            let reg = match fill_reg {
+                                Some(reg) => reg,
+                                None => self.frame.eval_chunk(program, row_views, x, len)?,
+                            };
                             let ranges =
                                 spans
                                     .iter()
@@ -560,10 +568,10 @@ impl Engine {
                 for y in (0..h).step_by(rows.max(1)) {
                     let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
                     if companions {
-                        read_aligned(&mut windows, &self.blocks, &unit.deps, y);
+                        read_aligned(&mut windows, &self.blocks, &unit.deps, y)?;
                         row_views.clear();
                         row_views.extend(windows.iter().map(InputWindow::view));
-                        evaluate(&row_views, 0, dst);
+                        evaluate(&row_views, 0, dst)?;
                         row_views = reset_views(row_views);
                         if q.output.format == PixelFormat::Rgba8 {
                             apply_row_opacity(&windows, &mut opacity, dst);
@@ -594,7 +602,7 @@ impl Engine {
                             .view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
 
-                    evaluate(&row_views, tile_x, dst);
+                    evaluate(&row_views, tile_x, dst)?;
                 }
             }
 
@@ -612,14 +620,21 @@ impl Engine {
             }
 
             let deps_keys = unit.block_keys();
-            (
+            Ok((
                 q.id,
                 unit.output_rect,
                 q.output.format,
                 deps_keys,
                 unit_hist,
                 unit_sketch,
-            )
+            ))
+        })();
+        let (qid, out_rect, format, deps_keys, unit_hist, unit_sketch) = match evaluated {
+            Ok(result) => result,
+            Err(err) => {
+                self.arena.release(out_size);
+                return Some(self.fail_query(err.into()));
+            }
         };
 
         self.complete_unit(unit_pos, deps_keys);
@@ -788,7 +803,7 @@ impl InputWindow {
         src: Rect,
         u: f32,
         v: f32,
-    ) {
+    ) -> Result<(), rg_kernel::SampleError> {
         // One neighbor on either side covers all bilinear taps.
         // Slide inward at edges to retain the kernel's edge clamping.
         let win = &mut self.samples;
@@ -804,13 +819,19 @@ impl InputWindow {
         let (sx, sy) = (src.x0 + dx, src.y0 + dy);
         let taps = Rect::new(sx, sy, sx + sw, sy + sh);
         for dep in deps {
-            self.read(blocks, dep, taps);
+            self.read(blocks, dep, taps)?;
         }
+        Ok(())
     }
 
     // register_input emits each tile's value first, then its mask and alpha.
     // Sparse tiles have no entries and retain the initial zero validity.
-    fn read(&mut self, blocks: &BlockStore, dep: &rg_plan::BlockDep, rect: Rect) {
+    fn read(
+        &mut self,
+        blocks: &BlockStore,
+        dep: &rg_plan::BlockDep,
+        rect: Rect,
+    ) -> Result<(), rg_kernel::SampleError> {
         use rg_plan::DepRole;
         let spec = BlockRows::spec(blocks, &dep.block);
         let (bx, by) = (dep.block_origin_x, dep.block_origin_y);
@@ -820,10 +841,9 @@ impl InputWindow {
             bx.saturating_add(spec.width),
             by.saturating_add(spec.height),
         )) else {
-            return;
+            return Ok(());
         };
         let win = &mut self.samples;
-        let bps = spec.bytes_per_sample();
         if matches!(dep.role, DepRole::Alpha { .. }) && self.alpha.is_none() {
             self.alpha = Some(vec![0.; win.values.len()]);
         }
@@ -832,12 +852,7 @@ impl InputWindow {
             let band = blocks.plane_rows(&dep.block, row..row + 1, dep.band_offset, spec);
             let start = (sy - rect.y0) as usize * win.width;
             for sx in area.x0..area.x1 {
-                let off = band.byte_offset((sx - bx) as usize, bps);
-                let raw = decode_sample_f64(
-                    &band.bytes[off..off + bps],
-                    spec.sample_type,
-                    spec.byte_order,
-                );
+                let raw = band.decode((sx - bx) as usize, spec.sample_type, spec.byte_order)?;
                 let i = start + (sx - rect.x0) as usize;
                 match dep.role {
                     DepRole::Value => {
@@ -864,6 +879,7 @@ impl InputWindow {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -898,7 +914,7 @@ fn read_aligned(
     blocks: &BlockStore,
     deps: &[rg_plan::BlockDep],
     y: usize,
-) {
+) -> Result<(), rg_kernel::SampleError> {
     for dep in deps {
         let window = &mut windows[dep.input_idx as usize];
         let x = dep.block_origin_x + dep.tile_x_off;
@@ -907,8 +923,9 @@ fn read_aligned(
             blocks,
             dep,
             Rect::new(x, row, x + window.samples.width as u32, row + 1),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Sample inputs onto one output patch before running either expression.
@@ -924,8 +941,8 @@ pub(super) fn warped_rows(
     u_scratch: &mut Vec<f32>,
     v_scratch: &mut Vec<f32>,
     stats: &mut NativeStats,
-    mut visit: impl FnMut(usize, &[RowView<'_>], Option<&[f32]>),
-) {
+    mut visit: impl FnMut(usize, &[RowView<'_>], Option<&[f32]>) -> Result<(), rg_kernel::SampleError>,
+) -> Result<(), rg_kernel::SampleError> {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     // Keep dense patches on the bulk path. Without overviews even one
     // vector row can span the entire source (e.g. a rotated grid).
@@ -947,7 +964,7 @@ pub(super) fn warped_rows(
     for dep in deps {
         let i = usize::from(dep.input_idx);
         if !point_sample(warps[i].src_rect) {
-            windows[i].read(blocks, dep, warps[i].src_rect);
+            windows[i].read(blocks, dep, warps[i].src_rect)?;
         } else if matches!(dep.role, rg_plan::DepRole::Alpha { .. }) && windows[i].alpha.is_none() {
             windows[i].alpha = Some(vec![0.; windows[i].samples.values.len()]);
         }
@@ -1024,7 +1041,7 @@ pub(super) fn warped_rows(
                 let start = deps.partition_point(|d| usize::from(d.input_idx) < i);
                 let end = deps.partition_point(|d| usize::from(d.input_idx) <= i);
                 for x in 0..w {
-                    window.read_point(blocks, &deps[start..end], src, u[x], v[x]);
+                    window.read_point(blocks, &deps[start..end], src, u[x], v[x])?;
                     sample(window, x, x + 1);
                 }
             } else {
@@ -1043,8 +1060,9 @@ pub(super) fn warped_rows(
             })
             .collect();
 
-        visit(local_y, &row_views, opacity.as_deref());
+        visit(local_y, &row_views, opacity.as_deref())?;
     }
+    Ok(())
 }
 
 /// Stage the entire row before committing analytics or lane counts. On fallback

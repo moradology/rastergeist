@@ -16,7 +16,7 @@ use rg_format::{CogIndex, SourceIndex, SparseParseResult};
 use rg_format::{DecodedBlock, FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
-    decode_sample_f64, pack_rgb_rgba8,
+    pack_rgb_rgba8,
 };
 use rg_plan::{
     ClipMask, InputBinding, MinSimReport, NativeTileMode, Plan, PlanError, PlanKind, ReprojTarget,
@@ -122,6 +122,8 @@ use rg_transport::{
 
 #[derive(Debug, Error)]
 pub enum ExecError {
+    #[error(transparent)]
+    Sample(#[from] rg_kernel::SampleError),
     #[cfg(any(feature = "zonal-stats", feature = "contours"))]
     #[error("analysis: {0}")]
     Analysis(String),

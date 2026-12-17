@@ -242,6 +242,15 @@ impl SourceTable {
         &self.indices
     }
 
+    // Registration and probing preserve all TIFF metadata. Only numeric
+    // queries constrain the selected levels, regardless of index origin.
+    pub(super) fn validate_scalar_level(&self, id: SourceId, ifd: u16) -> Result<(), PlanError> {
+        if let Some(level) = self.index(id).and_then(|index| index.level(ifd)) {
+            rg_plan::validate_scalar_type(id, ifd, level.sample_type)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn index(&self, id: SourceId) -> Option<&SourceIndex> {
         self.indices.get(&id)
     }

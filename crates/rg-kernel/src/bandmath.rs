@@ -120,7 +120,7 @@ mod tests {
                 valid: &valid,
             },
         ];
-        let reg = frame.eval_chunk(&rg_prog, &views, 0, red.len());
+        let reg = frame.eval_chunk(&rg_prog, &views, 0, red.len()).unwrap();
 
         let rm_prog = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
         let mut rm_out = [0.0f32; 8];

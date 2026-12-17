@@ -1843,15 +1843,13 @@ impl Engine {
                 window,
                 reproj: None,
             } => {
-                #[cfg(feature = "stencils")]
-                if let QueryProgram::Spatial(sp) = &q.program {
-                    acceleration = Some((PruneReport::default(), None));
-                    q.inputs
-                        .iter()
-                        .map(InputBinding::resolved)
-                        .collect::<Result<Vec<_>, _>>()
-                        .and_then(|inputs| {
-                            Plan::build_stencil_rows(
+                let inputs = query::window_inputs(&self.sources, &q.inputs);
+                inputs
+                    .and_then(|inputs| {
+                        #[cfg(feature = "stencils")]
+                        if let QueryProgram::Spatial(sp) = &q.program {
+                            acceleration = Some((PruneReport::default(), None));
+                            return Plan::build_stencil_rows(
                                 self.sources.indices(),
                                 &inputs,
                                 sp,
@@ -1859,32 +1857,8 @@ impl Engine {
                                 self.cfg.streaming_band_rows,
                                 q.output.format,
                                 self.arena.budget(),
-                            )
-                        })
-                        .map(Some)
-                } else {
-                    q.inputs
-                        .iter()
-                        .map(InputBinding::resolved)
-                        .collect::<Result<Vec<_>, _>>()
-                        .and_then(|inputs| {
-                            Plan::build_with_format(
-                                self.sources.indices(),
-                                &inputs,
-                                *window,
-                                self.cfg.streaming_band_rows,
-                                q.output.format,
-                                self.arena.budget(),
-                            )
-                        })
-                        .map(Some)
-                }
-                #[cfg(not(feature = "stencils"))]
-                q.inputs
-                    .iter()
-                    .map(InputBinding::resolved)
-                    .collect::<Result<Vec<_>, _>>()
-                    .and_then(|inputs| {
+                            );
+                        }
                         Plan::build_with_format(
                             self.sources.indices(),
                             &inputs,
@@ -1899,6 +1873,11 @@ impl Engine {
         };
         let plan_res = plan_res.and_then(|plan| {
             plan.map(|mut plan| {
+                // Includes auto-selected overviews, companion masks and secondary
+                // scenes. Check before pruning, simulation and admitting reads.
+                for (key, block) in &plan.blocks {
+                    rg_plan::validate_scalar_type(key.source, key.ifd, block.spec.sample_type)?;
+                }
                 let (report, stretch) = acceleration.unwrap_or_else(|| {
                     apply_stats(
                         &mut plan,

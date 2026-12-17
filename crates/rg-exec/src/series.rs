@@ -91,7 +91,7 @@ pub(super) fn sample_slot(
     {
         return sample;
     }
-    let hit = inspect::evaluate_point_with(
+    let Some(hit) = inspect::evaluate_point_with(
         blocks,
         frame,
         locations,
@@ -99,7 +99,9 @@ pub(super) fn sample_slot(
         primary,
         program,
         usize::from(scene.0),
-    );
+    ) else {
+        return SeriesSample::empty(scene, SeriesStatus::Error);
+    };
     sample.raw = hit.raw;
     sample.value = hit.value;
     sample.valid = hit.valid;
