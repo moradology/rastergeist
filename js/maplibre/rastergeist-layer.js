@@ -108,8 +108,9 @@ export class RastergeistLayer {
     this.renderingMode = "2d";
     const o = options;
     this._decodeBridge = new DecodeWorkerBridge(o);
-    this._workerUrl = o.workerUrl ?? new URL("../host/worker.js", import.meta.url);
-    this._workerFactory = o.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    // Default planner is spawned statically in _spawnWorker() so bundlers can emit it (#259).
+    this._workerUrl = o.workerUrl ?? null;
+    this._workerFactory = o.workerFactory ?? null;
     this._uploadBudget = { ...DEFAULT_UPLOAD_BUDGET, ...(o.uploadBudget ?? {}) };
     this._arenaBytes = o.arenaBytes ?? 32 * 1024 * 1024;
     this._gpuBudgetBytes = o.gpuBudgetBytes ?? null;
@@ -1133,10 +1134,23 @@ export class RastergeistLayer {
 
   // ------------------------------------------------------------------ worker
 
+  /**
+   * The default branch must stay a literal `new Worker(new URL(...), { type: "module" })`:
+   * Vite, Webpack 5 and Turbopack only bundle workers written exactly that way.
+   */
+  _spawnWorker() {
+    if (this._workerFactory) {
+      // String() keeps bundlers from emitting a second, unbundled copy of the worker.
+      return this._workerFactory(this._workerUrl ?? new URL("../host/worker.js", String(import.meta.url)));
+    }
+    if (this._workerUrl) return new Worker(this._workerUrl, { type: "module" });
+    return new Worker(new URL("../host/worker.js", import.meta.url), { type: "module" });
+  }
+
   _startWorker() {
     let worker;
     try {
-      worker = this._workerFactory(this._workerUrl);
+      worker = this._spawnWorker();
     } catch (error) {
       this._fail(error);
       return;

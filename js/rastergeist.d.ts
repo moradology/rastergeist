@@ -499,12 +499,21 @@ export interface RastergeistClientOptions {
   diskCacheBytes?: number;
   /** Predictive compressed-block prefetch. Defaults to off. */
   prefetch?: "auto" | "off";
-  /** Default: `new URL("./host/worker.js", import.meta.url)`. */
+  /**
+   * Planner worker module URL. When omitted (and no `workerFactory` is given) the client spawns
+   * `new Worker(new URL("./host/worker.js", import.meta.url), { type: "module" })`, which Vite,
+   * Webpack 5 and Next.js/Turbopack bundle automatically. esbuild users copy the assets and pass
+   * this (see README "Bundlers").
+   */
   workerUrl?: string | URL;
-  /** Custom worker construction (tests, bundlers). */
+  /** Custom worker construction (tests, bundlers). Receives `workerUrl`, or the unbundled
+   * default `./host/worker.js` URL next to this module. */
   workerFactory?: (url: string | URL) => Worker;
   decodeWorkers?: "auto" | number;
+  /** Decoder worker module URL. Default: a statically bundled `host/decode_worker.js`. */
   decodeWorkerUrl?: string | URL;
+  /** Spawns decoder workers on the UI thread. Receives `decodeWorkerUrl`, or the unbundled
+   * default `host/decode_worker.js` URL. */
   decodeWorkerFactory?: (url: string | URL) => Worker;
   /** jpegBitmap opts identity RGB JPEG camera views into display-only GPU decode
    * when the planner handles the JPEG and a local WebGL2 renderer is available. */
