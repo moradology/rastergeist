@@ -105,7 +105,7 @@ export function gpu(fault = {}) {
     },
     getShaderPrecisionFormat: (_, format) => format === "HIGH_FLOAT"
       ? { precision: fault.precision ?? 23, rangeMax: 127, rangeMin: 127 }
-      : { precision: 0, rangeMax: fault.intRange ?? 30, rangeMin: 31 },
+      : { precision: 0, rangeMax: fault.intRange ?? 30, rangeMin: fault.intRangeMin ?? 31 },
     shaderSource(s, src) { valid(s).src = src; },
     getShaderParameter: () => !fault.compile,
     attachShader(p, s) {
