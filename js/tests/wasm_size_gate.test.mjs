@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, symlinkSync, mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { loadProfiles, checkInventory, checkBudget, isValidWasm } from "../../scripts/check-wasm-size.mjs";
@@ -57,4 +59,36 @@ test("docs/wasm-size.md shipping table matches wasm-profiles.json", () => {
     assert.deepEqual(r.slice(4, 8).map(num), [p.baseline.raw, p.baseline.gzip9, p.ceiling.raw, p.ceiling.gzip9]);
   }
   assert.match(section, new RegExp(table.baselineRevision));
+});
+
+test("running the script through a symlink still executes main", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wasm-size-"));
+  const link = join(dir, "check.mjs");
+  symlinkSync(realpathSync(join(root, "scripts/check-wasm-size.mjs")), link);
+  const r = spawnSync("node", [link, "--dir", join(dir, "nonexistent")], { encoding: "utf8" });
+  assert.equal(r.status, 2, r.stderr); // main ran and rejected the missing dir
+  assert.match(r.stderr, /cannot read directory/);
+});
+
+const uleb = (n) => { const o = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; o.push(b); } while (n); return o; };
+const section = (id, payload) => [id, ...uleb(payload.length), ...payload];
+const verify = (bytes) => {
+  const f = join(mkdtempSync(join(tmpdir(), "simd-")), "m.wasm");
+  writeFileSync(f, Uint8Array.from(bytes));
+  return spawnSync("python3", ["-I", join(root, "scripts/verify_simd.py"), f], { encoding: "utf8" });
+};
+const header = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+const name = [4, ...Buffer.from("demo")];
+
+test("verify_simd.py ignores SIMD bytes outside the Code section", () => {
+  const simd = [0xfd, 0xe7, 0x01, 0xfd, 0x52];
+  const custom = verify([...header, ...section(0, [...name, ...simd])]);
+  assert.ok(isValidWasm(Uint8Array.from([...header, ...section(0, [...name, ...simd])])));
+  assert.notEqual(custom.status, 0);
+  assert.match(custom.stderr, /missing f32x4\.div/);
+  // Same bytes inside a Code-section body are found.
+  const body = [0, ...simd, 0x0b];
+  const code = section(10, [1, ...uleb(body.length), ...body]);
+  const ok = verify([...header, ...code]);
+  assert.equal(ok.status, 0, ok.stderr);
 });

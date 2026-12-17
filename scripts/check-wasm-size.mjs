@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Validate shipped WASM binaries against scripts/wasm-profiles.json. See docs/wasm-size.md.
-import { readFileSync, readdirSync, appendFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
+import { readFileSync, readdirSync, appendFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +31,9 @@ export function checkBudget(name, profile, raw, gzip9) {
   return errors;
 }
 
-export const gzip9Size = (bytes) => gzipSync(bytes, { level: 9 }).length;
+// Shell out to gzip so sizes match `gzip -9nc` baselines exactly (zlib output differs by KBs).
+export const gzip9Size = (bytes) =>
+  execFileSync("gzip", ["-9nc"], { input: bytes, maxBuffer: 1 << 30 }).length;
 export const isValidWasm = (bytes) => WebAssembly.validate(bytes);
 
 const signed = (n) => (n >= 0 ? `+${n}` : `${n}`);
@@ -110,4 +111,13 @@ function main(argv) {
   process.exit(errors.length ? 1 : 0);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main(process.argv.slice(2));
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) main(process.argv.slice(2));
