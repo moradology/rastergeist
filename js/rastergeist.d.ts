@@ -289,8 +289,8 @@ export interface RequestHttpPolicy {
    */
   maxWaitMs?: number;
   /**
-   * `"strict"` requires a `Content-Range` on every `206` (default for protected routes);
-   * `"compatible"` tolerates a CORS-hidden one when the whole requested body arrives (default for public routes).
+   * `"compatible"` (default) tolerates a CORS-hidden `Content-Range` on `206` when the whole
+   * requested body arrives; `"strict"` (opt-in) requires a visible `Content-Range` on every `206`.
    */
   rangeMode?: "compatible" | "strict";
   /** Send a strong `If-Match` on cross-origin range reads. Needs `Access-Control-Allow-Headers: If-Match`. Default `false`. */
