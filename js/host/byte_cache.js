@@ -345,22 +345,34 @@ export function createByteCache(options = {}, env = globalThis) {
 
   async function seal() {
     if (!pending.length) return;
-    const batch = pending, bytes = size;
+    let batch = pending, bytes = size;
     pending = [];
     size = 0;
+    // A scope may close while this sealed batch awaits storage (estimate, reservation, write):
+    // its records are dropped before reserving and the whole segment is cancelled before publish.
+    const closedIn = (b) => b.some(({ scopeId }) => scopeId && closedScopes.has(scopeId));
     let id, reservation, writeP, writeSettled = false, publishCalled = false;
     let targetDb, opfs, error, opfsWriteError;
     try {
       if ((!db || db.closed) && !await ready()) throw new Error("cache not ready");
+      const cap = await capacity();
+      if (closedIn(batch)) {
+        const live = batch.filter(({ scopeId }) => !(scopeId && closedScopes.has(scopeId)));
+        counters.l2WriteDrops += batch.length - live.length;
+        batch = live;
+        bytes = live.reduce((n, { data }) => n + data.length, 0);
+        if (!batch.length) return;
+      }
       targetDb = db;
       opfs = writerDemoted ? null : files;
       id = crypto.randomUUID();
       const records = batch.map(({ record }) => record);
       reservation = await withTimeout(
-        targetDb.reserveSegment(id, bytes, 60000, await capacity(), Date.now(), records),
+        targetDb.reserveSegment(id, bytes, 60000, cap, Date.now(), records),
         opTimeoutMs
       );
       if (!reservation) throw new Error("cache full");
+      if (closedIn(batch)) throw new Error("access scope closed");
       await withTimeout(remove(reservation.retired, targetDb, opfs), opTimeoutMs);
       const payload = new Uint8Array(bytes);
       let position = 0;
@@ -379,6 +391,7 @@ export function createByteCache(options = {}, env = globalThis) {
           throw e;
         }
       }
+      if (closedIn(batch)) throw new Error("access scope closed");
       publishCalled = true;
       if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, opfs ? "opfs" : "idb", payload), opTimeoutMs)) {
         quotaFailures = 0;
