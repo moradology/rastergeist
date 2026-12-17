@@ -733,7 +733,11 @@ export function probe(gl, ledger, { paged = false } = {}) {
       const ip = gl.getShaderPrecisionFormat(stage, gl.HIGH_INT);
       caps.floatPrecision = fp?.precision;
       caps.intRange = ip?.rangeMax;
-      if (!(fp?.precision >= 23 && fp.rangeMin >= 126 && fp.rangeMax >= 127 && ip?.rangeMin >= 31 && ip.rangeMax >= 30)) {
+      // OpenGL ES 3.00 §4.5.2 defines a 24-bit floor for HIGH_INT (rangeMin/rangeMax >= 24),
+      // which Firefox/Gecko reports verbatim on desktop GL. Actual 32-bit uint/bit-cast
+      // exactness is verified directly below by verifyDf64Guard (vertex) and the R32UI XOR
+      // decode readback probe (fragment).
+      if (!(fp?.precision >= 23 && fp.rangeMin >= 126 && fp.rangeMax >= 127 && ip?.rangeMin >= 24 && ip.rangeMax >= 24)) {
         const name = stage === gl.VERTEX_SHADER ? "vertex" : "fragment";
         throw Error("Insufficient " + name + " HIGH_FLOAT/HIGH_INT precision");
       }

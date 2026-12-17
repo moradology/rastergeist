@@ -271,6 +271,16 @@ for (const [name, fault, reason] of [
   });
 }
 
+test("Firefox/Gecko HIGH_INT 24-bit spec-floor report passes native probe when runtime probes pass (#286)", async t => {
+  const h = await worker(t, { intRange: 24, intRangeMin: 24 });
+  assert.equal(h.events[0].capabilities.tested, true);
+  assert.equal(h.events[0].capabilities.reason, null);
+  assert.equal(h.events[0].capabilities.intRange, 24);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
 test("five mid-stream mosaic losses restart with POOL and retire every object and pending range", async t => {
   const firstCommands = [];
   const install = NativeRenderer.prototype.manifestSteps;
