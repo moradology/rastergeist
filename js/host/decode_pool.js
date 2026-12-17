@@ -1,4 +1,6 @@
 // Rust assigns each descriptor. This class owns the transports and their lifetimes.
+const TIMED_OUT = Symbol("start timeout");
+
 export function decodeWorkerCap({ hardwareConcurrency = 2, mobile, coarse, deviceMemory } = {}) {
   if (hardwareConcurrency <= 2 || (deviceMemory != null && deviceMemory <= 2)) return 0;
   return Math.max(
@@ -125,7 +127,60 @@ export class DecodePool {
     if (this.loadMs < 175 || !backlog()) return;
     this.nextSpawn = t + 500;
     this.clearLoad();
-    void this.start();
+    // Each attempt is bounded by its lane's own `startTimeoutMs`.
+    void this.launch(null);
+  }
+
+  // A startup deadline per transport, shared by every attempt on it and armed afresh when the
+  // fallback chain advances: a fallback transport always gets its own full, bounded window
+  // even when the deadline that failed the previous transport was this one.
+  startDeadline(ms) {
+    let timer = null,
+      armedFor = -1,
+      expired = null;
+    return {
+      race: (ready, transport) => {
+        if (!(ms > 0)) return ready;
+        if (armedFor !== transport) {
+          clearTimeout(timer);
+          armedFor = transport;
+          expired = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(TIMED_OUT), ms);
+            timer.unref?.();
+          });
+        }
+        return Promise.race([ready, expired]);
+      },
+      clear: () => clearTimeout(timer),
+    };
+  }
+
+  // Bring up one decoder: wait for a lane already starting, or start one on the active
+  // transport. A startup failure (or `deadline` expiry) on an unproven transport advances the
+  // chain and the next transport is tried at once; the chain is finite and only advances, so
+  // this is bounded by its length. Both adaptive growth (`charge`) and `prime` use it.
+  // Resolves true once a lane is admitted.
+  async launch(deadline, gen = this.generation) {
+    while (this.generation === gen && !this.plannerOnly) {
+      const pending = [...this.lanes.values()].find((l) => !l.ready);
+      const transport = pending ? pending.transport : this.transportIndex;
+      const ready = pending
+        ? pending.readyPromise
+        : new Promise((resolve) => {
+            void this.start(resolve);
+          });
+      const ok = deadline ? await deadline.race(ready, transport) : await ready;
+      if (ok === TIMED_OUT) {
+        for (const l of [...this.lanes.values()]) {
+          if (!l.ready) this.fail(l, "start timeout");
+        }
+      } else if (ok) {
+        return true;
+      }
+      // Fall back only when this attempt's failure moved the chain off its transport.
+      if (this.transportIndex === transport) return false;
+    }
+    return false;
   }
 
   clearLoad() {
@@ -153,40 +208,18 @@ export class DecodePool {
     const gen = this.generation;
     this.primingGen = gen;
     this.primeTarget = target;
-    const TIMED_OUT = Symbol("timeout");
     let run;
     run = (async () => {
-      let timer;
-      const timeout =
-        timeoutMs > 0
-          ? new Promise((resolve) => {
-              timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
-              timer.unref?.();
-            })
-          : null;
+      // `timeoutMs` bounds startup on each transport; a fallback gets a window of its own.
+      const deadline = this.startDeadline(timeoutMs);
       try {
         while (this.generation === gen && this.readyCount() < this.primeTarget) {
-          const pending = [...this.lanes.values()].find((l) => !l.ready);
+          const pending = [...this.lanes.values()].some((l) => !l.ready);
           if (!pending && this.activateBackoffMs > 0 && this.now() < this.nextSpawn) break;
-          const transport = pending ? pending.transport : this.transportIndex;
-          const ready = pending
-            ? pending.readyPromise
-            : new Promise((resolve) => {
-                void this.start(resolve);
-              });
-          const ok = timeout ? await Promise.race([ready, timeout]) : await ready;
-          if (ok === TIMED_OUT) {
-            for (const l of [...this.lanes.values()]) {
-              if (!l.ready) this.fail(l, "start timeout");
-            }
-            break;
-          }
-          if (this.generation !== gen) break;
-          // A startup failure that moved to the fallback transport retries on it at once.
-          if (!ok && (this.plannerOnly || this.transportIndex === transport)) break;
+          if (!(await this.launch(deadline, gen))) break;
         }
       } finally {
-        clearTimeout(timer);
+        deadline.clear();
         if (this.priming === run) {
           this.priming = null;
           this.primeTarget = 0;
@@ -281,7 +314,13 @@ export class DecodePool {
     const fresh = () => current() && m.epoch === this.epoch;
     try {
       if (!current()) return;
+      // A decoder's disk-cache state after an async flush or a clear (the acked outcome).
+      if (m.type === "diskCacheDiagnostics") {
+        if (m.l2) lane.l2 = m.l2;
+        return;
+      }
       if (m.type === "diskCacheCleared") {
+        if (m.l2) lane.l2 = m.l2;
         const waiter = lane.clearWaiters?.get(m.seq);
         if (waiter) {
           lane.clearWaiters.delete(m.seq);

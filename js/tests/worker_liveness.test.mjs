@@ -24,7 +24,7 @@ function encodeSeries(samples) {
 
 async function createMockWorker(t, {
   warmSamples = [], gl = null, onSubmit = null, canvas = null, wasmResponse = null, instantiate = "mock",
-  expectReady = true, init = {},
+  expectReady = true, init = {}, imageData = true, exports = {},
 } = {}) {
   const mem = new WebAssembly.Memory({ initial: 16 });
   let bump = 65536;
@@ -135,6 +135,11 @@ async function createMockWorker(t, {
       return 16;
     },
   };
+  // `exports` overrides the fake planner exports; an `undefined` value removes one.
+  for (const [k, v] of Object.entries(exports)) {
+    if (v === undefined) delete fakeWasm[k];
+    else fakeWasm[k] = v;
+  }
 
   const prevSelf = globalThis.self;
   const prevFetch = globalThis.fetch;
@@ -160,6 +165,17 @@ async function createMockWorker(t, {
   if (instantiate === "mock") {
     WebAssembly.instantiateStreaming = async () => ({ module: {}, instance: { exports: fakeWasm } });
   }
+  // "buffered" / "buffered-real": a runtime with only WebAssembly.instantiate (restored below).
+  const bufferedInputs = [];
+  if (instantiate === "buffered" || instantiate === "buffered-real") {
+    delete WebAssembly.instantiateStreaming;
+    const real = WebAssembly.instantiate;
+    t.mock.method(WebAssembly, "instantiate", async (bytes, imports) => {
+      bufferedInputs.push(bytes);
+      if (instantiate === "buffered-real") return real.call(WebAssembly, bytes, imports);
+      return { module: {}, instance: { exports: fakeWasm } };
+    });
+  }
   const wasmFetches = [];
   globalThis.fetch = async (url) => {
     if (String(url).endsWith(".wasm")) {
@@ -177,6 +193,13 @@ async function createMockWorker(t, {
     globalThis.cancelAnimationFrame = prevCAF;
     WebAssembly.instantiateStreaming = prevInstantiate;
   });
+
+  // The 2D present path needs the ImageData constructor (Node has none).
+  const ownImageData = imageData && typeof globalThis.ImageData !== "function";
+  if (ownImageData) {
+    globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
+    t.after(() => { delete globalThis.ImageData; });
+  }
 
   const workerUrl = new URL("../host/worker.js", import.meta.url);
   await import(`${workerUrl}?liveness=${Math.random()}`);
@@ -208,7 +231,7 @@ async function createMockWorker(t, {
     for (const cb of pending) cb?.(performance.now());
   };
 
-  return { send, events, fills, rafQueue, flushRaf, wasmFetches, ctx2d };
+  return { send, events, fills, rafQueue, flushRaf, wasmFetches, ctx2d, bufferedInputs };
 }
 
 test("hidden cancel({ clear: true }) schedules a blank draw on visibility restoration", async (t) => {
@@ -481,5 +504,84 @@ for (const [name, response, code, pattern] of [
     const error = assertStartupFailure(w, code, pattern);
     assert.equal(w.wasmFetches.length, 1, "exactly one fetch of the planner binary");
     if (code === STARTUP_ERROR.HTTP_STATUS) assert.equal(error.status, 404);
+  });
+}
+
+// ---- Startup review follow-ups (#268) ----
+
+test("loadWasmModule instantiates from a buffered body when instantiateStreaming is absent", async () => {
+  const real = WebAssembly;
+  const inputs = [];
+  const W = {
+    instantiate: (bytes, imports) => { inputs.push(bytes); return real.instantiate(bytes, imports); },
+    CompileError: real.CompileError,
+    LinkError: real.LinkError,
+  };
+  const load = (resp, opts = {}) => loadWasmModule("https://app.test/rg_wasm.wasm", {
+    fetch: async () => resp, W, ...opts,
+  }).then((r) => r, (e) => e);
+  // The buffered path does not depend on the Content-Type.
+  const ok = await load(new Response(abiModule(6), { headers: { "Content-Type": "application/octet-stream" } }));
+  assert.equal(ok.instance.exports.rg_abi_version(), 6);
+  assert.ok(inputs[0] instanceof ArrayBuffer, "instantiate receives the response body");
+  const corrupt = await load(new Response(Uint8Array.of(...WASM_HEADER, 0xff, 0xff)));
+  assert.equal(corrupt.code, STARTUP_ERROR.INVALID_MODULE);
+  const linked = await load(new Response(importingModule));
+  assert.equal(linked.code, STARTUP_ERROR.ABI_MISMATCH);
+  const missing = await load(new Response("not found", { status: 404 }));
+  assert.equal(missing.code, STARTUP_ERROR.HTTP_STATUS);
+  const truncated = await load({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => { throw new TypeError("network error"); } });
+  assert.equal(truncated.code, STARTUP_ERROR.FETCH_FAILED);
+  assert.match(truncated.message, /network error/);
+  // A runtime with neither entry point is rejected by the preflight before any fetch.
+  const none = await preflightWasm({ validate: () => true, compile: async () => {} }).catch((e) => e);
+  assert.equal(none.code, STARTUP_ERROR.WASM_UNAVAILABLE);
+});
+
+test("worker startup on an instantiate-only runtime reaches ready through the buffered loader", async (t) => {
+  const w = await createMockWorker(t, { instantiate: "buffered" });
+  assert.equal(typeof WebAssembly.instantiateStreaming, "undefined");
+  assert.equal(w.events.filter((e) => e.type === "ready").length, 1);
+  assert.equal(startupErrors(w).length, 0);
+  assert.equal(w.wasmFetches.length, 1);
+  assert.equal(w.bufferedInputs.length, 1);
+  assert.ok(w.bufferedInputs[0] instanceof ArrayBuffer);
+});
+
+test("worker startup on an instantiate-only runtime still classifies a stale binary", async (t) => {
+  const w = await createMockWorker(t, { expectReady: false, instantiate: "buffered-real", wasmResponse: wasmResponse(abiModule(5)) });
+  assertStartupFailure(w, STARTUP_ERROR.ABI_MISMATCH, /expected 6, got 5/);
+});
+
+for (const [name, exports, pattern] of [
+  ["no rg_abi_version", { rg_abi_version: undefined }, /missing export rg_abi_version/],
+  ["rg_abi_version not a function", { rg_abi_version: 6 }, /missing export rg_abi_version/],
+  ["no rg_set_external_jpeg", { rg_set_external_jpeg: undefined }, /missing exports rg_set_external_jpeg/],
+  ["no rg_decode_epoch", { rg_decode_epoch: undefined }, /missing exports rg_decode_epoch/],
+  ["no rg_activate_decoder or rg_decode_backlog", { rg_activate_decoder: undefined, rg_decode_backlog: undefined },
+    /missing exports rg_activate_decoder, rg_decode_backlog/],
+  ["no rg_free", { rg_free: undefined }, /missing exports rg_free/],
+]) {
+  test(`worker startup: ${name} is wasm-abi-mismatch before decoders are configured`, async (t) => {
+    const w = await createMockWorker(t, { expectReady: false, exports });
+    assertStartupFailure(w, STARTUP_ERROR.ABI_MISMATCH, pattern);
+  });
+}
+
+for (const [name, opts] of [
+  ["a 2D context without fillRect", { ctx: { putImageData() {} } }],
+  ["a 2D context without putImageData", { ctx: { fillRect() {} } }],
+  ["a worker scope without ImageData", { ctx: { fillRect() {}, putImageData() {} }, imageData: false }],
+]) {
+  test(`${name} is no-drawing-surface, with no ready and no WASM fetch`, async (t) => {
+    const hadImageData = typeof globalThis.ImageData === "function";
+    const w = await createMockWorker(t, {
+      expectReady: false,
+      imageData: opts.imageData ?? true,
+      canvas: { width: 8, height: 8, addEventListener() {}, getContext: (kind) => (kind === "2d" ? opts.ctx : null) },
+    });
+    if (!hadImageData && opts.imageData === false) assert.equal(typeof globalThis.ImageData, "undefined");
+    assertStartupFailure(w, STARTUP_ERROR.NO_DRAWING_SURFACE, /fillRect\/putImageData\/ImageData/);
+    assert.deepEqual(w.wasmFetches, []);
   });
 }

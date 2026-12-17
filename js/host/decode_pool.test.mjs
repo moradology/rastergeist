@@ -983,3 +983,103 @@ test("an explicit spawn (no transports) keeps retrying a failed start", async ()
   assert.equal(pool.transport, "spawn");
   assert.equal(pool.plannerOnly, false);
 });
+
+test("equal prime and lane deadlines: a hung nested worker still falls back to the bridge", async (t) => {
+  // prime() and each lane share one 20 ms deadline; the nested child never answers.
+  const h = transportPool({ nested: "silent", bridge: "ready", startTimeoutMs: 20 });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 20);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "the bridge is attempted inside the same prime");
+  assert.deepEqual(h.admitted, [0]);
+  assert.equal(h.pool.transport, "bridge");
+  assert.equal(h.pool.transportState().proven, true);
+  assert.deepEqual(h.pool.transportState().failures, [{ transport: "nested", reason: "start timeout" }]);
+  assert.ok(h.ports[0].closed + h.ports[0].terminated > 0, "the hung nested child is released");
+});
+
+test("equal prime and lane deadlines: a hung bridge gets its own bounded window, then planner-only", async () => {
+  const h = transportPool({ nested: "silent", bridge: "silent", startTimeoutMs: 20 });
+  const t0 = performance.now();
+  await h.pool.prime(1, 20);
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.lanes.size, 0);
+  assert.ok(elapsed >= 30, `the bridge had its own deadline (${elapsed.toFixed(1)} ms)`);
+  assert.ok(elapsed < 1000, `startup stays bounded (${elapsed.toFixed(1)} ms)`);
+  assert.deepEqual(h.pool.transportState().failures.map((f) => f.transport), ["nested", "bridge"]);
+});
+
+test("a prime deadline shorter than the lane deadline still tries the bridge once", async (t) => {
+  const h = transportPool({ nested: "silent", bridge: "ready", startTimeoutMs: 5000 });
+  t.after(() => h.pool.shrink());
+  await h.pool.prime(1, 20);
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.deepEqual(h.admitted, [0]);
+  assert.equal(h.pool.transport, "bridge");
+});
+
+for (const fault of ["throw", "reject", "import-error", "silent"]) {
+  test(`adaptive growth (charge) falls back to the bridge at once after a nested ${fault}`, async (t) => {
+    const h = transportPool({ nested: fault, bridge: "ready", cap: 1 });
+    t.after(() => h.pool.shrink());
+    h.pool.charge(200, () => true);
+    // A throwing constructor drops its lane synchronously; the others are still starting.
+    if (fault !== "throw") assert.equal(h.pool.lanes.size, 1, "the nested lane starts synchronously");
+    const deadline = Date.now() + 1000;
+    while (!h.admitted.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 2));
+    assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "one nested attempt, then the bridge, without another charge");
+    assert.deepEqual(h.admitted, [0]);
+    assert.equal(h.pool.transport, "bridge");
+    assert.equal(h.pool.transportState().proven, true);
+    assert.equal(h.pool.lanes.size, 1);
+  });
+}
+
+test("adaptive growth with both transports failing ends planner-only after one attempt each", async () => {
+  const h = transportPool({ nested: "throw", bridge: "throw", cap: 1 });
+  h.pool.charge(200, () => true);
+  await turn();
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 });
+  assert.equal(h.pool.plannerOnly, true);
+  assert.equal(h.pool.lanes.size, 0);
+  h.pool.nextSpawn = 0;
+  h.pool.charge(200, () => true);
+  await turn();
+  assert.deepEqual(h.calls, { nested: 1, bridge: 1 }, "no respawn once planner-only");
+});
+
+test("decoder disk-cache diagnostics after an async flush and a clear ack replace the lane's", async (t) => {
+  const posted = [];
+  let port;
+  const pool = new DecodePool({
+    cap: 1,
+    epoch: 1,
+    spawn() {
+      port = {
+        postMessage(msg) {
+          posted.push(msg);
+          if (msg.type === "hello") queueMicrotask(() => this.onmessage({ data: { type: "ready", epoch: 1 } }));
+          if (msg.type === "clearDiskCache") {
+            queueMicrotask(() => this.onmessage({
+              data: { type: "diskCacheCleared", seq: msg.seq, epoch: 1, l2: { backend: "idb", l2Hits: 0, lastClear: { segments: 2, removed: 2, retained: 0 } } },
+            }));
+          }
+        },
+      };
+      return port;
+    },
+    activate: () => true,
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+  await pool.prime(1, 1000);
+  assert.deepEqual(pool.l2Diagnostics(), []);
+  port.onmessage({ data: { type: "diskCacheDiagnostics", epoch: 1, l2: { backend: "opfs", l2WriteDrops: 1, l2QuotaDrops: 1 } } });
+  await turn();
+  assert.deepEqual(pool.l2Diagnostics(), [{ worker: 0, backend: "opfs", l2WriteDrops: 1, l2QuotaDrops: 1 }]);
+  await pool.clearDiskCache(1000);
+  assert.deepEqual(pool.l2Diagnostics(), [
+    { worker: 0, backend: "idb", l2Hits: 0, lastClear: { segments: 2, removed: 2, retained: 0 } },
+  ]);
+});

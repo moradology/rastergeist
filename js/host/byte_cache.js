@@ -378,10 +378,9 @@ export function createByteCache(options = {}, env = globalThis) {
     const { start, end } = q;
     const length = Number(end - start);
     if (!(length > 0 && length <= Math.min(maxSpanBytes, segmentCap))) return null;
-    if (now() < quotaRetryAt) {
-      counters.l2WriteDrops++;
-      return null;
-    }
+    // Cache coherence (Cache-Control expiry, object version tracking) runs before write
+    // admission: a quota backoff only suppresses the payload, never the invalidation, so a
+    // response that changes or forbids reuse of an object still retires what is cached for it.
     // Accept the parsed range contract and the original Fetch Headers.
     const parsedResponse = q.responseHeaders && ("validator" in q.responseHeaders ||
       "crStart" in q.responseHeaders || "completeLength" in q.responseHeaders);
@@ -412,6 +411,10 @@ export function createByteCache(options = {}, env = globalThis) {
       ? computeFreshUntil(cc, get("Age"), now(), headerFreshMs)
       : (forbidsUnvalidated(cc) ? 0 : undefined);
     const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil });
+    if (now() < quotaRetryAt) {
+      counters.l2WriteDrops++;
+      return null;
+    }
     const record = { objectKey: object, versionKey: v.versionKey, generation, epoch: cacheEpoch, completeLength,
       startHex, endHex, length, crc: 0 };
     let data = new Uint8Array(length), at = 0;

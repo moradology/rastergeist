@@ -108,9 +108,21 @@ export async function loadWasmModule(url, {
       { status: resp.status });
   }
   const mime = mimeOf(resp);
+  // The preflight admits a runtime with only the buffered `instantiate` (older WebKit, some
+  // embedded runtimes): read the body and instantiate it. MIME type is not checked there.
+  const streaming = typeof W.instantiateStreaming === "function";
+  let bytes;
+  if (!streaming) {
+    try {
+      bytes = await resp.arrayBuffer();
+    } catch (cause) {
+      throw new StartupError(STARTUP_ERROR.FETCH_FAILED,
+        `Could not read ${url}: ${cause?.message ?? cause}`, { cause });
+    }
+  }
   let result;
   try {
-    result = await W.instantiateStreaming(resp, imports);
+    result = streaming ? await W.instantiateStreaming(resp, imports) : await W.instantiate(bytes, imports);
   } catch (cause) {
     // instantiateStreaming rejects a non-`application/wasm` response with a TypeError before
     // reading it; compile and link failures are WebAssembly errors of their own.
@@ -129,7 +141,7 @@ export async function loadWasmModule(url, {
       throw new StartupError(STARTUP_ERROR.ABI_MISMATCH,
         `${url} does not match this host's imports (stale or mismatched build): ${cause.message}`, { cause });
     }
-    if (mime !== "application/wasm") {
+    if (streaming && mime !== "application/wasm") {
       throw new StartupError(STARTUP_ERROR.MIME_TYPE,
         `${url} was served as ${mime ? `"${mime}"` : "no Content-Type"}; serve it as "application/wasm"`,
         { cause });

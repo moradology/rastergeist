@@ -872,6 +872,7 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
     rg_ingest_bytes: () => 0,
     rg_observe_decode_us: () => {},
     rg_decode_backlog: () => 0,
+    rg_activate_decoder: () => 1,
     rg_command(_handle, inPtr, inLen, outPtr) {
       const dv = new DataView(mem.buffer, inPtr, inLen);
       const op = dv.getUint32(0, true);
@@ -1015,7 +1016,11 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
     globalThis.fetch = prevFetch;
     globalThis.requestAnimationFrame = prevRAF;
     WebAssembly.instantiateStreaming = prevInstantiate;
+    if (ownImageData) delete globalThis.ImageData;
   });
+  // The 2D present path needs the ImageData constructor (Node has none).
+  const ownImageData = typeof globalThis.ImageData !== "function";
+  if (ownImageData) globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
 
   const workerUrl = new URL("../host/worker.js", import.meta.url);
   await import(`${workerUrl}?cache-optout=${Math.random()}`);
@@ -1028,6 +1033,7 @@ test("worker cache: 'off' (including duplicate bindings) produces zero L2 reads/
       width: 4,
       height: 4,
       getContext: (kind) => (kind === "2d" ? {
+        fillRect() {},
         clearRect() {},
         drawImage() {},
         putImageData() {},
@@ -1828,6 +1834,48 @@ for (const writerMode of ["sync", "async"]) {
     assert.equal(d.l2QuotaDrops, 2);
   });
 }
+
+test("quota backoff suppresses payload writes but never Cache-Control expiry or version tracking", async () => {
+  const fresh = { "Cache-Control": "public, max-age=3600" };
+  const header = (validator, cc) => ({
+    ...input(0, 4, validator),
+    headers: new Headers({ ETag: validator, ...(cc ? { "Cache-Control": cc } : {}) }),
+    responseHeaders: { validator, completeLength: 1000n },
+  });
+  const unvalidated = (c) => c.lookup({ url, start: 0n, end: 4n, validator: null, allowUnvalidated: true });
+  for (const [name, v2, cc] of [
+    ["no-store", '"v2"', "no-store"],
+    ["private", '"v2"', "private"],
+    ["no-cache", '"v2"', "no-cache"],
+    ["a plain new version", '"v2"', null],
+  ]) {
+    const env = environment();
+    let clock = 100_000;
+    const c = createByteCache({ initRetryMs: 1000, now: () => clock }, env);
+    const w1 = await c.begin(header('"v1"', fresh["Cache-Control"]));
+    w1.append(data(0, 4));
+    await w1.commit();
+    await c.flush();
+    assert.equal((await unvalidated(c))?.headers?.validator, '"v1"', `${name}: v1 is fresh before the backoff`);
+    // Two quota failures arm the admission backoff.
+    env.full = true;
+    for (const [a, b] of [[4, 8], [8, 12]]) {
+      await put(c, a, b);
+      await c.flush();
+    }
+    env.full = false;
+    assert.ok(c.diagnostics().quotaRetryAt > clock, `${name}: quota backoff is armed`);
+    const drops = c.diagnostics().l2WriteDrops;
+    assert.equal(await c.begin(header(v2, cc)), null, `${name}: the v2 payload is not admitted`);
+    const forbidden = cc === "no-store" || cc === "private";
+    // A no-store/private response is refused by policy, not dropped; anything else is a drop.
+    assert.equal(c.diagnostics().l2WriteDrops, drops + (forbidden ? 0 : 1));
+    assert.equal(await unvalidated(c), null, `${name}: the stale v1 header is never served after v2 was seen`);
+    if (!forbidden) {
+      assert.equal(await c.lookup(range(0, 4, '"v1"')), null, `${name}: v1 spans are superseded by v2`);
+    }
+  }
+});
 
 test("a deleted backing file or blob is a counted miss that refetches and re-caches", async () => {
   const env = environment();

@@ -969,9 +969,12 @@ function requestContext(offscreen, kind, attrs) {
   }
 }
 
+// The 2D path clears with fillRect and presents with putImageData(new ImageData(...)): a
+// context (or worker scope) missing any of them cannot draw, so it is "no 2D context".
 function drawable2d(offscreen) {
+  if (typeof globalThis.ImageData !== "function") return null;
   const ctx = requestContext(offscreen, "2d");
-  return ctx && typeof ctx.putImageData === "function" ? ctx : null;
+  return ctx && typeof ctx.fillRect === "function" && typeof ctx.putImageData === "function" ? ctx : null;
 }
 
 function initWebGL2(offscreen) {
@@ -1177,23 +1180,16 @@ function configureDecoders() {
   wasm.rg_set_external_jpeg(abi.handle, native ? 1 : 0);
   localJpeg = new JpegFallback();
   decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
-<<<<<<< HEAD
     url:o.decodeWorkerUrl ?? null,
-    // Default decoders: keep this a literal `new Worker(new URL(...), { type: "module" })`
-    // so Vite, Webpack 5 and Turbopack emit decode_worker.js as a bundled worker (#259).
-    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort
-      : o.decodeWorkerUrl ? undefined
-        : () => new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" }),
-=======
-    url:o.decodeWorkerUrl ?? new URL("./decode_worker.js", import.meta.url),
     // An explicit decodeWorkerFactory always goes through the UI thread (and is retried).
-    // Otherwise a nested Worker is tried first and the UI-thread bridge once after it fails
-    // to start; when both fail the planner decodes on its own for the session.
+    // Otherwise a nested Worker is tried first (literal new Worker(new URL(...)) for bundlers)
+    // and the UI-thread bridge once after it fails to start.
     ...(o.mainDecodeWorkers ? { spawn:requestDecodePort } : { transports:[
-      ...(typeof Worker === "function" ? [{ kind:"nested", spawn:(url) => new Worker(url, { type:"module" }) }] : []),
+      ...(typeof Worker === "function" ? [{ kind:"nested", spawn:o.decodeWorkerUrl
+        ? (url) => new Worker(url, { type:"module" })
+        : () => new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" }) }] : []),
       { kind:"bridge", spawn:requestDecodePort },
     ] }),
->>>>>>> 08bc5c65 (fix(js): settle startup faults once and bound decoder and storage fallback)
     caps:o.decoders, diskCache:diskCacheOptions.diskCache, diskCacheBytes:diskCacheOptions.diskCacheBytes,
     busy:() => current.live,
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
@@ -1282,32 +1278,35 @@ async function externalDecode(rec) {
   } finally { current.pump?.(); }
 }
 
+// Planner exports that startup (the Abi scratch buffers, the engine, configureDecoders())
+// and the decode pool call unconditionally.
+const STARTUP_EXPORTS = [
+  "rg_alloc", "rg_free", "rg_engine_new", "rg_command", "rg_poll",
+  "rg_set_external_jpeg", "rg_decode_epoch", "rg_activate_decoder", "rg_decode_backlog",
+];
 let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
-<<<<<<< HEAD
       // Two literal URLs, not a ternary inside one: bundlers only emit static assets (#259).
       const wasmUrl = decodeOptions?.analysis
         ? new URL("../wasm/rg_analysis.wasm", import.meta.url)
         : new URL("../wasm/rg_wasm.wasm", import.meta.url);
-      const resp = await fetch(wasmUrl);
-      const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
-=======
-      const wasmUrl = new URL(decodeOptions?.analysis ? "../wasm/rg_analysis.wasm" : "../wasm/rg_wasm.wasm", import.meta.url);
       // Fails before either binary is fetched on a browser that cannot run it.
       await preflightWasm();
       const { instance, module } = await loadWasmModule(wasmUrl, {
         checkExports(ex) {
           if (!(ex?.memory?.buffer instanceof ArrayBuffer)) return "planner requires ordinary linear memory";
-          if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== ABI_VERSION) {
-            return `WASM ABI mismatch: expected ${ABI_VERSION}, got ${ex.rg_abi_version()}`;
-          }
-          const missing = ["rg_alloc", "rg_engine_new", "rg_command", "rg_poll"].filter((k) => typeof ex[k] !== "function");
+          // A binary without a version cannot be trusted to speak this ABI.
+          if (typeof ex.rg_abi_version !== "function") return "WASM ABI mismatch: missing export rg_abi_version";
+          const abiVersion = ex.rg_abi_version();
+          if (abiVersion !== ABI_VERSION) return `WASM ABI mismatch: expected ${ABI_VERSION}, got ${abiVersion}`;
+          // Every export startup calls before `ready`, so a partial build fails here classified
+          // rather than as a TypeError inside configureDecoders().
+          const missing = STARTUP_EXPORTS.filter((k) => typeof ex[k] !== "function");
           if (missing.length) return `WASM ABI mismatch: missing exports ${missing.join(", ")}`;
         },
       });
->>>>>>> 08bc5c65 (fix(js): settle startup faults once and bound decoder and storage fallback)
       compiledModule = module;
       const ex = instance.exports;
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
@@ -2327,7 +2326,8 @@ self.onmessage = async (ev) => {
       if (!ctx2d) {
         startupFailed("Canvas init failed: ", new StartupError(STARTUP_ERROR.NO_DRAWING_SURFACE,
           "Neither a WebGL2 nor a 2D context is available for the canvas (context creation refused, " +
-          "already claimed by another context type, or the GPU process is unavailable)"));
+          "already claimed by another context type, the GPU process is unavailable, or the 2D " +
+          "context lacks fillRect/putImageData/ImageData)"));
         return;
       }
     }

@@ -391,7 +391,7 @@ export function serveDecoder(port, env = globalThis) {
           overruns,
           ...openJpegResources(),
         });
-        if (!requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});
+        if (!requests.size) flushL2();
       }
       if (ticket) timings.release(ticket);
     }
@@ -404,7 +404,19 @@ export function serveDecoder(port, env = globalThis) {
     post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed, l2: byteCache.diagnostics() });
     // Cancellation can retire the last request while its committed span is
     // awaiting the final drain (or after an earlier request committed).
-    if (removed && !requests.size && diskCacheMode !== "off") void byteCache.flush().catch(() => {});
+    if (removed && !requests.size) flushL2();
+  }
+  // A flush settles after the `end`/`cancelled` that triggered it carried its diagnostics: the
+  // flush's write outcome (drops, quota backoff, a retired writer) is sent once it is known.
+  function postDiagnostics() {
+    if (closed) return;
+    try {
+      post({ type: "diskCacheDiagnostics", l2: byteCache.diagnostics() });
+    } catch {}
+  }
+  function flushL2() {
+    if (diskCacheMode === "off") return;
+    void Promise.resolve(byteCache.flush()).then(postDiagnostics, postDiagnostics);
   }
   async function receive(m) {
     if (m.type === "hello") {
@@ -435,9 +447,9 @@ export function serveDecoder(port, env = globalThis) {
     } else if (m.type === "clearDiskCache") {
       try {
         if (diskCacheMode !== "off") await byteCache.clear();
-        post({ type: "diskCacheCleared", seq: m.seq });
+        post({ type: "diskCacheCleared", seq: m.seq, l2: byteCache.diagnostics() });
       } catch (e) {
-        post({ type: "diskCacheCleared", seq: m.seq, error: e?.message ?? String(e) });
+        post({ type: "diskCacheCleared", seq: m.seq, error: e?.message ?? String(e), l2: byteCache.diagnostics() });
       }
     } else if (m.type === "reset" || m.type === "bye") {
       if (m.epoch < epoch) return;
