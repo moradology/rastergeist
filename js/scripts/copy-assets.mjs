@@ -12,12 +12,31 @@
 // --prefix <folder under --out> (default "rastergeist"), --version <folder name> (default: the
 // package version), --from <package dir> (default: this package). Zero dependencies; Node >= 18.
 
-import { cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DIRS = ["host", "geo", "stac", "wasm"];
 const REQUIRED = ["host/worker.js", "host/decode_worker.js", "wasm/rg_wasm.wasm", "wasm/rg_analysis.wasm"];
+
+// A folder-name component must be a plain relative segment: no empty/`.`/`..`, separators,
+// drive letters, or control characters.
+function segments(value, what, { multi }) {
+  if (typeof value !== "string" || value === "") throw new Error(`rastergeist: invalid ${what}: must be a non-empty string`);
+  if (/[\u0000-\u001f\u007f\\:]/.test(value) || isAbsolute(value) || value.startsWith("/")) {
+    throw new Error(`rastergeist: invalid ${what}: ${JSON.stringify(value)}`);
+  }
+  const parts = value.split("/");
+  if ((!multi && parts.length > 1) || parts.some((p) => p === "" || p === "." || p === "..")) {
+    throw new Error(`rastergeist: invalid ${what}: ${JSON.stringify(value)}`);
+  }
+  return parts;
+}
+
+const inside = (parent, child) => {
+  const rel = relative(parent, child);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+};
 
 export function copyRastergeistAssets({ out, base = "/", prefix = "rastergeist", from, version } = {}) {
   if (!out) throw new TypeError("copyRastergeistAssets: `out` is required");
@@ -26,14 +45,40 @@ export function copyRastergeistAssets({ out, base = "/", prefix = "rastergeist",
   for (const f of REQUIRED) {
     if (!existsSync(join(root, f))) throw new Error(`rastergeist asset missing: ${join(root, f)}`);
   }
-  const rel = `${prefix}/${version}`;
-  const dest = join(out, ...rel.split("/"));
-  rmSync(dest, { recursive: true, force: true });
-  for (const dir of DIRS) {
-    cpSync(join(root, dir), join(dest, dir), {
-      recursive: true,
-      filter: (src) => !src.endsWith(".d.ts") && !/\.test\.mjs$/.test(src),
-    });
+  const parts = [...segments(prefix, "prefix", { multi: true }), ...segments(version, "version", { multi: false })];
+  const rel = parts.join("/");
+  const outDir = resolve(out);
+  const dest = resolve(outDir, ...parts);
+  if (!inside(outDir, dest)) throw new Error(`rastergeist: destination escapes --out: ${dest}`);
+  const src = resolve(root);
+  if (dest === src || inside(src, dest) || inside(dest, src) || inside(src, outDir)) {
+    throw new Error(`rastergeist: source (${src}) and output (${dest}) overlap`);
+  }
+  // Copy into a sibling staging directory and swap it in only once everything succeeded, so a
+  // failed copy never destroys the previous deployment.
+  mkdirSync(dirname(dest), { recursive: true });
+  const staging = mkdtempSync(join(dirname(dest), `.${parts[parts.length - 1]}.tmp-`));
+  const backup = `${staging}.old`;
+  let swapped = false;
+  try {
+    for (const dir of DIRS) {
+      cpSync(join(root, dir), join(staging, dir), {
+        recursive: true,
+        filter: (p) => !p.endsWith(".d.ts") && !/\.test\.mjs$/.test(p),
+      });
+    }
+    const had = existsSync(dest);
+    if (had) renameSync(dest, backup);
+    try {
+      renameSync(staging, dest);
+    } catch (e) {
+      if (had) renameSync(backup, dest);
+      throw e;
+    }
+    swapped = true;
+    if (had) rmSync(backup, { recursive: true, force: true });
+  } finally {
+    if (!swapped) rmSync(staging, { recursive: true, force: true });
   }
   const at = `${base.endsWith("/") ? base : `${base}/`}${rel}`;
   return { dir: dest, workerUrl: `${at}/host/worker.js`, decodeWorkerUrl: `${at}/host/decode_worker.js` };

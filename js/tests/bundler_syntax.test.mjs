@@ -8,7 +8,7 @@
 
 import { test, describe, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -215,5 +215,65 @@ describe("copy-assets helper (esbuild and other non-worker-aware bundlers)", () 
 
     rmSync(join(from, "wasm", "rg_analysis.wasm"));
     assert.throws(() => copyRastergeistAssets({ out, from, version: "x" }), /rg_analysis\.wasm/);
+  });
+
+  const fixture = (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), "rg-copy-assets-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const from = join(tmp, "pkg");
+    for (const dir of ["host", "geo", "stac"]) cpSync(join(ROOT, dir), join(from, dir), { recursive: true });
+    cpSync(join(ROOT, "package.json"), join(from, "package.json"));
+    mkdirSync(join(from, "wasm"));
+    for (const w of ["rg_wasm.wasm", "rg_analysis.wasm"]) writeFileSync(join(from, "wasm", w), "");
+    const out = join(tmp, "site", "public");
+    mkdirSync(out, { recursive: true });
+    const victim = join(tmp, "site", "keep.txt");
+    writeFileSync(victim, "keep");
+    writeFileSync(join(out, "own.txt"), "own");
+    return { tmp, from, out, victim };
+  };
+
+  test("rejects traversal, absolute, empty and control-character prefix/version without touching files", (t) => {
+    const { from, out, victim, tmp } = fixture(t);
+    const bad = [
+      { prefix: ".." }, { prefix: "../.." }, { prefix: "a/../.." }, { prefix: "/etc" }, { prefix: "" },
+      { prefix: "." }, { prefix: "a//b" }, { prefix: "a\\b" }, { prefix: "a\u0000b" }, { prefix: "a\nb" },
+      { version: ".." }, { version: "../../site" }, { version: "/abs" }, { version: "" }, { version: "." },
+      { version: "a/b" }, { version: "v\u0001" },
+    ];
+    for (const o of bad) {
+      assert.throws(() => copyRastergeistAssets({ out, from, version: "1.0.0", ...o }), /rastergeist: invalid/, JSON.stringify(o));
+    }
+    assert.equal(readFileSync(victim, "utf8"), "keep");
+    assert.equal(readFileSync(join(out, "own.txt"), "utf8"), "own");
+    assert.ok(existsSync(join(tmp, "site")));
+    assert.deepEqual(readdirSync(out), ["own.txt"], "nothing created in out");
+  });
+
+  test("rejects source/output overlap", (t) => {
+    const { from } = fixture(t);
+    assert.throws(() => copyRastergeistAssets({ out: join(from, "host"), from, version: "1" }), /overlap/);
+    assert.throws(() => copyRastergeistAssets({ out: from, from, prefix: "host", version: "1" }), /overlap/);
+    assert.ok(existsSync(join(from, "host", "worker.js")));
+  });
+
+  test("a failed copy keeps the previous deployment and leaves no staging directory", (t) => {
+    const { from, out } = fixture(t);
+    const r = copyRastergeistAssets({ out, from, version: "1" });
+    writeFileSync(join(r.dir, "marker.txt"), "old");
+    rmSync(join(from, "stac"), { recursive: true });
+    assert.throws(() => copyRastergeistAssets({ out, from, version: "1" }));
+    assert.equal(readFileSync(join(r.dir, "marker.txt"), "utf8"), "old");
+    assert.deepEqual(readdirSync(join(out, "rastergeist")), ["1"]);
+  });
+
+  test("redeploy replaces the previous version folder", (t) => {
+    const { from, out } = fixture(t);
+    const r = copyRastergeistAssets({ out, from, version: "1" });
+    writeFileSync(join(r.dir, "stale.txt"), "x");
+    copyRastergeistAssets({ out, from, version: "1" });
+    assert.ok(!existsSync(join(r.dir, "stale.txt")));
+    assert.ok(existsSync(join(r.dir, "host/worker.js")));
+    assert.deepEqual(readdirSync(join(out, "rastergeist")), ["1"]);
   });
 });
