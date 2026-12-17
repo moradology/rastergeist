@@ -41,6 +41,21 @@ test("pack-npm.sh produces a verifiable tarball without touching the checkout", 
   assert.equal(verify(tarballIn(r.out)).status, 0);
 });
 
+test("tarball missing a transitive runtime module is rejected", { skip: skipWasm }, () => {
+  const r = pack(wasmDirWith({}));
+  assert.equal(r.status, 0, r.stderr);
+  for (const victim of ["host/request_broker.js", "stac/mosaic_limits.js"]) {
+    const x = tmp("strip");
+    assert.equal(run("tar", ["-xzf", tarballIn(r.out), "-C", x]).status, 0);
+    rmSync(join(x, "package", victim));
+    const out = join(x, "stripped.tgz");
+    assert.equal(run("tar", ["-czf", out, "-C", x, "package"]).status, 0);
+    const v = verify(out);
+    assert.notEqual(v.status, 0, `${victim} removal was accepted`);
+    assert.match(v.stderr, new RegExp(`${victim.replace(/[./]/g, "\\$&")}`));
+  }
+});
+
 test("empty, corrupt and truncated WASM are rejected", { skip: skipWasm }, () => {
   const minimal = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]); // valid module with no exports
   for (const [name, bytes, msg] of [

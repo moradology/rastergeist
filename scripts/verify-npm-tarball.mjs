@@ -9,7 +9,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ABI_VERSION_RE = /export const ABI_VERSION\s*=\s*(\d+)\s*;/;
@@ -69,6 +69,20 @@ export async function verifyTarball(tgz) {
     for (const f of files) {
       if (!/\.(m?js|d\.ts)$/.test(f)) continue;
       if (/\b(?:from|import)\s*\(?\s*["']\.{1,2}\/[^"']*\?v=/.test(readFileSync(join(root, f), "utf8"))) fail(`cache-busted import in ${f}`);
+    }
+
+    // Every relative import / `new URL("./x", import.meta.url)` target of shipped JS must be in the tarball.
+    const fileSet = new Set(files);
+    const importRe = /(?:^|\n)\s*(?:import|export)\b[^;"']*?from\s*["'](\.{1,2}\/[^"'?]+)["']|(?:^|[^\w$.])import\s*["'](\.{1,2}\/[^"'?]+)["']|new\s+URL\(\s*["'](\.{1,2}\/[^"'?]+)["']\s*,\s*import\.meta\.url\s*\)/g;
+    for (const f of files) {
+      if (!/\.m?js$/.test(f)) continue;
+      const src = readFileSync(join(root, f), "utf8");
+      for (const m of src.matchAll(importRe)) {
+        const spec = m[1] ?? m[2] ?? m[3];
+        const target = normalize(join(dirname(f), spec));
+        if (target.startsWith("..")) fail(`${f} references ${spec}, which escapes the package`);
+        else if (!fileSet.has(target)) fail(`${f} references ${spec}, which is missing from tarball (${target})`);
+      }
     }
 
     let abi = null;
