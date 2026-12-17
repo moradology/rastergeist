@@ -1,4 +1,4 @@
-use crate::load::load_band_chunk;
+use crate::load::{SampleError, load_band_chunk};
 use crate::{RowView, quad};
 use rg_core::{F32Reg, LANES, Mask, Summary};
 use rg_expr::{Insn, MAX_REGS, Op, Program};
@@ -134,25 +134,33 @@ impl Frame {
 
     /// Execute `program` for `len` pixels starting at column `x0` in `inputs`,
     /// which must bind at least `program.num_inputs()` rows.
-    /// Returns the output register index.
+    /// Returns the output register index. Unsupported samples, short rows and
+    /// invalid chunk dimensions return an error. Discard the frame output on error.
     pub fn eval_chunk(
         &mut self,
         program: &Program,
         inputs: &[RowView<'_>],
         x0: usize,
         len: usize,
-    ) -> usize {
-        debug_assert!(len <= LANES);
-        debug_assert!(inputs.len() >= usize::from(program.num_inputs()));
-        for &insn in program.insns() {
-            self.step(insn, inputs, x0, len);
+    ) -> Result<usize, SampleError> {
+        if len > LANES || inputs.len() < usize::from(program.num_inputs()) {
+            return Err(SampleError::InvalidLayout);
         }
-        usize::from(program.output_reg())
+        for &insn in program.insns() {
+            self.step(insn, inputs, x0, len)?;
+        }
+        Ok(usize::from(program.output_reg()))
     }
 
     /// Execute one instruction. Every arm honors the aliasing contract on [`Insn`].
     #[inline(always)]
-    fn step(&mut self, Insn { dst, op }: Insn, inputs: &[RowView<'_>], x0: usize, len: usize) {
+    fn step(
+        &mut self,
+        Insn { dst, op }: Insn,
+        inputs: &[RowView<'_>],
+        x0: usize,
+        len: usize,
+    ) -> Result<(), SampleError> {
         match op {
             Op::Band {
                 input_idx,
@@ -169,7 +177,7 @@ impl Frame {
                     add_offset.get(),
                     &mut self.f[d].0,
                     &mut self.m[d].0,
-                );
+                )?;
                 self.s[d] = summary;
             }
             Op::Const(val) => {
@@ -263,6 +271,7 @@ impl Frame {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -372,7 +381,7 @@ mod tests {
                     valid: &else_m,
                 },
             ];
-            let out = frame.eval_chunk(&prog, &inputs, 0, len);
+            let out = frame.eval_chunk(&prog, &inputs, 0, len).unwrap();
             assert_eq!(out, 0);
             assert_eq!(
                 frame.s[0],
@@ -425,7 +434,7 @@ mod tests {
                 valid: &c_m,
             },
         ];
-        frame.eval_chunk(&prog, &inputs, 0, 16);
+        frame.eval_chunk(&prog, &inputs, 0, 16).unwrap();
         assert_eq!(frame.s[0], Summary::Mixed);
         for i in 0..16 {
             if i == 3 {
@@ -460,7 +469,7 @@ mod tests {
                 valid: &m,
             },
         ];
-        let out = frame.eval_chunk(&prog, &inputs, 0, 13);
+        let out = frame.eval_chunk(&prog, &inputs, 0, 13).unwrap();
         assert_eq!(frame.s[out], Summary::AllValid);
         for i in 0..13 {
             assert_eq!(frame.f[out].0[i], 5.0);
@@ -558,7 +567,7 @@ mod tests {
         let tail = len.next_multiple_of(4);
         let before = frame.f[d].0.map(f32::to_bits);
         let masks = frame.m[d].0;
-        frame.step(insn, inputs, 0, len);
+        frame.step(insn, inputs, 0, len).unwrap();
         assert_eq!(&frame.f[d].0.map(f32::to_bits)[tail..], &before[tail..]);
         assert_eq!(&frame.m[d].0[tail..], &masks[tail..]);
     }

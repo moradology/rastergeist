@@ -18,7 +18,7 @@ use rg_kernel::focal::{
 };
 use rg_kernel::speckle::{Looks, SpeckleScratch, eval_gamma_map_with_scratch, eval_lee_with_scratch};
 use rg_kernel::terrain::{eval_roughness, eval_tpi, eval_tri};
-use rg_kernel::{ColorRamp, DdSketch, Frame, Histogram, RowView, Validity, decode_sample_f64};
+use rg_kernel::{ColorRamp, DdSketch, Frame, Histogram, RowView, Validity};
 use rg_plan::{BlockDep, DepRole, StencilOutput, UnitKind};
 
 use crate::blocks::{BlockRows, BlockStore};
@@ -202,19 +202,19 @@ fn assemble_physical_row(
     dst_vals: &mut [f32],
     dst_valid: &mut [u8],
     alpha_buf: &mut Vec<f32>,
-) {
+) -> Result<(), ExecError> {
     dst_vals[..width].fill(0.0);
     dst_valid[..width].fill(0);
 
     if global_y < 0 || global_y >= i64::from(ifd_h) || width == 0 {
-        return;
+        return Ok(());
     }
     let gy = global_y as u32;
     let x_end = x_start + width as i64;
     let req_x0 = x_start.max(0);
     let req_x1 = x_end.min(i64::from(ifd_w));
     if req_x0 >= req_x1 {
-        return;
+        return Ok(());
     }
 
     let row_rect = Rect::new(req_x0 as u32, gy, req_x1 as u32, gy + 1);
@@ -245,15 +245,9 @@ fn assemble_physical_row(
 
         let local_row = gy - by;
         let band = blocks.plane_rows(&dep.block, local_row..local_row + 1, dep.band_offset, spec);
-        let bps = spec.bytes_per_sample();
 
         for sx in area.x0..area.x1 {
-            let off = band.byte_offset((sx - bx) as usize, bps);
-            let raw = decode_sample_f64(
-                &band.bytes[off..off + bps],
-                spec.sample_type,
-                spec.byte_order,
-            );
+            let raw = band.decode((sx - bx) as usize, spec.sample_type, spec.byte_order)?;
             let i = dst_base + (sx - row_rect.x0) as usize;
             match dep.role {
                 DepRole::Value => {
@@ -280,6 +274,7 @@ fn assemble_physical_row(
             }
         }
     }
+    Ok(())
 }
 
 /// Demand-driven recursive row evaluation for stage `stage_id` at `global_y`.
@@ -431,7 +426,7 @@ fn compute_stage_row(
                         &mut scratch.band_vals[slot],
                         &mut scratch.band_valid[slot],
                         &mut scratch.alpha_buf,
-                    );
+                    )?;
                 }
             }
 
@@ -468,7 +463,7 @@ fn compute_stage_row(
             let mut x = 0usize;
             while x < out_w {
                 let len = (out_w - x).min(LANES);
-                let reg = frame.eval_chunk(pw_prog, &views, x, len);
+                let reg = frame.eval_chunk(pw_prog, &views, x, len)?;
                 dst_vals[x..x + len].copy_from_slice(&frame.f[reg].0[..len]);
                 match frame.validity(reg) {
                     Validity::All => dst_valid[x..x + len].fill(0xFF),

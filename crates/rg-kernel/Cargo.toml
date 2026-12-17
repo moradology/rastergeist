@@ -12,6 +12,7 @@ contours = ["dep:isoline"]
 stencils = []
 
 [dependencies]
+thiserror.workspace = true
 cmaps.workspace = true
 exactcover = { workspace = true, optional = true }
 isoline = { workspace = true, optional = true }

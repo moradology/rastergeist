@@ -16,6 +16,8 @@ pub mod trajectory;
 #[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
+mod scalar_sample_tests;
+#[cfg(test)]
 mod source_index_tests;
 #[cfg(all(test, feature = "format-virtual-zarr"))]
 mod virtual_store_tests;

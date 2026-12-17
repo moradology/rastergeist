@@ -155,8 +155,8 @@ fn warped_cells(
     rect: Rect,
     stats: &mut NativeStats,
     value_footprint: Option<u8>,
-    mut visit: impl FnMut(Rect, &[RowView<'_>], &[u8]),
-) {
+    mut visit: impl FnMut(Rect, &[RowView<'_>], &[u8]) -> Result<(), rg_kernel::SampleError>,
+) -> Result<(), rg_kernel::SampleError> {
     let (value_deps, mask_deps): (Vec<_>, Vec<_>) = deps
         .iter()
         .copied()
@@ -267,26 +267,14 @@ fn warped_cells(
                 if let Some((mdep, mspec, mband)) = mask_tile {
                     let mrow = (y - mdep.block_origin_y - mdep.row_start) as usize;
                     let msample = mrow * mspec.width as usize + (x - mdep.block_origin_x) as usize;
-                    let mbps = mspec.bytes_per_sample();
-                    let moff = mband.byte_offset(msample, mbps);
-                    let mraw = decode_sample_f64(
-                        &mband.bytes[moff..moff + mbps],
-                        mspec.sample_type,
-                        mspec.byte_order,
-                    );
+                    let mraw = mband.decode(msample, mspec.sample_type, mspec.byte_order)?;
                     if mraw == 0.0 {
                         continue;
                     }
                 }
                 let row = (y - dep.block_origin_y - dep.row_start) as usize;
                 let sample = row * spec.width as usize + (x - dep.block_origin_x) as usize;
-                let bps = spec.bytes_per_sample();
-                let offset = band.byte_offset(sample, bps);
-                let raw = decode_sample_f64(
-                    &band.bytes[offset..offset + bps],
-                    spec.sample_type,
-                    spec.byte_order,
-                );
+                let raw = band.decode(sample, spec.sample_type, spec.byte_order)?;
                 if !spec
                     .nodata
                     .is_some_and(|nd| raw == nd || (raw.is_nan() && nd.is_nan()))
@@ -306,8 +294,9 @@ fn warped_cells(
                 valid: &valid[..len],
             });
         }
-        visit(cell, &views, &footprint[..len]);
+        visit(cell, &views, &footprint[..len])?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,7 +314,7 @@ fn contribute(
     key: Option<&Program>,
     op: &CompositeOp,
     acc: &mut LiveAcc,
-) {
+) -> Result<(), rg_kernel::SampleError> {
     let value_footprint = if key_only && matches!(read, AccRead::Warped(_)) {
         value.insns().iter().find_map(|i| match i.op {
             rg_expr::Op::Band { input_idx, .. } => Some(input_idx),
@@ -345,22 +334,24 @@ fn contribute(
     let mut evaluate =
         |chunk: Rect, views: &[RowView<'_>], offset: usize, coverage: Option<&[u8]>| {
             let len = chunk.area() as usize;
-            let reg = frame.eval_chunk(value, views, offset, len);
+            let reg = frame.eval_chunk(value, views, offset, len)?;
             if frame.s[reg] == Summary::NoneValid {
-                return;
+                return Ok(());
             }
             let values = frame.f[reg];
             let mut valid = frame.m[reg];
             let mut summary = frame.s[reg];
-            let k = key.map(|key| {
-                if std::ptr::eq(value, key) {
+            let k = if let Some(key) = key {
+                Some(if std::ptr::eq(value, key) {
                     reg
                 } else {
-                    frame.eval_chunk(key, views, offset, len)
-                }
-            });
+                    frame.eval_chunk(key, views, offset, len)?
+                })
+            } else {
+                None
+            };
             if k.is_some_and(|r| frame.s[r] == Summary::NoneValid) {
-                return;
+                return Ok(());
             }
             let key_mask = k.filter(|&r| frame.s[r] == Summary::Mixed);
             if coverage.is_some() || key_mask.is_some() {
@@ -394,6 +385,7 @@ fn contribute(
                     );
                 }
             }
+            Ok(())
         };
     match read {
         AccRead::Aligned { .. } => {
@@ -426,7 +418,7 @@ fn contribute(
                         let end = x.saturating_add(LANES as u32).min(rect.width());
                         let chunk =
                             Rect::new(rect.x0 + x, rect.y0 + y, rect.x0 + end, rect.y0 + y + 1);
-                        evaluate(chunk, &views, x as usize, None);
+                        evaluate(chunk, &views, x as usize, None)?;
                     }
                 }
             } else {
@@ -479,7 +471,7 @@ fn contribute(
                             vspec.nodata,
                             dst_v,
                             dst_m,
-                        );
+                        )?;
                     }
                     let mut views = vec![RowView::Invalid; slots];
                     for slot in 0..slots {
@@ -510,7 +502,7 @@ fn contribute(
                         let end = x.saturating_add(LANES as u32).min(rect.width());
                         let chunk =
                             Rect::new(rect.x0 + x, rect.y0 + y, rect.x0 + end, rect.y0 + y + 1);
-                        evaluate(chunk, &views, x as usize, None);
+                        evaluate(chunk, &views, x as usize, None)?;
                     }
                 }
             }
@@ -524,12 +516,12 @@ fn contribute(
             stats,
             value_footprint,
             |chunk, views, coverage| evaluate(chunk, views, 0, Some(coverage)),
-        ),
+        )?,
     }
     stats.evaluated_lanes += rect.area();
     if let Some(words) = buffer {
         acc.pending.insert(scene, words);
-        return;
+        return Ok(());
     }
     acc.folded += 1;
     if matches!(op, CompositeOp::Mean) {
@@ -544,6 +536,7 @@ fn contribute(
             acc.folded += 1;
         }
     }
+    Ok(())
 }
 
 enum DerivedOutput {
@@ -684,17 +677,18 @@ impl Engine {
                 acc,
             )
         };
-        match &unit.kind {
+        let result = match &unit.kind {
             UnitKind::Accumulate { read, key_only, .. } => {
                 fold(unit.scene, read, *key_only, &unit.deps)
             }
-            UnitKind::Fused { reads, .. } => {
-                for (t, read, range) in reads {
-                    fold(*t, read, false, &unit.deps[range.clone()]);
-                }
-            }
-            UnitKind::Finalize { .. } => {}
+            UnitKind::Fused { reads, .. } => reads
+                .iter()
+                .try_for_each(|(t, read, range)| fold(*t, read, false, &unit.deps[range.clone()])),
+            UnitKind::Finalize { .. } => Ok(()),
             _ => unreachable!(),
+        };
+        if let Err(err) = result {
+            return Some(self.fail_query(err.into()));
         }
         let mut cancelled_inflight = BTreeSet::new();
         if acc.scanning_keys && acc.folded == spec.contributors {
@@ -927,14 +921,10 @@ fn apply_internal_masks(
             return false;
         }
         let mspec = BlockRows::spec(blocks, &mask_key);
-        let mbps = mspec.bytes_per_sample();
         let mband = blocks.plane_rows(&mask_key, read.row..read.row + 1, 0, mspec);
-        let moff = read.col as usize * usize::from(mband.stride) * mbps;
-        let mraw = decode_sample_f64(
-            &mband.bytes[moff..moff + mbps],
-            mspec.sample_type,
-            mspec.byte_order,
-        );
+        let Ok(mraw) = mband.decode(read.col as usize, mspec.sample_type, mspec.byte_order) else {
+            return false;
+        };
         if mraw == 0.0 {
             loc.block = None;
         }
@@ -1008,7 +998,7 @@ impl Engine {
                 primary,
                 &key_program,
                 t,
-            );
+            )?;
             if !sample.valid {
                 continue;
             }
@@ -1055,7 +1045,7 @@ impl Engine {
                         primary,
                         &QueryProgram::Scalar(program.clone()),
                         t,
-                    )
+                    )?
                     .valid
                     {
                         continue;
@@ -1098,7 +1088,7 @@ impl Engine {
                 locs[0]?,
                 calibrated.as_ref().unwrap_or(value),
                 usize::from(scene.0),
-            );
+            )?;
             hit.scene = u32::from(scene.0);
             hit.contributors = contributors;
             Some(hit)

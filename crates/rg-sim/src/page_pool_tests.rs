@@ -1259,19 +1259,21 @@ fn native_band_strips_cursor_and_analytics_match_cpu() {
                                 + tile.valid_rect.x0) as usize;
                             let reference = &raw[at * bpp..(at + w) * bpp];
                             assert_eq!(row, reference);
-                            let reg = frame.eval_chunk(
-                                &program,
-                                &[RowView::Raw {
-                                    bytes: reference,
-                                    sample_type: ty,
-                                    byte_order: ByteOrder::Little,
-                                    samples_per_pixel: 1,
-                                    band_offset: 0,
-                                    nodata: Some(nd),
-                                }],
-                                0,
-                                w,
-                            );
+                            let reg = frame
+                                .eval_chunk(
+                                    &program,
+                                    &[RowView::Raw {
+                                        bytes: reference,
+                                        sample_type: ty,
+                                        byte_order: ByteOrder::Little,
+                                        samples_per_pixel: 1,
+                                        band_offset: 0,
+                                        nodata: Some(nd),
+                                    }],
+                                    0,
+                                    w,
+                                )
+                                .unwrap();
                             let mut packed = vec![0; 4 * w];
                             frame.pack_r32ui(reg, w, &mut packed);
                             for (x, px) in row.chunks_exact(bpp).enumerate() {

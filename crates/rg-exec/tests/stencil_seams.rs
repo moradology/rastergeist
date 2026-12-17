@@ -1048,3 +1048,26 @@ fn intermediate_stages_never_manufacture_valid_pixels_outside_raster_bounds() {
         iv_vals[0]
     );
 }
+
+#[test]
+fn unsupported_stencil_input_fails_before_fetch() {
+    let mut engine = Engine::new(Config::default());
+    let (mut cog, _) = build_seam_cog();
+    std::sync::Arc::make_mut(&mut cog.ifds)[0].level.sample_type = SampleType::CFloat32;
+    let id = SourceId(1);
+    engine.register_source_index(id, cog);
+    engine.submit_window_spatial(
+        vec![InputBinding::fixed(id, 0, 0)],
+        Rect::new(0, 0, W, H),
+        compile_single(Stencil::Mean { radius: 1 }),
+        OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    );
+    match engine.poll(WorkBudget(65_536)) {
+        Action::Failed { err, .. } => assert!(err.to_string().contains("CFloat32"), "{err}"),
+        a => panic!("expected planning failure, got {a:?}"),
+    }
+}

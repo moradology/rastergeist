@@ -57,6 +57,17 @@ pub use rg_georef::{
 #[cfg(feature = "stencils")]
 pub use rg_georef::{PixelSpacing, SpacingError, SpacingModel, resolve_spacing};
 
+/// Validate the actual selected level, including sparse tiles with no block.
+pub fn validate_scalar_type(
+    source: SourceId,
+    ifd: u16,
+    ty: rg_core::SampleType,
+) -> Result<(), PlanError> {
+    rg_kernel::ScalarSampleType::try_from(ty)
+        .map(|_| ())
+        .map_err(|_| PlanError::UnsupportedSampleType(source, ifd, ty))
+}
+
 /// Optional target grid for CRS reprojection / arbitrary affine warps.
 #[derive(Debug, Clone)]
 pub struct ReprojTarget {
@@ -1173,6 +1184,7 @@ impl PlanBuilder {
                         binding.band,
                     ));
                 }
+                validate_scalar_type(binding.source, binding.ifd, ifd.sample_type)?;
                 let Some((key, loc)) = resolve_tile_blocks(cog, *binding, tx, ty) else {
                     continue;
                 };
@@ -1299,6 +1311,13 @@ impl Plan {
 
         let mut last_err = None;
         loop {
+            // Budget fallback can change the chosen IFD between attempts.
+            for (input, &idx) in inputs.iter().zip(&resolved_ifds) {
+                let level = sources[&input.source]
+                    .level(idx)
+                    .ok_or(PlanError::InvalidIfd(input.source, idx))?;
+                validate_scalar_type(input.source, idx, level.sample_type)?;
+            }
             for &patch in &patch_candidates {
                 match Self::try_build_reprojected_with_patch(
                     sources,

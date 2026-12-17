@@ -114,7 +114,7 @@ pub fn run(mode: u32) -> u64 {
                         continue;
                     }
                     for x in (0..WIDTH).step_by(LANES) {
-                        let reg = frame.eval_chunk(&program, &views, x, LANES);
+                        let reg = frame.eval_chunk(&program, &views, x, LANES).unwrap();
                         frame.pack_r32ui(reg, LANES, &mut out);
                         black_box(&out);
                         let start = lo.saturating_sub(x);

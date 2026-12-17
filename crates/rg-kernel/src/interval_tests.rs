@@ -133,7 +133,7 @@ impl Block {
                 SampleType::Float64 => bytes.extend(x.to_le_bytes()),
                 _ => unreachable!("generator uses the ten scalar VM types"),
             }
-            let raw = decode_sample_f64(&bytes[start..], ty, ByteOrder::Little);
+            let raw = decode_sample_f64(&bytes[start..], ty, ByteOrder::Little).unwrap();
             summary.record(ty, indexed, raw);
             window.values[lane] = raw as f32;
             window.valid[lane] = if nodata_matches(ty, runtime, raw) {
@@ -257,7 +257,7 @@ fn twenty_thousand_interval_programs_enclose_vm_and_fused_words() {
             .collect();
         let inputs: Vec<_> = blocks.iter().map(Block::row).collect();
         let bounds: Vec<_> = blocks.iter().map(|b| b.value).collect();
-        let out = frame.eval_chunk(&p, &inputs, 0, len);
+        let out = frame.eval_chunk(&p, &inputs, 0, len).unwrap();
         let abs = [p.eval_interval(&bounds), p.eval_interval_refined(&bounds)];
         for i in 0..len {
             let valid = match frame.validity(out) {
@@ -332,7 +332,7 @@ fn ndvi_refinement_recovers_the_decoded_optimum() {
             values: v,
             valid: &[255; 64],
         });
-        let out = frame.eval_chunk(&program, &inputs, 0, 64);
+        let out = frame.eval_chunk(&program, &inputs, 0, 64).unwrap();
         let mut vm = [0; 256];
         frame.pack_r32ui(out, 64, &mut vm);
         let invalid = vm
@@ -412,7 +412,7 @@ fn f32_denominator_overflow_never_produces_false_const_fill() {
     ];
 
     let mut frame = Frame::new();
-    let out = frame.eval_chunk(&program, &inputs, 0, 16);
+    let out = frame.eval_chunk(&program, &inputs, 0, 16).unwrap();
     let mut vm_words = vec![0u8; 16 * 4];
     frame.pack_r32ui(out, 16, &mut vm_words);
     for i in 0..16 {

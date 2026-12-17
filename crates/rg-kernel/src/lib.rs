@@ -32,8 +32,8 @@ pub use zonal::{StripZonalPort, ZonalSummary};
 
 pub mod load;
 pub use load::{
-    RawBlockSummary, RowView, decode_sample_f64, nodata_matches, nodata_representable,
-    reconcile_nodata,
+    RawBlockSummary, RowView, SampleError, ScalarSampleType, decode_sample_f64, nodata_matches,
+    nodata_representable, reconcile_nodata,
 };
 
 mod pack;

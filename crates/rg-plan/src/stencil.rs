@@ -195,6 +195,7 @@ impl PlanBuilder {
                 let ifd = cog
                     .level(binding.ifd)
                     .ok_or(PlanError::InvalidIfd(binding.source, binding.ifd))?;
+                crate::validate_scalar_type(binding.source, binding.ifd, ifd.sample_type)?;
                 if binding.band >= ifd.samples_per_pixel {
                     return Err(PlanError::InvalidBand(
                         binding.source,

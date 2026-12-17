@@ -241,7 +241,7 @@ pub fn index_stats(
                     {
                         for (a, sample) in acc.iter_mut().zip(pixel.chunks_exact(bps)) {
                             a.add(
-                                decode_sample_f64(sample, spec.sample_type, spec.byte_order),
+                                decode_sample_f64(sample, spec.sample_type, spec.byte_order)?,
                                 spec.sample_type,
                                 nodata,
                             );

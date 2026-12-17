@@ -4,6 +4,21 @@ use super::*;
 use crate::page_residency::PageCoverage;
 use std::sync::Arc;
 
+/// Aligned windows bind explicit levels, even when every tile is sparse.
+pub(super) fn window_inputs(
+    sources: &sources::SourceTable,
+    inputs: &[InputBinding],
+) -> Result<Vec<rg_plan::ResolvedBinding>, PlanError> {
+    inputs
+        .iter()
+        .map(|input| {
+            let binding = input.resolved()?;
+            sources.validate_scalar_level(binding.source, binding.ifd)?;
+            Ok(binding)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub(crate) enum Target {
     #[cfg(any(feature = "zonal-stats", feature = "contours"))]

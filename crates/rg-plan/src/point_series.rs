@@ -239,6 +239,16 @@ impl Plan {
                 return Err(PlanError::NoInputs);
             }
             let mut slot = SeriesSlot::locate(sources, inputs, x, y, level);
+            if let SeriesSlot::Covered(locs) = &slot {
+                for (input, loc) in inputs.iter().zip(locs) {
+                    if let Some(point) = loc {
+                        let level = sources[&input.source]
+                            .level(point.ifd)
+                            .ok_or(PlanError::InvalidIfd(input.source, point.ifd))?;
+                        validate_scalar_type(input.source, point.ifd, level.sample_type)?;
+                    }
+                }
+            }
             let companions = slot.companions(sources, inputs);
             if let SeriesSlot::Covered(locs) = &slot {
                 let mut companions = companions.iter().peekable();

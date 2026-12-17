@@ -111,7 +111,7 @@ pub fn index_program(
                     .collect();
                 for col in (0..width).step_by(LANES) {
                     let n = LANES.min(width - col);
-                    let r = frame.eval_chunk(program, &views, col, n);
+                    let r = frame.eval_chunk(program, &views, col, n)?;
                     let valid = frame.validity(r);
                     for (i, &v) in frame.f[r].0[..n].iter().enumerate() {
                         if match valid {

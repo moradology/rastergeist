@@ -158,7 +158,9 @@ fn check_row(expr: &Expr, inputs: &[RowView<'_>]) {
         let mut got = vec![0xa5; expected.len()];
         for (chunk, dst) in got[start..end].chunks_mut(4 * LANES).enumerate() {
             let n = dst.len() / 4;
-            let r = frame.eval_chunk(&program, inputs, 1 + chunk * LANES, n);
+            let r = frame
+                .eval_chunk(&program, inputs, 1 + chunk * LANES, n)
+                .unwrap();
             frame.pack_r32ui(r, n, dst);
         }
         assert_eq!(got, expected, "VM len={len} {expr:?}");

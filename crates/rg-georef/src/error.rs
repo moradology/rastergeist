@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum PlanError {
     #[error("native renderer disabled: enable the page pool for a GPU view")]
     NativeRendererDisabled,
+    #[error("source {0:?} IFD {1} has unsupported scalar sample type {2:?}")]
+    UnsupportedSampleType(SourceId, u16, rg_core::SampleType),
     #[error("query has no input bands")]
     NoInputs,
     #[error("source {0:?} metadata missing")]

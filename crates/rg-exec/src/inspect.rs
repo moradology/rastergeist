@@ -7,7 +7,7 @@ use rg_core::{F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
 use rg_georef::{IfdChoice, InputBinding, PointBlock, PointRead, point_block};
 pub use rg_georef::{SourceBounds3857, footprint_3857};
-use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
+use rg_kernel::{Frame, ResampleMode, RowView, pack_rgb_rgba8};
 
 use crate::{BlockRows, Engine, OutputSpec, QueryProgram, Target};
 
@@ -176,15 +176,7 @@ fn inspect(
             continue 'level;
         }
 
-        return Some(evaluate_point_with(
-            blocks,
-            frame,
-            &locs,
-            &companions,
-            primary,
-            program,
-            scene,
-        ));
+        return evaluate_point_with(blocks, frame, &locs, &companions, primary, program, scene);
     }
     None
 }
@@ -196,22 +188,16 @@ pub(super) fn evaluate_point(
     primary: PointBlock,
     program: &QueryProgram,
     scene: usize,
-) -> PointInspection {
+) -> Option<PointInspection> {
     evaluate_point_with(blocks, frame, locs, &[], primary, program, scene)
 }
 
 /// Decode one sample of a resident point read.
-fn point_sample(blocks: &impl BlockRows, read: &PointRead) -> (f64, rg_format::BlockSpec) {
+fn point_sample(blocks: &impl BlockRows, read: &PointRead) -> Option<(f64, rg_format::BlockSpec)> {
     let spec = blocks.spec(&read.key);
-    let bps = spec.bytes_per_sample();
     let band = blocks.plane_rows(&read.key, read.row..read.row + 1, read.band_offset, spec);
-    let off = band.byte_offset(read.col as usize, bps);
-    let raw = decode_sample_f64(
-        &band.bytes[off..off + bps],
-        spec.sample_type,
-        spec.byte_order,
-    );
-    (raw, spec)
+    let raw = band.decode(read.col as usize, spec.sample_type, spec.byte_order).ok()?;
+    Some((raw, spec))
 }
 
 /// Whether `opacity` hides an opaque texel, exactly as render's `apply_opacity` does.
@@ -236,7 +222,7 @@ pub(super) fn evaluate_point_with(
     primary: PointBlock,
     program: &QueryProgram,
     scene: usize,
-) -> PointInspection {
+) -> Option<PointInspection> {
     let mut views = vec![RowView::Invalid; locs.len()];
     let mut raw = f64::NAN;
     let mut values = Vec::new();
@@ -249,7 +235,7 @@ pub(super) fn evaluate_point_with(
             let Some(read) = loc.and_then(|l| l.block) else {
                 continue;
             };
-            let (sample, spec) = point_sample(blocks, &read);
+            let (sample, spec) = point_sample(blocks, &read)?;
             if i == 0 {
                 raw = sample;
             }
@@ -262,7 +248,7 @@ pub(super) fn evaluate_point_with(
         }
         for c in companions {
             let i = usize::from(c.input_idx);
-            let (sample, spec) = point_sample(blocks, &c.read);
+            let (sample, spec) = point_sample(blocks, &c.read)?;
             match c.role {
                 rg_plan::DepRole::Value => {}
                 rg_plan::DepRole::ValidityMask => {
@@ -306,11 +292,10 @@ pub(super) fn evaluate_point_with(
         let spec = blocks.spec(&key);
         let bps = spec.bytes_per_sample();
         let mut band = blocks.plane_rows(&key, row..row + 1, band_offset, spec);
-        let off = col as usize * usize::from(band.stride) * bps;
-        band.bytes = &band.bytes[off..];
+        let off = (col as usize).checked_mul(usize::from(band.stride) * bps)?;
+        band.bytes = band.bytes.get(off..)?;
         if i == 0 {
-            let s = band.byte_offset(0, bps);
-            raw = decode_sample_f64(&band.bytes[s..s + bps], spec.sample_type, spec.byte_order);
+            raw = band.decode(0, spec.sample_type, spec.byte_order).ok()?;
         }
         views[i] = band.view(spec.sample_type, spec.byte_order, spec.nodata);
     }
@@ -328,7 +313,7 @@ pub(super) fn evaluate_point_with(
     };
     match program {
         QueryProgram::Scalar(prog) | QueryProgram::Composite { value: prog, .. } => {
-            let reg = frame.eval_chunk(prog, &views, 0, 1);
+            let reg = frame.eval_chunk(prog, &views, 0, 1).ok()?;
             // Pack exactly as native strips are packed so the readout is the rendered texel.
             let mut word = [0u8; 4];
             frame.pack_r32ui(reg, 1, &mut word);
@@ -344,7 +329,7 @@ pub(super) fn evaluate_point_with(
             let mut regs = [(F32Reg::default(), Mask::default(), Summary::NoneValid); 3];
             let mut channels = [f64::NAN; 3];
             for (c, prog) in programs.iter().enumerate() {
-                let reg = frame.eval_chunk(prog, &views, 0, 1);
+                let reg = frame.eval_chunk(prog, &views, 0, 1).ok()?;
                 regs[c] = (frame.f[reg], frame.m[reg], frame.s[reg]);
                 channels[c] = lane0(frame, reg).map_or(f64::NAN, f64::from);
             }
@@ -362,7 +347,7 @@ pub(super) fn evaluate_point_with(
         QueryProgram::Spatial(_) => {}
     }
     hit.contributors = u16::from(hit.valid);
-    hit
+    Some(hit)
 }
 
 impl Engine {
@@ -593,7 +578,7 @@ impl Engine {
                     primary,
                     prog,
                     scene,
-                );
+                )?;
                 hit.scene = scene as u32;
                 if hit.valid {
                     return Some(hit);
@@ -604,4 +589,49 @@ impl Engine {
         }
         covering
     }
+}
+
+#[test]
+fn resident_point_rejects_unsupported_or_short_samples_without_a_nodata_hit() {
+    use rg_core::{BlockKey, SampleType};
+    use rg_format::{BlockAddress, BlockSpec, fixture::IfdMetaBuilder};
+
+    struct Row(SampleType, &'static [u8]);
+    impl BlockRows for Row {
+        fn retained_rows(&self, _: &BlockKey) -> Option<std::ops::Range<u32>> {
+            Some(0..1)
+        }
+        fn spec(&self, _: &BlockKey) -> BlockSpec {
+            BlockSpec::from_ifd(
+                &IfdMetaBuilder::new(1, 1).sample_type(self.0).build(),
+                0,
+                None,
+            )
+        }
+        fn plane_rows_bytes(&self, _: &BlockKey, _: u16, _: std::ops::Range<u32>) -> &[u8] {
+            self.1
+        }
+    }
+    let point = PointBlock {
+        px: 0,
+        py: 0,
+        ifd: 1,
+        block: Some(PointRead {
+            key: BlockKey {
+                source: SourceId(1),
+                ifd: 1,
+                block_idx: 0,
+            },
+            row: 0,
+            col: 0,
+            band_offset: 0,
+            address: BlockAddress::Fill { value: 0. },
+        }),
+    };
+    let program = QueryProgram::Scalar(Program::compile(&Expr::band(0)).unwrap());
+    let read = |row| evaluate_point(&row, &mut Frame::new(), &[Some(point)], point, &program, 0);
+    assert_eq!(read(Row(SampleType::Uint16, &[7, 0])).unwrap().raw, 7.);
+    assert!(read(Row(SampleType::Uint16, &[7])).is_none());
+    assert!(read(Row(SampleType::Float16, &[7, 0])).is_none());
+    assert!(read(Row(SampleType::CInt16, &[7, 0, 0, 0])).is_none());
 }
