@@ -4,7 +4,7 @@
 // Run: node --test js/tests/stac_demo_glue.test.mjs
 
 import { wideFixture } from "./stac_wide_fixture.mjs";
-import { test, describe, afterEach } from "node:test";
+import { test, describe, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -272,6 +272,32 @@ async function boot() {
 
 const sceneUrls = (msg) => msg.scenes.map((s) => s.inputs[0].url.split("/")[3]);
 
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const activeTimers = new Set();
+
+before(() => {
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    const id = realSetTimeout((...cbArgs) => {
+      activeTimers.delete(id);
+      return fn(...cbArgs);
+    }, delay, ...args);
+    activeTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    activeTimers.delete(id);
+    realClearTimeout(id);
+  };
+});
+
+after(() => {
+  for (const id of activeTimers) realClearTimeout(id);
+  activeTimers.clear();
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+});
+
 afterEach(async () => {
   if (page) {
     for (const c of page.net.calls) c.respond([]); // settle every search so no timers linger
@@ -279,6 +305,8 @@ afterEach(async () => {
     page.client?.dispose();
     page = null;
   }
+  for (const id of activeTimers) realClearTimeout(id);
+  activeTimers.clear();
   for (const [k, d] of Object.entries(saved ?? {})) {
     if (d) Object.defineProperty(globalThis, k, d);
     else delete globalThis[k];
@@ -392,8 +420,9 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.$("autoStretchBtn").disabled, false);
   });
 
-  test("sampled HUD and Auto reject late results during gestures and after replacement", async () => {
+  test("sampled HUD and Auto reject late results during gestures and after replacement", async (t) => {
     const p = await boot();
+    fakeTimers(t);
     assert.equal(p.worker.renders().at(-1).viewportStats, "sampled");
     const viewportId = p.client.renderId;
     const done = { type: "done", viewportId, qid: 3, stats: { bytesBlocks: 0 }, httpGets: 0, headerGets: 0 };
