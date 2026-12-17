@@ -15,6 +15,8 @@ Cross-origin COG servers must expose `Content-Range` to JavaScript on every 206 
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
 - **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `cogzilla-raster`, `pure-proj` (scanline `Warp` + `Transformer::points_soa`), `cog-header` (zero-unsafe sans-IO COG parser with wave-closure driver & `max_rounds = 64`), and `cogzilla-codec`.
 
+> **Building an app on Rastergeist?** Start with the [developer guide](docs/developer-guide.md): lifecycle, MapLibre, STAC mosaics, analysis, PixelGrid2D, virtual Zarr, API reference and troubleshooting.
+
 ## Quick Embed
 
 `js/rastergeist.js` is a zero-dependency ES module (types in `rastergeist.d.ts`). Without a bundler, serve it next to its
@@ -214,7 +216,7 @@ and labels on top). It works with MapLibre v4 (`render(gl, matrix)`) and v5 (`re
   const map = new maplibregl.Map({ container: "map", style: "https://tiles.openfreemap.org/styles/positron" });
   const layer = new RastergeistLayer({
     id: "dem", url: "https://example.com/dem.tif", colormap: "magma", range: "auto",
-    hillshade: { azimuth: 315, altitude: 45, exaggeration: 1.5 },
+    hillshade: { enabled: true, azimuth: 315, altitude: 45, exaggeration: 1.5 },
     onTelemetry: (t) => console.log(t.state, t.bytesFetched, t.stateHygiene.leaks),
   });
   map.on("load", () => map.addLayer(layer, map.getStyle().layers.find((l) => l.type === "symbol")?.id));

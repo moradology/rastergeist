@@ -250,8 +250,9 @@ export interface BuiltMosaic {
    */
   mosaic: ClientMosaicScene[];
   /**
-   * Scene metadata for UIs (STAC id, EPSG, cloud cover, date, grid code, painter index,
-   * `raster:bands`), painter order bottom first. `normalizeMosaic` also accepts these
+   * Rich scene metadata for UIs (STAC id, collection, EPSG, cloud cover, date, grid code,
+   * painter index, `raster:bands`, and `inputs` with `assetKey`/`scale`/`offset`/`addOffset`/
+   * `nodata`), painter order bottom first. `normalizeMosaic` also accepts these
    * objects and ignores every field other than `inputs` and `bounds3857`.
    */
   scenes: MosaicSceneSpec[];

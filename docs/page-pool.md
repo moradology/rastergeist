@@ -7,7 +7,8 @@ Single views and mosaics use the pool by default after the WebGL2 capability pro
 `pagedNative: false` to use screen patches in the standalone renderer. The MapLibre layer requires WebGL2 and the page pool.
 
 ```js
-new RastergeistClient(canvas, { pagedNative: true });      // standalone worker renderer
+const client = new RastergeistClient({ pagedNative: true }); // standalone worker renderer
+await client.init(canvas);
 new RastergeistLayer({ id, pagedNative: true, selfTest: true }); // MapLibre custom layer
 ```
 

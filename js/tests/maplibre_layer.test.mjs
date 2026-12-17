@@ -1315,6 +1315,22 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     assert.equal(h.worker.posted.length, posted);
   });
 
+  test("a failed re-add after context restore is reported fatal (nothing retries)", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.layer.onRemove(h.map, h.gl);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    h.map.addLayer = () => { throw new Error("style gone"); };
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const e = errors.find((x) => /Re-adding after context restore failed/.test(x.message));
+    assert.ok(e, "re-add failure is reported");
+    assert.equal(e.fatal, true);
+  });
+
   test("webglcontextlost posts relaySuspend; setSource while lost waits for the restore", (t) => {
     const h = setup(t);
     h.layer.render(h.gl, h.cam.matrix);
@@ -1347,6 +1363,47 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     assert.equal(await h.layer.getSourceBounds(), null, "no wait for a worker that is gone");
     assert.equal(h.worker.posted.length, posted);
     assert.equal(h.layer.getTelemetry().state, "failed");
+  });
+
+  test("view events carry the declared nativeView discriminant and viewport id", (t) => {
+    const h = setup(t);
+    const views = [];
+    h.layer.on("view", (m) => views.push(m));
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan();
+    const viewportId = h.worker.last("nativeTiles3857").viewportId;
+    h.worker.emit({ type: "nativeView", qid: 1, viewportId, rowStreaming: true, proof: {} });
+    assert.equal(views.length, 1);
+    assert.equal(views[0].type, "nativeView");
+    assert.equal(views[0].viewportId, viewportId);
+    assert.equal(views[0].rowStreaming, true);
+  });
+
+  test("error events always carry a boolean fatal: false when recoverable, true when terminal", (t) => {
+    const h = setup(t);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    h.worker.emit({ type: "error", message: "worker hiccup" });
+    assert.equal(errors.at(-1).fatal, false);
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+    const ops = h.mirror.flush({ emit() {} });
+    h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+    h.layer.render(h.gl, h.cam.matrix);
+    h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+    h.layer.render(h.gl, h.cam.matrix);
+    const render = errors.at(-1);
+    assert.match(render.message, /Manifest v4 sequence/);
+    assert.equal(render.fatal, false, "a resynchronizable render error is not fatal");
+    for (let i = 0; i < 4 && h.layer.getTelemetry().state !== "failed"; i++) {
+      const epoch = h.worker.last("relayResync").epoch;
+      for (let k = 0; k < 2; k++) {
+        h.worker.emit({ type: "relay", epoch, ops: ops.filter((op) => op.op === "manifest"), bytes: 0 });
+        h.layer.render(h.gl, h.cam.matrix);
+      }
+    }
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    assert.equal(errors.at(-1).fatal, true);
+    assert.ok(errors.every((e) => typeof e.fatal === "boolean"), "every error event declares fatal");
   });
 
   test("an out-of-order manifest is reported, resynchronizes, and a persistent failure is fatal", (t) => {
