@@ -25,6 +25,7 @@ import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { diagnosticUrl, redactText, redactUrl } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
+import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
 
 
 const timings = timingTracker(performance);
@@ -166,6 +167,11 @@ function l2Counters() {
     l2Corruptions: p.l2Corruptions + (d?.l2Corruptions ?? 0),
     l2Backend: p.backend !== "off" ? p.backend : (d?.backend ?? "off"),
   };
+}
+// Structured disk-cache state: the planner's writer (`createWritable`) and each decoder's
+// (`createSyncAccessHandle`), with backend, fallback reason, hits and dropped writes.
+function l2Diagnostics() {
+  return { planner: byteCache.diagnostics(), decoders: decodePool?.l2Diagnostics?.() ?? [] };
 }
 
 // Dual-texture WebGL2 compositor (patches.js holds its layers and textures).
@@ -983,11 +989,39 @@ function liveCounters() {
     // renderer this worker owns has one; a relayed host's cache is the host's to report.
     ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
     ...l2Counters(),
+    l2Diagnostics: l2Diagnostics(),
   };
 }
 
+// A startup failure is reported once, with the stable `code` of a classified failure.
+function startupFailed(prefix, e) {
+  self.postMessage({
+    type: "error", message: prefix + (e?.message ?? String(e)), fatal: true, startup: true,
+    ...(typeof e?.code === "string" ? { code: e.code } : {}),
+    ...(e?.status !== undefined ? { status: e.status } : {}),
+  });
+}
+
+// A context request may throw (a lost GPU process, a canvas already bound to another
+// context type): that is "no context", not a startup failure.
+function requestContext(offscreen, kind, attrs) {
+  try {
+    return offscreen.getContext(kind, attrs) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// The 2D path clears with fillRect and presents with putImageData(new ImageData(...)): a
+// context (or worker scope) missing any of them cannot draw, so it is "no 2D context".
+function drawable2d(offscreen) {
+  if (typeof globalThis.ImageData !== "function") return null;
+  const ctx = requestContext(offscreen, "2d");
+  return ctx && typeof ctx.fillRect === "function" && typeof ctx.putImageData === "function" ? ctx : null;
+}
+
 function initWebGL2(offscreen) {
-  const ctx = offscreen.getContext("webgl2", {
+  const ctx = requestContext(offscreen, "webgl2", {
     alpha: false,
     antialias: false,
     depth: false,
@@ -1190,11 +1224,15 @@ function configureDecoders() {
   localJpeg = new JpegFallback();
   decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
     url:o.decodeWorkerUrl ?? null,
-    // Default decoders: keep this a literal `new Worker(new URL(...), { type: "module" })`
-    // so Vite, Webpack 5 and Turbopack emit decode_worker.js as a bundled worker (#259).
-    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort
-      : o.decodeWorkerUrl ? undefined
-        : () => new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" }),
+    // An explicit decodeWorkerFactory always goes through the UI thread (and is retried).
+    // Otherwise a nested Worker is tried first (literal new Worker(new URL(...)) for bundlers)
+    // and the UI-thread bridge once after it fails to start.
+    ...(o.mainDecodeWorkers ? { spawn:requestDecodePort } : { transports:[
+      ...(typeof Worker === "function" ? [{ kind:"nested", spawn:o.decodeWorkerUrl
+        ? (url) => new Worker(url, { type:"module" })
+        : () => new Worker(new URL("./decode_worker.js", import.meta.url), { type: "module" }) }] : []),
+      { kind:"bridge", spawn:requestDecodePort },
+    ] }),
     caps:o.decoders, diskCache:diskCacheOptions.diskCache, diskCacheBytes:diskCacheOptions.diskCacheBytes,
     busy:() => current.live,
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
@@ -1283,6 +1321,12 @@ async function externalDecode(rec) {
   } finally { current.pump?.(); }
 }
 
+// Planner exports that startup (the Abi scratch buffers, the engine, configureDecoders())
+// and the decode pool call unconditionally.
+const STARTUP_EXPORTS = [
+  "rg_alloc", "rg_free", "rg_engine_new", "rg_command", "rg_poll",
+  "rg_set_external_jpeg", "rg_decode_epoch", "rg_activate_decoder", "rg_decode_backlog",
+];
 let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
@@ -1291,14 +1335,23 @@ function ensureWasm() {
       const wasmUrl = decodeOptions?.analysis
         ? new URL("../wasm/rg_analysis.wasm", import.meta.url)
         : new URL("../wasm/rg_wasm.wasm", import.meta.url);
-      const resp = await fetch(wasmUrl);
-      const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
+      // Fails before either binary is fetched on a browser that cannot run it.
+      await preflightWasm();
+      const { instance, module } = await loadWasmModule(wasmUrl, {
+        checkExports(ex) {
+          if (!(ex?.memory?.buffer instanceof ArrayBuffer)) return "planner requires ordinary linear memory";
+          // A binary without a version cannot be trusted to speak this ABI.
+          if (typeof ex.rg_abi_version !== "function") return "WASM ABI mismatch: missing export rg_abi_version";
+          const abiVersion = ex.rg_abi_version();
+          if (abiVersion !== ABI_VERSION) return `WASM ABI mismatch: expected ${ABI_VERSION}, got ${abiVersion}`;
+          // Every export startup calls before `ready`, so a partial build fails here classified
+          // rather than as a TypeError inside configureDecoders().
+          const missing = STARTUP_EXPORTS.filter((k) => typeof ex[k] !== "function");
+          if (missing.length) return `WASM ABI mismatch: missing exports ${missing.join(", ")}`;
+        },
+      });
       compiledModule = module;
       const ex = instance.exports;
-      if (!(ex.memory.buffer instanceof ArrayBuffer)) throw new Error("planner requires ordinary linear memory");
-      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== ABI_VERSION) {
-        throw new Error(`WASM ABI mismatch: expected ${ABI_VERSION}, got ${ex.rg_abi_version()}`);
-      }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !eng) throw new Error("WASM scratch allocation failed");
@@ -2252,7 +2305,7 @@ self.onmessage = async (ev) => {
       initRelay(msg);
       await ensureWasm();
     } catch (e) {
-      self.postMessage({ type: "error", message: "Relay init failed: " + e.message, fatal: true, startup: true });
+      startupFailed("Relay init failed: ", e);
       return;
     }
     reportReady("ready");
@@ -2320,15 +2373,28 @@ self.onmessage = async (ev) => {
     settledFramesOnly = testHooks && msg.settledFramesOnly === true;
     setPagedOption(msg.pagedNative);
     gpuExprOption = msg.gpuExpr !== false;
+    if (!canvas || typeof canvas.getContext !== "function") {
+      startupFailed("Worker init failed: ", new StartupError(STARTUP_ERROR.NO_DRAWING_SURFACE,
+        "init needs an OffscreenCanvas (none was transferred)"));
+      return;
+    }
     try {
       deviceProfile = msg.deviceProfile;
       openContext();
     } catch (e) {
-      self.postMessage({ type: "error", message: "WebGL2 init failed: " + e.message, fatal: true, startup: true });
+      startupFailed("WebGL2 init failed: ", e);
       return;
     }
     if (!gl) {
-      ctx2d = canvas.getContext("2d");
+      // 2D readiness needs a real 2D context: without one there is nothing to draw into.
+      ctx2d = drawable2d(canvas);
+      if (!ctx2d) {
+        startupFailed("Canvas init failed: ", new StartupError(STARTUP_ERROR.NO_DRAWING_SURFACE,
+          "Neither a WebGL2 nor a 2D context is available for the canvas (context creation refused, " +
+          "already claimed by another context type, the GPU process is unavailable, or the 2D " +
+          "context lacks fillRect/putImageData/ImageData)"));
+        return;
+      }
     }
     if (gl) {
       canvas.addEventListener("webglcontextlost", (event) => {
@@ -2352,7 +2418,7 @@ self.onmessage = async (ev) => {
     try {
       await ensureWasm();
     } catch (e) {
-      self.postMessage({ type: "error", message: "WASM init failed: " + e.message, fatal: true, startup: true });
+      startupFailed("WASM init failed: ", e);
       return;
     }
     reportReady("ready");

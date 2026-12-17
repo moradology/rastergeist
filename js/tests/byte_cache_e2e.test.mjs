@@ -373,6 +373,8 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
     const stage = wasm.rg_alloc(65536);
     const output = new Uint8Array(width * height * 4);
     let done = null, cancelled = false, failure = null, l2Responses = 0, httpCounted = 0, overrunsSeen = 0;
+    // Diagnostics the decoder sends once an async L2 flush has settled.
+    const flushDiagnostics = [];
 
     const decoderEnv = {
       location: { href: "https://app.example.test/", origin: "https://app.example.test" },
@@ -407,6 +409,9 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
       diskCacheBytes: 64 << 20,
       spawn: () => {
         const { port1, port2 } = new MessageChannel();
+        port1.addEventListener("message", ({ data }) => {
+          if (data?.type === "diskCacheDiagnostics") flushDiagnostics.push(data.l2);
+        });
         if (cancelAtEnd) {
           const instantiate = WebAssembly.instantiate;
           t.mock.method(WebAssembly, "instantiate", async (...args) => {
@@ -549,7 +554,7 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
     await waitFor(() => failure || ((cancelAtEnd ? cancelled : done) && pool.routes.size === 0));
     assert.equal(failure, null);
     assert.ok(qid > 0);
-    return { output, l2Responses, httpCounted, overrunsSeen, l2Stats: pool.l2Stats() };
+    return { output, l2Responses, httpCounted, overrunsSeen, l2Stats: pool.l2Stats(), pool, flushDiagnostics };
   }
 
   // First render: cold decode_worker fetches imagery over HTTP and populates IDB.
@@ -559,6 +564,16 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   assert.equal(first.l2Responses, 0);
   assert.ok(first.overrunsSeen > 0, "expected cold HTTP ingest to exercise rc===1 backpressure retries");
   await waitFor(() => mem.rows("segments").some(s => s.state === "published"));
+  // The flush outcome reaches the pool after the `end` that triggered it: the decoder's
+  // diagnostics there reflect the completed write (its storage estimate was consulted).
+  await waitFor(() => first.flushDiagnostics.length > 0);
+  {
+    const [{ worker, ...l2 }] = first.pool.l2Diagnostics();
+    assert.equal(worker, 0);
+    assert.deepEqual(l2, first.flushDiagnostics.at(-1));
+    assert.equal(l2.estimate, "missing", "the flush's capacity check is reported");
+    assert.equal(l2.l2WriteDrops, 0);
+  }
 
   // Second render: brand-new decode_worker serves imagery from IDB with 0 HTTP GETs and identical pixels!
   httpRequests.length = 0;
@@ -598,6 +613,10 @@ test("decode_worker populates IDB L2 under slab backpressure (rc===1 retries) an
   t.after(() => clearPool.shrink());
   await clearPool.prime(1, 5000);
   await clearPool.clearDiskCache(2000);
+  // The clear ack carries the decoder's diagnostics, so the clear's outcome is visible at once.
+  const [cleared] = clearPool.l2Diagnostics();
+  assert.ok(cleared?.lastClear, `clear ack diagnostics: ${JSON.stringify(cleared)}`);
+  assert.equal(cleared.lastClear.retained, 0);
   assert.equal(mem.rows("spans").length, 0);
   assert.equal(mem.rows("segments").length, 0);
 

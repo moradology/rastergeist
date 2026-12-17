@@ -32,6 +32,7 @@
 //   `cancelPendingRender()`/`cancel()`/`probe()`/`dispose()` resolve it as "cancelled".
 
 import { DecodeWorkerBridge } from "./host/decode_pool.js";
+import { STARTUP_ERROR } from "./host/wasm_startup.js";
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
 import { prefetchPolicy } from "./host/prefetch.js";
 import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
@@ -40,7 +41,7 @@ import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/m
 import { createRequestContext, isRequestContext, RequestContextClosedError } from "./host/request_context.js";
 import { hasCredentials, redactUrl } from "./host/redact.js";
 
-export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay };
+export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay, STARTUP_ERROR };
 // Access scopes and source-level redaction (./host/request_context.js, ./host/redact.js).
 export { createRequestContext, isRequestContext, RequestContextClosedError, redactUrl };
 // Shared Web Mercator math (./geo/mercator.js), re-exported as part of this module's public API.
@@ -597,6 +598,14 @@ function normalizeProbe(m) {
   };
 }
 
+/** A canvas that cannot be handed to the worker (detached, already has a context, not transferable). */
+function canvasTransferError(cause) {
+  const err = new Error(`init(canvas) could not transfer the canvas to the worker: ${cause?.message ?? cause}`, { cause });
+  err.name = "StartupError";
+  err.code = STARTUP_ERROR.CANVAS_TRANSFER;
+  return err;
+}
+
 // Client lifecycle: state -> states it may move to. A failed `init()` can only be disposed.
 const CLIENT_TRANSITIONS = {
   uninit: ["initializing", "disposed"],
@@ -782,9 +791,16 @@ export class RastergeistClient {
     let offscreen = canvas;
     try {
       if (canvas && typeof canvas.transferControlToOffscreen === "function") {
-        offscreen = canvas.transferControlToOffscreen();
+        try {
+          offscreen = canvas.transferControlToOffscreen();
+        } catch (e) {
+          // Already transferred, or a canvas that already has a rendering context.
+          throw canvasTransferError(e);
+        }
       }
-      if (!offscreen) throw new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas");
+      if (!offscreen || typeof offscreen !== "object") {
+        throw new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas");
+      }
       this._worker = this._spawnWorker();
     } catch (e) {
       return Promise.reject(e);
@@ -820,7 +836,15 @@ export class RastergeistClient {
       this._visibility = () => this._post({ type: "visibility", hidden: document.hidden });
       document.addEventListener("visibilitychange", this._visibility);
     }
-    this._worker.postMessage(init, [offscreen]);
+    try {
+      this._worker.postMessage(init, [offscreen]);
+    } catch (e) {
+      // A nontransferable canvas (DataCloneError) never reaches the worker: no `ready` or
+      // `error` can follow, so fail now. The terminal transition rejects the init waiter,
+      // removes the listeners added above and terminates the worker.
+      this._transition("failed", canvasTransferError(e));
+      return promise;
+    }
     this._connection = globalThis.navigator?.connection;
     this._sendPrefetchPolicy = () => this._post({
       type: "prefetchPolicy", ...prefetchPolicy(this._prefetch, this._connection),
@@ -1008,6 +1032,10 @@ export class RastergeistClient {
     if (m.type === "error" || m.type === "fallback") this._lastKey = null;
     if (m.type === "error") {
       const err = new Error(m.message);
+      if (typeof m.code === "string") {
+        err.name = "StartupError";
+        err.code = m.code;
+      }
       // Before `ready` the only errors are init failures.
       if (this._state === "initializing") this._transition("failed", err);
       else for (const w of this._pixelWaiters.splice(0)) w.reject(err);
@@ -1086,7 +1114,9 @@ export class RastergeistClient {
     this._requestsOff?.();
     this._requestsOff = null;
     this._connection?.removeEventListener?.("change", this._sendPrefetchPolicy);
-    if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
+    this._connection = null;
+    if (this._visibility) globalThis.document?.removeEventListener("visibilitychange", this._visibility);
+    this._visibility = null;
     if (!this._worker) return;
     this._worker.onmessage = null;
     this._worker.onerror = null;

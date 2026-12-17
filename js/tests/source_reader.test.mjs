@@ -84,7 +84,9 @@ test("signed GeoZarr uses Range, HEAD, then exact Range on the child object",
   }};
   globalThis.self = scope;
   globalThis.requestAnimationFrame = f => setImmediate(() => f(performance.now()));
-  t.after(() => { delete globalThis.self; delete globalThis.requestAnimationFrame; });
+  // The worker needs a real drawing surface: a 2D context, which paints through ImageData.
+  globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, {data, width, height}); } };
+  t.after(() => { delete globalThis.self; delete globalThis.requestAnimationFrame; delete globalThis.ImageData; });
   t.mock.method(globalThis, "fetch", async (href, opts) => {
     if (href.pathname.endsWith(".wasm")) return new Response(wasm, {headers:{"Content-Type":"application/wasm"}});
     observed.push([href.href, opts.method, new Headers(opts.headers).get("Range")]);
@@ -97,7 +99,7 @@ test("signed GeoZarr uses Range, HEAD, then exact Range on the child object",
   });
   await import("../host/worker.js?head");
   const send = data => scope.onmessage({data});
-  await send({type:"init",canvas:{getContext:()=>null}});
+  await send({type:"init",canvas:{getContext:kind=>kind === "2d" ? {fillRect() {}, putImageData() {}} : null}});
   await send({type:"run",sources:[root+"?sig=abc"],irBytes:compileFormula("b0",{b0:0}),
     width:1,height:1,arenaBytes:1<<24,vmin:0,vmax:255,rampKind:0,slowMo:"off"});
   await done.promise;

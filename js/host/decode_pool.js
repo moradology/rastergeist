@@ -1,4 +1,6 @@
 // Rust assigns each descriptor. This class owns the transports and their lifetimes.
+const TIMED_OUT = Symbol("start timeout");
+
 export function decodeWorkerCap({ hardwareConcurrency = 2, mobile, coarse, deviceMemory } = {}) {
   if (hardwareConcurrency <= 2 || (deviceMemory != null && deviceMemory <= 2)) return 0;
   return Math.max(
@@ -16,6 +18,7 @@ export class DecodePool {
     cap,
     epoch,
     spawn = (url) => new Worker(url, { type: "module" }),
+    transports = null,
     activate,
     lost,
     consume,
@@ -66,10 +69,51 @@ export class DecodePool {
     this.generation = 0;
     this.clearSeq = 0;
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };
+    // Bounded startup: `transports` is an ordered fallback chain of { kind, spawn } (nested
+    // Worker, then the UI-thread MessagePort bridge). A lane that fails before its `ready` on
+    // a transport that has never admitted one moves the pool to the next transport, once; past
+    // the last the pool stays planner-only and never spawns again. The first transport to
+    // deliver a `ready` is remembered for the session. Without `transports`, `spawn` is the
+    // only transport and a failed start is simply retried (explicit factories).
+    this.transports = Array.isArray(transports) && transports.length ? transports : null;
+    this.transportIndex = 0;
+    this.transportProven = false;
+    this.transportFailures = [];
+  }
+
+  /** The active transport's kind: "spawn" (unbounded), a `transports` kind, or "none" (planner-only). */
+  get transport() {
+    if (!this.transports) return "spawn";
+    return this.transports[this.transportIndex]?.kind ?? "none";
+  }
+
+  /** Every transport failed to start a decoder: the planner decodes on its own for the session. */
+  get plannerOnly() {
+    return Boolean(this.transports) && this.transportIndex >= this.transports.length;
+  }
+
+  transportState() {
+    return {
+      transport: this.transport,
+      proven: this.transportProven,
+      plannerOnly: this.plannerOnly,
+      failures: this.transportFailures.map((f) => ({ ...f })),
+    };
+  }
+
+  // A lane failed: a crash once admitted, a startup failure before. Only a startup failure on
+  // an unproven transport advances the fallback chain, and only from the transport it used.
+  fail(lane, reason) {
+    if (this.lanes.get(lane.worker) !== lane) return;
+    const startup = !lane.ready;
+    this.drop(lane);
+    if (!startup || !this.transports || this.transportProven || lane.transport !== this.transportIndex) return;
+    this.transportFailures.push({ transport: this.transport, reason });
+    this.transportIndex++;
   }
 
   charge(ms, backlog) {
-    if (!(ms > 0) || this.lanes.size >= this.cap || this.priming) return;
+    if (!(ms > 0) || this.lanes.size >= this.cap || this.priming || this.plannerOnly) return;
     if ([...this.lanes.values()].some((l) => !l.ready)) return;
     const t = this.now();
     if (t < this.nextSpawn) return;
@@ -83,7 +127,60 @@ export class DecodePool {
     if (this.loadMs < 175 || !backlog()) return;
     this.nextSpawn = t + 500;
     this.clearLoad();
-    void this.start();
+    // Each attempt is bounded by its lane's own `startTimeoutMs`.
+    void this.launch(null);
+  }
+
+  // A startup deadline per transport, shared by every attempt on it and armed afresh when the
+  // fallback chain advances: a fallback transport always gets its own full, bounded window
+  // even when the deadline that failed the previous transport was this one.
+  startDeadline(ms) {
+    let timer = null,
+      armedFor = -1,
+      expired = null;
+    return {
+      race: (ready, transport) => {
+        if (!(ms > 0)) return ready;
+        if (armedFor !== transport) {
+          clearTimeout(timer);
+          armedFor = transport;
+          expired = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(TIMED_OUT), ms);
+            timer.unref?.();
+          });
+        }
+        return Promise.race([ready, expired]);
+      },
+      clear: () => clearTimeout(timer),
+    };
+  }
+
+  // Bring up one decoder: wait for a lane already starting, or start one on the active
+  // transport. A startup failure (or `deadline` expiry) on an unproven transport advances the
+  // chain and the next transport is tried at once; the chain is finite and only advances, so
+  // this is bounded by its length. Both adaptive growth (`charge`) and `prime` use it.
+  // Resolves true once a lane is admitted.
+  async launch(deadline, gen = this.generation) {
+    while (this.generation === gen && !this.plannerOnly) {
+      const pending = [...this.lanes.values()].find((l) => !l.ready);
+      const transport = pending ? pending.transport : this.transportIndex;
+      const ready = pending
+        ? pending.readyPromise
+        : new Promise((resolve) => {
+            void this.start(resolve);
+          });
+      const ok = deadline ? await deadline.race(ready, transport) : await ready;
+      if (ok === TIMED_OUT) {
+        for (const l of [...this.lanes.values()]) {
+          if (!l.ready) this.fail(l, "start timeout");
+        }
+      } else if (ok) {
+        return true;
+      }
+      // Fall back only when this attempt's failure moved the chain off its transport.
+      if (this.transportIndex === transport) return false;
+    }
+    return false;
   }
 
   clearLoad() {
@@ -100,7 +197,7 @@ export class DecodePool {
   // after its predecessor is admitted. Never block startup on a slow worker.
   prime(count, timeoutMs = 5000) {
     const target = Math.min(count, this.cap);
-    if (!target || this.readyCount() >= target) return Promise.resolve();
+    if (!target || this.plannerOnly || this.readyCount() >= target) return Promise.resolve();
     const hasPending = [...this.lanes.values()].some((l) => !l.ready);
     if (!hasPending && this.activateBackoffMs > 0 && this.now() < this.nextSpawn) return Promise.resolve();
     if (this.priming && this.primingGen === this.generation) {
@@ -111,37 +208,18 @@ export class DecodePool {
     const gen = this.generation;
     this.primingGen = gen;
     this.primeTarget = target;
-    const TIMED_OUT = Symbol("timeout");
     let run;
     run = (async () => {
-      let timer;
-      const timeout =
-        timeoutMs > 0
-          ? new Promise((resolve) => {
-              timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
-              timer.unref?.();
-            })
-          : null;
+      // `timeoutMs` bounds startup on each transport; a fallback gets a window of its own.
+      const deadline = this.startDeadline(timeoutMs);
       try {
         while (this.generation === gen && this.readyCount() < this.primeTarget) {
-          const pending = [...this.lanes.values()].find((l) => !l.ready);
+          const pending = [...this.lanes.values()].some((l) => !l.ready);
           if (!pending && this.activateBackoffMs > 0 && this.now() < this.nextSpawn) break;
-          const ready = pending
-            ? pending.readyPromise
-            : new Promise((resolve) => {
-                void this.start(resolve);
-              });
-          const ok = timeout ? await Promise.race([ready, timeout]) : await ready;
-          if (ok === TIMED_OUT) {
-            for (const l of [...this.lanes.values()]) {
-              if (!l.ready) this.drop(l);
-            }
-            break;
-          }
-          if (!ok || this.generation !== gen) break;
+          if (!(await this.launch(deadline, gen))) break;
         }
       } finally {
-        clearTimeout(timer);
+        deadline.clear();
         if (this.priming === run) {
           this.priming = null;
           this.primeTarget = 0;
@@ -153,7 +231,7 @@ export class DecodePool {
   }
 
   async start(onReady) {
-    if (this.lanes.size >= this.cap) {
+    if (this.lanes.size >= this.cap || this.plannerOnly) {
       onReady?.(false);
       return;
     }
@@ -177,16 +255,18 @@ export class DecodePool {
       clearWaiters: new Map(),
       startTimer: null,
       spawnAbort,
+      transport: this.transportIndex,
     };
     this.lanes.set(worker, lane);
     if (this.startTimeoutMs > 0) {
       lane.startTimer = setTimeout(() => {
-        if (this.lanes.get(worker) === lane && !lane.ready) this.drop(lane);
+        if (this.lanes.get(worker) === lane && !lane.ready) this.fail(lane, "start timeout");
       }, this.startTimeoutMs);
       lane.startTimer.unref?.();
     }
     try {
-      const port = await this.spawn(this.url, worker, spawnAbort.signal);
+      const spawn = this.transports ? this.transports[lane.transport].spawn : this.spawn;
+      const port = await spawn(this.url, worker, spawnAbort.signal);
       lane.spawnAbort = null;
       if (this.lanes.get(worker) !== lane || lane.generation !== this.generation) {
         this.closePort(port);
@@ -195,14 +275,15 @@ export class DecodePool {
       }
       lane.port = port;
       lane.started = this.now();
-      port.onerror = port.onmessageerror = () => this.drop(lane);
+      port.onerror = () => this.fail(lane, "error");
+      port.onmessageerror = () => this.fail(lane, "messageerror");
       port.onmessage = ({ data }) => {
-        if (data.type === "lost") {
-          this.drop(lane);
+        if (data?.type === "lost") {
+          this.fail(lane, "lost");
           return;
         }
-        if ((data.type === "strip" || data.type === "tee") && !data.jumbo) lane.held++;
-        lane.queue = lane.queue.then(() => this.receive(lane, data)).catch(() => this.drop(lane));
+        if ((data?.type === "strip" || data?.type === "tee") && !data.jumbo) lane.held++;
+        lane.queue = lane.queue.then(() => this.receive(lane, data)).catch(() => this.fail(lane, "receive"));
       };
       port.start?.();
       const slabs = Array.from({ length: this.slabs }, () => new ArrayBuffer(this.slabBytes));
@@ -223,8 +304,8 @@ export class DecodePool {
         },
         slabs
       );
-    } catch {
-      this.drop(lane);
+    } catch (e) {
+      this.fail(lane, "spawn: " + (e?.message ?? String(e)));
     }
   }
 
@@ -233,7 +314,13 @@ export class DecodePool {
     const fresh = () => current() && m.epoch === this.epoch;
     try {
       if (!current()) return;
+      // A decoder's disk-cache state after an async flush or a clear (the acked outcome).
+      if (m.type === "diskCacheDiagnostics") {
+        if (m.l2) lane.l2 = m.l2;
+        return;
+      }
       if (m.type === "diskCacheCleared") {
+        if (m.l2) lane.l2 = m.l2;
         const waiter = lane.clearWaiters?.get(m.seq);
         if (waiter) {
           lane.clearWaiters.delete(m.seq);
@@ -247,6 +334,8 @@ export class DecodePool {
           if (!lane.ready) this.drop(lane);
           return;
         }
+        // A decoder answered over this transport: it is the session's from now on.
+        if (this.transports && lane.transport === this.transportIndex) this.transportProven = true;
         lane.memBytes = m.memBytes;
         lane.startupMs = this.now() - lane.started;
         lane.caps = m.caps;
@@ -296,6 +385,7 @@ export class DecodePool {
       M_p: plannerBudget,
       M_d: this.budget,
       K: ready.length,
+      transport: this.transport,
       peakPlanner,
       peakWorkers: ready.map((l) => l.peakUsed ?? 0),
       workers: ready.map(({ worker, startupMs, memBytes, held, caps }) => ({
@@ -328,6 +418,12 @@ export class DecodePool {
     for (const lane of this.lanes.values()) {
       try { lane.port?.postMessage({ type: "closeScope", scopeId }); } catch {}
     }
+  }
+  /** Each live decoder's latest disk-cache diagnostics (its `createSyncAccessHandle` writer). */
+  l2Diagnostics() {
+    const out = [];
+    for (const lane of this.lanes.values()) if (lane.l2) out.push({ worker: lane.worker, ...lane.l2 });
+    return out;
   }
   async clearDiskCache(timeoutMs = 5000) {
     this.l2Retired = { l2Hits: 0, l2BytesServed: 0, l2Misses: 0, l2Corruptions: 0, backend: "off" };

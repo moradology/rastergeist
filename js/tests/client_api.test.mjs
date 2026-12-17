@@ -9,7 +9,7 @@ import {
   ORIGIN_SHIFT, WORLD_SPAN, RAMP, RESAMPLE, isDiscreteRamp, normalizeRamp, normalizeResample,
   lonLatTo3857, mercator3857ToLonLat, zoomToResolution, resolutionToZoom, viewportBounds,
   panCamera, zoomCameraAt, parseHashState, formatHashState, splitChannelFormulas,
-  fitCamera, parseSourceUrls, MAX_SOURCES, normalizeMosaic, MAX_MOSAIC_SCENES,
+  fitCamera, parseSourceUrls, MAX_SOURCES, normalizeMosaic, MAX_MOSAIC_SCENES, STARTUP_ERROR,
 } from "../rastergeist.js";
 
 class MockWorker {
@@ -1047,6 +1047,92 @@ describe("probe", () => {
 });
 
 describe("failed init", () => {
+  // A worker whose postMessage refuses the canvas transfer, as a browser does for a canvas
+  // that already has a context or was transferred before (DataCloneError).
+  class RefusingWorker extends MockWorker {
+    postMessage(msg, transfer) {
+      if (msg.type === "init") throw new DOMException("An OffscreenCanvas could not be cloned because it was detached.", "DataCloneError");
+      super.postMessage(msg, transfer);
+    }
+  }
+
+  test("a nontransferable canvas (DataCloneError) settles init once: failed, worker terminated, no waiter", async () => {
+    const worker = new RefusingWorker(null);
+    let factories = 0;
+    const client = new RastergeistClient({ workerFactory: () => { factories++; return worker; } });
+    const listeners = new Map();
+    const prevDocument = globalThis.document;
+    globalThis.document = {
+      hidden: false,
+      addEventListener(type, fn) { listeners.set(type, (listeners.get(type) ?? 0) + 1); },
+      removeEventListener(type, fn) { listeners.set(type, listeners.get(type) - 1); },
+    };
+    const events = [];
+    client.on("ready", (m) => events.push(m));
+    let init;
+    try {
+      init = client.init(new MockHtmlCanvas());
+    } finally {
+      globalThis.document = prevDocument;
+    }
+    const err = await init.then(() => null, (e) => e);
+    assert.ok(err, "init must reject, not hang");
+    assert.equal(err.code, STARTUP_ERROR.CANVAS_TRANSFER);
+    assert.equal(err.name, "StartupError");
+    assert.equal(err.cause?.name, "DataCloneError");
+    assert.match(err.message, /could not transfer the canvas/);
+    assert.equal(factories, 1);
+    assert.equal(worker.terminated, true, "the worker is not orphaned");
+    assert.equal(worker.onmessage, null);
+    assert.equal(worker.onerror, null);
+    assert.equal(client._initWaiter, null, "no pending init waiter");
+    assert.equal(client.failed, true);
+    assert.equal(client.ready, false);
+    assert.equal(listeners.get("visibilitychange"), 0, "the visibility listener is removed again");
+    // A late message from the (terminated) worker changes nothing.
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    assert.equal(client.ready, false);
+    assert.deepEqual(events, []);
+    await assert.rejects(client.init(new MockOffscreen()), (e) => e === err);
+    client.dispose();
+    assert.equal(client.disposed, true);
+  });
+
+  test("a canvas whose control cannot be transferred rejects before any worker is created", async () => {
+    let factories = 0;
+    const client = new RastergeistClient({ workerFactory: () => { factories++; return new MockWorker(null); } });
+    const canvas = { transferControlToOffscreen() { throw new DOMException("Cannot transfer control from a canvas that has a rendering context.", "InvalidStateError"); } };
+    const err = await client.init(canvas).then(() => null, (e) => e);
+    assert.equal(err?.code, STARTUP_ERROR.CANVAS_TRANSFER);
+    assert.equal(err.cause?.name, "InvalidStateError");
+    assert.equal(factories, 0);
+    assert.equal(client.failed, false, "nothing started: init may be retried with another canvas");
+    const { client: c2, worker } = makeClient();
+    await assert.rejects(c2.init(null), TypeError);
+    await assert.rejects(c2.init("canvas"), TypeError);
+    assert.equal(worker.posted.length, 0);
+  });
+
+  test("a classified worker startup error rejects init with its stable code", async () => {
+    for (const code of Object.values(STARTUP_ERROR)) {
+      const { client, worker } = makeClient();
+      const init = client.init(new MockOffscreen());
+      worker.emit({ type: "error", message: `WASM init failed: ${code}`, fatal: true, startup: true, code });
+      const err = await init.then(() => null, (e) => e);
+      assert.equal(err?.code, code);
+      assert.equal(err.name, "StartupError");
+      assert.equal(worker.terminated, true);
+      assert.equal(client.failed, true);
+    }
+    // An unclassified error keeps a plain Error.
+    const { client, worker } = makeClient();
+    const init = client.init(new MockOffscreen());
+    worker.emit({ type: "error", message: "WebGL2 init failed: x" });
+    const err = await init.then(() => null, (e) => e);
+    assert.equal(err.code, undefined);
+    assert.equal(err.name, "Error");
+  });
+
   for (const [name, fail] of [
     ["error message", (w) => w.emit({ type: "error", message: "WebGL2 init failed: x" })],
     ["worker crash", (w) => w.fail("WebGL2 init failed: x")],
