@@ -1,13 +1,46 @@
 # Shipping WASM size
 
-Run `./scripts/check-wasm-size.sh` to build and check the same stripped
-`rg_wasm.wasm` that `scripts/build-pages.sh` copies to `dist/wasm/`. The
-check requires Binaryen so it cannot silently measure the build script's
-fallback without `wasm-opt`. To check an existing artifact, pass its path
-as the only argument. Both measurements use bytes, with `gzip -9nc` for
-the compressed stream to omit the filename and timestamp.
+`scripts/wasm-profiles.json` is the single source of truth for the shipped
+WASM profiles: basenames, Cargo features, baselines and inclusive ceilings.
+`build-pages.sh`, `check-wasm-size.sh`, CI and the Pages workflow all read it.
 
-## Optional vector analysis (#197)
+## Current shipping budget (baseline 27a3f53)
+
+Rust 1.100.1, Binaryen `version_134.a`, `gzip -9nc` (no filename or timestamp).
+Ceilings are inclusive. Both raw and gzip-9 must pass for every profile.
+
+| Profile | Binary | Features | Baseline raw | Baseline gzip-9 | Ceiling raw | Ceiling gzip-9 |
+|---|---|---|---:|---:|---:|---:|
+| display | `rg_wasm.wasm` | none | 3,436,348 | 1,268,110 | 3,450,000 | 1,280,000 |
+| analysis | `rg_analysis.wasm` | `zonal-stats`, `contours`, `stencils` | 3,966,481 | 1,467,406 | 3,990,000 | 1,485,000 |
+
+## Running the gate
+
+```sh
+RG_REQUIRE_WASM_OPT=1 ./scripts/build-pages.sh
+./scripts/check-wasm-size.sh --dir dist/wasm          # whole shipped directory
+./scripts/check-wasm-size.sh --profile display PATH   # one binary
+./scripts/check-wasm-size.sh                          # build every profile, then check
+node --test js/tests/wasm_size_gate.test.mjs
+```
+
+The directory check requires exactly the shipping binaries (missing, extra or
+unbudgeted `.wasm` files fail), validates each with `WebAssembly.validate` and
+`scripts/verify_simd.py`, and prints a markdown table with signed deltas from
+the baseline and the ceiling. It also writes the table to `$GITHUB_STEP_SUMMARY`
+when set, even on failure. `RG_REQUIRE_WASM_OPT=1` makes `build-wasm.sh` fail
+instead of silently skipping optimization when `wasm-opt` is missing; CI and
+Pages enable it and install the pinned Binaryen via `scripts/install-binaryen.sh`.
+
+For intentional growth, compare both revisions in the same environment,
+document the cost here, then update `scripts/wasm-profiles.json` and the table above.
+
+## Historical measurements
+
+The tables below are labeled by the revision they were measured at and are not
+the current budget.
+
+## Optional vector analysis (#197, PR 1 at 616358f)
 
 The `contours` feature uses [moradology/isoline at `d7580c2`](https://github.com/moradology/isoline/tree/d7580c2)
 directly.
@@ -32,7 +65,7 @@ All four passed SIMD verification. The optional capability mask is respectively
 ./scripts/build-pages.sh
 ./scripts/build-wasm.sh /tmp/rg-contours.wasm contours
 ./scripts/build-wasm.sh /tmp/rg-zonal.wasm zonal-stats
-./scripts/check-wasm-size.sh dist/wasm/rg_wasm.wasm
+./scripts/check-wasm-size.sh --profile display dist/wasm/rg_wasm.wasm
 for file in dist/wasm/*.wasm /tmp/rg-contours.wasm /tmp/rg-zonal.wasm; do
   python3 scripts/verify_simd.py "$file"
   wc -c < "$file"
@@ -78,7 +111,7 @@ were +1.32% for time to NativeView and +0.41% for planning on audit4,
 (two workers, 128 KiB slabs). Timing cannot establish a 2% bound across
 all four metrics.
 
-## Optional zonal statistics (#82)
+## Optional zonal statistics (#82, at 8d18128)
 
 Measured on the same machine with Rust 1.100.1, Binaryen 134 and Apple
 gzip 487.40.2 using the locked `wasm-release` profile at `8d18128`.
@@ -98,14 +131,14 @@ measurements at the revision above, run
 
 ```sh
 ./scripts/build-pages.sh
-./scripts/check-wasm-size.sh dist/wasm/rg_wasm.wasm
+./scripts/check-wasm-size.sh --profile display dist/wasm/rg_wasm.wasm
 for file in dist/wasm/*.wasm; do
   python3 scripts/verify_simd.py "$file"
   gzip -9nc < "$file" | wc -c
 done
 ```
 
-## Overview compositor size check
+## Overview compositor size check (at 9aa6872)
 
 The overview worktree produced the following byte counts with the same
 locked Cargo dependencies and toolchain throughout. The first row is the
@@ -124,7 +157,7 @@ reordering functions after `-Os` kept both outputs within budget. This
 changes the optimization of the entire module. The size comparison does
 not establish a runtime performance improvement.
 
-## Earlier measurements and budget
+## Earlier measurements and budget (baseline 9bdbefc)
 
 Measured with rustc 1.100.1 (20ddd0171), Binaryen 134 and Apple gzip
 487.40.2 on the same checkout and Cargo home. The build uses the locked
@@ -182,7 +215,7 @@ The release profile already strips symbols and uses fat LTO, one codegen
 unit and abort-on-panic. `cargo tree --locked -p rg-wasm --target
 wasm32-unknown-unknown -d` reported no duplicate versions. The debug
 formatting in the WASM boundary's payload comparison is test-only.
-See the [earlier JPEG audit](wasm_size.md) for historical measurements.
+See the JPEG audit below for earlier measurements.
 
 ## Largest 15 items at 9bdbefc
 
@@ -218,3 +251,49 @@ subsections are absent from shipping. The last row uses
 `twiggy paths -d 3 target/wasm-size/wasm32-unknown-unknown/wasm-release/rg_wasm.opt.wasm 'code[5605]'`
 on the named baseline. The two numeric segments have no verified crate
 owner.
+
+## JPEG path audit (PR-46 era, `rg_wasm.wasm`)
+
+Run `./scripts/wasm-size.sh` for a `twiggy top -n 30` / `twiggy dominators -d 4` report. It builds with
+`CARGO_PROFILE_RELEASE_STRIP=none` and `+simd128`, then runs `wasm-opt -O3 -g`. The sizes it prints include
+debug and name sections. Use it for attribution, not for shipped size.
+
+### Shipped size (`scripts/build-pages.sh`, stripped, `wasm-opt -O3`)
+
+| | raw | gzip-9 |
+|---|---:|---:|
+| before (PR-46) | 2,102,985 | 812,823 |
+| after | 1,777,220 | 695,993 |
+| delta | -325,765 (-15.5%) | -116,830 (-14.4%) |
+
+### Report build (`wasm-size.sh`, symbols kept)
+
+| | raw | gzip-9 |
+|---|---:|---:|
+| before | 4,084,836 | 1,189,346 |
+| after | 3,702,157 | 1,064,226 |
+
+### What was trimmed
+
+Before, `rg-format`'s JPEG path called `cogzilla_codec::decode_tile_rows_exact_unmasked`. That function
+branches on `BlockLayout.compression` at runtime, so the linker kept every arm even though `rg-format`
+has its own streaming decoders for the other codecs. Top offenders in `twiggy top`:
+
+- `cogzilla_codec::predictor::pred2::reconstruct_u8`: 19.1 KB
+- `image_webp::lossy::Vp8Decoder::decode_frame_`: 11.7 KB, plus about 40 KB more of image-webp
+  (loop filter, lossless transforms, yuv, alpha)
+- `cogzilla_codec::predictor::pred3::reconstruct_complex_float_impl`: 10.0 KB, and further pred2/pred3/pred1 variants
+- `cogzilla_codec::ThreadCodecState` and `decode_tile_rows_exact_impl`, plus LZW
+
+`jpeg.rs` now calls `zune-jpeg` directly. It keeps the same JPEGTables splice, colorspace selection and
+MCU-padding handling as the cogzilla helper. After the change there are no `image_webp` symbols and no
+`cogzilla_codec::predictor::*` in the binary.
+
+Features could not be trimmed instead. `cogzilla-tiff` hard-enables `cogzilla-codec/{deflate,zstd,jpeg,webp}`,
+so `webp` stays unified in the feature graph. Removing the call site was the only way to drop the code.
+
+### Remaining top items (after)
+
+Debug sections aside, the largest code is `cogzilla_tiff::parser::parse_cog_inner` (26.5 KB),
+`rg_mosaic::overlap::regions` (25.7 KB), `rg_exec::Engine` drop glue / `prepare_plan` / `poll`
+(23 / 22 / 19 KB) and `zune_jpeg` entropy decoding (17 KB).

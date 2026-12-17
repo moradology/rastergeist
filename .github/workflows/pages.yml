@@ -35,13 +35,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm-pages
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-opt
+      - name: Install pinned Binaryen (wasm-opt)
+        run: ./scripts/install-binaryen.sh
       - name: Build optimized WASM & static demo bundle
+        env:
+          RG_REQUIRE_WASM_OPT: "1"
         run: ./scripts/build-pages.sh
-      - name: Verify SIMD128 opcodes survived wasm-opt
-        run: python3 scripts/verify_simd.py dist/wasm/rg_wasm.wasm
+      - name: Check WASM size budgets, validity and SIMD128 for every shipped profile
+        run: ./scripts/check-wasm-size.sh --dir dist/wasm
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
