@@ -179,6 +179,64 @@ describe("caller-thread fetcher", () => {
     assert.ok(calls.every((c) => new URL(c.url).searchParams.get("versionId") === "7"));
     assert.equal(calls[3].headers["if-match"], '"e"', "engine conditionals survive signing");
   });
+
+  test("a Request input keeps its method, headers, body and signal unless init overrides them", async () => {
+    let token = "old";
+    const signed = [];
+    const ctx = createRequestContext({ routes: [{ id: "stac", origin: "https://stac.example", kinds: ["stac-search"],
+      transformRequest: (r) => { signed.push({ method: r.method, mode: r.mode, body: r.body }); return { headers: { Authorization: `Bearer ${token}` } }; },
+      refresh: async () => { token = "new"; return "retry"; } }] });
+    const { calls, fetchImpl } = recorder((c) => c.headers.authorization === "Bearer new"
+      ? Response.json({ type: "FeatureCollection", features: [] }) : new Response(null, { status: 401 }));
+    const f = ctx.fetcher("stac-search", fetchImpl);
+    const body = JSON.stringify({ collections: ["c"] });
+    const res = await f(new Request("https://stac.example/search", { method: "POST", body,
+      headers: { "Content-Type": "application/json", "X-Trace": "t1" } }));
+    assert.equal(res.status, 200);
+    assert.equal(calls.length, 2, "the inherited POST replays once after the refresh");
+    for (const c of calls) {
+      assert.equal(c.method, "POST");
+      assert.equal(c.body, body);
+      assert.equal(c.headers["content-type"], "application/json");
+      assert.equal(c.headers["x-trace"], "t1");
+    }
+    assert.deepEqual(signed[0], { method: "POST", mode: "json", body }, "the signer sees the real operation");
+
+    // init fields win over the Request's, as with `new Request(input, init)`.
+    await f(new Request("https://stac.example/search", { method: "POST", body: "{}", headers: { "X-Trace": "t2" } }),
+      { method: "GET", body: null, headers: { "X-Other": "o" } });
+    const last = calls.at(-1);
+    assert.deepEqual([last.method, last.body, last.headers["x-trace"], last.headers["x-other"]], ["GET", undefined, undefined, "o"]);
+
+    // The Request's own signal still cancels it.
+    const ctrl = new AbortController();
+    ctrl.abort(new Error("caller cancelled"));
+    const before = calls.length;
+    await assert.rejects(f(new Request("https://stac.example/search", { signal: ctrl.signal })), /caller cancelled/);
+    assert.equal(calls.length, before, "an aborted Request never reaches the wire");
+    await ctx.close();
+  });
+
+  test("close() fences an in-flight read that has no caller signal", async () => {
+    const ctx = createRequestContext({ routes: [{ id: "tiles", origin: "https://data.example", headers: { Authorization: "Bearer t" } }] });
+    let release, seen = null;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let cancelled = 0;
+    // A fetch that ignores its signal and completes 200 after the close.
+    const fetchImpl = async (_url, init) => {
+      seen = init.signal;
+      await gate;
+      return ok(new ReadableStream({ cancel() { cancelled++; } }));
+    };
+    const read = ctx.fetcher("header-pack", fetchImpl)("https://data.example/pack.rgpack");
+    await sleep(1);
+    assert.ok(seen instanceof AbortSignal && !seen.aborted, "the wire request carries the context's signal");
+    await ctx.close();
+    assert.ok(seen.aborted, "close() aborts the wire request");
+    release();
+    await assert.rejects(read, (e) => e.name === "RequestContextClosedError");
+    assert.equal(cancelled, 1, "the late response body is cancelled unread");
+  });
 });
 
 describe("single-flight refresh", () => {
@@ -368,6 +426,44 @@ describe("worker agent and broker", () => {
     assert.equal(calls.filter((c) => c.headers.authorization === "Bearer fresh").length, 16);
     broker.close();
     agent.close();
+  });
+
+  test("a concurrent 403 without expiry evidence never turns a 401's refresh into a denial", async () => {
+    let token = "stale", refreshes = 0;
+    const ctx = createRequestContext({ routes: [{ id: "t", origin: "https://data.example",
+      transformRequest: () => ({ headers: { Authorization: `Bearer ${token}` } }),
+      refresh: async (_r, status) => { refreshes++; assert.equal(status, 401); await sleep(10); token = "fresh"; return "retry"; } }] });
+    const broker = ctx.openBroker({ workerGen: 1 });
+    const agent = new RequestAgent({ scope: ctx.wire(), port: broker.port, workerGen: 1 });
+    const url = "https://data.example/a.tif";
+    const route = agent.route(url, "raster");
+    const req = (i) => ({ kind: "raster", url, method: "GET", mode: "range", range: `bytes=${i}-${i}` });
+
+    // Directly: the 403 asks first and is denied on its own; the 401 still reaches the provider.
+    const prepared = await agent.prepare(route, req(0));
+    const [v403, v401] = await Promise.all([
+      agent.refresh(route, req(0), 403, prepared.gen, false),
+      agent.refresh(route, req(1), 401, prepared.gen, true),
+    ]);
+    assert.deepEqual([v403, v401], ["deny", "retry"]);
+    assert.equal(refreshes, 1, "the 401 called the provider");
+
+    // End to end on a fresh generation: the 401 read succeeds, the ordinary 403 is denied.
+    token = "stale";
+    ctx.updateHeaders("t", null);
+    await sleep(5);
+    const { calls, fetchImpl } = recorder((c) => c.headers.authorization === "Bearer fresh" ? partial(new Uint8Array(1), 0, 1)
+      : new Response(null, { status: c.headers.range === "bytes=0-0" ? 403 : 401 }));
+    const [r403, r401] = await Promise.allSettled([0, 1].map((i) =>
+      agent.fetch(route, req(i), { fetch: fetchImpl, engineHeaders: { Range: `bytes=${i}-${i}` } })));
+    assert.ok(r403.status === "rejected" && r403.reason instanceof RequestAuthError && r403.reason.status === 403);
+    assert.equal(r401.status, "fulfilled");
+    assert.equal(r401.value.status, 206);
+    assert.equal(refreshes, 2);
+    assert.equal(calls.length, 3, "two stale attempts, one replay of the 401");
+    broker.close();
+    agent.close();
+    await ctx.close();
   });
 });
 

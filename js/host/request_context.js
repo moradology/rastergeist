@@ -370,6 +370,17 @@ async function cancelBody(response) {
 }
 
 /**
+ * The body of a `Request` input, consumed as `fetch` would: a UTF-8 string when it decodes as
+ * one (so it can be signed and replayed), the raw bytes otherwise, `undefined` when it has none.
+ */
+async function requestBody(request) {
+  if (request.body === null) return undefined;
+  if (request.bodyUsed) throw new TypeError("Request body has already been used");
+  const bytes = await request.arrayBuffer();
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return bytes; }
+}
+
+/**
  * Run one protected request: prepare (sign) it, fetch it without following redirects, and
  * intercept a readable 401/403 before anything downstream sees headers or bytes. Each request
  * replays at most once, after its route's shared refresh approved it.
@@ -652,25 +663,40 @@ export function createRequestContext(options = {}) {
      */
     fetcher(kind, fetchImpl = globalThis.fetch) {
       if (!REQUEST_KINDS.includes(kind)) throw new TypeError(`Unknown request kind "${kind}"`);
-      return async (input, init = {}) => {
+      return async (input, init) => {
         context.assertOpen();
+        init ??= {};
         const raw = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url ?? input);
         let href;
         try { href = parseHref(raw).href; } catch { return fetchImpl(input, init); }
         const route = routeFor(href, kind);
         if (!route) return fetchImpl(input, init);
-        const engineHeaders = headerRecord(init.headers);
-        const method = String(init.method ?? "GET").toUpperCase();
+        const gen = generation;
+        // Fetch `Request` inheritance: whatever `init` leaves out comes from a `Request` input.
+        const from = typeof Request === "function" && input instanceof Request ? input : null;
+        const { headers: initHeaders, method: initMethod, body: initBody, signal: initSignal,
+          credentials: _c, redirect: _r, cache: _ca, ...rest } = init;
+        const engineHeaders = headerRecord(initHeaders !== undefined ? initHeaders : from?.headers);
+        const method = String((initMethod !== undefined ? initMethod : from?.method) ?? "GET").toUpperCase();
+        const body = initBody !== undefined ? initBody : from ? await requestBody(from) : undefined;
+        const callerSignal = initSignal !== undefined ? initSignal : from?.signal;
+        // A close aborts the request and its body, even when the caller passed no signal.
+        const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
         const range = headerValue(engineHeaders, "Range");
-        const { headers: _h, method: _m, body, credentials: _c, redirect: _r, cache: _ca, signal, ...rest } = init;
         const request = { kind, url: href, method, mode: method === "POST" ? "json" : method === "HEAD" ? "head" : range ? "range" : "whole",
           range, ifMatch: headerValue(engineHeaders, "If-Match"), body: typeof body === "string" ? body : undefined };
-        return authorizedFetch({
-          request, engineHeaders, init: { ...rest, ...(body !== undefined ? { body } : {}) }, signal,
+        const response = await authorizedFetch({
+          request, engineHeaders, init: { ...rest, ...(body !== undefined && body !== null ? { body } : {}) }, signal,
           prepare: (r) => prepareOn(route, r, signal),
           refresh: (r, status, prepared, evidence) => refreshOn(route, r, status, prepared.gen, evidence),
           fetch: (url, opts) => fetchImpl(url, opts),
         });
+        // A response completing after close() (e.g. from a fetch that ignored the signal) is dropped.
+        if (!context.isCurrent(gen)) {
+          await cancelBody(response);
+          throw new RequestContextClosedError();
+        }
+        return response;
       };
     },
     /**

@@ -146,12 +146,17 @@ export class RequestAgent {
     if (this.closed) return Promise.resolve("deny");
     // Prepared locally from static state: a newer generation already arrived, just re-sign.
     if (!route.hooked && this.genOf(route, req.url) !== gen) return Promise.resolve("retry");
+    // Eligibility is per response and decided before joining: only a 401 or an evidenced 403 on a
+    // refreshable route may start or join the shared provider refresh. An ineligible response
+    // shares a separate, provider-free check (the broker re-signs it if the generation advanced
+    // and denies it otherwise), so it can never turn a concurrent eligible refresh into a denial.
+    const eligible = Boolean(evidence) && route.refreshable === true;
     const okey = route.refreshScope === "object" ? objectKey(req.url) : "";
-    const key = `${route.id}\n${gen}\n${okey}`;
+    const key = `${route.id}\n${gen}\n${okey}\n${eligible ? "refresh" : "check"}`;
     let pending = this.refreshes.get(key);
     if (!pending) {
       // Shared by every waiter: no waiter's cancellation cancels it.
-      pending = this.rpc("refresh", { routeId: route.id, request: requestFields(req), status, gen, evidence },
+      pending = this.rpc("refresh", { routeId: route.id, request: requestFields(req), status, gen, evidence: eligible },
         { fetchId: opts.fetchId ?? 0, attempt: req.attempt ?? 0 })
         .catch(() => "deny")
         .finally(() => this.refreshes.delete(key));
