@@ -697,10 +697,10 @@ test("PagePool.read, PagePool.readRect and NativeRenderer.lookup return null on 
   const f = fixture();
   r.manifest(f.manifest());
   stream(r, f, 1);
+  r.beginViewportComposite([0, 0, 100, 100], 4, 4); // a lost context now refuses allocations (#269)
   gl.isContextLost = () => true;
   assert.equal(r.pool.read(1, 0, 0), null);
   assert.equal(r.pool.readRect(0, 1, 0, 0, 4, 4), null);
-  r.beginViewportComposite([0, 0, 100, 100], 4, 4);
   assert.equal(r.lookup(50, 50), null);
   gl.isContextLost = () => false;
   r.dispose();
