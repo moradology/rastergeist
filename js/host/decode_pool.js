@@ -23,6 +23,7 @@ export class DecodePool {
     lost,
     consume,
     busy = () => false,
+    auth = null,
     budget = 2 << 20,
     slabs = 2,
     slabBytes = 128 << 10,
@@ -45,6 +46,7 @@ export class DecodePool {
       lost,
       consume,
       busy,
+      auth,
       budget,
       slabs,
       slabBytes,
@@ -280,6 +282,20 @@ export class DecodePool {
       port.onmessage = ({ data }) => {
         if (data?.type === "lost") {
           this.fail(lane, "lost");
+          return;
+        }
+        // Request preparation (signing, 401/403 refresh) bypasses the serialized strip queue:
+        // a slow signer must never hold back slab returns, cancellations or other fetches.
+        if (data?.type === "auth") {
+          const reply = (m) => {
+            if (this.lanes.get(worker) !== lane) return;
+            try { lane.port?.postMessage(m); } catch {}
+          };
+          if (this.auth) {
+            try { this.auth(data, reply, lane); } catch { reply({ type: "authReply", id: data.id, ok: false, error: { name: "RequestRejectedError", code: "provider-error", message: "Request rejected" } }); }
+          } else {
+            reply({ type: "authReply", id: data.id, ok: false, error: { name: "RequestRejectedError", code: "no-scope", message: "Request rejected: no access scope" } });
+          }
           return;
         }
         if ((data?.type === "strip" || data?.type === "tee") && !data.jumbo) lane.held++;

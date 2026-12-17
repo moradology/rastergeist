@@ -246,6 +246,13 @@ export declare function isAbortError(err: unknown): boolean;
 /** True for rejections caused by `timeoutMs` elapsing (`TimeoutError`). */
 export declare function isTimeoutError(err: unknown): boolean;
 export interface SearchStacOptions {
+    /**
+     * Access scope (`createRequestContext` in rastergeist.js). A protected route of kind
+     * `"stac-search"` signs the POST before `fetchImpl` (headers, credentials, `transformRequest`)
+     * and may replay it once after a provider-approved 401/403 refresh. Asset URLs never inherit
+     * these credentials: rasters are routed on their own.
+     */
+    requests?: RequestScope;
     /** Install inline metadata returned by static catalog readers. */
     installHeaderPack?: PackInstaller;
     packTrust?: PackTrust;
@@ -289,14 +296,17 @@ export interface StacSearchBackend {
 export declare class StacApiBackend implements StacSearchBackend {
     private readonly endpoint;
     private readonly fetchImpl;
-    constructor(endpoint?: string, fetchImpl?: typeof fetch);
+    private readonly requests;
+    constructor(endpoint?: string, fetchImpl?: typeof fetch, requests?: RequestScope);
     search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
 }
 export interface LazyStacCatalogOptions {
     /**
      * Access scope (`createRequestContext` in rastergeist.js). Closing it clears every cached
      * item, region and header-pack page, aborts in-flight searches and rejects later calls;
-     * packs install with the scope's id so a worker of another scope refuses them.
+     * packs install with the scope's id so a worker of another scope refuses them. Its routes
+     * sign the default backend's searches (`"stac-search"`) and header-pack reads
+     * (`"header-pack"`) before `fetchImpl`.
      */
     requests?: RequestScope;
     backend?: StacSearchBackend;

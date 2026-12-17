@@ -153,7 +153,8 @@ export class HeaderPackClient {
     // another scope refuses them.
     this.requests = requests ?? null;
     this._requestsOff = requests?.onClose?.(() => this.invalidate()) ?? null;
-    this.fetchImpl = fetchImpl;
+    // A protected pack gets its route's headers, credentials and signatures from the scope.
+    this.fetchImpl = requests?.fetcher ? requests.fetcher("header-pack", fetchImpl) : fetchImpl;
     this.install = install;
     this.trust = trust;
     this.revision = revision;

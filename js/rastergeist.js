@@ -38,12 +38,18 @@ import { prefetchPolicy } from "./host/prefetch.js";
 import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
 import { MOSAIC_LIMITS, checkMosaicCounts } from "./stac/mosaic_limits.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
-import { createRequestContext, isRequestContext, RequestContextClosedError } from "./host/request_context.js";
+import {
+  createRequestContext, isRequestContext, isRequestDenial, RequestAuthError, RequestContextClosedError, RequestRejectedError,
+  REQUEST_KINDS,
+} from "./host/request_context.js";
 import { hasCredentials, redactUrl } from "./host/redact.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay, STARTUP_ERROR };
 // Access scopes and source-level redaction (./host/request_context.js, ./host/redact.js).
-export { createRequestContext, isRequestContext, RequestContextClosedError, redactUrl };
+export {
+  createRequestContext, isRequestContext, isRequestDenial, RequestAuthError, RequestContextClosedError, RequestRejectedError,
+  REQUEST_KINDS, redactUrl,
+};
 // Shared Web Mercator math (./geo/mercator.js), re-exported as part of this module's public API.
 export { ORIGIN_SHIFT, lonLatTo3857, mercator3857ToLonLat };
 
@@ -654,6 +660,8 @@ export class RastergeistClient {
     // replies are ignored and the worker tree (with its GPU bands) is retired.
     this._requests = null;
     this._requestsOff = null;
+    this._broker = null;
+    this._workerGen = 0;
     this._scopeClosed = false;
     if (options.requests !== undefined && options.requests !== null) {
       if (!isRequestContext(options.requests)) throw new TypeError("`requests` must come from createRequestContext()");
@@ -822,7 +830,16 @@ export class RastergeistClient {
       diskCache: this._diskCache,
       diskCacheBytes: this._diskCacheBytes,
     };
-    if (this._requests) init.scope = this._requests.wire();
+    const transfer = [offscreen];
+    if (this._requests) {
+      init.scope = this._requests.wire();
+      // Request hooks run on this thread; the worker tree reaches them through this port.
+      this._broker?.close();
+      this._broker = this._requests.openBroker({ workerGen: ++this._workerGen });
+      init.workerGen = this._workerGen;
+      init.requestPort = this._broker.port;
+      transfer.push(this._broker.port);
+    }
     Object.assign(init,this._decodeBridge.options);
     if (opts.analysis) init.analysis = true;
     if (opts.singleViewport) init.singleViewport = true;
@@ -837,7 +854,7 @@ export class RastergeistClient {
       document.addEventListener("visibilitychange", this._visibility);
     }
     try {
-      this._worker.postMessage(init, [offscreen]);
+      this._worker.postMessage(init, transfer);
     } catch (e) {
       // A nontransferable canvas (DataCloneError) never reaches the worker: no `ready` or
       // `error` can follow, so fail now. The terminal transition rejects the init waiter,
@@ -1113,6 +1130,8 @@ export class RastergeistClient {
   _terminate() {
     this._requestsOff?.();
     this._requestsOff = null;
+    this._broker?.close();
+    this._broker = null;
     this._connection?.removeEventListener?.("change", this._sendPrefetchPolicy);
     this._connection = null;
     if (this._visibility) globalThis.document?.removeEventListener("visibilitychange", this._visibility);

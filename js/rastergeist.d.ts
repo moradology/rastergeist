@@ -243,12 +243,56 @@ export declare function isUnshareableUrl(url: string, requests?: RequestContext 
 
 // ----- Access scopes & redaction -----
 
-/** A route classifying request URLs of one access scope. The first matching route wins. */
+/** What a request reads: raster bytes, a virtual store's child object, or catalog data. */
+export type RequestKind = "raster" | "child" | "stac-search" | "parquet-manifest" | "parquet-range" | "header-pack";
+
+/** One attempt of a protected request, as `transformRequest` and `refresh` see it. */
+export interface RasterRequest {
+  readonly kind: RequestKind;
+  /** The resolved logical HTTP(S) object (unsigned). */
+  readonly url: string;
+  /** For `kind: "child"`: the virtual store it was resolved from (origin + path only). */
+  readonly parentUrl?: string;
+  readonly method: "GET" | "HEAD" | "POST";
+  readonly mode: "range" | "head" | "whole" | "json";
+  /** The exact `bytes=start-end` of this attempt, including suffix resumes. */
+  readonly range?: string;
+  readonly ifMatch?: string;
+  /** The serialized STAC POST body (caller-thread searches only). */
+  readonly body?: string;
+  readonly attempt: number;
+  readonly reason: "initial" | "refresh" | "retry" | "resume";
+  /** Aborted when the request is cancelled, times out (provider deadline) or the scope closes. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * A signer's patch. v1 may change only the query of `url` (never origin, path or version
+ * selectors) and add headers that are not engine-owned (`Range`, conditionals, `Host`,
+ * `Content-Type`, `Cookie`, `Origin`, `Proxy-*`, `Sec-*`... are rejected). `expiresAtMs` is the
+ * positive expiry evidence a later 403 needs to trigger `refresh`.
+ */
+export interface RequestPatch {
+  url?: string;
+  headers?: Record<string, string>;
+  expiresAtMs?: number;
+}
+
+/**
+ * A route classifying request URLs of one access scope. Every given criterion must hold
+ * (`match`, `origin` + `pathPrefix`, `kinds`); the first matching route wins.
+ */
 export interface RequestRoute {
   /** Opaque, non-secret id (1-128 of `[A-Za-z0-9._:-]`; "signed" and "public" are reserved). */
   id: string;
   /** Absolute URL prefix(es) without query, fragment or credentials, or RegExp(s) tested against the href. */
-  match: string | RegExp | ReadonlyArray<string | RegExp>;
+  match?: string | RegExp | ReadonlyArray<string | RegExp>;
+  /** Exact origin (scheme, host, port). Protected routes require HTTPS (loopback HTTP is allowed). */
+  origin?: string;
+  /** Normalized path prefix under `origin`, matched segment-wise (`/a` matches `/a/b`, not `/ab`). Default `/`. */
+  pathPrefix?: string;
+  /** Request kinds this route owns (default: all). A STAC route never signs rasters unless listed. */
+  kinds?: readonly RequestKind[];
   /** Default `"protected"`: no persistent L2 reads or writes, `cache: "no-store"`, omitted from diagnostics and share links. */
   access?: "public" | "protected";
   /**
@@ -258,6 +302,26 @@ export interface RequestRoute {
    * a strong ETag and the object's length.
    */
   cachePartition?: string;
+  /** Fetch credentials mode for this route's requests (protected routes only). Default `"omit"`. */
+  credentials?: RequestCredentials;
+  /** Static headers (e.g. `Authorization`), rotated with `RequestContext.updateHeaders`. Protected routes only. */
+  headers?: Record<string, string>;
+  /**
+   * Sign one exact operation (method, range and suffix resume are each signed separately). Runs on
+   * the thread that created the context; worker reads reach it through a MessagePort. Bounded by
+   * the context's `providerTimeoutMs` (default 5 s). Protected routes only.
+   */
+  transformRequest?: (request: RasterRequest) => Promise<RequestPatch> | RequestPatch;
+  /** `"route"` (default): one refresh per credential generation; `"object"`: per logical object too. */
+  refreshScope?: "route" | "object";
+  /**
+   * Refresh credentials after a readable 401 (or a 403 with expiry evidence). One call is shared
+   * by every waiting request; `"retry"` advances the credential generation and each waiter is
+   * re-signed once, `"deny"` (or a throw or timeout) fails them. Never loops, never goes anonymous.
+   */
+  refresh?: (request: RasterRequest, status: 401 | 403) => Promise<"retry" | "deny">;
+  /** Allow speculative prefetch on this route (default: true for public routes, false for protected ones). */
+  prefetch?: boolean;
 }
 
 /** Classification of one URL under a `RequestContext`. */
@@ -284,7 +348,7 @@ export interface RequestContext {
   readonly generation: number;
   readonly closed: boolean;
   readonly signal: AbortSignal;
-  readonly routes: readonly Readonly<Required<Omit<RequestRoute, "cachePartition" | "match">> & { match: readonly (string | RegExp)[]; cachePartition: string | null }>[];
+  readonly routes: readonly RequestRouteInfo[];
   resolve(url: string, base?: string | URL): RequestAccess;
   isProtected(url: string, base?: string | URL): boolean;
   assertOpen(): void;
@@ -292,10 +356,60 @@ export interface RequestContext {
   guard<T>(promise: PromiseLike<T> | T): Promise<T>;
   onClose(fn: () => unknown): () => void;
   wire(): { scopeId: string; generation: number; routes: unknown[] };
+  /**
+   * Replace the static headers of a protected route (e.g. a rotated token) and advance its
+   * credential generation. A public route is never promoted in place (throws `TypeError`).
+   */
+  updateHeaders(routeId: string, headers: Record<string, string>, options?: { expiresAtMs?: number }): void;
+  /**
+   * A `fetch` applying this scope's request hooks to caller-thread reads of `kind`: protected
+   * routes get headers, credentials and signatures, no redirects and the shared 401/403
+   * refresh; any other URL goes to `fetchImpl` untouched.
+   */
+  fetcher(kind: RequestKind, fetchImpl?: typeof fetch): typeof fetch;
+  /** Internal: the MessagePort broker a worker tree reaches this thread's hooks through. */
+  openBroker(options?: { workerGen?: number }): { port: MessagePort; close(): void };
   close(): Promise<void>;
 }
 
-export declare function createRequestContext(options?: { routes?: readonly RequestRoute[] }): RequestContext;
+/** The normalized (structured-clonable, function-free) form of a route. */
+export interface RequestRouteInfo {
+  readonly id: string;
+  readonly access: "public" | "protected";
+  readonly match: readonly (string | RegExp)[] | null;
+  readonly origin: string | null;
+  readonly pathPrefix: string | null;
+  readonly kinds: readonly RequestKind[] | null;
+  readonly cachePartition: string | null;
+  readonly credentials: RequestCredentials;
+  /** The route has a `transformRequest` (its requests are prepared on the caller thread). */
+  readonly hooked: boolean;
+  readonly refreshable: boolean;
+  readonly refreshScope: "route" | "object";
+  readonly prefetch: boolean;
+}
+
+export declare function createRequestContext(options?: {
+  routes?: readonly RequestRoute[];
+  /** Deadline for one `transformRequest` or `refresh` call. Default 5000 ms. */
+  providerTimeoutMs?: number;
+}): RequestContext;
+/** All request kinds. */
+export declare const REQUEST_KINDS: readonly RequestKind[];
+/** A protected request the route policy refused (userinfo, plain HTTP, a redirect, an invalid patch, a provider timeout...). */
+export declare class RequestRejectedError extends Error {
+  constructor(code: string, message?: string);
+  readonly name: "RequestRejectedError";
+  readonly code: string;
+}
+/** A 401/403 that could not (or may no longer) be refreshed. */
+export declare class RequestAuthError extends Error {
+  constructor(status: number, message?: string);
+  readonly name: "RequestAuthError";
+  readonly status: number;
+}
+/** True for auth denials, route rejections and closed scopes: discovery stops instead of falling back. */
+export declare function isRequestDenial(error: unknown): boolean;
 export declare function isRequestContext(value: unknown): value is RequestContext;
 export declare class RequestContextClosedError extends Error {
   constructor(message?: string);
@@ -611,7 +725,10 @@ export interface RastergeistClientOptions {
    * Access scope from `createRequestContext()`. Closing it disposes the client: pending work
    * rejects with `RequestContextClosedError`, late worker replies are dropped and the worker tree
    * is retired. Protected requests skip the persistent L2 cache unless their route opts into a
-   * `cachePartition`, even with `diskCache: "auto"`.
+   * `cachePartition`, even with `diskCache: "auto"`. Route hooks (`headers`, `credentials`,
+   * `transformRequest`, `refresh`) apply to planner and decoder reads alike; callbacks run on this
+   * thread through a MessagePort transferred at `init`, and protected routes skip speculative
+   * prefetch unless they set `prefetch: true`.
    */
   requests?: RequestContext;
   /** Persistent L2 compressed-byte cache backend. Defaults to `"off"`. */

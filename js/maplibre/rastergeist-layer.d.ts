@@ -176,6 +176,7 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   /**
    * Access scope from `createRequestContext()`. Closing it retires the worker tree and GPU bands,
    * fails the layer with `RequestContextClosedError` and suppresses the context-restore re-add.
+   * Route hooks reach every worker incarnation through its own MessagePort broker.
    */
   requests?: RequestContext;
 }

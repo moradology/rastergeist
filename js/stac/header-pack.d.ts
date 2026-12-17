@@ -17,6 +17,12 @@ export interface RequestScope {
   readonly signal: AbortSignal;
   onClose(fn: () => unknown): () => void;
   isProtected(url: string): boolean;
+  /**
+   * A `fetch` applying the scope's request hooks to reads of `kind` (headers, credentials,
+   * signatures, no redirects, single-flight 401/403 refresh); unrouted URLs pass through.
+   */
+  fetcher?(kind: "raster" | "child" | "stac-search" | "parquet-manifest" | "parquet-range" | "header-pack",
+    fetchImpl?: typeof fetch): typeof fetch;
 }
 /** Path plus version selectors (`versionId`, `generation`, `snapshot`); signatures and other query parameters are dropped. */
 export declare function urlKey(href: string): string;
