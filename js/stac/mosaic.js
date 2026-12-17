@@ -790,7 +790,8 @@ function searchNetwork(method, status, error) {
     const network = { name: "RequestError", code, requestId: `cat-stac-${++searchSerial}`, kind: "stac-search", phase: "headers",
         method, attempt: 1, message: code === "network-or-cors" ? "network or CORS error: the request failed before a response was readable"
             : `HTTP ${status}` };
-    if (status !== undefined && code !== "network-or-cors") network.status = status;
+    if (status !== undefined && code !== "network-or-cors")
+        network.status = status;
     return network;
 }
 let searchSerial = 0;
@@ -809,7 +810,7 @@ async function postSearch(endpoint, req, fetchImpl, signal) {
     }
     catch (error) {
         // The scope's fetcher already attached a typed `network` to its own failures.
-        if (error && typeof error === "object" && !error.network && error instanceof TypeError) {
+        if (error instanceof TypeError && !error.network) {
             error.network = searchNetwork("POST", undefined, error);
         }
         throw error;
