@@ -1688,7 +1688,7 @@ test("zonalStats checks capabilities, aborts, times out and ignores late results
   const {client,worker} = makeClient();
   const init = client.init(new MockOffscreen(),{analysis:true});
   assert.equal(worker.last("init").analysis,true);
-  worker.emit({type:"ready",capabilities:{zonalStats:true}});
+  worker.emit({type:"ready",profile:"analysis",features:["zonal-stats","contours","stencils"],capabilities:{zonalStats:true,contours:true,stencils:true}});
   await init;
   const opts = {inputs:[{url:"a"}],geometry:{type:"Polygon",coordinates:[[[0,0],[1,0],[1,1],[0,0]]]}};
   await assert.rejects(client.zonalStats({...opts,geometry:{type:"Polygon",coordinates:[]}}),/polygon/i);

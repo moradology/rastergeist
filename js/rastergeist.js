@@ -43,7 +43,7 @@ import {
   REQUEST_KINDS,
 } from "./host/request_context.js";
 import { hasCredentials, redactUrl } from "./host/redact.js";
-import { requestedFeatures, selectProfile } from "./host/wasm_profiles.js";
+import { capabilityFlags, requestedFeatures, selectProfile } from "./host/wasm_profiles.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay, STARTUP_ERROR };
 // Access scopes and source-level redaction (./host/request_context.js, ./host/redact.js).
@@ -829,10 +829,10 @@ export class RastergeistClient {
       return Promise.reject(e);
     }
     // Unknown or unsatisfiable features reject here, before the canvas is transferred.
-    let features;
+    let features, expected;
     try {
       features = requestedFeatures(opts);
-      selectProfile(opts);
+      expected = selectProfile(opts);
     } catch (e) {
       return Promise.reject(e);
     }
@@ -872,6 +872,7 @@ export class RastergeistClient {
     const promise = new Promise((resolve, reject) => { waiter = { resolve, reject }; });
     this._worker.onmessage = (ev) => this._onMessage(ev.data);
     this._worker.onerror = (e) => this._onWorkerError(e);
+    this._expectedProfile = expected;
     this._transition("initializing", waiter);
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = {
@@ -968,6 +969,23 @@ export class RastergeistClient {
     return this._post({ type: "attachBlockStats", source, bytes, revision });
   }
 
+  _readyMismatch(m) {
+    const e = this._expectedProfile;
+    // A default request needs no optional capability, so a worker that predates profiles
+    // (reports none) is acceptable; any profile it does report must still be `display`.
+    if (!e || (e.features.length === 0 && m.profile == null)) return null;
+    if (m.profile !== e.name) return `profile ${JSON.stringify(m.profile ?? null)}, expected "${e.name}"`;
+    const feats = Array.isArray(m.features) ? m.features : null;
+    if (!feats || feats.length !== e.features.length || !e.features.every((f, i) => feats[i] === f)) {
+      return `features [${feats ?? ""}], expected [${e.features}]`;
+    }
+    const want = capabilityFlags(e.masks), got = m.capabilities ?? {};
+    for (const k of Object.keys(want)) {
+      if (got[k] !== want[k]) return `capability ${k} ${got[k]}, expected ${want[k]}`;
+    }
+    return null;
+  }
+
   _post(msg, transfer) {
     if (this.disposed || !this._worker || this._requests?.closed) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
@@ -979,6 +997,14 @@ export class RastergeistClient {
     if (this.disposed || !m || typeof m !== "object") return;
     if (this._decodeBridge.handle(m,this._worker)) return;
     if (m.type === "ready") {
+      // An older worker that ignored `features` reports no profile; reject it rather than run
+      // with fewer capabilities than were requested.
+      const mismatch = this._readyMismatch(m);
+      if (mismatch) {
+        const err = new Error(`Worker ready does not satisfy the requested WASM profile: ${mismatch}`);
+        if (this._state === "initializing") this._transition("failed", err);
+        return;
+      }
       this._supportsZonalStats = m.capabilities?.zonalStats === true;
       this._supportsContours = m.capabilities?.contours === true;
       this._supportsStencils = m.capabilities?.stencils === true;

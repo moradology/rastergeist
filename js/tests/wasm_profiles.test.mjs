@@ -35,7 +35,10 @@ test("worker.js defers the PixelGrid2D view module to pixel-grid profiles", () =
   const src = readFileSync(new URL("../host/worker.js", import.meta.url), "utf8");
   assert.doesNotMatch(src, /^\s*import\b[^;]*from\s*"\.\/gl\/pixel_view\.js"/m);
   assert.match(src, /import\("\.\/gl\/pixel_view\.js"\)/);
-  assert.match(src, /^const WASM_QUERY = "";$/m, "build-pages.sh versions the WASM URL through WASM_QUERY");
+  for (const b of ["rg_wasm.wasm", "rg_analysis.wasm", "rg_full.wasm"]) {
+    assert.ok(src.includes(`new URL("../wasm/${b}", import.meta.url)`), `static URL literal for ${b}`);
+  }
+  assert.doesNotMatch(src, /WASM_QUERY|\$\{profile\.basename\}/);
 });
 
 // Expected profile for a feature set, computed independently of selectProfile.
@@ -161,6 +164,18 @@ test("client: invalid features reject before the canvas is transferred or a work
   assert.equal(canvas.transfers, 1);
   assert.equal(client.profile, "analysis");
   client.dispose();
+});
+
+test("client: rejects a ready from a worker that ignored the requested features", async () => {
+  const stale = () => ({ type: "ready", renderer: "webgl2", profile: null, features: [],
+    capabilities: { tested: true, reason: null, pixelGrid: false } });
+  const client = new RastergeistClient({ workerFactory: () => new FakeWorker(stale) });
+  await assert.rejects(client.init(new Canvas(), { features: ["pixel-grid"] }), /requested WASM profile/);
+  assert.equal(client.failed, true);
+  // A wrong-profile ready is also rejected; the display request accepts only display.
+  const wrong = (msg) => readyFor({ features: ["pixel-grid"] });
+  const c2 = new RastergeistClient({ workerFactory: () => new FakeWorker(wrong) });
+  await assert.rejects(c2.init(new Canvas(), {}), /expected "display"/);
 });
 
 test("client: init posts canonical features and exposes the verified profile and capabilities", async () => {
