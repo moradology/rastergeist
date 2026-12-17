@@ -14,7 +14,7 @@ looks like an opaque network failure (`code: "network-or-cors"`, no status).
 | --- | --- | --- |
 | `Access-Control-Allow-Origin` | your app origin (or `*` for public data) | Required for any cross-origin read. `*` cannot be combined with credentials. |
 | `Access-Control-Allow-Methods` | `GET, HEAD` (plus `POST` for a STAC `/search`) | Preflight for ranges and searches. |
-| `Access-Control-Allow-Headers` | `Range, If-Match, Authorization, Content-Type` | `Range` and `If-Match` (opt-in `http.crossOriginIfMatch`) trigger a preflight, as do `Authorization` and other routed headers. List every header your `transformRequest` adds. |
+| `Access-Control-Allow-Headers` | `Range, If-Match, Authorization, Content-Type` | `Range` and `If-Match` trigger a preflight, as do `Authorization` and other routed headers. List every header your `transformRequest` adds. `If-Match` is needed even without `http.crossOriginIfMatch` (see below). |
 | `Access-Control-Expose-Headers` | `Content-Range, Content-Length, ETag, Last-Modified, Accept-Ranges, Retry-After` | Without `Content-Range` a `206` cannot be verified (strict `rangeMode` rejects it); without `ETag` a changed object cannot be detected; without `Retry-After` throttling falls back to backoff. |
 | `Access-Control-Allow-Credentials` | `true` only when a route uses `credentials: "include"` | Then `Allow-Origin` must be the exact origin, and `Allow-Headers`/`Expose-Headers` cannot be `*`. |
 | `Access-Control-Max-Age` | `600` or more | Fewer preflights per range. |
@@ -22,6 +22,13 @@ looks like an opaque network failure (`code: "network-or-cors"`, no status).
 
 Also verify that the server honors `Range` (`206` with `Content-Range`, never a `200` of the whole
 object), returns a strong `ETag`, and sends `Retry-After` on `429`/`503`.
+
+`http.crossOriginIfMatch` governs only the *initial* cross-origin range request. A suffix resume (one
+re-request of the unread tail after a body is cut off) always sends `If-Match` with the object's
+strong `ETag`, cross-origin too, so a server whose preflight does not allow `If-Match` turns every
+resume into a `network-or-cors` failure. An object with only `Last-Modified` (no strong `ETag`) is
+never resumed: `Last-Modified` cannot prove the tail belongs to the same object, so an interrupted
+body fails as `truncated`.
 
 ## Providers
 
@@ -52,7 +59,7 @@ per failed read; STAC and catalog errors carry the same object as `error.network
 | `code` | Usual cause |
 | --- | --- |
 | `network-or-cors` | Missing CORS headers (also on error responses), DNS/TLS failure, offline. The browser hides the status; none is reported. |
-| `rate-limited`, `unavailable` | `429`/`503` after the route's retries (`http.maxTransientRetries`, `http.maxWaitMs`). `retryAfterMs` is set when the server's `Retry-After` exceeded the remaining wait. |
+| `rate-limited`, `unavailable` | `429`/`503` after the route's retries (`http.maxTransientRetries`, `http.maxWaitMs`). `retryAfterMs` is set when the server's `Retry-After` (or the origin's shared cooldown) exceeded the remaining wait. |
 | `unauthorized`, `forbidden` | `401`/`403` the route could not refresh. |
 | `range-ignored` | A `200` answered a range request: the server or CDN ignores `Range`. |
 | `range-invalid` | A `206` without a readable `Content-Range` (not exposed, or malformed). |
@@ -70,7 +77,9 @@ createRequestContext({ routes: [{
 ```
 
 Configured routes retry a `429`/`503` on foreground `GET`/`HEAD` reads, honoring `Retry-After`
-(seconds or HTTP-date), otherwise a capped exponential backoff with full jitter. A cooldown is shared
-by every read of that origin in the scope. One logical read spends at most four physical attempts
-across credential refresh, throttle retries and suffix resume. `404`, `412`, `416`, changed objects
+(seconds or HTTP-date), otherwise a capped exponential backoff with full jitter. Every `429`/`503`,
+retried or not, opens a cooldown shared by every read of that origin in the scope: catalog reads on
+the caller thread and every client, layer and decode worker bound to the same `RequestContext`. One
+logical read spends at most four physical attempts across credential refresh, throttle retries and
+suffix resume, and its retries, `maxWaitMs` and single refresh cover the resume too. `404`, `412`, `416`, changed objects
 and `POST` are never retried. Reads that no route owns keep a single attempt.

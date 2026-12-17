@@ -99,19 +99,28 @@ function decoderHttp(id, url) {
 }
 let requestSerial = 0;
 /**
+ * The render a read is issued for: captured when a fetch starts (or a decoder read is dispatched),
+ * so a late failure is attributed to its own render and dropped by the client/layer filter once
+ * a newer render superseded it.
+ */
+function requestStamp() {
+  return { viewportId: current?.viewportId, qid: current?.qid };
+}
+/**
  * Report a failed read as a redacted, typed `RequestError` to the client. `fields` come from
- * `requestErrorFor` (here or in a decode worker); the planner stamps the identity of the read.
+ * `requestErrorFor` (here or in a decode worker); the planner stamps the identity of the read
+ * and `stamp` (from `requestStamp()` at issue time) names the render it belongs to.
  * Never called for stale reads or speculative fetches.
  */
-function reportRequestError(fields, { url, kind, method = "GET", protectedRead = false }) {
+function reportRequestError(fields, { url, kind, method = "GET", protectedRead = false, stamp }) {
   if (!fields) return;
   let origin;
   try { origin = new URL(url, self.location.href).origin; } catch {}
   const error = { ...fields, requestId: `rq${++requestSerial}`, kind: fields.kind ?? kind,
     method: fields.method ?? method, sourceRef: diagnosticUrl(url, protectedRead ? "protected" : "public") };
   if (origin) error.origin = origin;
-  if (current?.qid !== undefined) error.queryId = current.qid;
-  self.postMessage({ type: "requestError", viewportId: current?.viewportId, error });
+  if (stamp?.qid !== undefined) error.queryId = stamp.qid;
+  self.postMessage({ type: "requestError", viewportId: stamp?.viewportId, error });
 }
 const ZARRISH = /\.zarr\/?$|\/zarr\.json$/i;
 
@@ -1317,7 +1326,7 @@ function configureDecoders() {
             abi.fetchFail(id,redactMessage(m.cause));
             abi.remoteCancelled({...m, freed:0});
             // Stale generations never reach here (the pool fences them): forward the typed cause.
-            reportRequestError(m.diagnostic, { url: route.url, kind: requestKind(route.source),
+            reportRequestError(m.diagnostic, { url: route.url, kind: requestKind(route.source), stamp: route.stamp,
               protectedRead: sourceMeta.get(sourceOwner(route.source))?.access === "protected" || Boolean(requestAgent?.route(route.url, requestKind(route.source))) });
           }
           break;
@@ -1925,6 +1934,7 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
             http: decoderHttp(rec.source, fetchUrl(rec.source)),
             bypassL2: cacheOffSources.has(owner),
             onHttpGet,
+            stamp: requestStamp(),
             measure: true,
             ...fetchTimeouts,
           });
@@ -3634,6 +3644,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         noStore: cold || msg.noStore,
         bypassL2,
         onHttpGet,
+        stamp: requestStamp(),
         measure,
         ...fetchTimeouts,
       });
@@ -3754,6 +3765,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground", { mode, bypassL2 = false, onHttpGet = null } = {}) {
   const handle = abi.handle;
   const url = fetchUrl(sourceId);
+  const stamp = requestStamp();
   const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
@@ -3771,8 +3783,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   let diag = "[protected]";
   const transfer = { measure: measureNetwork };
   // One logical read: at most MAX_ATTEMPTS physical attempts across refresh, throttle retries
-  // and suffix resume; `phase` tracks where a failure happened for `RequestError.phase`.
-  const budget = { used: 0, max: MAX_ATTEMPTS };
+  // and suffix resume, with one retry count, wait allowance and refresh shared by the resume;
+  // `phase` tracks where a failure happened for `RequestError.phase`.
+  const budget = { used: 0, max: MAX_ATTEMPTS, transient: 0, waited: 0, refreshed: false };
   let phase = "headers";
   try {
     const href = new URL(url, self.location.href);
@@ -4108,7 +4121,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     if (fetchClass !== "speculative") {
       reportRequestError(requestErrorFor(timeout ?? err, { phase, kind: requestKind(sourceId),
         method: len === 0n && mode !== "whole" ? "HEAD" : "GET", attempt: budget.used || 1 }),
-      { url, kind: requestKind(sourceId), method: len === 0n && mode !== "whole" ? "HEAD" : "GET", protectedRead: diag === "[protected]" });
+      { url, kind: requestKind(sourceId), method: len === 0n && mode !== "whole" ? "HEAD" : "GET", protectedRead: diag === "[protected]", stamp });
     }
     ctrl.abort();
     failFetch(fetchId, `${diag}: ${redactMessage(cause)}`);

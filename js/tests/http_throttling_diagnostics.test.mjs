@@ -12,6 +12,7 @@ import { compileFormula } from "../../dist/host/expr.js";
 import { serveDecoder } from "../host/decode_worker.js";
 import { OriginCooldowns, MAX_ATTEMPTS, parseRetryAfter, rangeReader, responseHeaders } from "../host/fetch_timing.mjs";
 import { RequestAuthError, authorizedFetch, createRequestContext, normalizeHttp } from "../host/request_context.js";
+import { RequestAgent } from "../host/request_broker.js";
 import { RequestHttpError, requestErrorFor } from "../host/redact.js";
 import { RastergeistClient } from "../rastergeist.js";
 import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
@@ -295,6 +296,146 @@ describe("1. transient throttling (unit)", () => {
     const h = rig({ script: [R(206)], cooldowns });
     await assert.rejects(h.run(), (e) => e.code === "unavailable" && e.retryAfterMs === 30000);
     assert.equal(h.calls.length, 0);
+  });
+
+  /** A controlled clock whose sleeps advance it. */
+  const clocked = () => {
+    const c = { t: NOW, sleeps: [] };
+    c.now = () => c.t;
+    c.sleep = async (ms, signal) => { c.sleeps.push(ms); c.t += ms; signal?.throwIfAborted(); };
+    return c;
+  };
+  const RESUME = { kind: "raster", url: "https://a.test/x.tif", method: "GET", mode: "range", range: "bytes=5-9", reason: "resume" };
+
+  test("the initial read and its suffix resume share one retry count and one wait allowance", async () => {
+    const http = normalizeHttp({ maxTransientRetries: 1, maxWaitMs: 1500 }, "r");
+    const c = clocked();
+    const budget = { used: 0, max: MAX_ATTEMPTS };
+    const h = rig({ script: [R(429, { "Retry-After": "1" }), R(206), R(503), R(206)], http, budget,
+      cooldowns: new OriginCooldowns(c.now), now: c.now, sleep: c.sleep });
+    assert.equal((await h.run()).status, 206);
+    assert.deepEqual([c.sleeps, budget.used, budget.transient, budget.waited], [[1000], 2, 1, 1000]);
+    await assert.rejects(h.run({ request: RESUME }), (e) => e.code === "unavailable" && e.status === 503 && e.attempt === 3);
+    assert.equal(h.calls.length, 3, "the initial 429 spent the only retry: the resume's 503 is final");
+    assert.deepEqual(c.sleeps, [1000], "and no further wait");
+
+    // With retries left, the resume still has only the remaining 500 ms of the 1500 ms allowance.
+    const two = normalizeHttp({ maxTransientRetries: 2, maxWaitMs: 1500 }, "r");
+    const c2 = clocked();
+    const b2 = { used: 0, max: MAX_ATTEMPTS };
+    const h2 = rig({ script: [R(429, { "Retry-After": "1" }), R(206), R(503, { "Retry-After": "1" }), R(206)], http: two, budget: b2,
+      now: c2.now, sleep: c2.sleep });
+    assert.equal((await h2.run()).status, 206);
+    await assert.rejects(h2.run({ request: RESUME }), (e) => e.code === "unavailable" && e.retryAfterMs === 1000 && e.attempt === 3);
+    assert.deepEqual([c2.sleeps, h2.calls.length], [[1000], 3], "a 1 s Retry-After exceeds the 500 ms left: fail, never shorten");
+    const c3 = clocked();
+    const h3 = rig({ script: [R(429, { "Retry-After": "1" }), R(206), R(503), R(206)], http: two, budget: { used: 0, max: MAX_ATTEMPTS },
+      now: c3.now, sleep: c3.sleep });
+    await h3.run();
+    assert.equal((await h3.run({ request: RESUME })).status, 206);
+    assert.deepEqual(c3.sleeps, [1000, 250], "the resume's backoff is capped by the shared remaining wait");
+  });
+
+  test("the initial read and its suffix resume share one refresh", async () => {
+    let refreshes = 0;
+    const budget = { used: 0, max: MAX_ATTEMPTS };
+    const h = rig({ secure: true, script: [R(401), R(206), R(401), R(206)], budget, refresh: async () => { refreshes++; return "retry"; } });
+    assert.equal((await h.run()).status, 206);
+    await assert.rejects(h.run({ request: RESUME }), (e) => e.name === "RequestAuthError" && e.status === 401 && e.attempt === 3);
+    assert.deepEqual([refreshes, h.calls.length], [1, 3]);
+  });
+
+  test("an exhausted wait allowance fails instead of spinning zero-delay retries", async () => {
+    const zero = rig({ script: [R(503), R(503), R(206)], http: normalizeHttp({ maxWaitMs: 0 }, "r") });
+    await assert.rejects(zero.run(), (e) => e.code === "unavailable" && e.attempt === 1);
+    assert.deepEqual([zero.calls.length, zero.sleeps], [1, []]);
+    const spent = rig({ script: [R(503, { "Retry-After": "1" }), R(503), R(206)], http: normalizeHttp({ maxWaitMs: 1000 }, "r") });
+    await assert.rejects(spent.run(), (e) => e.code === "unavailable" && e.attempt === 2);
+    assert.deepEqual([spent.calls.length, spent.sleeps], [2, [1000]]);
+    const now = rig({ script: [R(503, { "Retry-After": "0" }), R(206)], http: normalizeHttp({ maxWaitMs: 0 }, "r") });
+    assert.equal((await now.run()).status, 206, "an explicit Retry-After: 0 still retries");
+  });
+
+  test("a sleeping follower rechecks the cooldown after every wake: an extension is waited out or fails fast", async () => {
+    let clock = NOW;
+    const cooldowns = new OriginCooldowns(() => clock);
+    const gates = [], sleeps = [], calls = [];
+    const sleepFn = (ms) => { sleeps.push(ms); return new Promise((resolve) => gates.push(resolve)); };
+    const wake = async (ms) => { clock += ms; gates.splice(0).forEach((open) => open()); await flush(); };
+    const mk = (http) => authorizedFetch({
+      request: { kind: "raster", url: "https://a.test/x", method: "GET", mode: "range" }, secure: false, http, cooldowns,
+      now: () => clock, sleep: sleepFn, fetch: async () => { calls.push(1); return R(206); },
+    });
+    cooldowns.note("https://a.test", NOW + 1000, 429);
+    const follower = mk(POLICY);
+    await flush();
+    assert.deepEqual(sleeps, [1000]);
+    cooldowns.note("https://a.test", NOW + 3000, 503); // another read was throttled meanwhile
+    await wake(1000);
+    assert.deepEqual(sleeps, [1000, 2000], "woke, saw the extension and slept again");
+    assert.equal(calls.length, 0, "never dispatched early");
+    await wake(2000);
+    assert.equal((await follower).status, 206);
+    assert.equal(calls.length, 1);
+
+    cooldowns.note("https://a.test", clock + 1000, 429);
+    const tight = mk(normalizeHttp({ maxWaitMs: 1500 }, "r"));
+    const failed = assert.rejects(tight, (e) => e.code === "rate-limited" && e.status === 429 && e.retryAfterMs === 4000);
+    await flush();
+    assert.deepEqual(sleeps.slice(2), [1000]);
+    cooldowns.note("https://a.test", clock + 5000, 429);
+    await wake(1000);
+    await failed;
+    assert.deepEqual([sleeps.length, calls.length], [3, 1], "the extended deadline exceeds the 500 ms left: fail at once");
+  });
+
+  test("a 429/503 records its cooldown before failing: a Retry-After: 60 or exhausted retries still pause followers", async () => {
+    const c = clocked();
+    const cooldowns = new OriginCooldowns(c.now);
+    const leader = rig({ script: [R(429, { "Retry-After": "60" })], cooldowns, now: c.now, sleep: c.sleep });
+    await assert.rejects(leader.run(), (e) => e.code === "rate-limited" && e.retryAfterMs === 60000);
+    assert.deepEqual(cooldowns.remaining("https://a.test"), { ms: 60000, status: 429 }, "recorded although the leader could not wait");
+    const follower = rig({ script: [R(206)], cooldowns, now: c.now, sleep: c.sleep });
+    await assert.rejects(follower.run(), (e) => e.code === "rate-limited" && e.status === 429 && e.retryAfterMs === 60000);
+    assert.deepEqual([follower.calls.length, c.sleeps], [0, []], "the follower never piles on");
+
+    c.t += 60000;
+    const busy = rig({ script: [R(503), R(503), R(503)], cooldowns, now: c.now, sleep: c.sleep });
+    await assert.rejects(busy.run(), (e) => e.code === "unavailable" && e.attempt === 3);
+    assert.deepEqual(c.sleeps, [125, 250]);
+    assert.deepEqual(cooldowns.remaining("https://a.test"), { ms: 500, status: 503 }, "the final 503's backoff is recorded too");
+  });
+
+  test("one RequestContext shares cooldowns between caller-thread reads and every attached planner", async (t) => {
+    const ctx = createRequestContext({ routes: [
+      { id: "a", origin: "https://a.test", access: "public", http: { maxWaitMs: 1000 } },
+      { id: "b", origin: "https://b.test", access: "public", http: { maxWaitMs: 1000 } },
+    ] });
+    const agents = [];
+    t.after(() => { for (const a of agents) a.close(); return ctx.close(); });
+    const attach = (workerGen) => {
+      const { port } = ctx.openBroker({ workerGen });
+      const agent = new RequestAgent({ scope: ctx.wire(), port, workerGen });
+      agents.push(agent);
+      return agent;
+    };
+    const p1 = attach(1);
+    let calls = 0;
+    const read = ctx.fetcher("parquet-range", async () => { calls++; return R(429, { "Retry-After": "60" }); });
+    await assert.rejects(read("https://a.test/x.parquet", { headers: { Range: "bytes=0-9" } }), (e) => e.network?.code === "rate-limited");
+    await sleep(20);
+    assert.ok(p1.cooldowns.remaining("https://a.test").ms > 59000, "an attached planner hears a caller-thread cooldown");
+    const p2 = attach(2);
+    await sleep(20);
+    assert.ok(p2.cooldowns.remaining("https://a.test").ms > 59000, "a planner attached later starts with it");
+
+    // A planner (or one of its decoders) is throttled: the caller thread and the other planner pause too.
+    p1.serveDecoder({ op: "cooldown", origin: "https://b.test", until: Date.now() + 60000, status: 503 }, () => {}, {});
+    await sleep(20);
+    assert.equal(p2.cooldowns.remaining("https://b.test").status, 503);
+    await assert.rejects(read("https://b.test/y.parquet", { headers: { Range: "bytes=0-9" } }),
+      (e) => e.network?.code === "unavailable" && e.network.retryAfterMs > 59000);
+    assert.equal(calls, 1, "the caller-thread read waited on the planner's cooldown instead of piling on");
   });
 });
 

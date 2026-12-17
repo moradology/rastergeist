@@ -36,10 +36,17 @@ export class RequestAgent {
     this.nextId = 1;
     this.pending = new Map();
     this.refreshes = new Map();
-    // One cooldown per origin of this scope, shared with every decoder lane (`broadcast`).
+    // One cooldown per origin of this scope, shared with every decoder lane (`broadcast`) and,
+    // through the broker, with the caller thread and every other planner of the scope.
     this.cooldowns = new OriginCooldowns();
     this.broadcast = null;
-    this.cooldowns.onNote = (origin, until, status) => this.broadcast?.({ type: "cooldown", origin, until, status });
+    this.cooldowns.onNote = (origin, until, status) => {
+      this.broadcast?.({ type: "cooldown", origin, until, status });
+      if (this.closed || !this.port) return;
+      try {
+        this.port.postMessage({ type: "cooldown", key: { scopeId: this.scopeId, workerGen: this.workerGen }, origin, until, status });
+      } catch {}
+    };
     // Current static headers and credential generation per route (updated by the broker).
     this.state = new Map(this.routes.map((r) => [r.id, {
       headers: r.headers ?? null, gen: r.gen ?? 1, expiresAtMs: r.expiresAtMs ?? null, objectGens: new Map(),
@@ -72,6 +79,15 @@ export class RequestAgent {
     if (!m || typeof m !== "object") return;
     if (m.type === "routeState") {
       this.applyState(m);
+      return;
+    }
+    if (m.type === "cooldown") {
+      // Another reader of this scope was throttled: pause the origin here and in every lane,
+      // without echoing it back to the broker.
+      if (typeof m.origin === "string" && Number.isFinite(m.until) &&
+          this.cooldowns.note(m.origin, m.until, m.status, true)) {
+        this.broadcast?.({ type: "cooldown", origin: m.origin, until: m.until, status: m.status });
+      }
       return;
     }
     const entry = this.pending.get(m.requestId);

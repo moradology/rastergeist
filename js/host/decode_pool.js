@@ -498,7 +498,8 @@ export class DecodePool {
     if (!lane?.ready || rec.epoch !== this.epoch) throw new Error("inactive decode lane");
     for (const table of rec.tables)
       lane.port.postMessage({ type: "tables", epoch: rec.epoch, ...table }, [table.bytes]);
-    const { onHttpGet, ...fetchOptions } = options;
+    // `stamp` (the render this read is for) stays on the planner with the route.
+    const { onHttpGet, stamp, ...fetchOptions } = options;
     const desc = rec.blob.buffer;
     this.routes.set(rec.fetchId, {
       lane,
@@ -507,6 +508,7 @@ export class DecodePool {
       url: fetchOptions.url,
       cursor: new DataView(desc).getBigUint64(24, true),
       onHttpGet,
+      stamp,
       httpCounted: false,
     });
     lane.port.postMessage({ type: "fetch", fetchId: rec.fetchId, epoch: rec.epoch, desc, ...fetchOptions }, [

@@ -196,19 +196,19 @@ class PartitionFile {
       }
       const denied = classifyResponse(response);
       if (denied) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw catalogFailure(denied, { kind: "parquet-range", method: "GET" });
       }
       const expected = `bytes ${start}-${end-1}/${this.byteLength}`;
       if (!(response.status === 206 && response.headers.get("Content-Range") === expected ||
             response.status === 200 && start === 0 && end === this.byteLength)) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw new Error("Unexpected Parquet Content-Range on " + this.label);
       }
       const etag = response.headers.get("ETag"), modified = response.headers.get("Last-Modified");
       const validator = etag && !etag.startsWith("W/") ? etag : modified;
       if (this.validator && this.validator !== etag && this.validator !== modified) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw new Error("Parquet partition validator changed for " + this.label);
       }
       this.validator ??= validator;

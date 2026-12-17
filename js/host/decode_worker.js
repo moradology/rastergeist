@@ -201,8 +201,9 @@ export function serveDecoder(port, env = globalThis) {
     const tees = teeBlocks(b);
     let firstTee = 0, wire = start;
     let started, ticket, headersAt, cause, writer = null, transportSource = "http", diagnostic = null;
-    // One logical read: at most MAX_ATTEMPTS physical attempts across refresh, throttling and resume.
-    const budget = { used: 0, max: MAX_ATTEMPTS };
+    // One logical read: at most MAX_ATTEMPTS physical attempts across refresh, throttling and resume,
+    // with one retry count, wait allowance and refresh shared by the suffix resume.
+    const budget = { used: 0, max: MAX_ATTEMPTS, transient: 0, waited: 0, refreshed: false };
     const http = m.http ?? null;
     let phase = "headers";
     const kind = m.auth?.kind ?? "raster";
@@ -359,7 +360,9 @@ export function serveDecoder(port, env = globalThis) {
           m.measure = false;
           phase = "resume";
           post({ type: "resumeGet", fetchId });
-          return deadline(request(suffix, "resume"), m.headerMs, "headers", diag, expire);
+          // Each physical attempt already carries its own header deadline (`attemptTimeout`):
+          // an outer one would also count the resume's throttle sleeps.
+          return request(suffix, "resume");
         },
         changed: meta => {
           writer?.abort();

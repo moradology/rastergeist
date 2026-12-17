@@ -280,6 +280,16 @@ export class OriginCooldowns {
     if (ms <= 0) { this.entries.delete(origin); return { ms: 0, status: 0 }; }
     return { ms, status: entry.status };
   }
+  /** `[{ origin, until, status }]` of every origin still cooling down (to seed a new peer). */
+  active() {
+    const t = this.now();
+    const out = [];
+    for (const [origin, { until, status }] of this.entries) {
+      if (until > t) out.push({ origin, until, status });
+      else this.entries.delete(origin);
+    }
+    return out;
+  }
   clear() {
     this.entries.clear();
   }
