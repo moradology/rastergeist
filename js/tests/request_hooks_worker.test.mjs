@@ -315,7 +315,7 @@ test("virtual Zarr children are signed independently, same-origin and never redi
       for (let row = 0; row < height; row++) pixels.set(data.subarray(row * width * 4, (row + 1) * width * 4), ((y + row) * 8 + x) * 4);
     } };
     await self.onmessage({ data: { type: "init", canvas: { getContext: (type) => type === "2d" ? c2d : null },
-      scope: ctx.wire(), requestPort: broker.port, workerGen: 1 } });
+      features: ["format-virtual-zarr"], scope: ctx.wire(), requestPort: broker.port, workerGen: 1 } });
     await self.onmessage({ data: { type: "run", inputs: [{ url: "https://tiles.test/data/manifest.json", sourceKind: "kerchunk", selection: "temp" }],
       irBytes: compileFormula("b0", { b0: 0 }), width: 8, height: 8, arenaBytes: 1 << 24, vmin: 0, vmax: 255, rampKind: 0, slowMo: "off" } });
     return { ...(await terminal.promise), signed, wire, pixels };
