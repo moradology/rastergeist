@@ -355,6 +355,7 @@ export function serveDecoder(port, env = globalThis) {
       }
       phase = "body";
       const read = rangeReader(response, headers, ctrl.signal, {
+        strictRange: http?.rangeMode === "strict",
         read: reader => deadline(reader.read(), m.idleMs, "body", diag, expire),
         resume(suffix) {
           m.measure = false;

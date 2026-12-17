@@ -175,3 +175,26 @@ test("MEDIUM-6: protected virtual Zarr children stay out of done.fetchedUrls", {
   assert.ok(done.fetchedUrls.includes("https://tiles.test/data/manifest.json"), "the public manifest is still reported");
   assert.ok(!done.fetchedUrls.some((u) => /\.bin/.test(u)), `protected children leaked: ${done.fetchedUrls}`);
 });
+
+test("MEDIUM-10: a resumed 412 reports a typed source-changed requestError", async (t) => {
+  const ctx = createRequestContext({ routes: [{ id: "tiles", origin: ORIGIN, access: "public" }] });
+  let interruptedOnce = false;
+  const h = await worker(t, { scope: ctx.wire(), serve: (c) => {
+    if (new URL(c.url).pathname !== "/scene-0.tif") return;
+    if (c.headers["if-match"]) return new Response(null, { status: 412 });
+    const [, a, b] = c.headers.range.match(/bytes=(\d+)-(\d+)/);
+    const start = +a, end = Math.min(+b + 1, tiff.length);
+    if (interruptedOnce || end - start < 8) return;
+    interruptedOnce = true;
+    let sent = false;
+    const body = new ReadableStream({ pull(ctl) {
+      if (!sent) { sent = true; ctl.enqueue(tiff.subarray(start, start + 4)); } else ctl.error(new TypeError("network error"));
+    } });
+    return new Response(body, { status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}`, ETag: '"scene"' } });
+  } });
+  await render(h, [`${ORIGIN}/scene-0.tif`]);
+  assert.ok(interruptedOnce, "a read was interrupted");
+  assert.ok(h.calls.some((c) => c.headers["if-match"]), "the suffix resume was sent");
+  const errs = h.events.filter((e) => e.type === "requestError").map((e) => e.error);
+  assert.ok(errs.some((e) => e.code === "source-changed" && e.status === 412 && e.phase === "resume"), JSON.stringify(errs));
+});

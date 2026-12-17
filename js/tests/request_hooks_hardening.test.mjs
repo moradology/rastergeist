@@ -100,3 +100,46 @@ test("MEDIUM-9: a newly admitted decoder lane is seeded with active origin coold
   assert.deepEqual(posted.filter((m) => m.type === "cooldown"), [{ type: "cooldown", origin: ORIGIN, until, status: 503 }]);
   pool.armIdle = () => {};
 });
+
+// ---------------------------------------------------------------------------------------------
+// MEDIUM-10: range resumes keep strict validation and their typed error
+// ---------------------------------------------------------------------------------------------
+
+function interrupted(type = "basic", headers = { "Content-Range": "bytes 0-9/100", ETag: '"v1"' }) {
+  let sent = false;
+  const body = new ReadableStream({
+    pull(c) { if (!sent) { sent = true; c.enqueue(new Uint8Array(4)); } else c.error(new TypeError("network error")); },
+  });
+  return { status: 206, type, headers: new Headers(headers), body };
+}
+
+test("MEDIUM-10: a strict read's resume refuses a CORS-hidden Content-Range as range-invalid, never source-changed", async () => {
+  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.mjs");
+  const response = interrupted();
+  const initial = responseHeaders(response, 7n, 0n, 9n, { strictRange: true });
+  const changed = [];
+  const hidden = { status: 206, type: "cors", headers: new Headers({ ETag: '"v1"' }), body: new ReadableStream() };
+  const read = rangeReader(response, initial, new AbortController().signal, {
+    strictRange: true, read: (r) => r.read(), resume: async () => hidden, changed: (h) => changed.push(h) });
+  await read();
+  await assert.rejects(read(), (e) => e.name === "RequestHttpError" && e.code === "range-invalid" && e.phase === "resume");
+  assert.deepEqual(changed, [], "the engine is never told the source changed");
+});
+
+test("MEDIUM-10: a 412 or changed-ETag resume rejects with source-changed even when the engine notification throws", async () => {
+  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.mjs");
+  for (const resumed of [
+    () => new Response(null, { status: 412 }),
+    () => new Response("x", { status: 206, headers: { "Content-Range": "bytes 4-9/100", ETag: '"v2"', "Content-Length": "6" } }),
+  ]) {
+    const response = interrupted();
+    const initial = responseHeaders(response, 7n, 0n, 9n);
+    let notified = 0;
+    const read = rangeReader(response, initial, new AbortController().signal, {
+      read: (r) => r.read(), resume: async () => resumed(),
+      changed: () => { notified++; throw new Error("validator changed (AbiError)"); } });
+    await read();
+    await assert.rejects(read(), (e) => e.name === "RequestHttpError" && e.code === "source-changed" && e.phase === "resume");
+    assert.equal(notified, 1, "the engine was still notified");
+  }
+});

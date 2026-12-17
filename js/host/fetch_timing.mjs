@@ -158,7 +158,9 @@ function parseResponseHeaders(response, fetchId, start, end, strictRange) {
 
 // Both workers consume a chunk completely before requesting the next one.
 // Keep the original decoder and cursor alive across one conditional suffix GET.
-export function rangeReader(response, initial, signal, { read, resume, changed }) {
+// `strictRange` applies the initial read's range policy to the resume: a suffix 206 whose
+// Content-Range CORS hid is then range-invalid, never a source change.
+export function rangeReader(response, initial, signal, { read, resume, changed, strictRange = false }) {
   let reader = response.body.getReader(), cursor = initial.crStart, retried = false;
   return async () => {
     let part;
@@ -179,10 +181,21 @@ export function rangeReader(response, initial, signal, { read, resume, changed }
         denied.phase = "resume";
         throw denied;
       }
-      const h = responseHeaders(next, initial.fetchId, cursor, initial.crEnd);
+      let h;
+      try {
+        h = responseHeaders(next, initial.fetchId, cursor, initial.crEnd, { strictRange });
+      } catch (error) {
+        try { await next.body?.cancel(); } catch {}
+        error.phase = "resume";
+        error.attempt = 2;
+        throw error;
+      }
       if (h.status === 412 || (h.status === 206 &&
           (h.validator !== initial.validator || h.completeLength !== initial.completeLength))) {
-        changed(h);
+        try { await next.body?.cancel(); } catch {}
+        // Notifying the engine may itself reject the new validator: the typed, classified
+        // error below is what the read reports either way.
+        try { changed(h); } catch {}
         throw new RequestHttpError("source-changed", { status: h.status, phase: "resume", attempt: 2,
           message: "source changed during range resume" });
       }

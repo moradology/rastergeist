@@ -4017,6 +4017,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
     const read = whole ? wholeReader(resp, len, reader =>
       deadline(reader.read(), idleMs, "body", diag, expire)) : rangeReader(resp, headers, ctrl.signal, {
+      strictRange: isVirtual || policy?.rangeMode === "strict",
       read: reader => deadline(reader.read(), idleMs, "body", diag, expire),
       resume(suffix) {
         transfer.measure = false;
