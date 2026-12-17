@@ -857,3 +857,31 @@ test("normalizeMosaic sums real inputs: mixed widths, repeated URLs, custom limi
   assert.throws(() => normalizeMosaic(stack(1025, 1), 5000), /1\.\.1024 scenes/);
   assert.throws(() => checkMosaicCounts([257]), /more than 256/);
 });
+
+test("filtered multiband build replaces band-scaling drops and reports binding-budget", () => {
+  const width = 16; // budget: 4096 / 16 = 256 scenes
+  const items = [];
+  for (let i = 0; i < 260; i++) {
+    const item = wideItem(i, width);
+    item.properties["eo:cloud_cover"] = 10 + i * 0.01;
+    items.push(item);
+  }
+  // Mis-scaled scenes rank inside the top 256 by cloud cover.
+  const bad = [];
+  for (let i = 0; i < 10; i++) {
+    const item = wideItem(1000 + i, width);
+    item.properties["eo:cloud_cover"] = 10.005 + i * 0.01;
+    item.assets.a0["raster:bands"] = [{ scale: 2, offset: 0 }];
+    bad.push(item);
+  }
+  const built = buildRastergeistMosaic([...items, ...bad], {
+    assets: wideAssets(width),
+    filter: { maxCloudCover: 50, dedupeByGridCode: false },
+  });
+  assert.equal(built.mosaic.length, 256);
+  assert.ok(total(built) <= MOSAIC_LIMITS.maxMosaicInputs);
+  assert.ok(built.scenes.every((s) => !s.id.startsWith("W1")));
+  const reasons = (r) => built.excluded.filter((e) => e.reason === r).length;
+  assert.equal(reasons("band-scaling"), 10);
+  assert.equal(reasons("binding-budget"), 4);
+});

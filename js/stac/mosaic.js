@@ -1174,14 +1174,31 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
     const excluded = [];
     // Fixed-width scenes: the engine's total binding ceiling bounds how many scenes fit.
     const sceneCap = mosaicSceneBudget(specs.length, opts.filter?.maxScenes);
+    const area = opts.filter?.coverageBounds3857;
+    const coveragePath = !!opts.filter && opts.filter.dedupeByGridCode !== false &&
+        !!area && area.every(Number.isFinite) && area[2] > area[0] && area[3] > area[1];
     const ordered = opts.filter
-        ? orderStacItems(items, {
-            ...opts.filter,
-            maxScenes: sceneCap,
-            requiredAssets: opts.filter.requiredAssets
-                ? Array.from(new Set([...opts.filter.requiredAssets, ...requiredKeys]))
-                : requiredKeys,
-        }, metaOf, pins, excluded, specs)
+        ? (() => {
+            const run = (maxScenes, sink) => orderStacItems(items, {
+                ...opts.filter,
+                ...(maxScenes !== undefined ? { maxScenes } : {}),
+                requiredAssets: opts.filter.requiredAssets
+                    ? Array.from(new Set([...opts.filter.requiredAssets, ...requiredKeys]))
+                    : requiredKeys,
+            }, metaOf, pins, sink, specs);
+            // Non-coverage paths trim after the missing-asset and band-scaling drops, below.
+            if (!coveragePath)
+                return run(opts.filter.maxScenes, excluded);
+            const picked = run(sceneCap, excluded);
+            const userCap = opts.filter.maxScenes;
+            if (sceneCap < MOSAIC_LIMITS.maxScenes && sceneCap < (userCap ?? Infinity) && picked.length >= sceneCap) {
+                const keep = new Set(picked);
+                for (const item of run(userCap, []))
+                    if (!keep.has(item))
+                        excluded.push({ id: item.id, reason: "binding-budget" });
+            }
+            return picked;
+        })()
         : pins?.size
             ? [...items].sort((a, b) => (pins.get(itemKey(a)) ?? -1) - (pins.get(itemKey(b)) ?? -1))
             : [...items];
@@ -2491,11 +2508,12 @@ export class LazyStacCatalog {
         for (const item of first)
             if (item && !metas.has(item))
                 metas.set(item, this.metaOf(item));
+        const specs = normalizeAssetSpecs(params.gapAssets);
         // An area needing more scenes than one mosaic can hold is not worth filling in.
         const sizes = Array.from(metas.values()).flatMap((m) => m.boundsParts3857.length ? [m.boundsParts3857.reduce((sum, b) => sum + groundAreaKm2(b), 0)] : []);
         const typical = sizes.sort((a, b) => a - b)[sizes.length >> 1];
         if (params.gapCloudCover === undefined && typical !== undefined &&
-            groundAreaKm2(view) > MAX_MOSAIC_SCENES * typical)
+            groundAreaKm2(view) > mosaicSceneBudget(specs.length) * typical)
             return null;
         const grid = sampleGrid(view, GAP_SAMPLES);
         const covered = new Uint8Array(grid.nx * grid.ny);
@@ -2521,7 +2539,6 @@ export class LazyStacCatalog {
         // Count eligible scenes before the display cap, excluding padding from the
         // scaling vote. A cached or searched item need not be drawable.
         const metaOf = (item) => metas.get(item) ?? this.metaOf(item);
-        const specs = normalizeAssetSpecs(params.gapAssets);
         const eligible = [...pool.values()].filter(item => {
             const meta = metaOf(item);
             if (!meta.footprint || meta.vague || !meta.boundsParts3857.some(b => bboxesIntersect(b, view)))

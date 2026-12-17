@@ -1818,7 +1818,6 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
-  cancelSample();
   // With the engine up, reject a mosaic over its live limits before anything (the active run,
   // the replay token) is touched. Before init nothing is active; runQuery re-checks.
   if (limits && msg.type === "nativeMosaic3857") {
@@ -1827,6 +1826,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
       return;
     }
   }
+  cancelSample();
   if (resubmit) self.postMessage({ type: "replayStarted", viewportId: msg.viewportId });
   try {
     msg = prepareRenderPrograms(msg);
