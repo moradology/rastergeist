@@ -1697,6 +1697,30 @@ describe("RequestContext binding", () => {
     assert.throws(() => new RastergeistClient({ requests: {} }), TypeError);
   });
 
+  test("reentrant close() shares one promise, bumps generation once, and waits for teardown", async () => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const ctx = createRequestContext();
+    const gen0 = ctx.wire().generation;
+    let reentrant;
+    let releaseTeardown;
+    let teardownDone = false;
+    ctx.signal.addEventListener("abort", () => { reentrant = ctx.close(); });
+    ctx.onClose(() => new Promise((resolve) => {
+      releaseTeardown = () => { teardownDone = true; resolve(); };
+    }));
+    const outer = ctx.close();
+    assert.equal(reentrant, outer, "reentrant call returns the same promise");
+    assert.equal(ctx.close(), outer);
+    assert.equal(ctx.wire().generation, gen0 + 1, "generation increments once");
+    let settled = false;
+    outer.then(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(settled, false, "close() waits for async teardown");
+    releaseTeardown();
+    await outer;
+    assert.ok(teardownDone);
+  });
+
   test("header packs installed through a scoped client carry its scope id", async () => {
     const { createRequestContext } = await import("../rastergeist.js");
     const requests = createRequestContext();

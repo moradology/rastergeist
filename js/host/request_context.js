@@ -194,13 +194,19 @@ export function createRequestContext(options = {}) {
       if (closing) return closing;
       closed = true;
       generation++;
-      controller.abort(new RequestContextClosedError());
+      // Publish the shared promise before running any user code so reentrant close() calls
+      // (e.g. from an abort listener or teardown) return it instead of re-entering teardown.
+      let finish;
+      closing = new Promise((resolve) => { finish = resolve; });
       const results = [];
+      try {
+        controller.abort(new RequestContextClosedError());
+      } catch (error) { results.push(Promise.reject(error)); }
       for (const fn of [...closers]) {
         try { results.push(fn()); } catch (error) { results.push(Promise.reject(error)); }
       }
       closers.clear();
-      closing = Promise.allSettled(results).then(() => undefined);
+      Promise.allSettled(results).then(() => finish());
       return closing;
     },
     toJSON() { return { scopeId, closed }; },
