@@ -124,3 +124,54 @@ test("MEDIUM-11: a protected HTTP 500 statusText never reaches the terminal work
   assert.ok(h.count("error") + h.count("requestError") > 0, "the failure is reported");
   assert.ok(!wire.includes(SECRET), "no raw statusText or body in any worker message");
 });
+
+test("MEDIUM-6: protected virtual Zarr children stay out of done.fetchedUrls", { skip: !process.env.RG_VIRTUAL_WASM, timeout: 20000 }, async (t) => {
+  const bytes = await readFile(process.env.RG_VIRTUAL_WASM);
+  const chunk = (b) => {
+    const buf = Buffer.alloc(48);
+    buf.set([2, 1, 2, 2, 32, 0, 0, 0, 32, 0, 0, 0, 48]);
+    for (let i = 0; i < 16; i++) buf.writeUInt16LE(b + i, 16 + 2 * i);
+    return buf;
+  };
+  const manifest = JSON.stringify({ version: 1, refs: {
+    ".zgroup": '{"zarr_format":2}',
+    "temp/.zarray": JSON.stringify({ zarr_format: 2, shape: [8, 8], chunks: [4, 4], dtype: "<u2", order: "C", filters: null,
+      compressor: { id: "blosc", cname: "lz4", clevel: 5, shuffle: 1 }, fill_value: 201 }),
+    "temp/.zattrs": '{"_ARRAY_DIMENSIONS":["y","x"]}',
+    "temp/0.0": ["a.bin", 128, 48],
+    "temp/0.1": ["b.bin"],
+  } });
+  // A public Kerchunk manifest whose resolved children a protected `kinds: ["child"]` route owns.
+  const ctx = createRequestContext({ routes: [{ id: "kids", origin: "https://tiles.test", pathPrefix: "/data", kinds: ["child"],
+    transformRequest: (r) => ({ url: `${r.url}${r.url.includes("?") ? "&" : "?"}sig=${SECRET}` }) }] });
+  const broker = ctx.openBroker({ workerGen: 1 });
+  const terminal = Promise.withResolvers();
+  const self = { location: new URL("https://tiles.test/worker.js"), postMessage(msg) {
+    if (msg.type === "error") terminal.resolve({ error: msg.message });
+    if (msg.type === "done") terminal.resolve({ done: msg });
+  } };
+  globalThis.self = self;
+  globalThis.ImageData = class { constructor(data, w, h) { Object.assign(this, { data, width: w, height: h }); } };
+  globalThis.requestAnimationFrame = (f) => setImmediate(() => f(performance.now()));
+  t.after(() => { delete globalThis.self; delete globalThis.ImageData; delete globalThis.requestAnimationFrame; broker.close(); });
+  const wire = [];
+  t.mock.method(globalThis, "fetch", async (href) => {
+    const u = new URL(String(href));
+    if (u.pathname.endsWith(".wasm")) return new Response(bytes, { headers: { "Content-Type": "application/wasm" } });
+    wire.push(u.pathname);
+    if (u.pathname === "/data/manifest.json") return new Response(manifest, { headers: { ETag: '"m"' } });
+    if (u.pathname.endsWith("/a.bin")) return new Response(chunk(10), { status: 206, headers: { "Content-Range": "bytes 128-175/192", ETag: '"a"' } });
+    return new Response(chunk(50), { headers: { ETag: '"b"' } });
+  });
+  await import(`../host/worker.js?vz_telemetry_${Math.random()}`);
+  const c2d = { fillRect() {}, putImageData() {} };
+  await self.onmessage({ data: { type: "init", canvas: { getContext: (type) => type === "2d" ? c2d : null },
+    scope: ctx.wire(), requestPort: broker.port, workerGen: 1 } });
+  await self.onmessage({ data: { type: "run", inputs: [{ url: "https://tiles.test/data/manifest.json", sourceKind: "kerchunk", selection: "temp" }],
+    irBytes: compileFormula("b0", { b0: 0 }), width: 8, height: 8, arenaBytes: 1 << 24, vmin: 0, vmax: 255, rampKind: 0, slowMo: "off" } });
+  const { done, error } = await terminal.promise;
+  assert.ok(done, error);
+  assert.ok(wire.includes("/data/a.bin") && wire.includes("/data/b.bin"), "the children were read");
+  assert.ok(done.fetchedUrls.includes("https://tiles.test/data/manifest.json"), "the public manifest is still reported");
+  assert.ok(!done.fetchedUrls.some((u) => /\.bin/.test(u)), `protected children leaked: ${done.fetchedUrls}`);
+});
