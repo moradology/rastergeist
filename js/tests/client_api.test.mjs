@@ -1098,19 +1098,30 @@ describe("failed init", () => {
     assert.equal(client.disposed, true);
   });
 
-  test("a canvas whose control cannot be transferred rejects before any worker is created", async () => {
+  test("a canvas whose control cannot be transferred rejects and terminates the spawned worker", async () => {
     let factories = 0;
-    const client = new RastergeistClient({ workerFactory: () => { factories++; return new MockWorker(null); } });
+    const spawned = [];
+    const client = new RastergeistClient({ workerFactory: () => { factories++; const w = new MockWorker(null); spawned.push(w); return w; } });
     const canvas = { transferControlToOffscreen() { throw new DOMException("Cannot transfer control from a canvas that has a rendering context.", "InvalidStateError"); } };
     const err = await client.init(canvas).then(() => null, (e) => e);
     assert.equal(err?.code, STARTUP_ERROR.CANVAS_TRANSFER);
     assert.equal(err.cause?.name, "InvalidStateError");
-    assert.equal(factories, 0);
+    assert.equal(factories, 1);
+    assert.equal(spawned[0].terminated, true, "the worker spawned before the transfer is terminated");
+    assert.equal(spawned[0].posted.length, 0);
     assert.equal(client.failed, false, "nothing started: init may be retried with another canvas");
     const { client: c2, worker } = makeClient();
     await assert.rejects(c2.init(null), TypeError);
     await assert.rejects(c2.init("canvas"), TypeError);
     assert.equal(worker.posted.length, 0);
+  });
+
+  test("a worker that fails to spawn leaves the canvas attached", async () => {
+    const client = new RastergeistClient({ workerFactory: () => { throw new Error("worker blocked by CSP"); } });
+    const canvas = new MockHtmlCanvas();
+    await assert.rejects(client.init(canvas), /worker blocked by CSP/);
+    assert.equal(canvas.transfers, 0, "canvas control is never transferred when the worker cannot start");
+    assert.equal(client.failed, false);
   });
 
   test("a classified worker startup error rejects init with its stable code", async () => {
@@ -1844,6 +1855,30 @@ describe("RequestContext binding", () => {
     client.installHeaderPack(new Uint8Array(8));
     assert.equal(worker.last("installHeaderPack").scopeId, requests.scopeId);
   });
+
+  test("a header pack read under scope A never installs through scope B's client", async () => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    const { RastergeistLayer } = await import("../maplibre/rastergeist-layer.js");
+    const scopeA = createRequestContext();
+    const scopeB = createRequestContext();
+    const { client, worker } = await readyClient({ requests: scopeB });
+    // HeaderPackClient({ requests: scopeA, install: client.installHeaderPack.bind(client) })
+    // passes scope A as the third argument.
+    const install = client.installHeaderPack.bind(client);
+    const before = worker.posted.filter((m) => m.type === "installHeaderPack").length;
+    assert.throws(() => install(new Uint8Array(8), "verified", { scopeId: scopeA.scopeId }), /another access scope/);
+    assert.throws(() => install(new Uint8Array(8), "verified", { scopeId: undefined }), /another access scope/);
+    assert.equal(worker.posted.filter((m) => m.type === "installHeaderPack").length, before, "nothing posted");
+    install(new Uint8Array(8), "verified", { scopeId: scopeB.scopeId });
+    assert.equal(worker.last("installHeaderPack").scopeId, scopeB.scopeId);
+    // The MapLibre layer frontend applies the same check.
+    const posted = [];
+    const layer = { _requests: scopeB, _post: (m) => posted.push(m) };
+    assert.throws(() => RastergeistLayer.prototype.installHeaderPack.call(layer, new Uint8Array(8), "verified", { scopeId: scopeA.scopeId }), /another access scope/);
+    assert.equal(posted.length, 0);
+    RastergeistLayer.prototype.installHeaderPack.call(layer, new Uint8Array(8), "verified", { scopeId: scopeB.scopeId });
+    assert.equal(posted[0].scopeId, scopeB.scopeId);
+  });
 });
 
 describe("share-link redaction", () => {
@@ -1870,6 +1905,20 @@ describe("share-link redaction", () => {
     assert.equal(isUnshareableUrl(cog[1]), true);
     assert.equal(isUnshareableUrl(cog[4], requests), true);
     assert.equal(redactUrl(`https://u:p@h.example/p/q.tif?sig=${SENTINEL}#f`), "https://h.example/p/q.tif");
+  });
+
+  test("signed relative and protocol-relative scene URLs never serialize", async () => {
+    const { createRequestContext } = await import("../rastergeist.js");
+    for (const scene of [`/data/a.tif?sig=${SENTINEL}`, `//test.invalid/data/a.tif?sig=${SENTINEL}`, `data/a.tif?X-Amz-Signature=${SENTINEL}`]) {
+      const hash = formatHashState({ scene, mode: "patches" });
+      assert.ok(!hash.includes(SENTINEL), hash);
+      assert.equal(parseHashState(hash).scene, null);
+    }
+    const requests = createRequestContext({ routes: [{ id: "p", match: "https://test.invalid/" }] });
+    assert.equal(parseHashState(formatHashState({ scene: "//test.invalid/data/a.tif" }, { requests })).scene, null,
+      "protocol-relative references resolve before route protection");
+    assert.equal(parseHashState(formatHashState({ scene: "s2-sf" })).scene, "s2-sf");
+    assert.equal(parseHashState(formatHashState({ scene: "/data/a.tif?v=2" })).scene, "/data/a.tif?v=2");
   });
 });
 

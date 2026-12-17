@@ -1229,10 +1229,19 @@ export class RastergeistLayer {
     this._waiters.clear();
   }
 
-  /** Install an explicitly configured page before submitting its scenes. */
-  installHeaderPack(bytes, trust = "verified") {
-    return this._post({ type: "installHeaderPack", bytes, trust,
-      ...(this._requests ? { scopeId: this._requests.scopeId } : {}) });
+  /**
+   * Install an explicitly configured page before submitting its scenes. `originatingScope`
+   * (`{ scopeId }`, passed by `HeaderPackClient`) names the access scope the page was read
+   * under; a page read under another scope is rejected and never posted.
+   */
+  installHeaderPack(bytes, trust = "verified", originatingScope) {
+    const own = this._requests ? this._requests.scopeId : null;
+    const origin = originatingScope?.scopeId ?? null;
+    if (originatingScope !== undefined && origin !== own) {
+      throw new Error("Header pack belongs to another access scope");
+    }
+    const scopeId = origin ?? own;
+    return this._post({ type: "installHeaderPack", bytes, trust, ...(scopeId != null ? { scopeId } : {}) });
   }
 
   attachBlockStats(source, bytes, revision) {
