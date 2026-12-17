@@ -834,9 +834,9 @@ export class RastergeistLayer {
         try {
           map.addLayer(this, beforeId && map.getLayer?.(beforeId) ? beforeId : undefined);
           this._t.contextRestores++;
-    this._analyticsFails = 0;
+          this._analyticsFails = 0;
         } catch (error) {
-          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error, fatal: false });
+          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error, fatal: true });
         }
       };
       tryAdd();

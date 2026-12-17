@@ -18,7 +18,7 @@ import { RastergeistClient, lonLatTo3857, viewportBounds, type RenderOptions } f
 
 const client = new RastergeistClient({ prefetch: "off" });   // options go to the constructor...
 client.on("firstPaint", (m) => console.log("first pixels", m.firstPaintMs, "ms"));
-client.on("done", (m) => console.log(m.stats.httpBlockFetches, "GETs"));
+client.on("done", (m) => console.log(m.httpGets, "GETs"));
 client.on("error", (m) => console.error(m.message));
 await client.init(canvas, { analysis: true });                // ...the canvas goes to init()
 
@@ -73,11 +73,12 @@ const fc = await searchStac("https://earth-search.aws.element84.com/v1/search",
   { collections: ["sentinel-2-l2a"], bbox: [-120.3, 38.8, -119.8, 39.3], datetime: "2024-06-01/2024-09-01", limit: 100 });
 const items = filterAndOrderStacItems(fc.features, { maxCloudCover: 20, sortBy: "cloud" });
 const built = buildRastergeistMosaic(items, { assets: ["red", "nir"] });
-if (built.mosaic.length === 0) return;             // empty results: nothing to render
-client.render({
-  mosaic: built.mosaic, formula: "(nir - red) / (nir + red)", env: built.formulaEnv,
-  bounds: built.bounds3857, width: 800, height: 600, ramp: "viridis", vmin: -1, vmax: 1,
-});
+if (built.mosaic.length > 0) {                     // empty results: nothing to render
+  client.render({
+    mosaic: built.mosaic, formula: "(nir - red) / (nir + red)", env: built.formulaEnv,
+    bounds: built.bounds3857, width: 800, height: 600, ramp: "viridis", vmin: -1, vmax: 1,
+  });
+}
 ```
 
 - **Painter order.** `mosaic`/`scenes` are bottom first and index-aligned; the last scene is on top. A scene's nodata
@@ -101,8 +102,8 @@ Pass `{ analysis: true }` to `init()` to load the analysis WASM (check `client.s
 const inputs = [{ url: "https://example.com/dem.tif" }];
 const stats = await client.zonalStats({ inputs, geometryCrs: "EPSG:4326",
   geometry: { type: "Polygon", coordinates: [[[13, 78], [14, 78], [14, 79], [13, 78]]] } });
-const lines = await client.contours({ inputs, levels: [100, 200], bounds, width: 256, height: 256 });            // GeoJSON
-const tile  = await client.contours({ inputs, levels: [100], bounds, width: 256, height: 256, output: "mvt" }); // Uint8Array
+const lines = await client.contours({ inputs, levels: [100, 200], bounds: [0, 0, 1000, 1000], width: 256, height: 256 });            // GeoJSON
+const tile  = await client.contours({ inputs, levels: [100], bounds: [0, 0, 1000, 1000], width: 256, height: 256, output: "mvt" }); // Uint8Array
 ```
 
 Focal/terrain stencils (`focalMean`, `slope`, …) are formula functions or `ExprBuilder` methods and need a
@@ -137,7 +138,7 @@ inputs: [{ url: "https://example.com/store", sourceKind: "icechunk", selection: 
 | `new RastergeistClient(opts)` | `prefetch: "off"`, `diskCache: "off"`, `diskCacheBytes` 256 MiB, `pagedNative: true` | client |
 | `client.init(canvas, { analysis, diskCache, pagedNative, gpuExpr, testHooks })` | canvas is `HTMLCanvasElement \| OffscreenCanvas` | `Promise<{ renderer }>` |
 | `render / requestRender / scheduleRender` | `RenderOptions`; `scheduleRender` takes options or a factory + delay | `boolean / RenderResult / Promise<RenderResult>` |
-| `setStyle / autoStretch / setMeshOverlay` | `StyleOptions` | merged style / `null` / `boolean` |
+| `setStyle / autoStretch / setMeshOverlay` | `StyleOptions` | merged style / `NormalizedStyle \| null` / `boolean` |
 | `inspect(x, y)` / `inspectPixelPoint(u, v)` / `inspectSeries` | EPSG:3857 / pixel-edge / series | `Promise<InspectResult \| null>` / `SeriesResult` |
 | `zonalStats / contours / isobands / polygonize` | `output: "geojson"` default, `"mvt"` optional | `ZonalStats` / collections or `Uint8Array` |
 | `cancel({ clear })`, `dispose()` | | `boolean`, `void` |

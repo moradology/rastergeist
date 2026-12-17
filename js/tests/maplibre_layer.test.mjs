@@ -1315,6 +1315,22 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     assert.equal(h.worker.posted.length, posted);
   });
 
+  test("a failed re-add after context restore is reported fatal (nothing retries)", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.layer.onRemove(h.map, h.gl);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    h.map.addLayer = () => { throw new Error("style gone"); };
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const e = errors.find((x) => /Re-adding after context restore failed/.test(x.message));
+    assert.ok(e, "re-add failure is reported");
+    assert.equal(e.fatal, true);
+  });
+
   test("webglcontextlost posts relaySuspend; setSource while lost waits for the restore", (t) => {
     const h = setup(t);
     h.layer.render(h.gl, h.cam.matrix);
