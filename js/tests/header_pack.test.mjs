@@ -364,6 +364,50 @@ test("concurrent cold reads coalesce to 1 prefix GET, 1 page GET, and 1 install"
   assert.equal(installs, 1);
 });
 
+test("fetched pages stay within a byte budget, least recently used first out", async () => {
+  const {reads, fetchImpl} = store();
+  const client = new HeaderPackClient("pack", {fetchImpl, revision: '"v1"'});
+  client._pageBudget = 160; // two of the three 80-byte pages
+  const area = [[-1, -1, 1, 1], [176, -2, 179, 2], [174.2, -2, 174.8, 2]]; // pages 0, 1 and 2
+  const at = area.map(() => 0);
+  const read = async (i, session) => {
+    // Page 2 is historical, so `datetime` keeps it out of page 1's area.
+    await client.read(area[i], {session, datetime: i === 2 ? undefined : datetime, install: () => { at[i]++; }});
+    const held = [...client.pageCache.values()].reduce((n, page) => n + page.byteLength, 0);
+    assert.ok(held <= 160, `${held} bytes retained`);
+  };
+  await read(0, "a");
+  await read(2, "a");
+  await read(0, "b"); // a second session is served from the cache and refreshes page 0
+  assert.equal(reads.length, 3); // the directory and two pages
+  await read(1, "a");
+  assert.deepEqual([...client.pageCache.keys()].map(k => k.split(":").at(-1)), ["0", "1"]);
+  await read(0, "c");
+  assert.equal(reads.length, 4);
+  assert.deepEqual(at, [3, 1, 1]);
+
+  // Dropping every page, on request or for a changed revision, returns the whole budget.
+  const refill = async (session) => {
+    await read(0, session);
+    await read(1, session);
+    assert.equal(client.pageCache.size, 2);
+    assert.equal(client._pageBytes, 160);
+  };
+  client.invalidate();
+  assert.equal(client._pageBytes, 0);
+  await refill("d");
+  client._cachedRev = "an older revision";
+  client._directoryCache.clear();
+  await refill("e");
+
+  // A page larger than the whole budget is installed but not retained.
+  client.invalidate();
+  client._pageBudget = 79;
+  await read(0, "a");
+  assert.equal(at[0], 6);
+  assert.equal(client.pageCache.size, 0);
+});
+
 test("#14: invalidation during directory load does not populate new generation pageCache or install", async () => {
   const bytes = directory();
   let releasePrefix;
