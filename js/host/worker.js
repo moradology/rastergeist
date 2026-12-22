@@ -18,6 +18,7 @@ import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js"
 import { ReaderPriority, requesterPays, cameraGrid } from "./prefetch.js";
 import { FrameClock, LABEL_PERIOD_MS, IDLE_MS } from "./frame_clock.js";
 import { Patches } from "./patches.js";
+import { Submission } from "./submission.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
 import { ABI_VERSION, Abi, AbiError, POLL } from "./abi.js";
@@ -459,18 +460,9 @@ function setRenderer(next) {
   if (next && !relay) next.fixedChanged = syncFixedGpuBytes;
   rendererMode = next === null ? "none" : relay ? "relay" : "local";
 }
-// What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
-// re-submits: an immutable `{ msg, epoch, kind, phase, planned }`. `epoch` numbers the host's
-// submit (a replay or a restyle keeps it); `planned` snapshots `{ kind, bilinear, lutOpaque }` at
-// the moment Rust plans the query so `needsReplan` compares against the planned state idempotently.
-// A submit is a two-phase commit:
-//   "prepared"  recorded, not yet accepted by the engine (also a submit deferred while hidden,
-//               lost or relay-suspended: the replay that resumes it is its first attempt);
-//   "accepted"  `abi.submit` returned its qid (`commitSubmit`), which is also the only point a
-//               submit un-blanks a cleared frame.
-// A submit that throws before its qid is rolled back to `null` (`rollbackSubmit`): a rejected
-// query is never replayed by a tab show, context restore or relay resync, and never un-blanks.
-let replayToken = null;
+// The host's latest submit and its pending re-plan (submission.js): the only record of what a
+// replay re-submits.
+const submission = new Submission(queryKind);
 // The latest completed render, `{ qid, viewportId, sketch }`: set by its `done`, cleared when the
 // next render is accepted. It outlives `current`, which a probe or a point series replaces, so a
 // restyle can still re-bin the displayed render's sketch afterwards.
@@ -488,7 +480,7 @@ function cancelSample() {
 // Called only after presentation of the committed mosaic. A CSS-only gesture
 // can cancel this even before the worker receives its next camera.
 function scheduleSample(render) {
-  if (!render?.grid || render.sketch || sampleJob || replayToken?.phase !== "accepted" ||
+  if (!render?.grid || render.sketch || sampleJob || submission.token?.phase !== "accepted" ||
       render.viewportId === cancelledSampleId ||
       !curBounds.every((v, i) => v === render.grid.bounds[i])) return;
   const controller = new AbortController();
@@ -499,9 +491,9 @@ function scheduleSample(render) {
       const { bounds, width, height } = render.grid;
       const [w, h] = render.grid.bytes ? [width, height] : sampleSize(width, height, native.byteCap - native.gpuBytes);
       const bytes = render.grid.bytes ?? await readGrid(native, bounds, w, h, signal);
-      if (signal.aborted || lastRender !== render || !replayToken) return;
+      if (signal.aborted || lastRender !== render || !submission.token) return;
       if (!bytes) throw Error("Viewport sample unavailable");
-      const { values, sketch } = summarizeGrid(bytes, w, h, replayToken.msg);
+      const { values, sketch } = summarizeGrid(bytes, w, h, submission.token.msg);
       render.values = values;
       render.sketch = sketch;
       self.postMessage({ type: "viewportSample", viewportId: render.viewportId, qid: render.qid, sketch, rampColors });
@@ -515,37 +507,17 @@ function scheduleSample(render) {
     }
   }, 100);
 }
-let submitEpoch = 0;
-let replanTimer = null;
-function clearReplanTimer() {
-  if (replanTimer !== null) {
-    clearTimeout(replanTimer);
-    replanTimer = null;
-  }
-}
-function amendReplay(patch) {
-  if (replayToken) {
-    const msg = { ...replayToken.msg, ...patch };
-    replayToken = Object.freeze({ ...replayToken, msg, kind: queryKind(msg) });
-  }
-}
 // Run `fn` on a later macrotask: never start a run (and its synchronous first pump) inside the
 // pump of the run it replaces.
 const macrotask = (fn) => setTimeout(fn, 0);
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
-// Phase two of a render submit: the engine accepted it as `qid`.
+// Phase two of a render submit: the engine accepted it as `qid`. This is the only point a submit
+// un-blanks a cleared frame; one that throws first is rejected and leaves the display as it was.
 function commitSubmit(qid, planned) {
   submittedQid = qid;
   lastRender = null;
   frameCleared = false;
-  if (replayToken) replayToken = Object.freeze({ ...replayToken, phase: "accepted", planned });
-}
-// A submit of token `epoch` threw before the engine accepted it: forget it, unless the host has
-// submitted since. `frameCleared` and the display are left exactly as they were.
-function rollbackSubmit(epoch) {
-  if (replayToken?.epoch !== epoch) return;
-  clearReplanTimer();
-  replayToken = null;
+  submission.accept(planned);
 }
 let rampColors = [];
 // Surface lifecycle. `surface` is exactly one of:
@@ -573,7 +545,7 @@ function transition(next) {
 }
 function hiddenOver(under) {
   // `replay` stays the single record of what to replay: a submit or cancel while hidden updates it.
-  return { name: "hidden", under, get resumeQuery() { return replayToken?.msg ?? null; } };
+  return { name: "hidden", under, get resumeQuery() { return submission.token?.msg ?? null; } };
 }
 // The context's state, whether or not the page is visible.
 function contextOf() {
@@ -1677,7 +1649,7 @@ function exactAt(x, y, pixel = false) {
   const r = hit.values;
   const rgb = hit.rgb;
   const packed = r[9];
-  const mosaic = replayToken?.msg.type === "nativeMosaic3857";
+  const mosaic = submission.token?.msg.type === "nativeMosaic3857";
   return {
     ...(mosaic && hit.scene !== 0xffffffff ? { scene: hit.scene } : {}),
     kind: rgb ? "rgb" : "scalar",
@@ -1699,7 +1671,7 @@ function inspectAt(x, y, pixel = false) {
   // frame (background or coarse preview), none mid-install (nothing is drawn then), and none
   // while the renderer holds tiles newer than the last frame (`display.inspectable`): the
   // screen would show older values than the lookup reads. The engine's exact readout answers.
-  const gpu = !replayToken?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
+  const gpu = !submission.token?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
     display.inspectable && Boolean(native.isPixelGrid) === pixel ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
   return { gpu, exact: gpu?.fallback || native?.overview ? null : exactAt(x, y, pixel) };
@@ -1778,7 +1750,7 @@ async function probe(msg) {
   try {
     if (!wasm) await ensureWasm();
     if (contextOf().name !== "active") throw Error("WebGL context lost");
-    const previous = replayToken?.msg;
+    const previous = submission.token?.msg;
     const scenes = msg.scenes ?? previous?.scenes ?? (previous?.inputs || previous?.sources ?
       [{inputs: previous.inputs ?? previous.sources.map(url => ({url}))}] : null);
     if (series && !scenes) throw Error("No active stack; supply scenes for a series");
@@ -1876,7 +1848,7 @@ async function probe(msg) {
 }
 
 function analyze(msg) {
-  clearReplanTimer();
+  submission.cancelReplan();
   const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message: redactMessage(message)});
   try {
     if (msg.operation === "zonal") {
@@ -2023,27 +1995,21 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   } catch (err) {
     // Never replay an older source or pair it with the rejected expression.
     retire("abort");
-    clearReplanTimer();
-    replayToken = null;
+    submission.forget();
     submittedQid = 0;
     self.postMessage({ type: "error", message: redactMessage(err.message), qid: 0, viewportId: msg.viewportId });
     return;
   }
-  const kind = queryKind(msg);
   // Phase one: record the submit. It is accepted (`commitSubmit`) only once `abi.submit`
   // returns its qid in runQuery(), and rolled back if anything throws before that.
-  if (resubmit && replayToken) {
-    // A replay of the current submit keeps its epoch (and its token, if nothing changed).
-    if (replayToken.msg !== msg || replayToken.kind !== kind) {
-      replayToken = Object.freeze({ ...replayToken, msg, kind });
-    }
+  if (resubmit && submission.token) {
+    submission.resubmit(msg);
   } else {
-    clearReplanTimer();
     movedCamera = null;
-    replayToken = Object.freeze({ msg, epoch: ++submitEpoch, kind, phase: "prepared", planned: null });
+    submission.prepare(msg);
   }
-  const { epoch: submitted } = replayToken;
-  const stale = (gen) => replayToken?.epoch !== submitted || gen !== generation || relay?.suspended;
+  const { epoch: submitted } = submission.token;
+  const stale = (gen) => submission.token?.epoch !== submitted || gen !== generation || relay?.suspended;
   const context = contextOf();
   if (context.name === "failed") {
     // A successful restore replays `replay`, so nothing else is left to do here.
@@ -2057,7 +2023,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   try {
     if (!wasm) await ensureWasm();
     if (stale(epoch)) return;
-    const query = replayToken.msg;
+    const query = submission.token.msg;
     if (NATIVE_TYPES.includes(query.type) && (capabilities.reason || !pagedActive())) {
       fallback(query, capabilities.reason ?? capabilities.pagedReason ?? "GPU page pool disabled", { camera, scope: "device" });
     } else {
@@ -2068,7 +2034,7 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   } catch (err) {
     if (stale(epoch)) return;
     retire("abort");
-    rollbackSubmit(submitted);
+    submission.reject(submitted);
     self.postMessage({ type: "error", message: redactMessage(err.message), qid: 0, viewportId: msg.viewportId });
   }
 }
@@ -2139,8 +2105,8 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget, scope = "q
   // native. It may carry a newer style than `msg`.
   const patchQuery = { type: "viewport3857", slowMo: "off" };
   if (msg.slowMo && msg.slowMo !== "off") patchQuery.suspendPrefetch = true;
-  const next = { ...(replayToken?.msg ?? msg), ...patchQuery };
-  amendReplay(patchQuery);
+  const next = { ...(submission.token?.msg ?? msg), ...patchQuery };
+  submission.amend(patchQuery);
   self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId, scope });
   self.postMessage({ type: "fallback", reason, ...stamp });
   runQuery(next);
@@ -2202,7 +2168,7 @@ function restoreContext(restoring) {
     if (!gl) throw Error("Restored WebGL2 context unavailable");
     setContext(ACTIVE);
     reportReady("restored");
-    if (replayToken) void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+    if (submission.token) void submit(submission.token.msg, { camera: replayCamera(), resubmit: true });
     else if (frameCleared) requestDraw();
   } catch (error) {
     if (glProg) gl?.deleteProgram(glProg);
@@ -2339,7 +2305,7 @@ self.onmessage = async (ev) => {
     // The host terminates the worker tree next; until then nothing may run or persist.
     if (msg.scopeId !== scope.scopeId) return;
     scope = { ...scope, generation: Infinity, closed: true };
-    replayToken = null;
+    submission.closeScope();
     retire("abort");
     byteCache.closeScope?.(msg.scopeId);
     decodePool?.closeScope?.(msg.scopeId);
@@ -2431,7 +2397,7 @@ self.onmessage = async (ev) => {
     // End the run before clearing: its pump must not upload into the emptied mirror, and
     // settling finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
     // `resubmit: false` when the host follows up with its own (new-source) query.
-    const replays = msg.resubmit !== false && replayToken && surface.name === "active";
+    const replays = msg.resubmit !== false && submission.token && surface.name === "active";
     if (msg.resubmit === false) retire("abort");
     // The resync replays the render (below, or once the surface is active again): the
     // superseded run's style is the replay's to apply. With no replay to make way for, a
@@ -2442,7 +2408,7 @@ self.onmessage = async (ev) => {
     // A restored context can come back on another adapter: the host re-probes its limits.
     if (msg.capabilities) {
       capabilities = normalizeRelayCapabilities(msg.capabilities, capabilities);
-      byteCap = Math.min(replayToken?.msg?.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
+      byteCap = Math.min(submission.token?.msg?.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
       if (native) native.byteCap = byteCap;
     }
     relay.ops = [];
@@ -2455,7 +2421,7 @@ self.onmessage = async (ev) => {
       native.rampKind = undefined;
     }
     if (replays) {
-      await submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+      await submit(submission.token.msg, { camera: replayCamera(), resubmit: true });
     }
     return;
   }
@@ -2549,8 +2515,7 @@ self.onmessage = async (ev) => {
     cancelSample();
     // Retire first: an unfinished filter upgrade restores the host's latest style as it ends.
     retire("abort");
-    clearReplanTimer();
-    replayToken = null;
+    submission.forget();
     if (msg.clear) {
       // Blank the display and labels but keep resident tiles: the next
       // render of the same area is still warm (no refetch, no reupload).
@@ -2596,14 +2561,14 @@ self.onmessage = async (ev) => {
     // Always answered. `applied` means the retained query now carries this style (drawn now, or
     // on its next resubmission); false means there is no native query to restyle.
     const reply = (applied, extra) => self.postMessage({ type: "nativeStyled", applied, seq: msg.seq,
-      qid: submittedQid, viewportId: replayToken?.msg.viewportId, ...extra });
-    if (!NATIVE_TYPES.includes(replayToken?.msg.type)) return reply(false);
+      qid: submittedQid, viewportId: submission.token?.msg.viewportId, ...extra });
+    if (!NATIVE_TYPES.includes(submission.token?.msg.type)) return reply(false);
     const patch = {
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes") ? { paletteBytes: null } : null),
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete") ? { discrete: null } : null),
       ...msg.style,
     };
-    const candidate = { ...replayToken.msg, ...patch };
+    const candidate = { ...submission.token.msg, ...patch };
     let resolved;
     try {
       resolved = resolveStyle(candidate);
@@ -2611,11 +2576,11 @@ self.onmessage = async (ev) => {
       reply(false);
       throw error;
     }
-    amendReplay(patch);
+    submission.amend(patch);
     const overview = native?.overview ?? native?.publishedOverview;
     if (overview && !canRestyleOverview(overview.signature, resolved)) {
       reply(true, { replaying: true });
-      void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
+      void submit(submission.token.msg, { camera: replayCamera(), resubmit: true });
       return;
     }
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
@@ -2631,8 +2596,8 @@ self.onmessage = async (ev) => {
         if (overview && !native.overview) native.restylePublishedOverview();
         // The displayed render's sketch, even after a probe or a point series replaced
         // `current`. Never the previous render's for a submit the engine has not accepted.
-        const rebinned = replayToken.phase === "accepted" && lastRender?.sketch
-          ? (lastRender.values ? sampleBins(lastRender.values, replayToken.msg) : sketchBins(lastRender.qid, replayToken.msg))
+        const rebinned = submission.token.phase === "accepted" && lastRender?.sketch
+          ? (lastRender.values ? sampleBins(lastRender.values, submission.token.msg) : sketchBins(lastRender.qid, submission.token.msg))
           : null;
         const bins = rebinned?.length ? rebinned : null;
         const styleMs = performance.now() - start;
@@ -2646,29 +2611,25 @@ self.onmessage = async (ev) => {
     reply(true, drawn);
     // Overview compatibility already accounts for every index that can change stencil ownership.
     if (overview) return;
-    const plan = needsReplan(replayToken.planned, resolved);
+    const plan = needsReplan(submission.token.planned, resolved);
     if (plan.replan) {
-      const epoch = replayToken.epoch;
       if (plan.filterUpgrade && native && surface.name === "active" && nativeMode) {
         applyStyle({ ...resolved, lut: null, bilinear: false });
       }
-      clearReplanTimer();
-      replanTimer = setTimeout(() => {
-        replanTimer = null;
-        if (replayToken?.epoch !== epoch || surface.name !== "active" || relay?.suspended) return;
-        const latest = replayToken.msg;
+      submission.scheduleReplan(({ msg: latest, planned }) => {
+        if (surface.name !== "active" || relay?.suspended) return;
         let desired;
         try { desired = resolveStyle(latest); } catch { return; }
-        const check = needsReplan(replayToken.planned, desired);
+        const check = needsReplan(planned, desired);
         if (!check.replan) return;
         void submit({ ...latest, coldReload: false, forceReplay: false },
           { camera: replayCamera(), filterUpgrade: check.filterUpgrade, resubmit: true });
-      }, 0);
+      });
     }
     return;
   }
   if (msg.type === "mesh") {
-    amendReplay({ mesh: msg.enabled });
+    submission.amend({ mesh: msg.enabled });
     meshOverlay = msg.enabled;
     requestDraw();
     return;
@@ -2704,15 +2665,15 @@ self.onmessage = async (ev) => {
   if (testHooks && msg.type === "rendererState") {
     self.postMessage({ type: "rendererState", mode: rendererMode, bilinear: native?.bilinear ?? null,
       lutOpaque: native?.lutOpaque ?? null, lutAlphaOpaque: native?.lutAlphaOpaque ?? null,
-      planned: replayToken?.planned ?? null,
-      replayPhase: replayToken?.phase ?? null,
+      planned: submission.token?.planned ?? null,
+      replayPhase: submission.token?.phase ?? null,
       submittedQid, frameCleared,
       lastRender: lastRender && { qid: lastRender.qid, viewportId: lastRender.viewportId, sketch: Boolean(lastRender.sketch) },
-      replayStyle: replayToken ? {
-        rampKind: replayToken.msg.rampKind,
-        paletteBytes: replayToken.msg.paletteBytes?.byteLength ?? null,
-        discrete: replayToken.msg.discrete ?? null,
-        resample: replayToken.msg.resample ?? null,
+      replayStyle: submission.token ? {
+        rampKind: submission.token.msg.rampKind,
+        paletteBytes: submission.token.msg.paletteBytes?.byteLength ?? null,
+        discrete: submission.token.msg.discrete ?? null,
+        resample: submission.token.msg.resample ?? null,
       } : null,
       filter: current.filter, live: current.live, retiring: current.retiring,
       relayInflight: relay?.inflight ?? null, relaySuspended: relay?.suspended ?? null,
@@ -2829,15 +2790,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   // Consume one-shot reload/force flags once execution actually begins so deferred submits
   // (while hidden, restoring context, relay-suspended, or falling back) still execute cold once,
   // while subsequent replays (tab hide/show, context restore, fallback, relay resync) stay warm.
-  if (replayToken && (replayToken.msg.coldReload || replayToken.msg.forceReplay || replayToken.msg.force)) {
-    const cleaned = { ...replayToken.msg };
-    delete cleaned.coldReload;
-    delete cleaned.forceReplay;
-    delete cleaned.force;
-    replayToken = Object.freeze({ ...replayToken, msg: cleaned });
-  }
+  submission.consumeOneShot();
   // The host's current style for this submit: restyles replace `replay`, not `msg`.
-  const style = () => replayToken?.msg ?? msg;
+  const style = () => submission.token?.msg ?? msg;
   const slowMo = msg.slowMo ?? "off";
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
@@ -3166,7 +3121,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   const upgrading = Boolean(filterUpgrade && mosaic && !msg.composite);
-  const tokenEpoch = replayToken?.epoch ?? null;
+  const tokenEpoch = submission.token?.epoch ?? null;
   commitSubmit(qid, upgrading ? Object.freeze({ ...planned, bilinear: false }) : planned);
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   run.viewportId = msg.viewportId;
@@ -3185,8 +3140,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   if (mosaic && !msg.composite) {
     run.filter = upgrading ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = (state, by) => {
-      if (upgrading && state === "done" && replayToken?.epoch === tokenEpoch) {
-        replayToken = Object.freeze({ ...replayToken, planned });
+      if (upgrading && state === "done" && submission.token?.epoch === tokenEpoch) {
+        submission.replan(planned);
       }
       // A superseding render applies its own style; a probe or a point series leaves this
       // render on screen, so the host's latest style comes back.
@@ -3446,7 +3401,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         if (upgrading) {
           updateStyle(style());
           run.filter = native.bilinear ? "exact" : "nearestPending";
-          replayToken = Object.freeze({ ...replayToken, planned });
+          submission.replan(planned);
         }
         beginOverview();
       } else if (code === POLL.overviewBatchReady) {
@@ -3706,14 +3661,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     if (nativeMode && (code === POLL.gridMismatch || code === POLL.gpuBudget)) {
       // The replacement run's first pump must not start inside this one: re-plan on a macrotask,
       // unless the host has submitted (or cancelled) since.
-      const token = replayToken;
+      const token = submission.token;
       macrotask(() => {
-        if (!token || replayToken?.epoch !== token.epoch || surface.name !== "active") return;
+        if (!token || submission.token?.epoch !== token.epoch || surface.name !== "active") return;
         try {
           fallback(msg, message, { qid: failedQid, camera: liveCamera() });
         } catch (err) {
           retire("abort");
-          rollbackSubmit(token.epoch);
+          submission.reject(token.epoch);
           self.postMessage({ type: "error", message: redactMessage(err.message), qid: failedQid, viewportId: msg.viewportId });
         }
       });

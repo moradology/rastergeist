@@ -46,7 +46,7 @@ cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplib
 cp js/host/{worker,decode_worker,decode_pool,jpeg_native}.js dist/host/
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
-cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/expr.d.ts js/host/gl_native.js js/host/fetch_timing.mjs js/host/byte_cache.js js/host/byte_cache_idb.js js/host/byte_cache_opfs.js js/host/byte_cache_crc32.js js/host/redact.js js/host/request_context.js js/host/request_broker.js js/host/wasm_startup.js js/host/wasm_profiles.js js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
+cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/expr.d.ts js/host/gl_native.js js/host/fetch_timing.mjs js/host/byte_cache.js js/host/byte_cache_idb.js js/host/byte_cache_opfs.js js/host/byte_cache_crc32.js js/host/redact.js js/host/request_context.js js/host/request_broker.js js/host/wasm_startup.js js/host/wasm_profiles.js js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/submission.js js/host/abi.js dist/host/
 cp js/host/gl/overview.js js/host/gl/viewport_stats.js js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js js/host/gl/pixel_view.js js/host/gl/pass_context.js js/host/gl/gl_scope.js dist/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/mosaic_limits.js js/stac/mosaic_limits.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
@@ -82,7 +82,7 @@ assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-m
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "gl/pixel_view.js", "gl/viewport_stats.js", "gl/coverage.js", "fetch_timing.mjs", "byte_cache.js", "request_context.js", "request_broker.js", "redact.js", "scheduler.js", "prefetch.js", "relay.js",
-               "quality.js", "frame_clock.js", "patches.js", "abi.js", "wasm_profiles.js", "wasm_startup.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
+               "quality.js", "frame_clock.js", "patches.js", "submission.js", "abi.js", "wasm_profiles.js", "wasm_startup.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 for asset in ["../wasm/rg_wasm.wasm", "../wasm/rg_analysis.wasm", "../wasm/rg_full.wasm"]:

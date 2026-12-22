@@ -108,6 +108,7 @@
     "host/quality.js",
     "host/frame_clock.js",
     "host/patches.js",
+    "host/submission.js",
     "host/abi.js",
     "host/wasm_profiles.js",
     "maplibre/rastergeist-layer.js",
