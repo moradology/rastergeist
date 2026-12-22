@@ -350,6 +350,10 @@ pub(crate) struct RunState {
     page_waiters: BTreeMap<u32, Vec<usize>>,
     evidence_revision: u64,
     await_page_evidence: bool,
+    /// This plan's own range-coalescing rules. The engine's `composite_*` copies describe
+    /// the published view, which another query may be displaying.
+    pub(crate) mask_only: bool,
+    pub(crate) key_first: bool,
     /// Deferred manifest / stretch actions held until packed source identity is confirmed.
     pub(crate) pack_actions: VecDeque<Action>,
     #[cfg(feature = "stencils")]
@@ -471,6 +475,8 @@ impl RunState {
             page_waiters: BTreeMap::new(),
             evidence_revision: 0,
             await_page_evidence: true,
+            mask_only: false,
+            key_first: false,
             pack_actions: VecDeque::new(),
             #[cfg(feature = "stencils")]
             stencil_cursor: None,
