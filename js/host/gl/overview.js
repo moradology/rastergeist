@@ -165,10 +165,11 @@ export class Overview {
         );
         grid = { bounds, width: w, height: h, bytes };
       });
-      if (build.sampleError && !build.sampleCancelled) {
-        grid = null;
-        onSampleError?.(build.sampleError);
-      }
+    }
+    // The sample may have failed at allocation, which leaves none to read here.
+    if (build.sampleError && !build.sampleCancelled) {
+      grid = null;
+      onSampleError?.(build.sampleError);
     }
     this.releasePublishedOverview();
     this.publishedOverview = {

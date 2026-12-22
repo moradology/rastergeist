@@ -4,7 +4,7 @@ use super::*;
 use flate2::{Compression, write::GzEncoder};
 use rg_core::{FetchMode, ObjectId, ObjectUri, PixelFormat, Rect, SampleType};
 use rg_exec::{Config, OutputSpec};
-use rg_expr::{Expr, Program};
+use rg_expr::{Dag, Expr, Program};
 use rg_format::{
     fixture::{CogIndexBuilder, IfdMetaBuilder},
     probe::SourceProbe,
@@ -285,6 +285,67 @@ fn tiff_u16_oracle(width: u32, height: u32, tile_w: u32, tile_h: u32, tiles: &[V
         },
     };
     net.run_query(&mut oracle, query).unwrap().0
+}
+
+#[test]
+fn kerchunk_float_nodata_masks_stored_and_absent_samples_cold_and_warm() {
+    // 12.1 is not an f32: the attribute holds the f64, the chunk its f32 rounding.
+    let above = f32::from_bits(12.1f32.to_bits() + 1);
+    let chunk: Vec<u8> = (0..16)
+        .flat_map(|i| (if i % 2 == 0 { 12.1f32 } else { above }).to_le_bytes())
+        .collect();
+    let manifest = json!({"version":1,"refs":{
+        ".zgroup":r#"{"zarr_format":2}"#,
+        "temp/.zarray":json!({"zarr_format":2,"shape":[4,8],"chunks":[4,4],"dtype":"<f4",
+        "order":"C","filters":null,"compressor":null,"fill_value":12.1}).to_string(),
+        "temp/.zattrs":r#"{"_ARRAY_DIMENSIONS":["y","x"],"_FillValue":"MzMzMzMzKEA="}"#,
+        "temp/0.0":["a.bin",0,64]
+    }})
+    .to_string()
+    .into_bytes();
+    let id = SourceId(7);
+    let mut engine = Engine::new(Config::default());
+    engine.declare_reader(id, || {
+        SourceProbe::Indexed(Box::new(KerchunkProbe::new(
+            "https://sim.test/data/manifest.json".into(),
+            "temp".into(),
+        )))
+    });
+    let mut net = SimNet::new(1, 1, 17);
+    net.add_source(id, manifest, "manifest");
+    net.add_object(id, ObjectId(1), chunk, "a");
+    let expected: Vec<f32> = (0..32)
+        .map(|i| if i % 8 < 4 && (i % 8 + i / 8 * 4) % 2 == 1 { above } else { 77.0 })
+        .collect();
+    let mut dag = Dag::new();
+    let (band, fallback) = (dag.band(0), dag.constant(77.0));
+    let root = dag.coalesce(band, fallback);
+    let program = dag.compile(root).unwrap();
+    for pass in ["cold", "warm"] {
+        let out = net
+            .run_query(
+                &mut engine,
+                QuerySpec {
+                    inputs: vec![InputBinding::fixed(id, 0, 0)],
+                    window: Rect::new(0, 0, 8, 4),
+                    reproj: None,
+                    resample: ResampleMode::Nearest,
+                    program: program.clone(),
+                    output: OutputSpec {
+                        format: PixelFormat::F32,
+                        ramp: None,
+                        histogram: None,
+                    },
+                },
+            )
+            .unwrap()
+            .0;
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(got, expected, "{pass}");
+    }
 }
 
 #[test]

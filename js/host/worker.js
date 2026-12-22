@@ -2430,10 +2430,13 @@ self.onmessage = async (ev) => {
     // an empty mirror so the engine re-emits every visible tile from its warm cache.
     // End the run before clearing: its pump must not upload into the emptied mirror, and
     // settling finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
+    // `resubmit: false` when the host follows up with its own (new-source) query.
+    const replays = msg.resubmit !== false && replayToken && surface.name === "active";
     if (msg.resubmit === false) retire("abort");
     // The resync replays the render (below, or once the surface is active again): the
-    // superseded run's style is the replay's to apply.
-    else retire("supersede", "render");
+    // superseded run's style is the replay's to apply. With no replay to make way for, a
+    // probe, point series or analysis keeps running: it has nothing in the mirror.
+    else if (replays || !current.live || current.displays) retire("supersede", "render");
     relay.suspended = false;
     relay.epoch = msg.epoch;
     // A restored context can come back on another adapter: the host re-probes its limits.
@@ -2451,8 +2454,7 @@ self.onmessage = async (ev) => {
       // next updateStyle() relays the 1024-byte table again (custom palettes always resend).
       native.rampKind = undefined;
     }
-    // `resubmit: false` when the host follows up with its own (new-source) query.
-    if (msg.resubmit !== false && replayToken && surface.name === "active") {
+    if (replays) {
       await submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
     }
     return;

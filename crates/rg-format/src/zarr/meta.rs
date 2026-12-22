@@ -164,17 +164,28 @@ fn scalar(v: &Value) -> Result<Option<f64>> {
 
 /// Declared nodata of an array, from its attributes. Every Zarr reader (direct, Kerchunk,
 /// Icechunk) goes through here so one array masks the same samples however it is opened.
-pub(super) fn nodata_attribute(get: impl Fn(&str) -> Option<Value>) -> Result<Option<f64>> {
+///
+/// Samples are compared with the sentinel exactly, so a float32 array's value is rounded to
+/// the f32 its writer stored (`12.1` names `12.1f32`), as xarray does. A finite value beyond
+/// the f32 range stays as it is and matches nothing.
+pub(super) fn nodata_attribute(
+    dtype: SampleType,
+    get: impl Fn(&str) -> Option<Value>,
+) -> Result<Option<f64>> {
     let Some(value) = get("_FillValue")
         .or_else(|| get("nodata"))
         .or_else(|| get("spatial:nodata"))
     else {
         return Ok(None);
     };
-    match value.as_str().and_then(base64_f64) {
-        Some(n) => Ok(Some(n)),
-        None => scalar(&value),
-    }
+    let nodata = match value.as_str().and_then(base64_f64) {
+        Some(n) => Some(n),
+        None => scalar(&value)?,
+    };
+    Ok(nodata.map(|n| match dtype {
+        SampleType::Float32 => crate::source::typed_fill(n, dtype).unwrap_or(n),
+        _ => n,
+    }))
 }
 
 /// xarray stores v3 float attributes as padded base64 of the little-endian `f64`.
@@ -1053,7 +1064,7 @@ impl Array {
             gcp_poly: None,
         };
         let fill = Some(fill_value(&doc["fill_value"], sample_type)?);
-        let nodata = nodata_attribute(|name| attrs.get(name).cloned())?;
+        let nodata = nodata_attribute(sample_type, |name| attrs.get(name).cloned())?;
         Ok((
             Self {
                 path,
@@ -1186,7 +1197,7 @@ impl Array {
         } else {
             Some(fill_value(&doc["fill_value"], sample_type)?)
         };
-        let nodata = nodata_attribute(|name| attrs.get(name).cloned())?;
+        let nodata = nodata_attribute(sample_type, |name| attrs.get(name).cloned())?;
         Ok((
             Self {
                 path,

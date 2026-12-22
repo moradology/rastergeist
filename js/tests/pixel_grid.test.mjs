@@ -170,7 +170,7 @@ function runPixelQuery(wasm, abi, slab, tiff, { bounds, width, height, ir, histo
       const stats = abi.nativeStats(qid);
       const sketch = abi.sketchSummary(qid);
       return { qid, done: r, manifest, manifestBytes, strips, gets, stats, sketch };
-    } else if (r.code === POLL.failed || r.code === POLL.gridMismatch) {
+    } else if (r.code < 0) {
       assert.fail(`PixelGrid2D query failed: ${r.message}`);
     } else if (r.code === POLL.idle) {
       assert.fail("PixelGrid2D query went idle before done");

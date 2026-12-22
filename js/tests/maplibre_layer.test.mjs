@@ -172,7 +172,8 @@ describe("1. WebGL2 state hygiene spy", () => {
   }
 
   test("an exception mid-upload still restores state (and triggers a resync)", (t) => {
-    const h = setup(t, { dirty: true });
+    // The bad strip is the last op: on a slow machine the per-frame time budget would defer it.
+    const h = setup(t, { dirty: true, layer: { uploadBudget: { ms: Infinity } } });
     const errors = [];
     h.layer.on("error", (e) => errors.push(e.message));
     const [tile] = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), nx: 1, ny: 1 });

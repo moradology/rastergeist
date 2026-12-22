@@ -338,7 +338,9 @@ impl VirtualArrayLayout {
             return Err(FormatError::Zarr("decoded chunk exceeds u32 address space"));
         }
         let fill_value = fill_from_json(meta.fill_value.as_ref(), sample_type, meta.version)?;
-        let nodata = nodata_attribute(|name| meta.attributes.get(name).map(attribute_value))?;
+        let nodata = nodata_attribute(sample_type, |name| {
+            meta.attributes.get(name).map(attribute_value)
+        })?;
         let raw_path = path.into();
         let path = raw_path.trim_matches('/').to_string();
         Ok(Self {
@@ -785,6 +787,14 @@ mod tests {
         // xarray writes v3 float attributes as base64 of the little-endian f64.
         assert!(nodata(json!({"_FillValue": "AAAAAAAA+H8="})).unwrap().unwrap().is_nan());
         assert_eq!(nodata(json!({"_FillValue": "AAAAAICHw8A="})).unwrap(), Some(-9999.0));
+        // Compared at stored precision: the f64 text of an f32 sentinel names that f32.
+        for text in [json!(12.1), json!("MzMzMzMzKEA="), json!("AAAAQDMzKEA=")] {
+            for name in ["_FillValue", "nodata", "spatial:nodata"] {
+                assert_eq!(nodata(json!({name: text})).unwrap(), Some(f64::from(12.1f32)));
+            }
+        }
+        // No f32 sample can equal a value beyond the f32 range.
+        assert_eq!(nodata(json!({"nodata": 1e300})).unwrap(), Some(1e300));
         assert!(nodata(json!({"_FillValue": "not a number"})).is_err());
     }
 

@@ -1289,9 +1289,10 @@ test("lastRender outlives a probe: restyle bins still come from the displayed re
   assert.notEqual(s.lastRender.qid, done.qid);
 });
 
-for (const [name, relay, message] of [
-  ["a wheel reversal", false, { type: "camera", bounds: [1004, 1976, 1024, 1992], reverseWheel: true }],
-  ["a suspended relay", true, { type: "relaySuspend" }],
+for (const [name, relay, messages] of [
+  ["a wheel reversal", false, [{ type: "camera", bounds: [1004, 1976, 1024, 1992], reverseWheel: true }]],
+  ["a suspended relay", true, [{ type: "relaySuspend" }]],
+  ["a relay resync with nothing to replay", true, [{ type: "relaySuspend" }, { type: "relayResync", epoch: 2 }]],
 ]) test(`${name} leaves a point series waiting for headers active`, async t => {
   const h = await setup(t, { hold: true, relay });
   await h.send({
@@ -1300,7 +1301,7 @@ for (const [name, relay, message] of [
     irBytes: compileFormula("b0", { b0: 0 }),
   });
   assert.ok(await settle(h, () => h.requests.length > 0));
-  await h.send(message);
+  for (const message of messages) await h.send(message);
   assert.equal(h.requests[0].signal.aborted, false);
   const serve = () => {
     for (const req of h.requests) req.headers.resolve(new Response(tiff.subarray(req.start, req.end), { status: 206,
