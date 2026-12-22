@@ -288,6 +288,20 @@ test("ABI 6 series streams calibrated acquisitions and returns the same eight fi
   assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}),done.series);
 });
 
+test("failure records carry their message under every failure code", () => {
+  const text = new TextEncoder().encode("over budget");
+  for (const code of [POLL.failed, POLL.gridMismatch, POLL.gpuBudget]) {
+    const bytes = new Uint8Array(16 + 16);
+    const view = new DataView(bytes.buffer);
+    view.setInt32(0, code, true);
+    view.setUint32(8, 16, true);
+    view.setUint32(16, text.length, true);
+    bytes.set(text, 20);
+    const rec = decodePoll(bytes);
+    assert.deepEqual([rec.code, rec.message], [code, "over budget"]);
+  }
+});
+
 test("Done decodes key-first counters after the compatible empty series header", () => {
   const bytes = new Uint8Array(16 + 112);
   const view = new DataView(bytes.buffer);

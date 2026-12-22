@@ -13,7 +13,10 @@ pub use zarr_virtual::{
 };
 
 use super::codec::{ChunkCodec, ChunkCompression, Crc32c};
-use super::meta::{parse_hex_fill, parse_v2_dtype, parse_v3_dtype, validate_fill_value};
+use super::json::Value;
+use super::meta::{
+    nodata_attribute, parse_hex_fill, parse_v2_dtype, parse_v3_dtype, validate_fill_value,
+};
 use crate::{BlockSpec, FormatError, SampleLayout};
 
 /// Reuse one manifest index and location buffer across viewport requests.
@@ -132,6 +135,7 @@ pub struct VirtualArrayLayout {
     band_layout: BandLayout,
     chunk_key: ChunkKeyEncoding,
     fill_value: Option<f64>,
+    nodata: Option<f64>,
 }
 
 fn dims_to_u32(dims: &[u64]) -> Result<Vec<u32>, FormatError> {
@@ -266,6 +270,16 @@ fn fill_from_json(
     Ok(Some(validate_fill_value(n, dtype)?))
 }
 
+/// A scalar attribute as the crate's own JSON value. Anything else maps to a value that no
+/// numeric attribute accepts.
+fn attribute_value(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::String(s) => Value::String(s.clone()),
+        _ => value.as_f64().map_or(Value::Bool(false), Value::Number),
+    }
+}
+
 impl VirtualArrayLayout {
     /// Build a [`VirtualArrayLayout`] from a `zarr-virtual` [`ArrayMeta`] and its array path
     /// within the store (empty string `""` for a root array).
@@ -324,6 +338,7 @@ impl VirtualArrayLayout {
             return Err(FormatError::Zarr("decoded chunk exceeds u32 address space"));
         }
         let fill_value = fill_from_json(meta.fill_value.as_ref(), sample_type, meta.version)?;
+        let nodata = nodata_attribute(|name| meta.attributes.get(name).map(attribute_value))?;
         let raw_path = path.into();
         let path = raw_path.trim_matches('/').to_string();
         Ok(Self {
@@ -340,6 +355,7 @@ impl VirtualArrayLayout {
             band_layout,
             chunk_key: meta.chunk_key,
             fill_value,
+            nodata,
         })
     }
 
@@ -406,6 +422,13 @@ impl VirtualArrayLayout {
     #[inline]
     pub fn fill_value(&self) -> Option<f64> {
         self.fill_value
+    }
+
+    /// Nodata declared by the array's attributes. Unlike [`Self::fill_value`], which only
+    /// materializes absent chunks, samples equal to this are invalid.
+    #[inline]
+    pub fn nodata(&self) -> Option<f64> {
+        self.nodata
     }
 
     /// Build a [`BlockSpec`] ready to pass into [`crate::StreamBlockDecoder`].
@@ -725,6 +748,44 @@ mod tests {
                 range: Some(4096..4608),
             }
         );
+    }
+
+    #[test]
+    fn nodata_attributes_match_the_direct_zarr_reader() {
+        let nodata = |attributes: serde_json::Value| {
+            let manifest = json!({
+                "version": 1,
+                "refs": {
+                    "zarr.json": json!({
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4, 4],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                        "chunk_key_encoding": {"name": "default"},
+                        "fill_value": 0.0,
+                        "attributes": attributes,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+                    }).to_string()
+                }
+            });
+            let store = KerchunkStore::builder(MemoryStore::new())
+                .parse(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            let hier = block_on(store.open_hierarchy()).unwrap();
+            VirtualArrayLayout::from_array_meta("", hier.array("").unwrap().meta())
+                .map(|layout| layout.nodata())
+        };
+        assert_eq!(nodata(json!({})).unwrap(), None);
+        assert_eq!(nodata(json!({"_FillValue": -9999.0})).unwrap(), Some(-9999.0));
+        assert_eq!(nodata(json!({"nodata": 7})).unwrap(), Some(7.0));
+        assert_eq!(nodata(json!({"spatial:nodata": 8})).unwrap(), Some(8.0));
+        assert_eq!(nodata(json!({"_FillValue": 1, "nodata": 2})).unwrap(), Some(1.0));
+        assert!(nodata(json!({"_FillValue": "NaN"})).unwrap().unwrap().is_nan());
+        // xarray writes v3 float attributes as base64 of the little-endian f64.
+        assert!(nodata(json!({"_FillValue": "AAAAAAAA+H8="})).unwrap().unwrap().is_nan());
+        assert_eq!(nodata(json!({"_FillValue": "AAAAAICHw8A="})).unwrap(), Some(-9999.0));
+        assert!(nodata(json!({"_FillValue": "not a number"})).is_err());
     }
 
     #[test]

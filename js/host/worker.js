@@ -271,6 +271,7 @@ class Run {
     this.gate = null;      // PaceGate once attached (render runs)
     this.sketch = null;    // Done: the query's sketch summary, if any
     this.view = null;      // qid of the NativeView once seen
+    this.oneShot = null;   // "probe" | "series" | "analysis": a job with no display of its own
     this.message = "";     // Failed: the engine's message
     this.steps = { credit: 0, waiters: [] }; // slowMo "step" pacing credits
     this.turn = null;      // a pending next-turn pump
@@ -285,6 +286,8 @@ class Run {
   get active() { return this.live && !this.retiring; }
   get gated() { return Boolean(this.gate?.closed); }
   get viewed() { return this.view !== null; }
+  /** Streams a view for display. The engine also files a point series under kind "render". */
+  get displays() { return this.kind === "render" && this.oneShot === null; }
   legal(state) {
     if (TERMINAL.has(state)) return this.live;
     if (state === "streaming" && this.state === "planning") return !this.manifests;
@@ -2413,13 +2416,13 @@ self.onmessage = async (ev) => {
   }
   if (relay && msg.type === "relaySuspend") {
     // The host has no context to replay into (and will send no acks). Stop streaming until
-    // `relayResync`. Only a render run has a pace gate; a header probe may finish.
+    // `relayResync`. Only a displayed run has a pace gate; a probe or point series may finish.
     relay.suspended = true;
     relay.inflight = Math.max(0, relay.inflight - relay.bytes);
     relay.ops = [];
     relay.transfer = [];
     relay.bytes = 0;
-    if (current.live && current.kind === "render") retire("abort");
+    if (current.live && current.displays) retire("abort");
     return;
   }
   if (relay && msg.type === "relayResync") {
@@ -2570,7 +2573,7 @@ self.onmessage = async (ev) => {
     cancelSample();
     // Reversing while every request is still waiting for headers costs no body
     // progress. Once any response starts, let the replacement match its blocks.
-    if (msg.reverseWheel && current.live && current.kind === "render" && activeControllers.size &&
+    if (msg.reverseWheel && current.live && current.displays && activeControllers.size &&
         [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
       retire("abort");
     }
@@ -3698,7 +3701,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     run.to("failed", { message: rec.message || "Engine returned failure state" }); // terminal poll record
     retire("abort");
     const message = rec.message || "Engine returned failure state";
-    if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
+    if (nativeMode && (code === POLL.gridMismatch || code === POLL.gpuBudget)) {
       // The replacement run's first pump must not start inside this one: re-plan on a macrotask,
       // unless the host has submitted (or cancelled) since.
       const token = replayToken;

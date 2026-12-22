@@ -234,7 +234,7 @@ mod tests {
             "fill_value": 0
         })
         .to_string();
-        let zattrs = r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#;
+        let zattrs = r#"{"_ARRAY_DIMENSIONS":["y","x"],"_FillValue":65535}"#;
         let manifest = json!({
             "version": 1,
             "refs": {
@@ -299,6 +299,8 @@ mod tests {
         }
         let idx = ready.expect("probe should reach Ready");
         assert_eq!(meta_fetches.len(), 2);
+        // The declared nodata reaches the spec every reader of this source uses.
+        assert_eq!(idx.spec(0, 0).unwrap().nodata, Some(65535.0));
         let crate::SourceIndex::Indexed(raster) = idx.as_ref() else {
             panic!("expected IndexedRaster");
         };

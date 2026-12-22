@@ -15,7 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
 import {
-  CAP, WORLD, GLStateGuard, SharedTileRenderer, TEXTURE_UNITS, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, frameGuardScope, fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
+  CAP, WORLD, GLStateGuard, SharedTileRenderer, TEXTURE_UNITS, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, frameGuardScope, fromMercatorUnits, invert4, lightVector, normalizeColormap, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
 } from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
 import { mercator3857ToLonLat } from "../geo/mercator.js";
@@ -1313,6 +1313,27 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
       /Too many mosaic inputs/);
     assert.deepEqual(h.layer.getSource(), before);
     assert.equal(h.worker.posted.length, posted);
+  });
+
+  test("header-pack and block-stats outcomes reach layer listeners", (t) => {
+    const h = setup(t), seen = [];
+    const messages = [
+      { type: "packInstalled", entries: ["Installed", "Rejected"] },
+      { type: "packError", message: "bad pack" },
+      { type: "statsError", message: "bad stats" },
+    ];
+    for (const { type } of messages) h.layer.on(type, (e) => seen.push(e));
+    for (const m of messages) h.worker.emit(m);
+    // Sampled statistics of a superseded plan are stale.
+    h.worker.emit({ type: "statsError", message: "stale", viewportId: -1, qid: 1 });
+    assert.deepEqual(seen, messages);
+  });
+
+  test("a cmaps colormap keeps its name", () => {
+    assert.equal(normalizeColormap("terrain").name, "terrain");
+    assert.equal(normalizeColormap("Viridis").name, "viridis");
+    assert.equal(normalizeColormap(3).name, "magma");
+    assert.equal(new RastergeistLayer({ colormap: "terrain" })._style.colormap, "terrain");
   });
 
   test("a failed re-add after context restore is reported fatal (nothing retries)", (t) => {

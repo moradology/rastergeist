@@ -146,6 +146,11 @@ import re
 for path in sorted(Path("dist").rglob("*.js")) + sorted(Path("dist").rglob("*.mjs")):
     for spec in re.findall(r'^\s*(?:import|export)\b[^;]*?\bfrom\s*"(\.{1,2}/[^"]+)"', path.read_text(), re.M):
         assert spec.endswith(f"?v={v}"), f"{path}: unversioned import {spec}"
+# Every versioned literal (import, worker, WASM or page script) must name a bundled file, so a
+# module missing from the cp lists fails the build instead of the page.
+for path in sorted(p for p in Path("dist").rglob("*") if p.suffix in {".js", ".mjs", ".html"}):
+    for spec in re.findall(rf'"(\.{{1,2}}/[^"?]+)\?v={re.escape(v)}"', path.read_text()):
+        assert (path.parent / spec).is_file(), f"{path}: {spec} is not in the bundle"
 PY
 
 echo "Built static GitHub Pages bundle in dist/ (v=${VER}):"

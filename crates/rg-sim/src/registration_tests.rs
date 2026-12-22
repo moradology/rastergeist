@@ -722,6 +722,13 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
         reason: "test",
     });
     assert_eq!(gm.poll_code(), -2);
+    for budget in [
+        PlanError::GpuBudget,
+        PlanError::ResidencyOverflow { needed: 2, cap: 1 },
+    ] {
+        assert_eq!(ExecError::Plan(budget).poll_code(), -5);
+    }
+    assert_eq!(ExecError::Plan(PlanError::EmptyWindow).poll_code(), -1);
 }
 
 #[test]

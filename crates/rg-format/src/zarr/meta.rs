@@ -162,6 +162,43 @@ fn scalar(v: &Value) -> Result<Option<f64>> {
     Ok(Some(n))
 }
 
+/// Declared nodata of an array, from its attributes. Every Zarr reader (direct, Kerchunk,
+/// Icechunk) goes through here so one array masks the same samples however it is opened.
+pub(super) fn nodata_attribute(get: impl Fn(&str) -> Option<Value>) -> Result<Option<f64>> {
+    let Some(value) = get("_FillValue")
+        .or_else(|| get("nodata"))
+        .or_else(|| get("spatial:nodata"))
+    else {
+        return Ok(None);
+    };
+    match value.as_str().and_then(base64_f64) {
+        Some(n) => Ok(Some(n)),
+        None => scalar(&value),
+    }
+}
+
+/// xarray stores v3 float attributes as padded base64 of the little-endian `f64`.
+fn base64_f64(text: &str) -> Option<f64> {
+    let digits = text.strip_suffix('=')?.as_bytes();
+    if digits.len() != 11 {
+        return None;
+    }
+    let mut bits = 0u128;
+    for &c in digits {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u128::from(v);
+    }
+    // 11 digits hold 66 bits; the two spare bits are zero.
+    (bits & 3 == 0).then(|| f64::from_le_bytes(((bits >> 2) as u64).to_be_bytes()))
+}
+
 pub(super) fn parse_hex_fill(hex: &str, dtype: SampleType) -> Result<f64> {
     match dtype {
         SampleType::Float32 if hex.len() == 8 => Ok(f64::from(f32::from_bits(
@@ -1016,13 +1053,7 @@ impl Array {
             gcp_poly: None,
         };
         let fill = Some(fill_value(&doc["fill_value"], sample_type)?);
-        let nodata = scalar(
-            attrs
-                .get("_FillValue")
-                .or(attrs.get("nodata"))
-                .or(attrs.get("spatial:nodata"))
-                .unwrap_or(&Value::Null),
-        )?;
+        let nodata = nodata_attribute(|name| attrs.get(name).cloned())?;
         Ok((
             Self {
                 path,
@@ -1155,13 +1186,7 @@ impl Array {
         } else {
             Some(fill_value(&doc["fill_value"], sample_type)?)
         };
-        let nodata = scalar(
-            attrs
-                .get("_FillValue")
-                .or(attrs.get("nodata"))
-                .or(attrs.get("spatial:nodata"))
-                .unwrap_or(&Value::Null),
-        )?;
+        let nodata = nodata_attribute(|name| attrs.get(name).cloned())?;
         Ok((
             Self {
                 path,

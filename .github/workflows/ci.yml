@@ -57,6 +57,30 @@ jobs:
       - name: Run workspace unit & deterministic simulation tests
         run: cargo test --workspace --locked
 
+  # The engine's optional features are off by default, so the job above compiles their tests
+  # out. This one enables what the full WASM profile ships; the default leg stays separate
+  # because some tests assert that a feature is absent.
+  test-features:
+    name: Test (full profile features)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: features
+      - name: Run workspace tests with every shipped feature
+        run: |
+          features=$(jq -er '.profiles.full.features | map("rg-wasm/" + .) | join(",")' scripts/wasm-profiles.json)
+          cargo test --workspace --locked --features "$features,rg-sim/format-virtual-zarr"
+
   wasm:
     name: WASM Build (simd128)
     needs: changes
@@ -256,6 +280,7 @@ jobs:
     needs:
       - changes
       - test
+      - test-features
       - wasm
       - browser
       - browser-bundle

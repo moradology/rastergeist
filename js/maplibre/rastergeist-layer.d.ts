@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  RastergeistClientOptions, RequestContext, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, RequestError, StyledMessage, ViewMessage,
+  RastergeistClientOptions, RequestContext, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, RastergeistEventMap, RequestError, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -24,10 +24,10 @@ export type ColormapName = "grayscale" | "ndvi" | "viridis" | "magma" | "nlcd" |
 /** RGBA color: `#rrggbb`, `#rrggbbaa`, `#rgb`, `rgb()/rgba()`, or `[r, g, b, a?]` (0–255). */
 export type ColorLike = string | readonly [number, number, number] | readonly [number, number, number, number];
 /**
- * A built-in name or ramp id (0–5), a list of ≥ 2 colors interpolated into a continuous
+ * A built-in name or ramp id (0–5), any `cmaps` colormap name, a list of ≥ 2 colors interpolated into a continuous
  * 256-entry LUT, or a 1024-byte RGBA8 LUT.
  */
-export type Colormap = ColormapName | 0 | 1 | 2 | 3 | 4 | 5 | readonly ColorLike[] | Uint8Array;
+export type Colormap = ColormapName | (string & {}) | 0 | 1 | 2 | 3 | 4 | 5 | readonly ColorLike[] | Uint8Array;
 export type FilterMode = "nearest" | "bilinear" | 0 | 1;
 /** `[min, max]` (finite, min < max) or `"auto"` (the first completed viewport's P2–P98). */
 export type RangeSpec = readonly [number, number] | { min: number; max: number } | "auto";
@@ -304,7 +304,8 @@ export interface InspectResult {
 }
 
 export interface LayerStyle {
-  colormap: ColormapName | "custom";
+  /** `"custom"` for a color list or LUT. */
+  colormap: ColormapName | "custom" | (string & {});
   range: [number, number];
   autoRange: boolean;
   filter: "nearest" | "bilinear";
@@ -346,6 +347,11 @@ export interface RastergeistLayerEvents {
   requestError: RequestError;
   telemetry: RastergeistTelemetry;
   context: LayerContextEvent;
+  /** `installHeaderPack` finished: one outcome per entry. */
+  packInstalled: RastergeistEventMap["packInstalled"][0];
+  packError: RastergeistEventMap["packError"][0];
+  /** `attachBlockStats` failed, or (with a `viewportId`) the viewport statistics of a plan did. */
+  statsError: RastergeistEventMap["statsError"][0];
 }
 
 export declare class RastergeistLayer {

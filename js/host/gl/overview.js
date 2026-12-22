@@ -99,7 +99,6 @@ export class Overview {
       });
       if (build.sampleError && build.sample) {
         this.destroyClaimTarget(build.sample);
-    if (this.publishedLut && !this.publishedLutBytes) this.releasePublishedLut();
         build.sample = null;
       }
     }

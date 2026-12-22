@@ -25,7 +25,7 @@
 //!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
 //!                 | decode_paths:[u32;3] | optional series | optional key_first:[u64;2] | pad
 //!   series      : count:u32 flags:u32 records:[[f64;8];count]
-//!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
+//!   Failed / GridMismatch / GpuBudget : msg_len:u32 msg:[u8] (+pad)
 //! ```
 //!
 //! `Done.counters` = `[bytes_meta, bytes_blocks, planned_bytes, first_emit_bytes,
@@ -63,6 +63,8 @@ pub enum PollTag {
     ResidentAnalytics,
     Failed,
     GridMismatch,
+    /// The view cannot fit the host's GPU budget; the host may fall back.
+    GpuBudget,
 }
 
 impl PollTag {
@@ -93,6 +95,7 @@ impl PollTag {
             Self::ExtendDecode => 18,
             Self::Failed => -1,
             Self::GridMismatch => -2,
+            Self::GpuBudget => -5,
         }
     }
 
@@ -122,6 +125,7 @@ impl PollTag {
             18 => Self::ExtendDecode,
             -1 => Self::Failed,
             -2 => Self::GridMismatch,
+            -5 => Self::GpuBudget,
             _ => return None,
         })
     }
@@ -336,12 +340,13 @@ impl PollRecord {
             #[cfg(any(feature = "zonal-stats", feature = "contours"))]
             (PollTag::AnalysisDone, _) => Outcome::Done,
             (PollTag::Done, _) => Outcome::Done,
-            (PollTag::Failed | PollTag::GridMismatch, Payload::Failed { message }) => {
-                Outcome::Failed {
-                    error: message.clone(),
-                    code: self.tag.code(),
-                }
-            }
+            (
+                PollTag::Failed | PollTag::GridMismatch | PollTag::GpuBudget,
+                Payload::Failed { message },
+            ) => Outcome::Failed {
+                error: message.clone(),
+                code: self.tag.code(),
+            },
             _ => return None,
         };
         Some(Terminal {
@@ -765,7 +770,7 @@ impl PollRecord {
                     data,
                 }
             }
-            PollTag::Failed | PollTag::GridMismatch => {
+            PollTag::Failed | PollTag::GridMismatch | PollTag::GpuBudget => {
                 let n = r.u32()? as usize;
                 let message =
                     String::from_utf8(r.take(n)?.to_vec()).map_err(|_| WireError::BadPayload)?;

@@ -353,6 +353,13 @@ fn poll_record_wire_round_trips_every_payload() {
                 message: String::new(),
             },
         },
+        PollRecord {
+            tag: PollTag::GpuBudget,
+            query: 8,
+            payload: Payload::Failed {
+                message: "over budget".into(),
+            },
+        },
     ];
     let mut stream = Vec::new();
     for r in &records {
@@ -405,6 +412,7 @@ fn poll_tags_keep_the_legacy_rg_poll_codes() {
         (PollTag::NativeBandStrip, 10),
         (PollTag::Failed, -1),
         (PollTag::GridMismatch, -2),
+        (PollTag::GpuBudget, -5),
     ] {
         assert_eq!(tag.code(), code);
         assert_eq!(PollTag::from_code(code), Some(tag));
