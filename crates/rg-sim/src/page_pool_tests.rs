@@ -22,7 +22,9 @@ use super::*;
 use rg_testkit::geotiff::*;
 use rg_format::parse_cog;
 use rg_exec::manifest_v4::{self, *};
-use rg_exec::{Config, ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry, PoolGeometry};
+use rg_exec::{
+    Config, ENTRY_READY_SHIFT, ENTRY_VALID, PagePoolStats, PageTableGeometry, PoolGeometry,
+};
 use rg_expr::{Expr, Program};
 use rg_testkit::Compression;
 use rg_plan::{Camera3857, InputBinding};
@@ -38,6 +40,18 @@ fn cog(dim: u32, tile: u32) -> Vec<u8> {
 }
 
 fn make_cog(dim: u32, tile: u32, overviews: bool, value: impl Fn(u32, u32) -> u16) -> Vec<u8> {
+    let bbox = [0., 0., f64::from(dim), f64::from(dim)];
+    make_cog_at(dim, tile, overviews, bbox, 3857, value)
+}
+
+fn make_cog_at(
+    dim: u32,
+    tile: u32,
+    overviews: bool,
+    bbox: [f64; 4],
+    epsg: u16,
+    value: impl Fn(u32, u32) -> u16,
+) -> Vec<u8> {
     let spec = GeoTiffSpec {
         width: dim,
         height: dim,
@@ -48,8 +62,8 @@ fn make_cog(dim: u32, tile: u32, overviews: bool, value: impl Fn(u32, u32) -> u1
         extra_samples: &[],
         sample_format_tag: true,
         nodata: Some("65535"),
-        bbox: [0., 0., f64::from(dim), f64::from(dim)],
-        epsg: 3857,
+        bbox,
+        epsg,
     };
     let options = GeoTiffWriteOptions {
         compression: Compression::Deflate,
@@ -778,6 +792,7 @@ fn random_walk(seed: u64, dim: u32, tile: u32, page_size: u32, cap: u64, steps: 
         };
         sim.step(camera(x, y, 96 + 32 * rng.range(0, 5) as u32, res), end);
         assert_eq!(sim.engine.residency_overflows(), 0, "step {step}");
+        assert_eq!(sim.engine.page_pool_stats().truncated, 0, "step {step}");
         assert!(sim.host.bytes <= cap.max(sim.host.peak), "step {step}");
     }
     sim
@@ -2695,6 +2710,343 @@ fn mosaic_zoom_in_regrowth_preserves_warm_pools_under_tight_cap() {
     assert_eq!(run(&mut e, 9, mid), (0, 0));
     assert_eq!(run(&mut e, 2, full), (0, 0));
     assert_eq!(run(&mut e, 9, mid), (0, 0));
+}
+
+/// GPU storage a host holds for a view: band pools by id, and the mesh of each scene by
+/// `(group, index, key)`.
+#[derive(Clone, Default)]
+struct Held {
+    pools: BTreeMap<u32, u64>,
+    meshes: BTreeMap<(u32, u32, u32), u64>,
+}
+
+impl Held {
+    fn bytes(&self) -> u64 {
+        self.pools.values().chain(self.meshes.values()).sum()
+    }
+
+    /// Replay a manifest in wire order, as `_installV4` does. Returns the running peak and
+    /// how many pools it already held were rebuilt.
+    fn replay(&mut self, blob: &[u8]) -> (u64, usize) {
+        let d = manifest_v4::decode(blob).unwrap();
+        let next: BTreeMap<_, _> = d
+            .scenes
+            .iter()
+            .map(|s| {
+                let size = (s.vertices.len() as u64, s.indices.len() as u64);
+                ((s.group, s.index, s.key), scene_bytes(size))
+            })
+            .collect();
+        let before = self.pools.clone();
+        let mut peak = self.bytes();
+        let mut rebuilt = 0;
+        for [op, a, b, c, d] in d.commands {
+            let id = op >> 8;
+            match op & 255 {
+                OP_FREE_POOL => {
+                    assert!(self.pools.remove(&id).is_some(), "free of absent pool {id}");
+                }
+                OP_POOL => {
+                    assert_eq!(a >> 16, 3, "R16UI");
+                    let side = 1u64 << ((a & 255) + (a >> 8 & 255));
+                    let table = PageTableGeometry {
+                        side_log2: c as u8,
+                        cols_log2: (c >> 16) as u8,
+                        rows: d as u16,
+                    };
+                    // The first POOL frees every mesh the scenes do not reuse, and each
+                    // deletes only its own old storage.
+                    self.meshes.retain(|key, _| next.contains_key(key));
+                    let bytes = u64::from(b) * side * side * 2 + table.bytes();
+                    self.pools.insert(id, bytes);
+                    rebuilt += usize::from(before.contains_key(&id));
+                    peak = peak.max(self.bytes());
+                }
+                _ => assert!(self.pools.contains_key(&id), "command for absent pool {id}"),
+            }
+        }
+        self.meshes = next;
+        (peak.max(self.bytes()), rebuilt)
+    }
+}
+
+#[test]
+fn band_pool_rebuilds_never_exceed_the_cap_mid_manifest() {
+    let plain = cog(512, 64);
+    let engine = |file: &[u8], page_size: u32, cap: u64, sources: u32| {
+        let mut e = Engine::new(Config {
+            gpu_expr: true,
+            page_size,
+            retain_warm: true,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        e.set_native_residency_cap(cap);
+        let mut net = SimNet::new(131, 64, 8192);
+        for id in (1..=sources).map(SourceId) {
+            e.register_source_index(id, parse_cog(file).unwrap());
+            net.add_source(id, file.to_vec(), "peak");
+        }
+        (e, net)
+    };
+    // Drive the submitted view. The peak includes the fixed bytes.
+    let drive = |e: &mut Engine, net: &mut SimNet, held: &mut Held| {
+        let mut seen = (0, 0);
+        net.drive(e, |e, a| {
+            match a {
+                Action::GpuLayer(blob) => {
+                    let (peak, rebuilt) = held.replay(&blob);
+                    let fixed = e.residency_gpu_bytes() - held.bytes();
+                    seen = (seen.0.max(peak + fixed), seen.1 + rebuilt);
+                }
+                Action::NativeBandStrip { token, .. } => e.release(token),
+                other => panic!("unexpected action {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        seen
+    };
+    let full = camera(256., 256., 512, 1.);
+    let band = |id| InputBinding::auto(SourceId(id), 0);
+    let one = Program::compile(&Expr::band(0)).unwrap();
+
+    // Source 1 alone takes the whole cap, then shares it with source 2.
+    let cap = 512 * 1024;
+    let two = Program::compile(&Expr::norm_diff(Expr::band(0), Expr::band(1))).unwrap();
+    for order in [[1, 2], [2, 1]] {
+        let (mut e, mut net) = engine(&plain, 64, cap, 2);
+        let mut held = Held::default();
+        e.submit_native_camera(vec![band(1)], full, one.clone(), vec![]);
+        assert_eq!(drive(&mut e, &mut net, &mut held).1, 0);
+        e.submit_native_camera(order.map(band).to_vec(), full, two.clone(), vec![]);
+        let (peak, rebuilt) = drive(&mut e, &mut net, &mut held);
+        assert_eq!((held.pools.len(), rebuilt), (2, 1), "{order:?}");
+        assert!(peak <= cap, "{order:?}: peak {peak} over cap {cap}");
+    }
+
+    // The leaving mesh is larger than the entering one and the slack the new pools leave.
+    let geographic = make_cog_at(128, 64, false, [0., 38., 32., 70.], 4326, |x, _| x as u16 + 1);
+    let view = |size, bounds| Camera3857 {
+        bounds,
+        width: size,
+        height: size,
+    };
+    let (fixed, cap) = (42_752, 98_752);
+    for order in [[1, 2], [2, 1]] {
+        let (mut e, mut net) = engine(&geographic, 32, cap, 2);
+        e.set_native_fixed_gpu_bytes(fixed);
+        let mut held = Held::default();
+        let wide = view(64, [500_000., 7_000_000., 2_900_000., 10_500_000.]);
+        e.submit_native_camera(vec![band(1)], wide, one.clone(), vec![]);
+        drive(&mut e, &mut net, &mut held);
+        let old = held.meshes.values().sum::<u64>();
+        let near = view(16, [100_000., 5_100_000., 1_100_000., 6_100_000.]);
+        e.submit_native_camera(order.map(band).to_vec(), near, two.clone(), vec![]);
+        let (peak, rebuilt) = drive(&mut e, &mut net, &mut held);
+        assert_eq!((held.pools.len(), rebuilt), (2, 1), "{order:?}");
+        assert!(held.meshes.values().sum::<u64>() < old);
+        assert!(peak <= cap, "mesh {order:?}: peak {peak} over cap {cap}");
+    }
+
+    // A mosaic pins its pools until the entering scenes need their bytes.
+    let cap = 1024 * 1024;
+    let (mut e, mut net) = engine(&plain, 64, cap, 12);
+    let mut held = Held::default();
+    let mut mosaic = |ids: &[u32]| {
+        let scenes = ids
+            .iter()
+            .map(|&id| rg_exec::MosaicScene {
+                inputs: vec![band(id)],
+                bounds: Some([0., 0., 512., 512.]),
+            })
+            .collect();
+        e.submit_native_mosaic_with_sketch(
+            scenes,
+            full,
+            one.clone(),
+            Default::default(),
+            false,
+            None,
+        );
+        drive(&mut e, &mut net, &mut held)
+    };
+    assert_eq!(mosaic(&[1, 2]).1, 0);
+    // The planner takes the last scene first, so the old pools come last.
+    let (peak, rebuilt) = mosaic(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert!(rebuilt > 0, "no pinned pool was dropped");
+    assert!(peak <= cap, "mosaic: peak {peak} over cap {cap}");
+}
+
+/// A view evaluated in the core, on each path that plans the shared page pool.
+#[derive(Clone, Copy, Debug)]
+enum Evaluated {
+    Camera,
+    Pitched,
+    Mosaic,
+    Composite,
+}
+
+/// Drive `view` under `cap`: `None` when it fails with the budget error.
+fn evaluated_view(
+    e: &mut Engine,
+    net: &mut SimNet,
+    path: Evaluated,
+    view: Camera3857,
+    cap: u64,
+) -> Option<PagePoolStats> {
+    e.set_native_residency_cap(cap);
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let input = |id| vec![InputBinding::auto(SourceId(id), 0)];
+    let scenes = || {
+        let scene = |id| rg_exec::MosaicScene {
+            inputs: input(id),
+            bounds: None,
+        };
+        vec![scene(1), scene(2)]
+    };
+    match path {
+        Evaluated::Camera => e.submit_native_camera(input(1), view, program, vec![]),
+        Evaluated::Pitched => {
+            // The scale falls from the bottom of the view to its top.
+            let world = rg_core::mercator::WORLD;
+            let [left, bottom, right, top] = view.bounds;
+            let (x, y) = ((left + right) / 2., (bottom + top) / 2.);
+            let mut m = [0.; 16];
+            m[0] = 2. * world / (right - left);
+            m[5] = -2. * world / (top - bottom);
+            m[7] = -world * 0.0001;
+            m[12] = -m[0] * (0.5 + x / world);
+            m[13] = -m[5] * (0.5 - y / world);
+            m[15] = 1. - m[7] * (0.5 - y / world);
+            let pitched = rg_plan::PageCamera {
+                camera: view,
+                projection: Some(rg_plan::GroundProjection {
+                    matrix: m,
+                    viewport: [view.width, view.height],
+                }),
+                nearest: false,
+            };
+            e.submit_native_camera(input(1), pitched, program, vec![])
+        }
+        Evaluated::Mosaic => e.submit_native_mosaic(scenes(), view, program, Default::default()),
+        Evaluated::Composite => e.submit_composite(
+            scenes(),
+            view,
+            program,
+            rg_exec::CompositeOp::Min,
+            false,
+            false,
+            None,
+        ),
+    };
+    let result = net.drive(e, |e, action| {
+        match action {
+            Action::NativeView(_) => {}
+            Action::NativeStrip { token, .. } => e.release(token),
+            a => panic!("{a:?}"),
+        }
+        Ok(())
+    });
+    match result {
+        Ok(_) => {
+            assert!(e.residency_gpu_bytes() <= cap);
+            Some(e.page_pool_stats())
+        }
+        Err(e) => {
+            assert!(e.contains("budget") || e.contains("Overflow"), "{e}");
+            None
+        }
+    }
+}
+
+fn evaluated_engine(files: Vec<Vec<u8>>) -> (Engine, SimNet) {
+    let mut e = Engine::new(Config {
+        paged_native: true,
+        page_size: 128,
+        ..Config::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_native_fixed_gpu_bytes(FIXED);
+    let mut net = SimNet::new(3, 64, 4096);
+    for (id, file) in (1..).map(SourceId).zip(files) {
+        e.register_source_index(id, parse_cog(&file).unwrap());
+        net.add_source(id, file, "evaluated");
+    }
+    (e, net)
+}
+
+#[test]
+fn a_view_returning_under_a_lower_cap_is_complete_or_fails() {
+    const WARM: u64 = 11 * MIB;
+    for path in [
+        Evaluated::Camera,
+        Evaluated::Pitched,
+        Evaluated::Mosaic,
+        Evaluated::Composite,
+    ] {
+        // No overview can stand in for a missing page. The mosaic's scenes are
+        // neighbours, the composite's are registered.
+        let left = if matches!(path, Evaluated::Mosaic) { 1024. } else { 0. };
+        let files = [0., left].map(|x| {
+            let bbox = [x, 0., x + 1024., 1024.];
+            make_cog_at(1024, 512, false, bbox, 3857, |x, _| x as u16 + 1)
+        });
+        let view = |x: f64| Camera3857 {
+            bounds: [x, 0., x + 1024. + left, 1024.],
+            width: 1024 + left as u32,
+            height: 1024,
+        };
+        let warm = || {
+            let (mut e, mut net) = evaluated_engine(files.to_vec());
+            let stats = evaluated_view(&mut e, &mut net, path, view(0.), WARM).unwrap();
+            let full = e.residency_gpu_bytes();
+            // Nothing is drawn offscreen, so the kept pool is held without a mesh.
+            evaluated_view(&mut e, &mut net, Evaluated::Camera, view(1e6), WARM).unwrap();
+            let bare = e.residency_gpu_bytes();
+            assert!(bare < full && e.page_pool_stats().pool == stats.pool);
+            (e, net, stats, bare, full)
+        };
+        let (_, _, before, bare, full) = warm();
+        let pages = 64 * (1 + left as u32 / 1024);
+        assert_eq!((before.complete, before.truncated), (pages, 0), "{path:?}");
+        for cap in [bare, full - 1, full] {
+            let (mut e, mut net, ..) = warm();
+            if let Some(stats) = evaluated_view(&mut e, &mut net, path, view(0.), cap) {
+                assert_eq!(stats.truncated, 0, "{path:?} dropped pages at cap {cap}");
+                assert_eq!((stats.pool, stats.complete), (before.pool, pages));
+                assert_eq!(cap, full, "{path:?}");
+            } else {
+                assert!(cap < full, "{path:?} fits to the byte");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_view_whose_mesh_does_not_fit_leaves_the_pool_to_the_next_view() {
+    let file = make_cog_at(1024, 512, false, [0., 38., 32., 70.], 4326, |x, _| x as u16 + 1);
+    let (mut e, mut net) = evaluated_engine(vec![file]);
+    let mut view = |size, bounds, cap| {
+        let camera = Camera3857 {
+            bounds,
+            width: size,
+            height: size,
+        };
+        let seen = evaluated_view(&mut e, &mut net, Evaluated::Camera, camera, cap);
+        (seen, e.residency_gpu_bytes())
+    };
+    // The small view wants every page. The large one wants fewer, on a finer mesh.
+    let all = [0., 4_500_000., 3_600_000., 11_100_000.];
+    let part = [0., 4_500_000., 3_600_000., 6_500_000.];
+    let (warm, cap) = view(32, all, 8 * MIB);
+    let warm = warm.unwrap();
+    assert_eq!((warm.complete, warm.truncated), (64, 0));
+    view(256, part, cap);
+    let (back, bytes) = view(32, all, cap);
+    let back = back.expect("the pool this view fits in is still held");
+    assert_eq!((back.pool, back.complete, back.truncated), (warm.pool, 64, 0));
+    assert_eq!(bytes, cap);
 }
 
 #[test]

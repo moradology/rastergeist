@@ -12,7 +12,7 @@ import {
   PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, RENDERER_STATE, UPLOAD_STATUS, createTexture,
   manifestVersion, pageTableBytes, poolBytes, poolCommand, poolGeometry, sceneGeometryBytes,
 } from "../host/gl_native.js";
-import { V4_FLAG_MOSAIC, V4_FLAG_STACK, readV4 } from "../host/gl/manifest_codec.js";
+import { V4_FLAG_MOSAIC, V4_FLAG_STACK, V4_FREE_POOL, readV4 } from "../host/gl/manifest_codec.js";
 import { GLStateGuard, LAYER_PAGED_DATA_SHADER, SharedTileRenderer } from "../maplibre/internals.js";
 import { gpu } from "./gl_mock.mjs";
 import { MockWebGL2 } from "./maplibre_harness.mjs";
@@ -269,6 +269,73 @@ describe("direct executor", () => {
     assert.equal(r.pagedStats.pools, 2);
     assert.equal(r.peakGpuBytes, Math.max(first, r.gpuBytes), "the old pool was gone before the new one was allocated");
     assert.equal(liveObjects(r.gl).filter((o) => o.type === "Texture").length, 3, "the pool, the page table and the LUT");
+  });
+
+  test("FREE_POOL then POOL for another and the same id in one manifest never holds the old storage beside new", () => {
+    const r = direct(), f = fixture(), next = fixture();
+    // The old pool is larger than its successor, so holding it beside pool 1 would show.
+    f.layers = 8;
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    const before = r.gpuBytes;
+    assert.ok(f.poolBytes > next.poolBytes);
+    // Pool 1 stands for a band that joins the view: allocated first, it fits only once pool 0 is gone.
+    const [, ...geometry] = next.poolCommand(), other = [1 << 8 | V4.POOL, ...geometry];
+    r.manifest(encodeV4({ seq: takeSeq(), flags: V4.FLAG_ROW_STREAMING, scene: next.scene(),
+      commands: [[V4_FREE_POOL], other, next.poolCommand(), ...next.windowCommands(), ...next.mapCommands(1)] }));
+    assert.equal(r.gpuBytes, before - f.poolBytes + 2 * next.poolBytes + next.tableBytes);
+    assert.equal(r.peakGpuBytes, r.gpuBytes, "the peak is the final state");
+    stream(r, next, 1);
+    assertLockstep(r, next);
+    assert.equal(r.pagedStats.divergences, 0);
+  });
+
+  test("geometry the manifest does not reuse is gone before its first POOL allocates", () => {
+    const r = direct(), old = fixture({ cells: 16 }), next = fixture();
+    old.layers = 2;
+    r.manifest(old.manifest({ mapLevels: [1] }));
+    const before = r.gpuBytes, mesh = r.paged.geometry.bytes;
+    r.manifest(next.manifest());
+    assertExactBytes(r, next);
+    assert.ok(mesh > r.paged.geometry.bytes && r.gpuBytes > before);
+    assert.equal(r.peakGpuBytes, r.gpuBytes, "the old mesh was never held beside the new pool");
+    assert.equal(r.gpuBytes, glBytes(r.gl));
+
+    // The same mesh survives a POOL with its buffers, but not a CLEAR_LAYER before it.
+    const { geometry } = r.paged, again = fixture();
+    r.manifest(again.manifest());
+    assert.equal(r.paged.geometry, geometry);
+    const cleared = fixture();
+    r.manifest(encodeV4({ seq: takeSeq(), scene: cleared.scene(), commands: [[V4.CLEAR_LAYER],
+      cleared.poolCommand(), ...cleared.windowCommands(), ...cleared.mapCommands(1)] }));
+    assert.notEqual(r.paged.geometry, geometry);
+    assertExactBytes(r, cleared);
+
+    // A failure after the release still leaves nothing behind.
+    r.gl.createTexture = () => null;
+    assert.throws(() => r.manifest(old.manifest()), GpuAllocationError);
+    assert.equal(r.takeResidencyLost(), true);
+    assert.equal(r.gpuBytes, FIXED);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.cpuBytes, 0);
+  });
+
+  test("scenes that trade large and small meshes never hold both large ones", () => {
+    const r = direct(), pools = fixture();
+    const scenes = (cells) => cells.map((n, i) => {
+      const f = fixture({ group: i, cells: n });
+      // Both scenes resolve through group 0's windows only; the meshes are what is measured.
+      if (i) for (const level of f.levels) level.window = -1;
+      return { ...f.scene(), index: i };
+    });
+    const manifest = (cells, commands = []) => encodeV4({ seq: takeSeq(), flags: V4.FLAG_ROW_STREAMING | V4_FLAG_MOSAIC,
+      scenes: scenes(cells), commands });
+    r.manifest(manifest([1, 24], [pools.poolCommand(), ...pools.windowCommands()]));
+    const before = r.gpuBytes;
+    r.manifest(manifest([24, 1]));
+    assert.equal(r.gpuBytes, before);
+    assert.equal(r.peakGpuBytes, before);
+    assert.equal(r.gpuBytes, glBytes(r.gl));
   });
 
   test("CLEAR_LAYER empties the pool and clear() and dispose() release its storage", () => {

@@ -522,3 +522,57 @@ fn inspect_point_pixel_rejects_mismatched_secondary_ifd_dimensions() {
     assert_eq!(hit.ifd, 1, "must not mix IFD 0 (64x64) with IFD 1 (32x32)");
     assert_eq!(hit.value, 40.0);
 }
+
+#[test]
+fn a_pixel_view_returning_under_a_lower_cap_is_complete_or_fails() {
+    fn val(x: u32, y: u32) -> u8 {
+        ((x ^ y) & 0x7f) as u8 + 1
+    }
+    const FIXED: u64 = 5120;
+    const WARM: u64 = 8 << 20;
+    let sid = SourceId(9);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let camera = |x: f64| PixelCamera {
+        bounds: [x, 0., x + 1024., 1024.],
+        width: 1024,
+        height: 1024,
+    };
+    for overview in [false, true] {
+        let mut levels: Vec<(u32, u32, fn(u32, u32) -> u8)> = vec![(1024, 512, val)];
+        if overview {
+            levels.push((512, 512, val));
+        }
+        let files = BTreeMap::from([(sid, build_ungeoref_multi_ifd_tiff(&levels))]);
+        let view = |engine: &mut Engine, x: f64, cap: u64| {
+            engine.set_native_residency_cap(cap);
+            let input = vec![InputBinding::auto(sid, 0)];
+            engine.submit_pixel_camera(input, camera(x), prog.clone(), vec![]);
+            let (_, _, _, err) = drive_engine(engine, &files);
+            (err, engine.page_pool_stats(), engine.residency_gpu_bytes())
+        };
+        // The whole raster, then a view beyond it: the pool stays, without a mesh.
+        let warm = || {
+            let mut engine = Engine::new(Config::default());
+            engine.set_ledger_residency(true);
+            engine.set_paged_native(true, 128);
+            engine.set_native_fixed_gpu_bytes(FIXED);
+            let (err, stats, full) = view(&mut engine, 0., WARM);
+            assert!(err.is_none(), "{err:?}");
+            let (_, away, bare) = view(&mut engine, 4096., WARM);
+            assert!(bare < full && away.pool == stats.pool);
+            (engine, stats, bare, full)
+        };
+        let (_, _, bare, full) = warm();
+        for cap in [bare, full - 1, full] {
+            let (mut engine, before, ..) = warm();
+            let (err, stats, bytes) = view(&mut engine, 0., cap);
+            assert_eq!(stats.truncated, 0, "overview {overview}, cap {cap}");
+            if err.is_none() {
+                assert!(bytes <= cap);
+            } else {
+                assert!(cap < full, "the view fits to the byte: {err:?}");
+                assert_eq!(stats.pool, before.pool, "a failed view changes nothing");
+            }
+        }
+    }
+}

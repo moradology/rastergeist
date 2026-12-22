@@ -97,6 +97,30 @@ export class PagedView {
     scene.geometry.dispose();
   }
 
+  // Free the installed geometry the manifest does not draw again, and list what each of its
+  // scenes reuses. It runs before anything is allocated, so old geometry is never held beside
+  // the storage that replaces it: the planner budgets only the entering view.
+  _retainScenes(plan) {
+    const byExact = new Map(), byGroup = new Map(), consumed = new Set();
+    for (const scene of this.pagedScenes) {
+      byExact.set(`${scene.group}:${scene.index}`, scene);
+      if (!byGroup.has(scene.group)) byGroup.set(scene.group, scene);
+    }
+    const reused = plan.scenes.map(record => {
+      let old = byExact.get(`${record.group}:${record.index}`);
+      if (!old && !plan.stack) old = byGroup.get(record.group);
+      if (!old || consumed.has(old) || old.key !== record.key ||
+        old.origin[0] !== record.origin[0] || old.origin[1] !== record.origin[1] ||
+        old.vertices.length !== record.vertices.length || old.indices.length !== record.indices.length) return undefined;
+      consumed.add(old);
+      return old;
+    });
+    for (const old of this.pagedScenes) if (!consumed.has(old)) this._releaseScene(old);
+    this.pagedScenes = this.pagedScenes.filter(scene => consumed.has(scene));
+    if (!consumed.has(this.paged)) this.paged = null;
+    return reused;
+  }
+
   // Everything paged leaves the GPU: the pool, the page table and the scene mesh.
   _releasePool(pool) {
     for (const [k,n] of Object.entries(pool.stats)) this.v4[k] = (this.v4[k] ?? 0) + n;
@@ -175,6 +199,7 @@ export class PagedView {
       const configure = (id,pool) => pool.setScenes(id ? physical.get(id) ?? [] : plan.scenes);
       for (const [id, pool] of this.pools) configure(id, pool);
       this.v4.commands += plan.commands.length;
+      let reused = null;
       for (const [i, cmd] of plan.commands.entries()) {
         const id = cmd[0] >>> 8, op = cmd[0] & 255;
         let pool = this.pools.get(id);
@@ -185,7 +210,10 @@ export class PagedView {
         } else if (op === V4_CLEAR_LAYER || op === V4_DROP_PAGES) {
           pool?.freePages();
           this.invalidatePan("layer");
-          if (op === V4_CLEAR_LAYER) this._dropPagedScene();
+          if (op === V4_CLEAR_LAYER) {
+            this._dropPagedScene();
+            reused = null;
+          }
         } else if (op === V4_POOL) {
           const geometry = poolGeometry(cmd);
           if (!id && geometry.rgba !== this.isRgba) throw Error("Manifest v4 pool format differs from the layer");
@@ -197,8 +225,9 @@ export class PagedView {
             pool.privateUnpack = this.privateUnpack;
             this.pools.set(id, pool);
           }
-          this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);
           this.invalidatePan("pool");
+          reused ??= this._retainScenes(plan);
+          this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);
           pool.create(geometry);
           configure(id, pool);
           yield;
@@ -229,25 +258,10 @@ export class PagedView {
       const keyOf = scene => plan.stack ? `${scene.group}:${scene.index}` : scene.group;
       const keys = new Set(plan.scenes.map(keyOf));
       if (keys.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
-      const prior = this.pagedScenes;
-      const byExact = new Map(prior.map(scene => [`${scene.group}:${scene.index}`, scene]));
-      const byGroup = new Map();
-      for (const scene of prior) {
-        if (!byGroup.has(scene.group)) byGroup.set(scene.group, scene);
-      }
-      const consumed = new Set();
-      const matches = plan.scenes.map(record => {
-        let candidate = byExact.get(`${record.group}:${record.index}`);
-        if (!candidate && !plan.stack) candidate = byGroup.get(record.group);
-        const old = candidate && !consumed.has(candidate) ? candidate : undefined;
-        if (old) consumed.add(old);
-        return old;
-      });
-      for (const old of prior) if (!consumed.has(old)) this._releaseScene(old);
-      this.pagedScenes = prior.filter(scene => consumed.has(scene));
+      reused ??= this._retainScenes(plan);
       const ordered = [];
       for (let i = 0; i < plan.scenes.length; i++) {
-        const old = matches[i];
+        const old = reused[i];
         const scene = this._installScene(plan.scenes[i], old);
         ordered.push(scene);
         if (old !== scene) this.pagedScenes.push(scene);
@@ -294,24 +308,18 @@ export class PagedView {
     }
   }
 
-  // The manifest's scene replaces the installed one. An unchanged mesh keeps its buffers;
-  // its levels and their windows are always the manifest's.
+  // Install one scene. `old` is the installed scene with the same mesh, whose buffers it
+  // keeps; its levels and their windows are always the manifest's.
   _installScene(record, old) {
     const pool = record.rawLayer ? this.pools.get(record.rawLayer.bindings[0].poolId) : this.pool, g = pool.geometry;
     for (const level of record.levels) {
       if (level.window >= 0 && !pool.windows[level.window]) throw Error("Manifest v4 scene names a window no command placed");
     }
-    const same = old && old.key === record.key && old.origin[0] === record.origin[0] && old.origin[1] === record.origin[1] &&
-      old.vertices.length === record.vertices.length && old.indices.length === record.indices.length;
-    if (old && !same) {
-      this._releaseScene(old);
-      this.pagedScenes = this.pagedScenes.filter(scene => scene !== old);
-    }
-    const scene = same ? old : {
+    const scene = old ?? {
       key: record.key, origin: record.origin, vertices: record.vertices, indices: record.indices,
       ni: record.indices.length, mesh: meshFromVertices(record.vertices), indexOffset: 0,
     };
-    if (!same) {
+    if (!old) {
       this.invalidatePan("geometry");
       const geometry = scene.geometry ?? new SceneGeometry(this.gl, this.origins, (delta) => this.accountTiles(delta));
       try {
