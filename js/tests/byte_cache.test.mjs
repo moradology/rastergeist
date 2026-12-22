@@ -5,6 +5,7 @@ import { createByteCache } from "../host/byte_cache.js";
 import { hex64, openByteCacheDB } from "../host/byte_cache_idb.js";
 import { DecodePool } from "../host/decode_pool.js";
 import { responseHeaders } from "../host/fetch_timing.mjs";
+import { azureSas, azureSig, azureUserSas, cloudCdn, cloudFront, gcsV4, sigV2, sigV2Session, sigV4, sigV4Sdk } from "./signed_urls.mjs";
 
 function compare(a, b) {
   if (!Array.isArray(a)) return a < b ? -1 : a > b ? 1 : 0;
@@ -111,7 +112,7 @@ function memoryDB() {
     },
   };
   return {
-    faults, rows: name => [...stores[name].rows.values()],
+    db, faults, rows: name => [...stores[name].rows.values()],
     IDBKeyRange: { bound: (lower, upper, lowerOpen) => ({ lower, upper, lowerOpen }) },
     indexedDB: {
       open(name, version) {
@@ -2059,4 +2060,245 @@ test("clearDiskCache is truthful: retained in-use files are reported and removed
   const blocked = environment();
   blocked.indexedDB.open = () => ({});
   await assert.rejects(createByteCache({ opTimeoutMs: 20 }, blocked).clear(), /timed out|timeout/);
+});
+
+test("stalled storage bounds the bytes queued behind it, and admission recovers", async () => {
+  const MiB = 1 << 20;
+  const env = environment();
+  const c = createByteCache({ opTimeoutMs: 5000 }, env);
+  await put(c, 0, 4);
+  await c.flush();
+  const root = await env.navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle("rastergeist-byte-cache-v1");
+  const getFileHandle = dir.getFileHandle;
+  const gate = Promise.withResolvers();
+  dir.getFileHandle = async (...args) => { await gate.promise; return getFileHandle(...args); };
+  const chunk = new Uint8Array(MiB);
+  const begin = (i) => c.begin({ url, start: BigInt(i * MiB), end: BigInt((i + 1) * MiB),
+    headers: { validator: tag, completeLength: 1n << 40n } });
+  let unsettled = 0;
+  const commits = [];
+  const commit = (w) => {
+    w.append(chunk);
+    const done = w.commit(); // like the workers, nobody awaits it
+    if (done) { unsettled++; commits.push(done.then(() => { unsettled--; })); }
+  };
+  // Writers opened together all pass admission, so commit() checks again.
+  const open = await Promise.all(Array.from({ length: 16 }, (_, i) => begin(i)));
+  assert.ok(open.every(Boolean));
+  const drops = c.stats().l2WriteDrops;
+  open.forEach(commit);
+  assert.equal(unsettled, 8, "two segments may queue");
+  assert.equal(c.stats().l2WriteDrops - drops, 8, "the rest is dropped");
+  let refused = 0;
+  for (let i = 16; i < 48; i++) {
+    const w = await begin(i);
+    if (w) commit(w);
+    else refused++;
+    assert.ok(unsettled <= 8);
+  }
+  assert.ok(refused >= 16, `begin() refuses while the queue is full, refused ${refused}`);
+  gate.resolve();
+  await Promise.all(commits);
+  const later = await begin(50);
+  assert.ok(later, "a drained queue admits spans again");
+  commit(later);
+  await c.flush();
+  assert.ok(await c.lookup(range(50 * MiB, 51 * MiB)), "and persists them");
+});
+
+const opfsDir = async env => (await env.navigator.storage.getDirectory()).getDirectoryHandle("rastergeist-byte-cache-v1");
+for (const stall of ["write", "publish"]) {
+  test(`a timed-out ${stall} keeps counting against the memory bound until storage settles`, async () => {
+    const MiB = 1 << 20;
+    const env = environment();
+    const c = createByteCache({ opTimeoutMs: 25, mode: stall === "write" ? "auto" : "idb" }, env);
+    await put(c, 0, 4);
+    await c.flush();
+    const gate = Promise.withResolvers();
+    let stalled = 0, restore;
+    if (stall === "write") {
+      const dir = await opfsDir(env), { getFileHandle } = dir;
+      dir.getFileHandle = async (...args) => { stalled++; await gate.promise; return getFileHandle(...args); };
+      restore = () => { dir.getFileHandle = getFileHandle; };
+    } else {
+      // The transaction that stores the segment's bytes does not report completion in time.
+      const { db } = env, { transaction } = db;
+      db.transaction = (names, mode) => {
+        const tx = transaction(names, mode), { objectStore } = tx;
+        tx.objectStore = name => {
+          const store = objectStore(name);
+          return name !== "blobs" ? store : { ...store, put(row) {
+            stalled++;
+            const { oncomplete } = tx;
+            tx.oncomplete = () => { gate.promise.then(oncomplete); };
+            return store.put(row);
+          } };
+        };
+        return tx;
+      };
+      restore = () => { db.transaction = transaction; };
+    }
+    const span = async (i) => {
+      const w = await c.begin({ url, start: BigInt(i * MiB), end: BigInt((i + 1) * MiB),
+        headers: { validator: tag, completeLength: 1n << 40n } });
+      if (!w) return false;
+      w.append(new Uint8Array(MiB));
+      await w.commit();
+      return true;
+    };
+    let admitted = 0;
+    for (let i = 1; i <= 32; i++) {
+      if (await span(i)) admitted++;
+      if (i % 4 === 0) await c.flush();
+    }
+    assert.ok(stalled > 0, "storage stalled");
+    assert.ok(admitted <= 12, `at most the queue bound plus one open segment is held, admitted ${admitted}`);
+    restore();
+    gate.resolve();
+    for (let i = 0; i < 100 && !await span(40); i++) await new Promise((r) => setTimeout(r, 5));
+    await c.flush();
+    assert.ok(await c.lookup(range(40 * MiB, 41 * MiB)), "settled storage is admitted again");
+  });
+}
+
+test("a timed-out write that creates its file after clear() looked for it leaves no orphan", async () => {
+  const env = environment();
+  const c = createByteCache({ opTimeoutMs: 40 }, env);
+  await c.lookup(range(0, 4)); // open
+  const dir = await opfsDir(env), { getFileHandle, removeEntry } = dir;
+  const gate = Promise.withResolvers();
+  let looked = 0;
+  dir.getFileHandle = async (...args) => { await gate.promise; return getFileHandle(...args); };
+  dir.removeEntry = async (id) => {
+    looked++;
+    try { return await removeEntry(id); } finally { gate.resolve(); } // the file appears right after it was found missing
+  };
+  const w = await c.begin(input(0, 4));
+  w.append(data(0, 4));
+  void w.commit();
+  await c.flush(); // the write has timed out
+  await c.clear();
+  await new Promise((r) => setTimeout(r, 100));
+  Object.assign(dir, { getFileHandle, removeEntry });
+  const later = createByteCache({}, env);
+  await later.lookup(range(0, 4));
+  await later.clear();
+  assert.ok(looked > 0);
+  assert.equal(env.files.size, 0);
+  assert.deepEqual(env.rows("segments"), []);
+});
+
+test("upgrade: entries of an earlier key version are never read, partitioned or public", async () => {
+  const env = environment(), db = await openByteCacheDB(env);
+  const scope = scopeOf("session", "acct");
+  const seed = async (key, bytes) => {
+    const objectKey = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(key)))).toString("hex");
+    const versionKey = "etag:" + tag, completeLength = 1000n, id = JSON.stringify(key);
+    const { generation, epoch } = await db.recordObjectVersion(objectKey, { validator: tag, strong: true, versionKey, completeLength });
+    const record = { objectKey, versionKey, generation, epoch, completeLength, startHex: hex64(0), endHex: hex64(40),
+      length: 40, crc: crc32(bytes), position: 0 };
+    const { token } = await db.reserveSegment(id, 40, 60000, 1 << 20, Date.now(), [record]);
+    assert.equal(await db.publishSegment(id, token, [record], "idb", bytes), true);
+  };
+  const live = { ...scope, pin: { etag: tag, completeLength: 1000n } };
+  for (const [name, read, old, current] of [
+    // v2 keyed `a.tif?item=A` by its path alone, which is also the identity of plain `a.tif`.
+    ["partitioned", { scope: live }, ["rg-l2-v2", "scoped", "acct", "tenant", url, null], ["rg-l2-v3", "scoped", "acct", "tenant", url, null]],
+    // The unversioned public key could name a protected child object of a public store.
+    ["public", {}, [url, null], ["rg-l2-v3", "public", url, null]],
+  ]) {
+    await seed(old, other(0, 40));
+    const c = createByteCache({ mode: "idb" }, env);
+    assert.equal(await c.lookup({ ...range(0, 40), ...read }), null, `${name}: the old row is unreachable`);
+    await putBytes(c, { ...input(0, 40), ...read }, data(0, 40));
+    await c.flush();
+    assert.deepEqual((await c.lookup({ ...range(0, 40), ...read })).bytes, data(0, 40));
+    // Control: the same seeding under the current version is readable, so the miss is the version's.
+    await seed(current, other(0, 40));
+    assert.deepEqual((await createByteCache({ mode: "idb" }, env).lookup({ ...range(0, 40), ...read })).bytes, other(0, 40));
+  }
+});
+
+test("objectUrl keeps the URL as sent without credentials and rotating signature metadata", async () => {
+  const { objectUrl } = await import("../host/redact.js");
+  const p = "https://h.test/a.tif";
+  const is = (query, kept) => assert.equal(objectUrl(p + query), p + kept, query);
+  for (const q of ["", "?", "?a+b", "?v=a+b", "?v=a%20b", "?b=1&b=2", "?b=2&b=1", "?a=1&&b=2&", "?%61=1", "?%zz=%",
+    "?sr=1", "?se=2&sp=3", "?expires=9", "?st=CA&sv=2020-01-01", "?si=x&ske=y", "?x-id=GetObject",
+    "?item=1&?X-Amz-Signature=A", "??token=A"]) is(q, q);
+  is("#frag", "");
+  assert.equal(objectUrl("https://u:S3CRET@h.test/a.tif"), p);
+  assert.equal(objectUrl("http://["), null);
+  // Credentials and AWS/Google metadata go by name, complete signature or not.
+  is("?token=S&sr=1", "?sr=1");
+  is("?%74oken=S&Expires=1&se=2", "?Expires=1&se=2");
+  is("?item=A&X-Amz-Signature=S&X-Amz-Date=1", "?item=A");
+  is(`?b=2&a=%7E+x&${sigV4("s")}&b=1&expires=7&sr=1`, "?b=2&a=%7E+x&b=1&expires=7&sr=1");
+  is(`?${gcsV4("s")}&generation=4`, "?generation=4");
+  // Other metadata goes only with its complete signature.
+  is(`?${sigV2("s")}&versionId=2`, "?versionId=2");
+  is(`?item=A&${sigV2Session("s")}&versionId=2`, "?item=A&versionId=2");
+  is(`?${sigV2("s").replace("AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE", "GoogleAccessId=reader%40p.iam.gserviceaccount.com")}`,
+    "?GoogleAccessId=reader%40p.iam.gserviceaccount.com");
+  is(`?${cloudFront("s")}&expires=mine`, "?expires=mine");
+  is(`?${cloudFront("s", true)}&expires=mine`, "?expires=mine");
+  is(`?${cloudCdn("s")}`, "?KeyName=key-1");
+  is("?Signature=S&Expires=1", "?Expires=1");
+  is(`?${sigV2("s")}&Expires=1`, "?Expires=1797379200&Expires=1");
+  const sig = azureSig("s"), sas = "sv=2022-11-02&st=2026-12-16T00%3A00%3A00Z&se=2026-12-17T00%3A00%3A00Z&sp=r";
+  is(`?${sas}&sr=b&${sig}&snapshot=3`, "?sv=2022-11-02&sp=r&sr=b&snapshot=3");
+  is(`?${sas}&ss=b&srt=co&${sig}`, "?sv=2022-11-02&sp=r&ss=b&srt=co");
+  is(`?sv=2022-11-02&si=readers&sr=c&${sig}`, "?sv=2022-11-02&si=readers&sr=c");
+  const id = "0a1b2c3d-0000-4000-8000-000000000000";
+  const user = `skoid=${id}&sktid=${id}&skt=2026-12-16&ske=2026-12-17&sks=b&skv=2022-11-02`;
+  const full = `?${sas}&sr=b&${user}&${sig}`;
+  is(full, "?sv=2022-11-02&sp=r&sr=b");
+  for (const [good, bad] of [["&st=2026-12-16T00%3A00%3A00Z", "&st=CA"], ["&se=2026-12-17T00%3A00%3A00Z", "&se=NY"],
+    ["&se=2026-12-17T00%3A00%3A00Z", ""], ["&sp=r", ""], ["sv=2022-11-02", "sv=x"], ["&sr=b", ""], ["&sr=b", "&sr=1"],
+    ["&sr=b", "&ss=b"], ["&sks=b", "&sks=zoom"], [`&skoid=${id}`, ""]]) {
+    assert.ok(full.includes(good));
+    is(full.replace(good, bad), full.replace(good, bad).replace("&" + sig, ""));
+  }
+  // What an SDK adds beside the signature is part of the identity, whatever the service.
+  for (const service of ["s3", "execute-api"]) {
+    for (const extra of ["x-id=GetObject", "X-Amz-Content-Sha256=UNSIGNED-PAYLOAD", "x-amz-checksum-mode=ENABLED"])
+      is(`?${sigV4("s", service)}&${extra}`, `?${extra}`);
+  }
+});
+
+test("readsObject accepts exactly what a hook adds to sign", async () => {
+  const { objectUrl, readsObject } = await import("../host/redact.js");
+  const p = "https://h.test/a.tif", sas = azureSas("s");
+  const reads = (logical, query) => readsObject({ url: p + query }, p + logical);
+  for (const q of [sigV4Sdk("s"), `${sigV4("s")}&x-id=GetObject`, `${sigV4("s")}&X-Amz-Content-Sha256=${"0f".repeat(32)}`,
+    sigV4("s", "execute-api"), gcsV4("s"), sigV2("s"), cloudFront("s"), cloudCdn("s"),
+    sas, `${sas}&sip=10.0.0.1-10.0.0.9`, azureUserSas("s"), `sv=2022-11-02&si=readers&sr=c&${azureSig("s")}`]) {
+    assert.equal(reads("", `?${q}`), true, q);
+    assert.equal(reads("?item=A", `?item=A&${q}`), true, q);
+    assert.equal(reads("", `?item=A&${q}`), false, q);
+    assert.equal(reads("?item=A", `?item=B&${q}`), false, q);
+  }
+  // Outside a complete signature, for another service, or beside another value of the same name,
+  // these names may select.
+  for (const [logical, query] of [["", "?sr=b"], ["", "?spr=https"], ["", "?x-id=GetObject"], ["", "?X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"],
+    ["", `?${sigV4("s", "execute-api")}&x-id=GetObject`], ["", `?${sigV4("s", "execute-api")}&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD`],
+    ["", `?${sigV4("s", "execute-api")}&x-amz-checksum-mode=ENABLED`], ["", `?X-Amz-Signature=S&x-id=GetObject`],
+    ["?x-id=GetObject", `?${sigV4("s")}`], ["", `?${sigV4("s")}&x-id=GetObject&x-id=GetObject`],
+    ["", `?${sigV4("s")}&x-id=B`], ["", `?${sigV4("s")}&sr=b`], ["", `?${sas}&spr=https`], ["", `?${sas.replace("spr=https", "spr=B")}`],
+    ["", `?${sas}&sip=B`], ["", `?${sas}&snapshot=3`], ["?sr=1", `?sr=1&${sas}`], ["?spr=1", `?spr=1&${sas}`], ["?sr=c", `?${sas}`],
+    ["", `?${sas.replace("&sp=r", "")}`]]) assert.equal(reads(logical, query), false, `${logical} ${query}`);
+  // A source that carries its own SAS keeps the grant in its identity; signing it again changes nothing.
+  const url = objectUrl(`${p}?${sas}`);
+  assert.equal(url, `${p}?sv=2022-11-02&spr=https&sr=b&sp=r`);
+  assert.equal(readsObject({ url: `${p}?${azureSas("t")}` }, url), true);
+  assert.equal(readsObject({ url: `${p}?${azureSas("t").replace("sr=b", "sr=c")}` }, url), false);
+});
+
+test("only headers on the authorization allowlist leave the object unchanged", async () => {
+  const { onlyAuthorizes } = await import("../host/redact.js");
+  for (const ok of [null, {}, { Authorization: "a", "x-amz-date": "b", "X-Amz-Security-Token": "c", "X-Api-Key": "d" }])
+    assert.equal(onlyAuthorizes(ok), true);
+  for (const name of ["Policy", "Signature", "Token", "Credential", "Auth", "Secret", "Sig", "X-Item", "Accept"])
+    assert.equal(onlyAuthorizes({ Authorization: "a", [name]: "b" }), false, name);
 });

@@ -21,8 +21,13 @@
 // Protected requests never read or write the persistent L2 byte cache and bypass the browser
 // HTTP cache. A protected route may opt in with `cachePartition`: an app-issued opaque,
 // non-secret id (never a token). Partitioned entries are keyed by a versioned SHA-256 over
-// ["rg-l2-v2", "scoped", partition, routeId, logicalUrl, revision] and are readable only after a
-// live network read in the current scope pinned a strong ETag and the object's length.
+// ["rg-l2-v3", "scoped", partition, routeId, object URL, revision], where the object URL is that of
+// the object actually read (a Zarr chunk, not its store) as sent, minus its credentials and rotating
+// signature metadata, and are readable only after a live network read of the object in the
+// current scope pinned a strong ETag and its length. A read neither uses nor fills L2 when a store
+// and a child object are on routes that disagree on the partition, or when a header or
+// `transformRequest` patch does more than authorize. A route with `transformRequest` is therefore
+// signed before its L2 lookup.
 //
 // Request hooks (protected routes only). A protected route attaches `headers` (static, rotated
 // with `updateHeaders`), `credentials` (default "omit") and the patch of `transformRequest` (an
@@ -420,9 +425,12 @@ async function requestBody(request) {
  * approved it. With an `http` policy, a 429/503 on a GET/HEAD is retried (see the module header);
  * every physical attempt, throttle retry, millisecond of waiting and the one refresh are charged to
  * `budget` (shared with suffix resumes), and `transformRequest` re-runs after each sleep. Failures reject with `RequestAuthError` / `RequestHttpError`.
+ * `ahead` is a preparation of the first attempt the caller already started. Unless it expires within
+ * `EXPIRY_SKEW_MS`, `prepare` gets it as `held` and returns it if its credential generation is still
+ * current, else a new one. `onPrepared` sees every preparation before it is sent.
  *
  * @param {{ request: object, engineHeaders?: Record<string,string>, init?: RequestInit,
- *   prepare?: (r: object) => Promise<{ url: string, headers: Record<string,string>|null,
+ *   prepare?: (r: object, held?: object|null) => Promise<{ url: string, headers: Record<string,string>|null,
  *     credentials: RequestCredentials, expiresAtMs: number|null, gen: string }>,
  *   refresh?: (r: object, status: 401|403, prepared: object, evidence: boolean) => Promise<"retry"|"deny">,
  *   fetch: (url: string, init: RequestInit) => Promise<Response>, signal?: AbortSignal,
@@ -430,11 +438,12 @@ async function requestBody(request) {
  *   budget?: { used: number, max: number, transient?: number, waited?: number, refreshed?: boolean },
  *   cooldowns?: OriginCooldowns|null, onDiscard?: (why: string) => void,
  *   attemptTimeout?: (p: Promise<Response>) => Promise<Response>,
+ *   ahead?: Promise<object>|null, onPrepared?: ((prepared: object) => void)|null,
  *   sleep?: Function, now?: () => number, rng?: () => number }} o
  */
 export async function authorizedFetch({
   request, engineHeaders = {}, init = {}, prepare, refresh, fetch, signal, secure = true, http = null,
-  budget = null, cooldowns = null, onDiscard = null, attemptTimeout = null,
+  budget = null, cooldowns = null, onDiscard = null, attemptTimeout = null, ahead = null, onPrepared = null,
   sleep = sleepAbortable, now = Date.now, rng = Math.random,
 }) {
   const method = request.method ?? "GET";
@@ -470,6 +479,7 @@ export async function authorizedFetch({
       // Only the part past what this read already paid for is charged again.
       const charge = until - Math.max(t, paidUntil);
       if (spent.waited + charge > http.maxWaitMs) throw failure(cooling.status || 429, Math.ceil(cooling.ms));
+      ahead = null; // A signature may expire while waiting.
       await sleep(cooling.ms, signal);
       spent.waited += charge;
       paidUntil = Math.max(paidUntil, until);
@@ -481,8 +491,12 @@ export async function authorizedFetch({
         message: "request attempt budget exhausted" });
     }
     const r = { ...request, method, attempt, reason };
+    // Whatever the caller did since (a storage lookup) used up part of the signature's life.
+    let held = ahead && await abortable(ahead, signal);
+    if (held?.expiresAtMs != null && held.expiresAtMs - now() < EXPIRY_SKEW_MS) held = null;
+    ahead = null;
     const prepared = secure
-      ? await abortable(prepare(r), signal)
+      ? await abortable(prepare(r, held), signal)
       : { url: request.url, headers: null, credentials: undefined, expiresAtMs: null };
     signal?.throwIfAborted();
     // A 429/503 elsewhere may have opened (or extended) this origin's cooldown while an async
@@ -491,6 +505,7 @@ export async function authorizedFetch({
       const cooling = cooldowns.remaining(origin);
       if (cooling.ms > 0 && now() + cooling.ms > paidUntil) continue;
     }
+    if (secure) onPrepared?.(prepared);
     spent.used++;
     let pending = fetch(prepared.url, secure ? {
       ...init,
@@ -781,6 +796,8 @@ export function createRequestContext(options = {}) {
       st.headers = normalizeHeaders(headers, (msg) => new TypeError(`Route "${routeId}": ${msg}`)) ?? null;
       st.expiresAtMs = expiresAtMs ?? null;
       st.gen++;
+      // As the planners do on a newer route generation: both sides must build one generation.
+      st.objectGens.clear();
       broadcast(routeState(st));
     },
     /**

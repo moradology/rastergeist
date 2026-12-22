@@ -15,7 +15,9 @@ function unmodelledVary(value) {
 }
 
 // Access scope of a request (see request_context.js): `{ access, scopeId, routeId,
-// logicalUrl, partition?, pin? }`. Public (or absent) scopes keep the unscoped L2 policy.
+// logicalUrl, partition?, pin? }`, where `logicalUrl` identifies the object read (redact.js
+// `objectUrl`: the URL as sent without its credentials). Public (or absent) scopes keep the
+// unscoped L2 policy.
 // Protected scopes never touch L2 unless the route opted into a `partition`; partitioned
 // reads further need a live pin (strong ETag + complete length) seen in the same scope.
 const isProtected = scope => scope?.access === "protected";
@@ -128,6 +130,9 @@ export function createByteCache(options = {}, env = globalThis) {
     opTimeoutMs = 500, initRetryMs = 1000, initRetryMaxMs = 30000,
     headerFreshMs = DEFAULT_HEADER_FRESH_MS, now = Date.now } = options;
   const segmentCap = Math.min(maxSegmentBytes, maxBytes);
+  // Committed spans waiting on the serial queue hold their bytes in memory, and callers do not
+  // await commit(): beyond this, slow storage costs cache entries rather than memory.
+  const maxQueuedBytes = Math.max(2 * segmentCap, 8 << 20);
   const counters = { backend: "off", l2Hits: 0, l2BytesServed: 0, l2CoveringHits: 0,
     l2ReconstructedHits: 0, l2Misses: 0, l2Corruptions: 0, l2WriteDrops: 0, l2SegmentsRemoved: 0,
     l2MissingSegments: 0, l2QuotaDrops: 0 };
@@ -150,7 +155,7 @@ export function createByteCache(options = {}, env = globalThis) {
   const pendingRemovals = new Set();
   let db, files, epoch = 0;
   let init = { state: BYTE_CACHE_INIT.UNINIT, failures: 0, retryAt: 0, opening: null };
-  let pending = [], size = 0, tail = Promise.resolve();
+  let pending = [], size = 0, queuedBytes = 0, tail = Promise.resolve();
   const crypto = env.crypto ?? globalThis.crypto;
 
   async function remove(ids, targetDb = db, opfs = files) {
@@ -282,15 +287,17 @@ export function createByteCache(options = {}, env = globalThis) {
     }
     const url = new URL(q.url, env.location?.href);
     // A managed signature on a partitioned route is a wire credential outside the key: the
-    // logical URL replaces it. Raw signed inputs (unrouted) are protected without a
+    // scope's object URL replaces it. Raw signed inputs (unrouted) are protected without a
     // partition and never reach this point; public requests keep the signed-input veto.
     if (!/^https?:$/.test(url.protocol) || url.username || url.password || requesterPays(url) ||
         (!scoped && [...url.searchParams.keys()].some(name => sensitive.test(name)))) return null;
     url.hash = "";
     if (!await ready()) return null;
+    // Earlier keys are never read: they named query-selected and child objects by their path or store
+    // alone, and a protected child of a public store by a public key.
     const key = scoped
-      ? JSON.stringify(["rg-l2-v2", "scoped", scope.partition, scope.routeId, scope.logicalUrl, q.revision ?? null])
-      : JSON.stringify([url.href, q.revision ?? null]);
+      ? JSON.stringify(["rg-l2-v3", "scoped", scope.partition, scope.routeId, scope.logicalUrl, q.revision ?? null])
+      : JSON.stringify(["rg-l2-v3", "public", url.href, q.revision ?? null]);
     if (!keys.has(key)) {
       if (keys.size >= 1024) keys.delete(keys.keys().next().value);
       keys.set(key, crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))
@@ -352,6 +359,19 @@ export function createByteCache(options = {}, env = globalThis) {
     // its records are dropped before reserving and the whole segment is cancelled before publish.
     const closedIn = (b) => b.some(({ scopeId }) => scopeId && closedScopes.has(scopeId));
     let id, reservation, writeP, writeSettled = false, publishCalled = false;
+    // A timed-out operation still holds the segment's bytes: they count as queued until it settles.
+    const bounded = async (operation) => {
+      try {
+        return await withTimeout(operation, opTimeoutMs);
+      } catch (e) {
+        if (isTimeout(e)) {
+          const held = bytes, release = () => { queuedBytes -= held; };
+          queuedBytes += held;
+          operation.then(release, release);
+        }
+        throw e;
+      }
+    };
     let targetDb, opfs, error, opfsWriteError;
     try {
       if ((!db || db.closed) && !await ready()) throw new Error("cache not ready");
@@ -385,7 +405,7 @@ export function createByteCache(options = {}, env = globalThis) {
         writeP = Promise.resolve(opfs.write(id, payload));
         writeP.then(() => { writeSettled = true; }, () => { writeSettled = true; });
         try {
-          await withTimeout(writeP, opTimeoutMs);
+          await bounded(writeP);
         } catch (e) {
           opfsWriteError = e;
           throw e;
@@ -393,7 +413,7 @@ export function createByteCache(options = {}, env = globalThis) {
       }
       if (closedIn(batch)) throw new Error("access scope closed");
       publishCalled = true;
-      if (await withTimeout(targetDb.publishSegment(id, reservation.token, records, opfs ? "opfs" : "idb", payload), opTimeoutMs)) {
+      if (await bounded(targetDb.publishSegment(id, reservation.token, records, opfs ? "opfs" : "idb", payload))) {
         quotaFailures = 0;
         return;
       }
@@ -479,7 +499,7 @@ export function createByteCache(options = {}, env = globalThis) {
       ? computeFreshUntil(cc, get("Age"), now(), headerFreshMs)
       : (forbidsUnvalidated(cc) ? 0 : undefined);
     const { generation, epoch: cacheEpoch } = await db.recordObjectVersion(object, { ...v, completeLength, freshUntil });
-    if (now() < quotaRetryAt) {
+    if (now() < quotaRetryAt || queuedBytes + length > maxQueuedBytes) {
       counters.l2WriteDrops++;
       return null;
     }
@@ -504,7 +524,9 @@ export function createByteCache(options = {}, env = globalThis) {
         if (!data) return;
         const copy = data;
         data = null;
-        if (at !== length) { counters.l2WriteDrops++; return; }
+        // Writers admitted together may exceed the queue bound only now.
+        if (at !== length || queuedBytes + length > maxQueuedBytes) { counters.l2WriteDrops++; return; }
+        queuedBytes += length;
         return enqueue(async () => {
           if (epoch !== localEpoch) return;
           // A version change can occur before the idle flush, even with
@@ -524,7 +546,7 @@ export function createByteCache(options = {}, env = globalThis) {
           pending.push({ record, data: copy, scopeId });
           size += length;
           if (size >= segmentCap || pending.length >= maxSegmentRecords) await seal();
-        });
+        }).finally(() => { queuedBytes -= length; });
       },
     };
   }

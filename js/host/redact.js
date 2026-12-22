@@ -97,25 +97,102 @@ export function logicalUrl(url, base) {
   return identityKey(u.origin + u.pathname + u.search);
 }
 
-/**
- * Signature metadata that rotates with every presigned URL without selecting a different
- * object (expiry, signing date, algorithm, signed headers, Azure SAS fields).
- */
-export const SIGNING_PARAM = /^(x-amz-date|x-amz-expires|x-amz-algorithm|x-amz-signedheaders|x-amz-content-sha256|x-goog-date|x-goog-expires|x-goog-algorithm|x-goog-signedheaders|expires|se|st|sp|sv|sr|spr|ss|srt|sip|si|skoid|sktid|skt|ske|sks|skv|sdd)$/i;
+/** Signature metadata recognizable by name alone: like a credential, never part of an identity. */
+const SIGNING_PARAM = /^x-(amz|goog)-(date|expires|algorithm|signedheaders)$/i;
 
 /**
- * Representation identity of a URL: origin + path plus every query parameter that is neither
- * a credential (`SIGNED_PARAM`) nor rotating signature metadata (`SIGNING_PARAM`), in a
- * stable order. Unlike `logicalUrl` it keeps selectors such as `?tenant=red`, so two
- * representations of one path never share an engine source. Null for unparseable input.
+ * Presigning schemes whose other parameters have names that could also select an object. One counts
+ * only when each `need` parameter is present exactly once and each `may` parameter at most once
+ * (exact case), every value has the shape its signers emit, and `rest` holds. It then owns those
+ * names. `keep` names are no part of the signature itself: they stay in every identity, and only
+ * `readsObject` ignores the ones a hook added.
  */
-export function representationUrl(url, base) {
+const COUNT = /^\d{1,11}$/, BASE64 = /^[A-Za-z0-9+/]{27,}={0,2}$/, URL_BASE64 = /^[\w~-]{40,}$/;
+const DATE = /^\d{4}-\d\d-\d\d$/, TIME = /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d))?$/;
+const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const DELEGATED = { skoid: GUID, sktid: GUID, skt: TIME, ske: TIME, sks: /^b$/, skv: DATE };
+const SIGNING_SCHEMES = [
+  // Constants the AWS SDK for JavaScript v3 adds to a presigned S3 GetObject.
+  { need: { "X-Amz-Algorithm": /^AWS4-HMAC-SHA256$/, "X-Amz-Credential": /^.+\/\d{8}\/[^/]+\/s3\/aws4_request$/,
+    "X-Amz-Date": /^\d{8}T\d{6}Z$/, "X-Amz-Expires": COUNT, "X-Amz-SignedHeaders": /^[a-z0-9-]+(;[a-z0-9-]+)*$/,
+    "X-Amz-Signature": /^[0-9a-f]{64}$/i },
+  may: { "X-Amz-Content-Sha256": /^(UNSIGNED-PAYLOAD|[0-9a-f]{64})$/, "x-amz-checksum-mode": /^ENABLED$/, "x-id": /^GetObject$/ },
+  keep: ["X-Amz-Content-Sha256", "x-amz-checksum-mode", "x-id"] },
+  // AWS V2, Google Cloud Storage V2, CloudFront (canned policy) and Google Cloud CDN.
+  { need: { AWSAccessKeyId: /^\w{16,}$/, Expires: COUNT, Signature: BASE64 } },
+  { need: { GoogleAccessId: /^[\w.@-]+$/, Expires: COUNT, Signature: BASE64 }, keep: ["GoogleAccessId"] },
+  { need: { "Key-Pair-Id": /^[A-Z0-9]{10,}$/, Expires: COUNT, Signature: URL_BASE64 } },
+  { need: { KeyName: /./, Expires: COUNT, Signature: /^[\w-]{27}=?$/ }, keep: ["KeyName"] },
+  // Azure SAS: what it grants stays.
+  { need: { sig: /^[A-Za-z0-9+/]{43}=$/, sv: DATE },
+    may: { sp: /^[a-z]+$/, si: /./, st: TIME, se: TIME, sr: /^(b|bv|bs|c|d|f|s)$/, ss: /^[bfqt]+$/, srt: /^[sco]+$/,
+      spr: /^https(,http)?$/, sip: /^[\d.]+(-[\d.]+)?$/, sdd: /^\d+$/, ...DELEGATED },
+    keep: ["sv", "sp", "si", "sr", "ss", "srt", "spr", "sip", "sdd"],
+    rest: (has) => (has("si") || (has("sp") && has("se"))) && (has("sr") ? !has("ss") && !has("srt") : has("ss") && has("srt")) &&
+      new Set(Object.keys(DELEGATED).map(has)).size === 1 },
+];
+
+/** The query pairs of an absolute URL without fragment: `{ raw, name, value }` in their original order. */
+function queryPairs(href) {
+  const q = href.indexOf("?");
+  return q < 0 ? [] : href.slice(q + 1).split("&").map((raw) => {
+    // One leading "?" is dropped by URLSearchParams: give it one, so a name keeps its own.
+    const [[name, value] = ["", ""]] = new URLSearchParams("?" + raw);
+    return { raw, name, value };
+  });
+}
+
+/**
+ * The names `scheme` owns among `pairs`, or null when the URL is not (exactly) signed by it. Given
+ * the `unsigned` URL's names, it also owns every `keep` name that is not among them.
+ */
+function signedNames({ need, may = {}, keep = [], rest }, pairs, unsigned) {
+  const found = new Set();
+  for (const [name, shape] of Object.entries({ ...need, ...may })) {
+    const values = pairs.filter((p) => p.name === name);
+    if (values.length > 1 || (values.length ? !shape.test(values[0].value) : name in need)) return null;
+    if (values.length) found.add(name);
+  }
+  return rest && !rest((name) => found.has(name)) ? null : [...found].filter((name) =>
+    !keep.includes(name) || (unsigned && !unsigned.has(name)));
+}
+
+/**
+ * Identity of the object a URL reads, or null for unparseable input: the URL as sent (every query
+ * pair in its original order and encoding: a server may tell `a+b` from `a%20b`, or `b=1&b=2` from
+ * `b=2&b=1`) without fragment, userinfo, credentials (`SIGNED_PARAM`), their `SIGNING_PARAM`
+ * metadata and what one complete signature of a known scheme owns. Anything else may select an
+ * object and stays. `unsigned` (names, see `signedNames`) serves `readsObject` only: its result is
+ * never a key.
+ */
+export function objectUrl(url, base, unsigned) {
   const u = parse(url, base);
   if (!u) return null;
-  const kept = [...u.searchParams].filter(([name]) => !SIGNED_PARAM.test(name) && !SIGNING_PARAM.test(name));
-  kept.sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0));
-  const query = new URLSearchParams(kept).toString();
-  return u.origin + u.pathname + (query ? "?" + query : "");
+  u.username = u.password = u.hash = "";
+  const q = u.href.indexOf("?");
+  if (q < 0) return u.href;
+  const pairs = queryPairs(u.href);
+  const schemes = SIGNING_SCHEMES.map((scheme) => signedNames(scheme, pairs, unsigned)).filter(Boolean);
+  const owned = new Set(schemes.length === 1 ? schemes[0] : []);
+  const kept = pairs.filter((p) => !owned.has(p.name) && !SIGNED_PARAM.test(p.name) && !SIGNING_PARAM.test(p.name));
+  return u.href.slice(0, q) + (kept.length ? "?" + kept.map((p) => p.raw).join("&") : "");
+}
+
+// Request headers that authorize a request without selecting what it reads. Any other may select.
+const AUTH_HEADER = /^(authorization|x-api-key|x-amz-(date|security-token|content-sha256)|x-goog-(date|content-sha256)|x-ms-(date|version))$/i;
+
+/** True when every header (a plain record, or null) only authorizes: none may select an object. */
+export function onlyAuthorizes(headers) {
+  return Object.keys(headers ?? {}).every((name) => AUTH_HEADER.test(name));
+}
+
+/**
+ * True when a prepared (signed) request still reads exactly the object `logical` identifies: signing
+ * added nothing but a signature, with the `keep` parameters of its scheme, and authorizing headers.
+ */
+export function readsObject(prepared, logical) {
+  return objectUrl(prepared.url, undefined, new Set(queryPairs(String(logical)).map((p) => p.name))) === logical &&
+    onlyAuthorizes(prepared.headers);
 }
 
 /** True when the URL names a specific object version (S3, GCS or Azure selectors). */

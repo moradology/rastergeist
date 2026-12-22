@@ -168,6 +168,11 @@ export class RequestAgent {
       gen: this.genOf(route, req.url), routeId: route.id };
   }
 
+  /** `held` when it is an earlier preparation of `req` at the current credential generation, else a new one. */
+  renew(route, req, held, opts) {
+    return held && !this.closed && this.genOf(route, req.url) === held.gen ? Promise.resolve(held) : this.prepare(route, req, opts);
+  }
+
   /** The shared refresh of `route` for an attempt signed at `gen`. */
   refresh(route, req, status, gen, evidence, opts = {}) {
     if (this.closed) return Promise.resolve("deny");
@@ -204,13 +209,13 @@ export class RequestAgent {
    * `http` policy). `http` overrides the route's policy (null: never retry); `budget` is the
    * logical read's shared attempt budget.
    */
-  fetch(route, request, { fetch, engineHeaders, init, signal, fetchId = 0, http = route.http, budget, onDiscard, attemptTimeout }) {
+  fetch(route, request, { fetch, engineHeaders, init, signal, fetchId = 0, http = route.http, budget, onDiscard, attemptTimeout, ahead, onPrepared }) {
     const secure = route.access === "protected";
     return authorizedFetch({
-      request, engineHeaders, init, signal, fetch, secure, http, budget, onDiscard, attemptTimeout,
+      request, engineHeaders, init, signal, fetch, secure, http, budget, onDiscard, attemptTimeout, ahead, onPrepared,
       cooldowns: this.cooldowns,
       ...(secure ? {
-        prepare: (r) => this.prepare(route, r, { signal, fetchId }),
+        prepare: (r, held) => this.renew(route, r, held, { signal, fetchId }),
         refresh: (r, status, prepared, evidence) => this.refresh(route, r, status, prepared.gen, evidence, { signal, fetchId }),
       } : {}),
     });
@@ -248,7 +253,9 @@ export class RequestAgent {
     }
     const opts = { signal: ctrl.signal, fetchId: m.fetchId ?? 0 };
     if (m.op === "prepare") {
-      this.prepare(route, req, opts).then((prepared) => send({ ok: true, prepared }), fail);
+      // `held`: the generation of a preparation the decoder made earlier, confirmed while it is current.
+      const held = typeof m.held === "string" ? { gen: m.held } : null;
+      this.renew(route, req, held, opts).then((prepared) => send(prepared === held ? { ok: true, current: true } : { ok: true, prepared }), fail);
     } else if (m.op === "refresh") {
       this.refresh(route, req, m.status === 401 ? 401 : 403, String(m.gen), Boolean(m.evidence), opts)
         .then((verdict) => send({ ok: true, verdict }), fail);
@@ -291,14 +298,18 @@ export function decoderRequests(post) {
       signal?.addEventListener("abort", onAbort, { once: true });
       pending.set(id, (m) => {
         signal?.removeEventListener("abort", onAbort);
-        if (m.ok) resolve(m.prepared ?? m.verdict);
+        if (m.ok) resolve(m.current ? null : m.prepared ?? m.verdict);
         else reject(rpcError(m.error));
       });
       post({ type: "auth", id, ...body });
     });
   }
+  const prepare = (auth, request, { signal, fetchId, held }) =>
+    call({ op: "prepare", routeId: auth.routeId, fetchId, request: requestFields(request), held: held?.gen }, signal);
   return {
     cooldowns,
+    /** Sign the first attempt of `request` ahead of `fetch` (its `ahead` option). */
+    prepare,
     /** Apply a planner `cooldown` broadcast. */
     cooldown(m) {
       if (typeof m.origin === "string" && Number.isFinite(m.until)) cooldowns.note(m.origin, m.until, m.status, true);
@@ -310,10 +321,11 @@ export function decoderRequests(post) {
       settle(m);
     },
     /** `authorizedFetch` for a decoder read; `auth` is the planner's `{ routeId }` for it. */
-    fetch(auth, request, { fetch, engineHeaders, init, signal, fetchId, http = null, budget, onDiscard, attemptTimeout }) {
+    fetch(auth, request, { fetch, engineHeaders, init, signal, fetchId, http = null, budget, onDiscard, attemptTimeout, ahead, onPrepared }) {
       return authorizedFetch({
-        request, engineHeaders, init, signal, fetch, http, budget, onDiscard, attemptTimeout, cooldowns,
-        prepare: (r) => call({ op: "prepare", routeId: auth.routeId, fetchId, request: requestFields(r) }, signal),
+        request, engineHeaders, init, signal, fetch, http, budget, onDiscard, attemptTimeout, ahead, onPrepared, cooldowns,
+        // Only the planner knows the current credential generation: it confirms `held` or signs again.
+        prepare: async (r, held) => await prepare(auth, r, { signal, fetchId, held }) ?? held,
         refresh: (r, status, prepared, evidence) => call({ op: "refresh", routeId: auth.routeId, fetchId,
           request: requestFields(r), status, gen: prepared.gen, evidence }, signal),
       });

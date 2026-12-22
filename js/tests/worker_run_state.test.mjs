@@ -884,30 +884,42 @@ for (const [strong, sameOrigin] of [[true, true], [true, false], [false, false]]
   });
 }
 
+async function waitDoneCount(h, count) {
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < count; i++) {
+    for (const frame of h.frames.splice(0)) frame(performance.now());
+    await flush();
+  }
+  for (let i = 0; i < 100 && h.events.filter(e => e.type === "done").length < count; i++) {
+    for (const frame of h.frames.splice(0)) frame(performance.now());
+    await new Promise(r => setTimeout(r, 2));
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length >= count, JSON.stringify(h.events.filter(e => e.type === "error")));
+}
+
 test("one-shot coldReload/forceReplay applies to initial run but is stripped from replayToken", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view();
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await waitDoneCount(h, 1);
   const warmGets = h.requests.length;
   assert.ok(warmGets > 0);
 
   // Initial clearCache-style submit with coldReload + forceReplay MUST re-fetch.
   await h.view({ coldReload: true, forceReplay: true });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  await waitDoneCount(h, 2);
   const afterColdGets = h.requests.length;
   assert.ok(afterColdGets > warmGets, "initial coldReload submit must re-fetch from network");
 
   // Subsequent tab hide/show replay uses replayToken.msg and must NOT trigger another cold reload.
   await h.send({ type: "visibility", hidden: true });
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  await waitDoneCount(h, 3);
   assert.equal(h.requests.length, afterColdGets, "tab hide/show replay must not re-trigger coldReload");
 });
 
 test("deferred coldReload submitted while hidden executes cold once on show, then stays warm", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view();
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 1; i++) await flush();
+  await waitDoneCount(h, 1);
   const warmGets = h.requests.length;
   assert.ok(warmGets > 0);
 
@@ -918,14 +930,14 @@ test("deferred coldReload submitted while hidden executes cold once on show, the
 
   // Showing the tab must execute the deferred coldReload ONCE (re-fetching from network).
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 2; i++) await flush();
+  await waitDoneCount(h, 2);
   const afterDeferredColdGets = h.requests.length;
   assert.ok(afterDeferredColdGets > warmGets, "deferred coldReload must still execute cold on show");
 
   // A second hide/show must stay warm (one-shot flags consumed when runQuery started).
   await h.send({ type: "visibility", hidden: true });
   await h.send({ type: "visibility", hidden: false });
-  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length < 3; i++) await flush();
+  await waitDoneCount(h, 3);
   assert.equal(h.requests.length, afterDeferredColdGets, "second hide/show must stay warm");
 });
 
