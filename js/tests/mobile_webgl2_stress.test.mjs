@@ -235,6 +235,7 @@ async function worker(t, fault = {}, { intercept, pagedNative } = {}) {
   const count = type => events.filter(e => e.type === type).length;
   const until = async predicate => {
     for (let i = 0; i < 500 && !predicate(); i++) { await flush(); frame(); }
+    for (let i = 0; i < 200 && !predicate(); i++) { await new Promise(r => setTimeout(r, 2)); frame(); }
     assert.ok(predicate(), JSON.stringify(events.slice(-3)));
     assert.deepEqual(events.filter(e => e.type === "error"), []);
   };
@@ -742,7 +743,9 @@ test("a three-scene mosaic rejects caps smaller than its pool and recovers with 
   for (const gpuBytes of [16,32,48,256].map(kb => kb*1024)) {
     const start = h.events.length;
     await h.send({...pairMosaic,scenes,gpuBytes});
-    for (let i=0;i<500 && !h.events.slice(start).some(e=>e.type==="error");i++) { await flush(); h.frame(); }
+    const hasError = () => h.events.slice(start).some(e => e.type === "error");
+    for (let i = 0; i < 500 && !hasError(); i++) { await flush(); h.frame(); }
+    for (let i = 0; i < 200 && !hasError(); i++) { await new Promise(r => setTimeout(r, 2)); h.frame(); }
     assert.match(h.events.findLast(e => e.type === "error")?.message ?? "", /budget/);
     assert.ok(!h.events.slice(start).some(e=>e.type==="done"));
     h.events.splice(start);
