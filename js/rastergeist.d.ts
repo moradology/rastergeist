@@ -242,9 +242,18 @@ export interface RequestRoute {
   access?: "public" | "protected";
   /**
    * Opt-in L2 partition for a protected route: an app-issued opaque, non-secret id (never a token).
-   * Partitioned entries are keyed by SHA-256 over ["rg-l2-v2", "scoped", partition, routeId,
-   * logicalUrl, revision] and readable only after a live network read in the current scope pinned
-   * a strong ETag and the object's length.
+   * Partitioned entries are keyed by SHA-256 over ["rg-l2-v3", "scoped", partition, routeId,
+   * object URL, revision] and readable only after a live network read of the same object in the
+   * current scope pinned a strong ETag and its length. The object URL is the URL read exactly as
+   * sent, without credentials (`?token=`, `X-Amz-Signature`) and the metadata that rotates with a
+   * signature (AWS, Google Cloud, CloudFront or Azure SAS).
+   *
+   * The partition is not used (no L2 reads or writes) when a store and its child object are on
+   * protected routes with different partitions, or `headers` or a `transformRequest` patch do more
+   * than authorize (any other query change, or a header that is neither `Authorization`, an AWS,
+   * Google or Azure signing header, nor `X-Api-Key`). `transformRequest` runs before each lookup, so cached reads are
+   * signed too; after a miss the request is signed again if `expiresAtMs` is near or the route's
+   * credentials have changed.
    */
   cachePartition?: string;
   /** Fetch credentials mode for this route's requests (protected routes only). Default `"omit"`. */

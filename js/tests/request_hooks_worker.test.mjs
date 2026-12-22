@@ -13,6 +13,7 @@ import { compileFormula } from "../../dist/host/expr.js";
 import { serveDecoder } from "../host/decode_worker.js";
 import { createRequestContext } from "../host/request_context.js";
 import { gpu } from "./gl_mock.mjs";
+import { sigV4 } from "./signed_urls.mjs";
 
 const base = new URL("../../dist/host/worker.js", import.meta.url);
 const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", base));
@@ -90,8 +91,8 @@ async function worker(t, { serve, decodeWorkers, scope, requestPort } = {}) {
 }
 
 /** Render an 8-scene mosaic, answering decoder port requests with real decode workers. */
-async function renderMosaic(t, h, { decoderFetch } = {}) {
-  const scenes = Array.from({ length: 8 }, (_, i) => ({ url: `${ORIGIN}/scene-${i}.tif` }));
+async function renderMosaic(t, h, { decoderFetch, sceneUrl = (i) => `${ORIGIN}/scene-${i}.tif`, onDecoderMessage } = {}) {
+  const scenes = Array.from({ length: 8 }, (_, i) => ({ url: sceneUrl(i) }));
   await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
   const strips = [];
   let ports = 0;
@@ -100,6 +101,7 @@ async function renderMosaic(t, h, { decoderFetch } = {}) {
       const { port1, port2 } = new MessageChannel();
       t.after(() => { port1.close(); port2.close(); });
       port1.on("message", (m) => { if (m.type === "strip") strips.push(m.worker); });
+      if (onDecoderMessage) port2.on("message", onDecoderMessage);
       // The decoder realm's own fetch: tagged so the server can tell planner and decoder apart.
       serveDecoder(port2, { fetch: (url, init) => (decoderFetch?.(), globalThis.fetch(url, { ...init, realm: "decoder" })) });
       await h.send({ type: "decodePorts", token, ports: [port1] });
@@ -263,6 +265,25 @@ test("protected prefetch is opt-in", () => {
   const ctx = createRequestContext({ routes: [{ id: "a", origin: ORIGIN }, { id: "b", origin: "https://b.invalid", prefetch: true }] });
   const routes = ctx.wire().routes;
   assert.deepEqual(routes.map((r) => r.prefetch), [false, true]);
+});
+
+test("pooled decoder reads carry the cache identity of the URL they read, without its signature", async (t) => {
+  const ctx = createRequestContext({ routes: [{ id: "p", origin: ORIGIN, kinds: ["raster"], cachePartition: "acct" }] });
+  const broker = ctx.openBroker({ workerGen: 1 });
+  t.after(() => broker.close());
+  const h = await worker(t, { scope: ctx.wire(), requestPort: broker.port,
+    serve: async () => { await sleep(5); } }); // slow enough for the decoders to come up
+  const reads = [];
+  const { errors, done } = await renderMosaic(t, h, {
+    sceneUrl: (i) => `${ORIGIN}/scene.tif?item=${i}&${sigV4(SECRET)}`,
+    onDecoderMessage: (m) => { if (m.scope) reads.push(m); },
+  });
+  assert.deepEqual(errors, []);
+  assert.ok(done);
+  assert.ok(new Set(reads.map((m) => m.url)).size > 1, "several items were decoded by the pool");
+  for (const { url, scope } of reads) {
+    assert.equal(scope.logicalUrl, `${ORIGIN}/scene.tif?item=${new URL(url).searchParams.get("item")}`);
+  }
 });
 
 test("virtual Zarr children are signed independently, same-origin and never redirected", { skip: !process.env.RG_VIRTUAL_WASM, timeout: 20000 }, async (t) => {

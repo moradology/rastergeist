@@ -2,7 +2,7 @@ import { CreditPool, deadline, macrotask } from "./scheduler.js";
 import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 import { createByteCache } from "./byte_cache.js";
-import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, requestErrorFor } from "./redact.js";
+import { RequestHttpError, classifyResponse, diagnosticUrl, readsObject, redactText, requestErrorFor } from "./redact.js";
 import { decoderRequests } from "./request_broker.js";
 
 const CHUNK = 65536;
@@ -254,9 +254,28 @@ export function serveDecoder(port, env = globalThis) {
     }
     // Protected objects appear in no diagnostic; public ones by origin + path only.
     const diag = diagnosticUrl(href.href, m.auth ? "protected" : m.scope?.access);
-    const scope = m.scope && closedScopes.has(m.scope.scopeId) ? { ...m.scope, partition: null } : m.scope;
+    let scope = m.scope && closedScopes.has(m.scope.scopeId) ? { ...m.scope, partition: null } : m.scope;
+    const requestOf = (headers, reason) => ({ kind, url: href.href, method: "GET", mode: "range",
+      range: headers.Range, ifMatch: headers["If-Match"], reason });
+    const firstHeaders = rangeHeaders(start, end - 1n, m.validator,
+      href.origin === env.location?.origin || Boolean(http?.crossOriginIfMatch));
+    const bypass = () => { scope = { ...scope, partition: null, bypassed: scope.partition }; };
+    // A hook may do more than sign: from then on this read neither uses nor fills L2.
+    const onPrepared = (prepared) => {
+      if (!scope?.partition || readsObject(prepared, scope.logicalUrl)) return;
+      bypass();
+      writer?.abort();
+      writer = null;
+    };
+    let ahead = null;
     try {
       if (m.scope && closedScopes.has(m.scope.scopeId)) throw new Error("access scope closed");
+      if (!bypassL2 && scope?.partition && m.auth?.hooked) {
+        ahead = auth.prepare(m.auth, requestOf(firstHeaders, "initial"), { signal: ctrl.signal, fetchId: String(fetchId) });
+        // A failed signature fails the request below, which awaits it again.
+        await ahead.then(onPrepared, bypass);
+        if (requests.get(fetchId) !== r) return;
+      }
       let hit = null;
       if (!bypassL2) {
         hit = await byteCache.lookup({
@@ -292,18 +311,17 @@ export function serveDecoder(port, env = globalThis) {
       const request = (headers, reason = "initial") => {
         // A protected route: signed per exact range (and again per suffix resume), no redirects,
         // and a 401/403 never reaches the decoder. A configured public route skips signing.
-        const req = { kind, url: href.href, method: "GET", mode: "range",
-          range: headers.Range, ifMatch: headers["If-Match"], reason };
+        const req = requestOf(headers, reason);
         const opts = { fetch: (target, init) => env.fetch(target, init), engineHeaders: headers, signal: ctrl.signal,
-          fetchId: String(fetchId), http, budget, attemptTimeout: timed, onDiscard: () => { m.measure = false; } };
+          fetchId: String(fetchId), http, budget, attemptTimeout: timed, onDiscard: () => { m.measure = false; },
+          ahead: reason === "initial" ? ahead : null, onPrepared };
         if (m.auth) return auth.fetch(m.auth, req, { ...opts, init: {} });
         if (http) return auth.direct(req, { ...opts, init: { cache: "no-store" } });
         budget.used++;
         // Avoid Chromium HTTP cache locking across same-URL ranges (and never cache protected bytes).
         return timed(env.fetch(href, { headers, cache: "no-store", signal: ctrl.signal }));
       };
-      const pending = request(rangeHeaders(start, end - 1n, m.validator,
-        href.origin === env.location?.origin || Boolean(http?.crossOriginIfMatch)));
+      const pending = request(firstHeaders);
       ticket = timings.track(href.href, started, performance.now());
       const response = await pending;
       if (requests.get(fetchId) !== r) return;
@@ -318,7 +336,14 @@ export function serveDecoder(port, env = globalThis) {
       }
       const headers = responseHeaders(response, fetchId, start, end - 1n, { strictRange: http?.rangeMode === "strict" });
       const { crStart, crEnd, len, validator } = headers;
-      if (scope?.partition) byteCache.pin({ scope, revision: m.revision ?? null, validator, completeLength: headers.completeLength });
+      // Only a successful read can pin: an error response removes the pin, so the next cached read
+      // checks the live object. So does a read that bypassed L2: what it read may be another object.
+      const served = response.status === 200 || response.status === 206;
+      const partition = scope?.partition ?? scope?.bypassed;
+      if (partition) {
+        byteCache.pin({ scope: { ...scope, partition }, revision: m.revision ?? null,
+          validator: served && scope.partition ? validator : null, completeLength: headers.completeLength });
+      }
       if (response.status === 412 || (m.validator && validator && validator !== m.validator)) {
         await byteCache.expire?.({ url: href.href, revision: m.revision ?? null, scope });
         if (requests.get(fetchId) !== r) return;

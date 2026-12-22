@@ -25,7 +25,7 @@ import { capabilityFlags, profileMismatch, selectProfile, verifyModule } from ".
 import { createByteCache } from "./byte_cache.js";
 import { classifyUrl } from "./request_context.js";
 import { RequestAgent } from "./request_broker.js";
-import { RequestHttpError, classifyResponse, diagnosticUrl, redactText, redactUrl, representationUrl, requestErrorFor } from "./redact.js";
+import { RequestHttpError, classifyResponse, diagnosticUrl, objectUrl, onlyAuthorizes, readsObject, redactText, redactUrl, requestErrorFor } from "./redact.js";
 import { checkMosaicCounts } from "../stac/mosaic_limits.js";
 import { STARTUP_ERROR, StartupError, loadWasmModule, preflightWasm } from "./wasm_startup.js";
 
@@ -89,10 +89,10 @@ let requestAgent = null;
 function requestKind(id) {
   return sourceOwner(id) !== id && sourceMeta.get(sourceOwner(id))?.virtual ? "child" : "raster";
 }
-/** The `{ routeId }` decoders forward preparation for, or undefined for public reads. */
+/** The `{ routeId, kind, hooked }` decoders forward preparation for, or undefined for public reads. */
 function decoderAuth(id, url) {
   const route = requestAgent?.route(url, requestKind(id));
-  return route ? { routeId: route.id, kind: requestKind(id) } : undefined;
+  return route ? { routeId: route.id, kind: requestKind(id), hooked: route.hooked } : undefined;
 }
 /** The `http` policy of the configured route (public or protected) owning a read, or undefined. */
 function decoderHttp(id, url) {
@@ -136,11 +136,24 @@ function sourceOwner(id) {
 function fetchUrl(id) {
   return sourceMeta.get(id)?.wireUrl ?? abi.sourceUrl(id);
 }
-/** The L2 scope of a source (`undefined` for public sources: the unscoped policy applies). */
-function l2Scope(meta) {
-  if (meta?.access !== "protected") return undefined;
-  return { access: "protected", scopeId: scope.scopeId, routeId: meta.routeId, logicalUrl: meta.logicalUrl,
-    partition: meta.partition ?? null, pin: meta.pin ?? null };
+/**
+ * The L2 scope of a read of `url` for source `id` (`undefined` when neither the owning source nor
+ * the read is protected: the unscoped policy applies). Identity comes from the URL actually read:
+ * child objects of one store, and representations of one path, never share a key or a pin. The
+ * partition is null (no L2) unless every protected side names it and the headers only authorize;
+ * `bypassed` then names it, because such a read still ends the object's live pin.
+ */
+function l2Scope(id, url) {
+  const owner = sourceOwner(id);
+  const meta = sourceMeta.get(owner);
+  const read = classifyUrl(scope.routes, url, self.location?.href, requestKind(id));
+  const sides = [read, meta].filter((side) => side?.access === "protected");
+  if (!sides.length) return undefined;
+  const [{ routeId, partition }] = sides;
+  const named = partition && sides.every((side) => side.partition === partition) ? partition : null;
+  const shared = named && onlyAuthorizes(requestAgent?.state.get(routeId)?.headers);
+  return { access: "protected", scopeId: scope.scopeId, routeId, logicalUrl: objectUrl(url, self.location?.href),
+    partition: shared ? named : null, bypassed: shared ? null : named, pin: owner === id ? meta?.pin ?? null : null };
 }
 /**
  * Strip every URL from a diagnostic: known protected URLs become "[protected]", any other URL
@@ -156,14 +169,14 @@ function redactMessage(text) {
   return redactText(out, protectedUrls);
 }
 /**
- * Engine identity of a managed (protected-route) source: its representation URL (credentials
- * and rotating signature metadata stripped, representation selectors such as `?tenant=` kept)
+ * Engine identity of a managed (protected-route) source: its object URL (as sent, without
+ * credentials and rotating signature metadata; selectors such as `?tenant=` kept)
  * plus the access route and cache partition in the fragment. A rotated signature keeps the
  * source id and warm blocks; another tenant, route or partition never reuses them. The engine
  * fetches through `wireUrl`, and `identity_key` drops the fragment for header-pack claims.
  */
 function managedSourceKey(url, access) {
-  const base = representationUrl(url, self.location?.href) ?? access.logicalUrl;
+  const base = objectUrl(url, self.location?.href) ?? access.logicalUrl;
   return `${base}#rg-access=${encodeURIComponent(access.routeId ?? "")}:${encodeURIComponent(access.partition ?? "")}`;
 }
 const resolveSource = (url, revision, descriptor) => {
@@ -1960,7 +1973,7 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
             validator: abi.fetchValidator(rec.fetchId),
             url: fetchUrl(rec.source),
             revision: sourceMeta.get(owner)?.revision ?? null,
-            scope: l2Scope(sourceMeta.get(owner)),
+            scope: l2Scope(rec.source, fetchUrl(rec.source)),
             auth: decoderAuth(rec.source, fetchUrl(rec.source)),
             http: decoderHttp(rec.source, fetchUrl(rec.source)),
             bypassL2: cacheOffSources.has(owner),
@@ -3676,7 +3689,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         validator: abi.fetchValidator(rec.fetchId),
         url,
         revision,
-        scope: l2Scope(meta),
+        scope: l2Scope(rec.source, url),
         auth: decoderAuth(rec.source, url),
         http: decoderHttp(rec.source, url),
         noStore: cold || msg.noStore,
@@ -3833,7 +3846,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const meta = sourceMeta.get(sourceOwner(sourceId));
     const revision = meta?.revision ?? null;
     const isVirtual = Boolean(meta?.virtual);
-    const l2 = l2Scope(meta);
+    let l2 = l2Scope(sourceId, href.href);
     const kind = requestKind(sourceId);
     // A protected route owns this read: it is signed, never redirected and 401/403-intercepted.
     const authRoute = requestAgent?.route(href.href, kind) ?? null;
@@ -3855,6 +3868,29 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const sourceCacheOff = Boolean(meta?.cacheOff || isVirtual);
     const reqValidator = abi.fetchValidator(fetchId);
     const useL2 = !whole && !head && !isVirtual && !bypassL2 && !sourceCacheOff && !noStore && diskCacheOptions.diskCache !== "off";
+    const parentUrl = kind === "child" ? redactUrl(fetchUrl(sourceOwner(sourceId))) : undefined;
+    const requestOf = (headers, reason) => ({
+      kind, url: href.href, parentUrl, method: head ? "HEAD" : "GET", mode: whole ? "whole" : head ? "head" : "range",
+      range: headers.Range, ifMatch: headers["If-Match"], reason,
+    });
+    const last = offset + len - 1n;
+    const sameOriginMatch = href.origin === self.location.origin || Boolean(policy?.crossOriginIfMatch);
+    const firstHeaders = head || whole ? {} : rangeHeaders(offset, last, reqValidator, sameOriginMatch);
+    const bypass = () => { l2 = { ...l2, partition: null, bypassed: l2.partition }; };
+    // A hook may do more than sign: from then on this read neither uses nor fills L2.
+    const onPrepared = (prepared) => {
+      if (!l2?.partition || readsObject(prepared, l2.logicalUrl)) return;
+      bypass();
+      writer?.abort();
+      writer = null;
+    };
+    let ahead = null;
+    if (useL2 && l2?.partition && authRoute?.hooked) {
+      ahead = requestAgent.prepare(authRoute, requestOf(firstHeaders, "initial"), { signal: ctrl.signal, fetchId });
+      // A failed signature fails the request below, which awaits it again.
+      await ahead.then(onPrepared, bypass);
+      if (stale()) return;
+    }
     if (useL2) {
       const hit = await byteCache.lookup({
         url: href.href,
@@ -3925,14 +3961,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     // Chromium can serialize same-URL ranges behind its HTTP cache entry.
     // Keep the validator-aware L2 policy independent of the browser cache.
     const bypassHttpCache = !head || noStore || isProtected;
-    const parentUrl = kind === "child" ? redactUrl(fetchUrl(sourceOwner(sourceId))) : undefined;
     // Only foreground reads of a configured route retry a 429/503.
     const timed = (p) => deadline(p, headerMs, "headers", diag, expire);
     const request = (headers, reason = "initial") => policyRoute
-      ? requestAgent.fetch(policyRoute, {
-        kind, url: href.href, parentUrl, method: head ? "HEAD" : "GET", mode: whole ? "whole" : head ? "head" : "range",
-        range: headers.Range, ifMatch: headers["If-Match"], reason,
-      }, {
+      ? requestAgent.fetch(policyRoute, requestOf(headers, reason), {
         fetch: (target, init) => fetch(target, init),
         engineHeaders: headers,
         init: authRoute
@@ -3946,6 +3978,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         // Backoff, provider and discarded attempts say nothing about the network's speed.
         onDiscard: () => { transfer.measure = false; },
         attemptTimeout: timed,
+        ahead: reason === "initial" ? ahead : null,
+        onPrepared,
       })
       : (budget.used++, timed(fetch(href, {
         method: head ? "HEAD" : "GET",
@@ -3955,9 +3989,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         ...(isVirtual ? { redirect: "error" } : {}),
         signal: ctrl.signal,
       })));
-    const last = offset + len - 1n;
-    const sameOriginMatch = href.origin === self.location.origin || Boolean(policy?.crossOriginIfMatch);
-    const pending = request(head || whole ? {} : rangeHeaders(offset, last, reqValidator, sameOriginMatch));
+    const pending = request(firstHeaders);
     ticket = timings.track(href.href, started, performance.now());
     const resp = await pending;
     if (ctrl.signal.aborted) return;
@@ -3974,10 +4006,18 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceOwner(sourceId), fetchId);
     const headers = responseHeaders(resp, fetchId, offset, last, { strictRange: isVirtual || policy?.rangeMode === "strict" });
-    if (l2?.partition && meta && !head) {
+    // Only a successful read can pin: an error response removes the pin, so the next cached read
+    // checks the live object. So does a read that bypassed L2: what it read may be another object.
+    const served = resp.status === 200 || resp.status === 206;
+    const partition = l2?.partition ?? l2?.bypassed;
+    if (partition && meta && !head) {
       // A live network read in this scope pins (or unpins) the object for partitioned L2 reads.
-      const pinned = byteCache.pin({ scope: l2, revision, validator: headers.validator, completeLength: headers.completeLength });
-      meta.pin = pinned ? { etag: headers.validator, completeLength: headers.completeLength } : null;
+      const pinned = byteCache.pin({ scope: { ...l2, partition }, revision, validator: served && l2.partition ? headers.validator : null,
+        completeLength: headers.completeLength });
+      // `meta` is the owner's: a child object's pin must not stand in for it.
+      if (sourceOwner(sourceId) === sourceId) {
+        meta.pin = pinned ? { etag: headers.validator, completeLength: headers.completeLength } : null;
+      }
     }
     // Fetch decodes the body, but Content-Length counts encoded bytes and CORS
     // can hide Content-Encoding. Bound Whole reads by the reader's limit.

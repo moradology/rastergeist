@@ -63,6 +63,27 @@ test("MEDIUM-8: a refresh reply carries the object's generation to a planner tha
   assert.equal(p1.genOf(r1, URL_A), p2.genOf(r2, URL_A), "the refreshed reply synchronized the object generation");
 });
 
+test("updateHeaders resets object generations on both sides, so the next 401 still reaches the provider", async (t) => {
+  let cookie = "stale", refreshes = 0;
+  const ctx = createRequestContext({ routes: [{ id: "c", origin: ORIGIN, kinds: ["raster"], credentials: "include",
+    headers: { "X-Key": "one" }, refreshScope: "object",
+    refresh: async () => { refreshes++; cookie = "fresh"; return "retry"; } }] });
+  const { port } = ctx.openBroker({ workerGen: 1 });
+  const agent = new RequestAgent({ scope: ctx.wire(), port, workerGen: 1 });
+  t.after(() => { agent.close(); return ctx.close(); });
+  const server = async () => new Response(null, { status: cookie === "fresh" ? 206 : 401 });
+  const route = agent.route(URL_A, "raster");
+  assert.equal((await agent.fetch(route, request, { fetch: server })).status, 206);
+  assert.equal(refreshes, 1);
+  ctx.updateHeaders("c", { "X-Key": "two" });
+  for (let i = 0; i < 100 && !agent.genOf(route, URL_A).startsWith("2."); i++) await new Promise((r) => setTimeout(r, 1));
+  const fresh = new RequestAgent({ scope: ctx.wire(), port: null, workerGen: 2 });
+  assert.equal(agent.genOf(route, URL_A), fresh.genOf(fresh.route(URL_A, "raster"), URL_A), "both sides hold one generation");
+  cookie = "stale";
+  assert.equal((await agent.fetch(route, request, { fetch: server })).status, 206);
+  assert.equal(refreshes, 2);
+});
+
 test("MEDIUM-9: a cooldown that opens while an async signer runs stops the fetch", async () => {
   let t = 1_000_000;
   const cooldowns = new OriginCooldowns(() => t);
