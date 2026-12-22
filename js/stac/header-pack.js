@@ -2,6 +2,8 @@
 import { catalogFailure, classifyResponse, identityKey } from "../host/redact.js";
 
 const PREFIX = 16 * 1024, MAX_PAGE = 64 * 1024 * 1024, MAX_TABLE = 16 * 1024 * 1024;
+// Verified pages kept for another session to install; the least recently used go first.
+const PAGE_CACHE_BYTES = 32 * 1024 * 1024;
 const table = Uint32Array.from({ length: 256 }, (_, byte) => {
   let crc = byte;
   for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0x82f63b78 : 0);
@@ -160,6 +162,8 @@ export class HeaderPackClient {
     this.revision = revision;
     this.session = session;
     this.pageCache = new Map();
+    this._pageBytes = 0;
+    this._pageBudget = PAGE_CACHE_BYTES;
     this._cachedRev = null;
     this._generation = 0;
     this._dirRevToken = 0;
@@ -172,13 +176,29 @@ export class HeaderPackClient {
     this._sessionInstalledKey = new Map();
   }
 
+  _clearPages() {
+    this.pageCache.clear();
+    this._pageBytes = 0;
+  }
+
+  _cachePage(key, page) {
+    if (page.byteLength > this._pageBudget) return;
+    this.pageCache.set(key, page);
+    this._pageBytes += page.byteLength;
+    for (const [oldest, {byteLength}] of this.pageCache) {
+      if (this._pageBytes <= this._pageBudget) break;
+      this.pageCache.delete(oldest);
+      this._pageBytes -= byteLength;
+    }
+  }
+
   invalidate() {
     this._generation++;
     this._dirRevToken++;
     this._dirCommittedSeq = ++this._dirLoadSeq;
     this._directoryCache.delete(this.url);
     this._directoryInFlight.clear();
-    this.pageCache.clear();
+    this._clearPages();
     this._pageInFlight.clear();
     this._cachedRev = null;
     this._sessionInstalledObj = new WeakMap();
@@ -321,7 +341,7 @@ export class HeaderPackClient {
         this._dirCommittedSeq = loadSeq;
         if (this._cachedRev !== null && this._cachedRev !== revIdentity) {
           this._dirRevToken++;
-          this.pageCache.clear();
+          this._clearPages();
           this._pageInFlight.clear();
         }
         this._cachedRev = revIdentity;
@@ -382,7 +402,11 @@ export class HeaderPackClient {
     const fetchPage = (entry, cacheKey, waiterSignal) => {
       waiterSignal?.throwIfAborted();
       const cachedPage = this.pageCache.get(cacheKey);
-      if (cachedPage) return Promise.resolve(cachedPage);
+      if (cachedPage) {
+        this.pageCache.delete(cacheKey);
+        this.pageCache.set(cacheKey, cachedPage);
+        return Promise.resolve(cachedPage);
+      }
       let op = this._pageInFlight.get(cacheKey);
       if (!op) {
         op = createSharedOp(async (opSignal) => {
@@ -390,7 +414,7 @@ export class HeaderPackClient {
           opSignal.throwIfAborted();
           check(crc32c(page) === entry.crc);
           if (gen === this._generation && dirToken === this._dirRevToken && !opSignal.aborted) {
-            this.pageCache.set(cacheKey, page);
+            this._cachePage(cacheKey, page);
           }
           return page;
         });
