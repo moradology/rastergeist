@@ -793,7 +793,9 @@ mod tests {
                 assert_eq!(nodata(json!({name: text})).unwrap(), Some(f64::from(12.1f32)));
             }
         }
-        // No f32 sample can equal a value beyond the f32 range.
+        // The usual short spelling of the lowest f32 is slightly beyond it.
+        assert_eq!(nodata(json!({"_FillValue": -3.4028235e38})).unwrap(), Some(f64::from(f32::MIN)));
+        // No f32 sample can equal a value that rounds to infinity.
         assert_eq!(nodata(json!({"nodata": 1e300})).unwrap(), Some(1e300));
         assert!(nodata(json!({"_FillValue": "not a number"})).is_err());
     }

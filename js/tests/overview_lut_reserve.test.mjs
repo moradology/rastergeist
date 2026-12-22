@@ -45,6 +45,7 @@ test("cancelling the build releases a palette reservation that was never used", 
 test("a sample lost during allocation is reported once when the overview publishes", () => {
   for (const cancelled of [false, true]) {
     const { renderer } = replaceWithFailedSample();
+    renderer.style(0, 255, false, new Uint8Array(1024));
     renderer.overview.complete = true;
     renderer.overview.sampleCancelled = cancelled;
     const errors = [];

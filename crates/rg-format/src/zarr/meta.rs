@@ -166,8 +166,8 @@ fn scalar(v: &Value) -> Result<Option<f64>> {
 /// Icechunk) goes through here so one array masks the same samples however it is opened.
 ///
 /// Samples are compared with the sentinel exactly, so a float32 array's value is rounded to
-/// the f32 its writer stored (`12.1` names `12.1f32`), as xarray does. A finite value beyond
-/// the f32 range stays as it is and matches nothing.
+/// the f32 its writer stored (`12.1` names `12.1f32`, `3.4028235e38` names `f32::MAX`), as
+/// xarray does. A finite value that would round to infinity stays as it is and matches nothing.
 pub(super) fn nodata_attribute(
     dtype: SampleType,
     get: impl Fn(&str) -> Option<Value>,
