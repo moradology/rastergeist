@@ -36,7 +36,8 @@ export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
 // The custom layer
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "view", "progress", "firstPaint", "done", "styled", "error", "requestError", "telemetry", "context"];
+const EVENTS = ["ready", "view", "progress", "firstPaint", "done", "styled", "error", "requestError", "telemetry", "context",
+  "packInstalled", "packError", "statsError"];
 
 // Layer lifecycle: state -> states it may move to (`onAdd` starts over from "detached").
 // "ready" means the worker and WASM engine are up. A WebGL context loss overlaps every other
@@ -1453,6 +1454,15 @@ export class RastergeistLayer {
         // A redacted network diagnostic: stale plans' reports are dropped, not surfaced.
         if (m.viewportId !== undefined && !this._isCurrent(m, true)) return;
         if (m.error) this._emit("requestError", m.error);
+        break;
+      case "packInstalled":
+      case "packError":
+        this._emit(m.type, m);
+        break;
+      case "statsError":
+        // Unscoped: `attachBlockStats` failed. Scoped: one plan's viewport statistics did.
+        if (m.viewportId !== undefined && !this._isCurrent(m, true)) return;
+        this._emit("statsError", m);
         break;
       case "error":
         // Errors without a viewportId (worker init) belong to no plan and always surface.

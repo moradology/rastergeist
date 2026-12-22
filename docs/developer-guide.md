@@ -144,7 +144,7 @@ inputs: [{ url: "https://example.com/store", sourceKind: "icechunk", selection: 
 | `cancel({ clear })`, `dispose()` | | `boolean`, `void` |
 | Client events | `ready restored quality context progress firstPaint done analysisResult fallback error renderError labels replayStarted styled view cancelled sketch statsError packInstalled packError provisionalStretch requestError` | `on()` returns an unsubscribe function |
 | `new RastergeistLayer(opts)` | `id: "rastergeist"`, `opacity: 1`, `range: "auto"` (scalar), hillshade off, `selfTest: true`, `arenaBytes` 32 MiB | layer; setters chain |
-| Layer events | `ready view progress firstPaint done styled error requestError telemetry context` | `error.fatal: boolean`, `view.type: "nativeView"` |
+| Layer events | `ready view progress firstPaint done styled error requestError telemetry context packInstalled packError statsError` | `error.fatal: boolean`, `view.type: "nativeView"` |
 | `buildRastergeistMosaic(items, { assets, bandNames, filter })` | assets default `["red", "nir"]` | `{ mosaic, scenes, excluded, bounds3857, epsgCodes, formulaEnv, … }` |
 
 ## 7. Troubleshooting

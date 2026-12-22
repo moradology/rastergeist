@@ -1848,10 +1848,10 @@ impl Session {
                     },
                 );
                 PollRecord {
-                    tag: if code == -2 {
-                        PollTag::GridMismatch
-                    } else {
-                        PollTag::Failed
+                    tag: match code {
+                        -2 => PollTag::GridMismatch,
+                        -5 => PollTag::GpuBudget,
+                        _ => PollTag::Failed,
                     },
                     query: query.0,
                     payload: Payload::Failed { message },

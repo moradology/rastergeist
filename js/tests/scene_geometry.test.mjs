@@ -133,7 +133,7 @@ async function streamView(t, cap) {
       wasm.rg_free(scratch, fixture.length);
       wasm.rg_engine_free(abi.handle);
       return { bytes: r.gpuBytes, pages: r.pagedStats.pool.used };
-    } else if (rec.code === POLL.failed) {
+    } else if (rec.code < 0) {
       return { error: rec.message };
     } else {
       assert.equal(rec.code, POLL.yield);

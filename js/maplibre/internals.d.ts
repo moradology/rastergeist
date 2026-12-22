@@ -86,7 +86,7 @@ export declare function outsideFrustum(u: ArrayLike<number>, rx: number, ry: num
 export declare function toLngLat(value: unknown): [number, number] | null;
 export declare function colorRampLut(colors: readonly ColorLike[]): Uint8Array;
 export declare function normalizeColormap(colormap: Colormap, options?: { discrete?: boolean }):
-  { rampKind?: number; paletteBytes: Uint8Array | null; discrete: boolean; name: ColormapName | "custom" };
+  { rampKind?: number | string; paletteBytes: Uint8Array | null; discrete: boolean; name: ColormapName | "custom" | (string & {}) };
 export declare function lightVector(azimuth: number, altitude: number): [number, number, number];
 export declare const LAYER_VERTEX_SHADER: string;
 /** Data passes of paged views (Manifest v4): one fragment resolves the fine level, its row frontier and the root fallback. */

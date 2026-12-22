@@ -73,8 +73,11 @@ export declare const RESAMPLE: Readonly<{ nearest: 0; bilinear: 1 }>;
 
 /** True for discrete categorical palettes (4 / "nlcd", 5 / "worldcover"). */
 export declare function isDiscreteRamp(ramp: RampKind | RampName | number | string): boolean;
-/** Accepts 0..5 or a case-insensitive `RAMP` name. Throws `RangeError` otherwise. */
-export declare function normalizeRamp(ramp: RampKind | RampName | number | string): RampKind;
+/**
+ * Accepts 0..5, a case-insensitive `RAMP` name (both return the id) or a `cmaps` colormap name
+ * (returned in lower case; the worker resolves it). Throws `RangeError` otherwise.
+ */
+export declare function normalizeRamp(ramp: RampKind | RampName | number | string): RampKind | (string & {});
 /** Accepts 0/1 or "nearest"/"bilinear". Throws `RangeError` otherwise. */
 export declare function normalizeResample(resample: ResampleKind | ResampleName | number | string): ResampleKind;
 
@@ -146,7 +149,7 @@ export interface HashState {
   expr: string | null;
   arena: number | null;
   resample: ResampleKind | null;
-  ramp: RampKind | null;
+  ramp: RampKind | (string & {}) | null;
   /** `vmin`/`vmax` are both `null` unless both are finite and vmin < vmax. */
   vmin: number | null;
   vmax: number | null;
@@ -457,7 +460,7 @@ export interface StyleOptions {
 
 /** Normalized style as sent to the worker. */
 export interface NormalizedStyle {
-  rampKind?: RampKind;
+  rampKind?: RampKind | (string & {});
   vmin?: number;
   vmax?: number;
   resample?: ResampleKind;

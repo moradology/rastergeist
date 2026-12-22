@@ -21,7 +21,7 @@ export const POLL = {
   analysisDone: 24, fetchWhole: 25,
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
   readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
-  overviewBegin: 23, overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
+  overviewBegin: 23, overviewBatchReady: 22, residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2, gpuBudget: -5,
 };
 
 const OUT_CAP = 1 << 16;
@@ -378,6 +378,7 @@ export function decodePoll(u8) {
     }
     case POLL.failed:
     case POLL.gridMismatch:
+    case POLL.gpuBudget:
       rec.message = dec.decode(new Uint8Array(u8.buffer, u8.byteOffset + 20, u32(0)));
       break;
     default:

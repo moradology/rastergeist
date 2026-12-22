@@ -214,7 +214,7 @@ async function runEngineMosaic(wasmBytes, lowerTiff, upperTiff, { lutOpaque }) {
   const ir = compileFormula("b0", { b0: 0 });
   const runOnce = () => {
     const manifests = [], strips = [];
-    let lowerFetches = 0, upperFetches = 0;
+    let lowerFetches = 0, upperFetches = 0, done = false;
     const qid = abi.submit("nativeMosaic", {
       bindings: [sLower, 0, sUpper, 0],
       counts: [1, 1],
@@ -248,11 +248,13 @@ async function runEngineMosaic(wasmBytes, lowerTiff, upperTiff, { lutOpaque }) {
         const vals = Array.from(new Uint32Array(wasm.memory.buffer, ptr, rec.len / 4));
         abi.releaseFrag(rec.token);
         strips.push([Array.from(rec.desc), vals]);
-      } else if (rec.code === POLL.done || rec.code === POLL.failed) {
-        if (rec.code === POLL.failed) throw Error(`Engine failed: ${rec.message}`);
+      } else if (rec.code < 0) throw Error(`Engine failed: ${rec.message}`);
+      else if (rec.code === POLL.done) {
+        done = true;
         break;
       }
     }
+    if (!done) throw Error("Mosaic query stalled");
     return { qid, manifests, strips, lowerFetches, upperFetches };
   };
   const cold = runOnce();

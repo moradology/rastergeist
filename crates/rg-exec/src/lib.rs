@@ -151,6 +151,8 @@ impl ExecError {
     pub fn poll_code(&self) -> i32 {
         match self {
             Self::Plan(PlanError::GridMismatch { .. }) => -2,
+            // -3 and -4 are `rg_poll` transport errors.
+            Self::Plan(PlanError::GpuBudget | PlanError::ResidencyOverflow { .. }) => -5,
             _ => -1,
         }
     }

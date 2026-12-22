@@ -1289,6 +1289,30 @@ test("lastRender outlives a probe: restyle bins still come from the displayed re
   assert.notEqual(s.lastRender.qid, done.qid);
 });
 
+for (const [name, relay, messages] of [
+  ["a wheel reversal", false, [{ type: "camera", bounds: [1004, 1976, 1024, 1992], reverseWheel: true }]],
+  ["a suspended relay", true, [{ type: "relaySuspend" }]],
+  ["a relay resync with nothing to replay", true, [{ type: "relaySuspend" }, { type: "relayResync", epoch: 2 }]],
+]) test(`${name} leaves a point series waiting for headers active`, async t => {
+  const h = await setup(t, { hold: true, relay });
+  await h.send({
+    type: "inspectSeries", seq: 2, x: 1020.5, y: 1980.5, level: 0xfffffffe, fetch: true,
+    scenes: [{ inputs: [{ url: "https://tiles.s3.amazonaws.com/drill.tif" }] }],
+    irBytes: compileFormula("b0", { b0: 0 }),
+  });
+  assert.ok(await settle(h, () => h.requests.length > 0));
+  for (const message of messages) await h.send(message);
+  assert.equal(h.requests[0].signal.aborted, false);
+  const serve = () => {
+    for (const req of h.requests) req.headers.resolve(new Response(tiff.subarray(req.start, req.end), { status: 206,
+      headers: { "Content-Range": `bytes ${req.start}-${req.end - 1}/${tiff.length}` } }));
+  };
+  assert.ok(await settle(h, () => {
+    serve();
+    return h.events.some(e => e.type === "inspectedSeries" && e.seq === 2);
+  }), JSON.stringify(h.events.filter(e => e.type === "seriesError")));
+});
+
 test("lastRender outlives a fetching inspectSeries", async t => {
   const h = await setup(t, { autoAll: true });
   await h.view({ viewportId: 1 });
@@ -1373,6 +1397,17 @@ test("fallback messages carry their scope: a GPU budget miss is per-query", asyn
   assert.match(fb.reason, /GPU budget/);
   assert.equal(fb.scope, "query");
   assert.deepEqual([mode.mode, mode.scope, mode.viewportId], ["patches", "query", 1]);
+});
+
+test("a planner budget miss falls back by its poll code", async t => {
+  const h = await setup(t, { autoAll: true });
+  // Above the worker's own floor, below one page: the engine reports the miss.
+  await h.view({ viewportId: 1, gpuBytes: 65536 });
+  assert.ok(await settle(h, () => h.events.some(e => e.type === "fallback")));
+  const fb = h.events.find(e => e.type === "fallback");
+  assert.match(fb.reason, /the view needs \d+ bytes/);
+  assert.equal(fb.scope, "query");
+  assert.ok(!/no common IFD/.test(source), "the worker must not match engine message text");
 });
 
 test("fallback messages carry their scope: a disabled page pool is device-wide", async t => {

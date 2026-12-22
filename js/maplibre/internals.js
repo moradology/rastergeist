@@ -1215,7 +1215,7 @@ export function normalizeColormap(ramp, opts = {}) {
   if (Array.isArray(ramp)) return { paletteBytes: colorRampLut(ramp), discrete: Boolean(opts.discrete), name: "custom" };
   const rampKind = normalizeRamp(ramp);
   return { rampKind, paletteBytes: null, discrete: opts.discrete ?? isDiscreteRamp(rampKind),
-    name: COLORMAPS[rampKind] };
+    name: typeof rampKind === "string" ? rampKind : COLORMAPS[rampKind] };
 }
 
 export function normalizeHillshade(base, value) {

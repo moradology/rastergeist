@@ -193,7 +193,7 @@ impl VirtualReader {
     fn build_index(reader: Arc<Self>) -> Result<Box<SourceIndex>, FormatError> {
         let width = reader.layout.width();
         let height = reader.layout.height();
-        let spec = reader.layout.block_spec(None);
+        let spec = reader.layout.block_spec(reader.layout.nodata());
         let index = IndexedRaster::new(
             width,
             height,

@@ -229,7 +229,7 @@ test("stencils WASM capability, malformed IR rejection, and streamed numeric ora
         assert.equal(r.query, qid);
         assert.ok(strips > 0, "expected streamed native strips");
         return { grid, valid };
-      } else if (r.code === POLL.failed) {
+      } else if (r.code < 0) {
         assert.fail(`WASM query failed: ${r.message}`);
       }
     }

@@ -65,7 +65,7 @@ async function engine(bytes, limit, sceneCount = 8) {
       for (let i = 0; i < 100000; i++) {
         const r = abi.poll(1e6);
         if (r.code === POLL.done) return {words, strips, manifests, gets, summary: abi.sketchSummary(query)};
-        if (r.code === POLL.failed) throw Error(r.message);
+        if (r.code < 0) throw Error(r.message);
         if (r.code === POLL.fetch) {
           gets++;
           const file = files.get(r.source), start = Number(r.offset);
