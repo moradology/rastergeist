@@ -2483,18 +2483,16 @@ impl Engine {
         // exactly the columns already painted. Merge only contiguous ranges.
         // Internal TIFF masks may be interleaved with much larger data tiles.
         // Only join adjacent ranges while reading masks for a validity-only Count.
-        let mask_ranges = self.composite_mask_only
-            && self
-                .query
-                .as_ref()
-                .and_then(|q| q.plan())
-                .is_some_and(|plan| {
-                    blocks.iter().any(|b| {
-                        plan.blocks
-                            .get(&b.key)
-                            .is_some_and(|p| p.spec.mask_mode() != rg_format::MaskMode::None)
-                    })
-                });
+        let run = self.query.as_ref().and_then(|q| q.phase.run());
+        let mask_ranges = run.is_some_and(|run| {
+            run.mask_only
+                && blocks.iter().any(|b| {
+                    run.plan
+                        .blocks
+                        .get(&b.key)
+                        .is_some_and(|p| p.spec.mask_mode() != rg_format::MaskMode::None)
+                })
+        });
         let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;
         let split_for_decode = !contiguous_only && self.allow_decode_range_split(&blocks);
         if contiguous_only {
@@ -2502,18 +2500,9 @@ impl Engine {
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
-        let frontier = self
-            .query
-            .as_ref()
-            .and_then(|q| q.phase.run())
-            .and_then(|run| run.frontier.as_ref());
+        let frontier = run.and_then(|run| run.frontier.as_ref());
         // A planar TIFF may interleave losing value blocks between quality blocks.
-        let key_first = self.composite_key_first
-            && self
-                .query
-                .as_ref()
-                .and_then(|q| q.plan())
-                .is_some_and(|plan| !plan.accumulators.is_empty());
+        let key_first = run.is_some_and(|run| run.key_first && !run.plan.accumulators.is_empty());
         let fenced = |source, object, start, end| {
             ((key_first || contiguous_only) && start < end)
                 || frontier.is_some_and(|f| !f.allows_gap(source, object, start, end))

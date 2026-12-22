@@ -371,6 +371,54 @@ fn internal_mask_drill_matches_render_and_ground_truth() {
     );
 }
 
+/// A validity-only Count joins only adjacent mask ranges. That rule belongs to the Count's
+/// own plan: a later drill, which publishes no view, still merges its data and mask reads.
+#[test]
+fn displayed_count_does_not_change_drill_coalescing() {
+    let masked = || masked_cog((TILE, TILE), None);
+    let drill_gets = |show_count: bool| {
+        let mut world = World::new(29, vec![masked(), masked()]);
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        if show_count {
+            let camera = rg_exec::Camera3857 {
+                bounds: [0., 0., f64::from(SIDE), f64::from(SIDE)],
+                width: SIDE,
+                height: SIDE,
+            };
+            world.engine.submit_composite(
+                vec![scene(vec![InputBinding::fixed(SourceId(1), 0, 0)])],
+                camera,
+                program.clone(),
+                rg_exec::CompositeOp::Count,
+                false,
+                false,
+                None,
+            );
+            world
+                .net
+                .drive(&mut world.engine, |e, a| {
+                    if let Action::NativeStrip { token, .. } = a {
+                        e.release(token);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (x, y) = center(3, 3, 1);
+        world.engine.submit_point_series(
+            vec![scene(vec![InputBinding::fixed(SourceId(0), 0, 0)])],
+            x,
+            y,
+            SeriesLevel::Finest,
+            program,
+        );
+        let stats = world.net.drive(&mut world.engine, |_, _| Ok(())).unwrap();
+        stats.http_block_fetches
+    };
+    assert_eq!(drill_gets(false), 1);
+    assert_eq!(drill_gets(true), 1);
+}
+
 #[test]
 fn differently_tiled_mask_and_multi_input_stack() {
     // Mask strips 64x8 under 32x32 data tiles. Render rejects the layout; the drill

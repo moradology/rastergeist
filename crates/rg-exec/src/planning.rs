@@ -209,7 +209,18 @@ impl Engine {
     /// caller so manifests withheld for packed-source identity verification
     /// never mutate displayed state before verification passes.
     pub(crate) fn prepare_plan(&mut self, budget: u64) -> StepOutcome {
-        self.plan_step(budget)
+        let mut rollback = None;
+        let outcome = self.plan_step(budget, &mut rollback);
+        // Only an installed plan keeps the derived-layer reset it made.
+        if !matches!(outcome, StepOutcome::Planned { .. })
+            && let Some((derived, generation)) = rollback
+        {
+            self.residency.restore_derived(derived);
+            if let Some(q) = self.query.as_mut() {
+                q.residency_gen = generation;
+            }
+        }
+        outcome
     }
 
     /// Commit a completed plan's staged [`CompositeInstall`] and [`Rendered`]
@@ -267,7 +278,12 @@ impl Engine {
         self.composite_mask_only = install.mask_only;
     }
 
-    fn plan_step(&mut self, budget: u64) -> StepOutcome {
+    /// Leaves the ledger state from before a derived-layer reset in `residency_rollback`.
+    fn plan_step(
+        &mut self,
+        budget: u64,
+        residency_rollback: &mut Option<(residency::DerivedRollback, ResidencyGeneration)>,
+    ) -> StepOutcome {
         const IDLE: StepOutcome = StepOutcome::Pending {
             cost: 0,
             manifest: None,
@@ -325,7 +341,6 @@ impl Engine {
             q.prioritize_levels = true;
         }
         // Phase one stops after publishing geometry (`Ok(None)`).
-        let mut residency_rollback = None;
         let mut composite_install: Option<CompositeInstall> = None;
         let plan_res: Result<Option<Plan>, PlanError> = match &mut stage.target {
             Target::Mosaic {
@@ -1634,7 +1649,7 @@ impl Engine {
                     let action = if cfg!(target_arch = "wasm32") || self.ledger_residency {
                         let saved_gen = q.residency_gen;
                         let rb = self.residency.begin_derived_reset(q.program.programs());
-                        residency_rollback = Some((rb, saved_gen));
+                        *residency_rollback = Some((rb, saved_gen));
                         q.residency_gen = self.residency.generation();
                         let levels: Vec<_> = cog
                             .iter()
@@ -1916,17 +1931,9 @@ impl Engine {
         let (plan, sim, stretch) = match plan_res {
             Ok(Some(planned)) => planned,
             Ok(None) if !q.codec_headers.queue.is_empty() => {
-                if let Some((rb, saved_gen)) = residency_rollback {
-                    self.residency.restore_derived(rb);
-                    q.residency_gen = saved_gen;
-                }
                 return StepOutcome::CodecHeaders;
             }
             Ok(None) => {
-                if let Some((rb, saved_gen)) = residency_rollback {
-                    self.residency.restore_derived(rb);
-                    q.residency_gen = saved_gen;
-                }
                 // Phase one: publish the geometry now, plan on the next poll.
                 let manifest = match manifest {
                     Some((ifd, Some(blob))) => {
@@ -1941,10 +1948,6 @@ impl Engine {
                 };
             }
             Err(e) => {
-                if let Some((rb, saved_gen)) = residency_rollback {
-                    self.residency.restore_derived(rb);
-                    q.residency_gen = saved_gen;
-                }
                 return StepOutcome::Failed(e);
             }
         };
@@ -2070,6 +2073,10 @@ impl Engine {
         );
         run.series_slots = series_slots;
         run.pack_actions = pack_actions;
+        if let Some(install) = &q.composite_install {
+            run.mask_only = install.mask_only;
+            run.key_first = install.key_first == Some(true);
+        }
         if !self.blocks.is_empty() {
             // An in-flight block adopted from an earlier query keeps decoding up to
             // max(existing, new) rows. One that already stopped short is replaced at
