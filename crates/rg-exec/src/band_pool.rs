@@ -437,6 +437,10 @@ impl BandPools {
         let mut work = Vec::new();
         let mut records = Vec::new();
         let mut payload = Vec::new();
+        // The FREE of every rebuilt pool, and the most bytes the old storage of
+        // later POOLs adds to the final total while an earlier one allocates.
+        let mut rebuilt = Vec::new();
+        let mut overlap: Option<u64> = None;
         let mut installed: BTreeMap<u32, (GroupId, Expression)> = BTreeMap::new();
         let mut upper_scenes: Vec<(u32, GroupId, &SceneMesh, u8)> = Vec::new();
         // Retain only raw proofs consulted by this plan.
@@ -782,6 +786,10 @@ impl BandPools {
                         id,
                         ..Default::default()
                     });
+                // Only this plan's first use of a pool may free it: the FREE is
+                // hoisted ahead of any command an earlier scene gave the pool.
+                let held = pool.release().filter(|_| pool.last_view != seq);
+                let old_bytes = pool.pages.bytes();
                 pool.last_view = seq;
                 let mut physical = mesh.cloned();
                 let mut ifds = BTreeMap::new();
@@ -822,6 +830,10 @@ impl BandPools {
                     .collect();
                 if matches!(decisions.first(), Some(PageCmd::Pool(..))) {
                     batch.clear();
+                    rebuilt.extend(held);
+                    overlap = Some(overlap.map_or(0, |later| {
+                        (later + old_bytes).saturating_sub(pool.pages.bytes())
+                    }));
                 }
                 for cmd in &decisions {
                     match cmd {
@@ -895,7 +907,7 @@ impl BandPools {
             }
             installed.insert(index, (group, expr));
         }
-        // Release oldest unused arrays before installing any new texture storage.
+        // Release the oldest unused arrays until the view fits.
         let mut warm: Vec<_> = self
             .pools
             .iter()
@@ -917,6 +929,13 @@ impl BandPools {
                 needed,
                 cap: limits.cap,
             });
+        }
+        // POOL deletes only its own old storage. If new arrays would not fit
+        // beside old ones still to be replaced, free all of those first. The host
+        // has dropped every mesh this view does not reuse by the first POOL, so
+        // `needed` already holds all the geometry live beside the arrays.
+        if needed + overlap.unwrap_or(0) > limits.cap {
+            commands.append(&mut rebuilt);
         }
         commands.sort_by_key(|w| if w[0] & 255 == v4::OP_FREE_POOL { 0 } else { 1 });
         let flags = v4::FLAG_GPU_EXPR

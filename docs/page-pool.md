@@ -64,7 +64,12 @@ Commands are applied in stream order:
 ```
 
 `POOL` deletes the old pool and table before it allocates the new ones, so the peak is
-`max(old, new)` and never their sum. A `MAP` into a slot that already holds the page is a
+`max(old, new)` and never their sum. That holds per pool: with several band pools, a `POOL`
+does not delete storage another pool is about to replace. If the running
+total would pass the cap, the planner also emits a `FREE_POOL` for every pool it rebuilds.
+Every `FREE_POOL` precedes the first `POOL`. The host also releases the scene geometry the
+manifest does not reuse before the first `POOL` allocates (or, without one, before the first
+new mesh), so the running total of pools and meshes stays inside the cap. A `MAP` into a slot that already holds the page is a
 warm map: no upload, and `ready > 0` resumes its strips.
 
 The strip descriptor includes its binding group. The host resolves `(group, ifd)` to the scene level, cuts the strip at page boundaries and writes each segment with `texSubImage3D` into
