@@ -229,6 +229,29 @@ fn zonal_mask_alpha_nodata() {
 }
 
 #[test]
+fn zonal_alpha_covers_every_band_of_a_grayscale_stack() {
+    for band in 0..3 {
+        let mut e = engine(
+            pair()
+                .bands(4)
+                .extra_samples(vec![0, 0, 2])
+                .offsets_and_counts(vec![1], vec![8])
+                .build(),
+            3857,
+            99.,
+        );
+        let mut s = spec(ring(0., 0., 2., 1.));
+        s.inputs = vec![InputBinding::auto(ID, band)];
+        e.submit_analysis(s);
+        let z = finish(&mut e, &[0, 10, 20, 30, 255, 0, 0, 0, 0]).0;
+        assert_eq!(
+            (z.mean, z.valid_pixels, z.masked_pixels),
+            (Some(f64::from(band + 1) * 10.), 1., 1.)
+        );
+    }
+}
+
+#[test]
 fn zonal_geographic_high_latitude() {
     let bounds = [0., 70., 16., 86.];
     let ifd = IfdMetaBuilder::new(32, 32)

@@ -90,7 +90,7 @@ pub enum DepRole {
     Value,
     /// Per-pixel validity mask paired with the `Value` deps of the same `input_idx`.
     ValidityMask,
-    /// TIFF ExtraSamples 1 (associated) or 2 (straight), paired with a color input.
+    /// TIFF ExtraSamples 1 or 2, paired with a non-alpha input. `associated` divides its value.
     Alpha { associated: bool },
 }
 
@@ -417,8 +417,8 @@ pub(crate) fn mask_companion(
     }
 }
 
-/// Alpha sample tile `(tx, ty)` paired with a color `binding`, and whether it is
-/// associated (premultiplied). `None` when the band carries no source opacity.
+/// Alpha sample tile `(tx, ty)` paired with a non-alpha `binding`, and whether it
+/// premultiplies that band. `None` when the band carries no source opacity.
 pub(crate) fn alpha_companion(
     cog: &SourceIndex,
     binding: ResolvedBinding,
