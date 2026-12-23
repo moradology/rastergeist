@@ -232,9 +232,17 @@ fn viewport(
         };
         inputs.push(InputBinding::auto(SourceId(source), band_u16(band)?));
     }
-    // A custom palette (kind 6) is honored for viewports only, as in the legacy ABI.
+    // A custom palette (kind 6 categorical, 7 continuous) is honored for viewports only,
+    // as in the legacy ABI.
     let ramp = match (ramp_kind, ctx.custom_palette) {
         (6, Some(custom)) => custom,
+        (7, Some(custom)) => ColorRamp {
+            min: vmin,
+            max: vmax,
+            discrete: false,
+            ..custom
+        },
+        (7, None) => return Err("ramp 7 needs a 1024-byte palette".into()),
         _ => pick_ramp(ramp_kind, vmin, vmax),
     };
     let (resample, halo) = if resample_mode == 1 && !ramp.discrete {

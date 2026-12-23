@@ -1555,6 +1555,13 @@ function isLutOpaque(lut) {
   return true;
 }
 
+// Without an explicit `discrete`, custom palettes and the land-cover ramps are categorical.
+function isDiscreteStyle({ rampKind = 0, paletteBytes = null, discrete = null }) {
+  return discrete !== null && discrete !== undefined
+    ? Boolean(discrete)
+    : (paletteBytes instanceof Uint8Array || rampKind === 4 || rampKind === 5 || rampKind === 6 || rampKind === "nlcd" || rampKind === "worldcover");
+}
+
 function resolveStyle({ vmin, vmax, resample = 1, rampKind = 0, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   if (rgbIrBytes) {
     return {
@@ -1574,9 +1581,7 @@ function resolveStyle({ vmin, vmax, resample = 1, rampKind = 0, paletteBytes = n
     }
   }
   const hasCustom = paletteBytes instanceof Uint8Array;
-  const isDiscrete = discrete !== null && discrete !== undefined
-    ? Boolean(discrete)
-    : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6 || rampKind === "nlcd" || rampKind === "worldcover");
+  const isDiscrete = isDiscreteStyle({ rampKind, paletteBytes, discrete });
   let lut = null;
   let nextRampKind = native?.rampKind;
   if (hasCustom) {
@@ -3100,20 +3105,22 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   } else {
     let effectiveRampKind = rampKind;
     let palette = null;
+    const discrete = isDiscreteStyle(msg);
     if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
       if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
         throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
       }
       palette = msg.paletteBytes;
-      effectiveRampKind = 6;
     } else if (!nativeMode && typeof rampKind === "string") {
       const namedLut = abi.rampLutByName(rampKind);
       if (!namedLut) throw Error("Invalid color ramp");
       palette = namedLut;
-      effectiveRampKind = 6;
+    } else if (!nativeMode && discrete !== (rampKind === 4 || rampKind === 5)) {
+      // The style overrides how the built-in ramp is indexed.
+      palette = abi.rampLut(rampKind);
     }
-    const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
-      ? 0 : resample;
+    if (palette) effectiveRampKind = discrete ? 6 : 7;
+    const effectiveResample = discrete ? 0 : resample;
     // No histogram means no footprint masks, per-tile reduction or resident readback.
     // Sampled views use the committed page tables after presentation instead.
     // Viewport analytics and the custom palette are per-query submit options. A renderer
