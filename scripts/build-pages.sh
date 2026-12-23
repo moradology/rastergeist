@@ -118,6 +118,7 @@ for path, modules in [
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
     (Path("dist/maplibre/rastergeist-layer.js"), ["../host/worker.js", "../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../host/gl/coverage.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/geoparquet.js"), ["./mosaic.js", "./header-pack.js", "../host/redact.js"]),
+    (Path("dist/stac/viewport-controller.js"), ["./mosaic.js"]),
     (Path("dist/stac/header-pack.js"), ["../host/redact.js"]),
     (Path("dist/stac/mosaic.js"), ["../geo/mercator.js", "./header-pack.js", "./mosaic_limits.js"]),
     (Path("dist/host/worker.js"), ["../stac/mosaic_limits.js"]),

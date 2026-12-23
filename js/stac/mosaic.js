@@ -35,6 +35,7 @@ const GAP_CLOUD_MAX = 20;
 const GAP_CLOUD_UNKNOWN = 15;
 // Under "cloud", a scene this many days older than the newest is worth half as much.
 const CLOUD_AGE_HALF_WEIGHT_DAYS = 3650;
+const DAY_MS = 86400000;
 /** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
 export const MAX_MOSAIC_SCENES = 1024;
 /** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
@@ -700,6 +701,100 @@ export function parseDatetimeInterval(value) {
         return null;
     return [start, end];
 }
+/**
+ * `dateRange` as inclusive epoch-ms bounds, infinite where an end is absent or unparseable. An
+ * `end` that is a date without a time covers that whole UTC day.
+ */
+function dateRangeBounds(dateRange) {
+    const start = parseTimestamp(dateRange?.start) ?? Number.NEGATIVE_INFINITY;
+    const end = parseTimestamp(dateRange?.end) ?? Number.POSITIVE_INFINITY;
+    const wholeDay = typeof dateRange?.end === "string" && /^\d{4}-\d\d-\d\d$/.test(dateRange.end);
+    return [start, wholeDay ? end + DAY_MS - 1 : end];
+}
+/**
+ * The STAC API `datetime` interval to search for `dateRange`, narrowed to the interval `within`
+ * (a catalog's own `datetime`). Undefined when `dateRange` does not narrow `within`, or leaves
+ * nothing of it. The interval is widened to whole hours (minutes for ranges under a day): a range
+ * that follows the clock then keeps its coverage key between searches, and the filter still
+ * applies the exact bounds.
+ */
+export function dateRangeDatetime(dateRange, within) {
+    const [start, end] = dateRangeBounds(dateRange);
+    const base = within ? parseDatetimeInterval(within) : [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY];
+    if (!base || start > end)
+        return undefined;
+    const step = end - start < DAY_MS ? 60000 : 3600000;
+    const from = Math.max(Math.floor(start / step) * step, base[0]);
+    const to = Math.min(Math.ceil(end / step) * step, base[1]);
+    if (from > to || (from === base[0] && to === base[1]))
+        return undefined;
+    const [first, last] = datetimeEnds(within);
+    const interval = `${from === base[0] ? endText(from, first) : rfc3339(from)}/${to === base[1] ? endText(to, last) : rfc3339(to)}`;
+    return interval === "../.." ? undefined : interval;
+}
+/** A timestamp with digits below the millisecond, which `Date.parse` drops. */
+const SUB_MS = /\.\d{3}\d*[1-9]/;
+/** The start and end of a `datetime` parameter as written: twice the same for an instant. */
+function datetimeEnds(datetime) {
+    const ends = (datetime ?? "../..").split("/").map((end) => end.trim() || "..");
+    return [ends[0], ends[ends.length - 1]];
+}
+/** An end parsed as `ms`, kept as `written` when milliseconds cannot express it. */
+function endText(ms, written) {
+    return SUB_MS.test(written) ? written : rfc3339(ms);
+}
+function inRange(range, time) {
+    return !range || (time !== null && time >= range[0] && time <= range[1]);
+}
+function sameRange(a, b) {
+    return a === b || (!!a && !!b && a[0] === b[0] && a[1] === b[1]);
+}
+/**
+ * Whether what a truncated search with scenes at `times` found for the exact range `made` also
+ * answers `wanted`. Not when a scene it could rely on lies outside `wanted`, nor when `wanted`
+ * reaches past an end where the scenes overran `made`: follow-ups stopped there (see `exactDatetime`).
+ */
+function timesHold(times, made, wanted) {
+    if (sameRange(made, wanted))
+        return true;
+    const [from, to] = wanted ?? [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY];
+    for (const time of times) {
+        if (inRange(made, time)) {
+            if (!inRange(wanted, time))
+                return false;
+        }
+        else if (made && time !== null && (time < made[0] ? from < made[0] : to > made[1]))
+            return false;
+    }
+    return true;
+}
+/**
+ * The search's datetime with each end that `times` (of scenes it returned) overran cut back to the
+ * exact range, so a truncated page is not spent on scenes the filter drops. Null when the search
+ * and the exact range have no time in common.
+ */
+function exactDatetime(params, times) {
+    const { exact, request: { datetime } } = params;
+    const base = datetime ? parseDatetimeInterval(datetime) : [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY];
+    if (!exact || !base)
+        return datetime;
+    const early = times.some((t) => t !== null && t < exact[0]);
+    const late = times.some((t) => t !== null && t > exact[1]);
+    if (!early && !late)
+        return datetime;
+    if (Math.max(base[0], exact[0]) > Math.min(base[1], exact[1]))
+        return null;
+    const [first, last] = datetimeEnds(datetime);
+    const from = early && exact[0] > base[0] ? rfc3339(exact[0]) : first;
+    // The filter compares whole milliseconds, so the last one is searched to its end.
+    const to = late && exact[1] < base[1] ? rfc3339(exact[1]).replace("Z", "999Z") : last;
+    return `${from}/${to}`;
+}
+/** RFC 3339 has four-digit years only; anything beyond them, like an infinite end, is open. */
+function rfc3339(ms) {
+    const text = Number.isFinite(ms) ? new Date(ms).toISOString() : "";
+    return /^\d{4}-/.test(text) ? text : "..";
+}
 /** Shared bbox, acquisition-interval and cloud semantics for cached and static catalog rows. */
 function matchesCoverage(meta, views, cap, interval) {
     return (!views || meta.boundsParts3857.some((b) => views.some((v) => bboxesIntersect(b, v))))
@@ -910,8 +1005,7 @@ function compatibleScaling(bestFirst, scalingTargets, excluded) {
 }
 function orderStacItems(items, filter, metaOf, pins, excluded, assetSpecs) {
     const { maxCloudCover, dateRange, sortBy = "cloud", dedupeByGridCode = true, maxScenes, requiredAssets = [], requireCogHttps = true, } = filter;
-    const startMs = parseTimestamp(dateRange?.start);
-    const endMs = parseTimestamp(dateRange?.end);
+    const [startMs, endMs] = dateRangeBounds(dateRange);
     const filtered = items.filter((item) => {
         if (!item || !item.assets || !item.properties)
             return false;
@@ -920,13 +1014,9 @@ function orderStacItems(items, filter, metaOf, pins, excluded, assetSpecs) {
             if (cloud === null || cloud > maxCloudCover)
                 return false;
         }
-        if (startMs !== null || endMs !== null) {
+        if (Number.isFinite(startMs) || Number.isFinite(endMs)) {
             const ts = metaOf(item).timestamp;
-            if (ts === null)
-                return false;
-            if (startMs !== null && ts < startMs)
-                return false;
-            if (endMs !== null && ts > endMs)
+            if (ts === null || ts < startMs || ts > endMs)
                 return false;
         }
         for (const key of requiredAssets) {
@@ -1511,17 +1601,22 @@ function intersectRects(a, b) {
     const out = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
     return out[2] > out[0] && out[3] > out[1] ? out : undefined;
 }
-/** Whether gap-fill has looked at `area` of a truncated region: yes, no, or only through a failed attempt. */
-function assessedState(region, area) {
+/**
+ * Whether gap-fill has looked at `area` of a truncated region: yes, no, or only through a failed
+ * attempt. `holds` tells whether an assessment made for another exact range answers this one.
+ */
+function assessedState(region, area, holds) {
     if (!region.assessed)
         return "yes";
     const now = Date.now();
     for (const a of region.assessed) {
         if (!bboxContains(a.rect, area))
             continue;
-        if (a.retryAt === undefined)
-            return "yes";
-        if (now < a.retryAt)
+        if (a.retryAt === undefined) {
+            if (holds(a.exact))
+                return "yes";
+        }
+        else if (now < a.retryAt && holds(a.exact))
             return "partial";
     }
     return "no";
@@ -1545,7 +1640,9 @@ const MAX_ASSESSED = 16;
  *   only if it was searched with exactly the same parameters, or if its search was complete (not
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
- *   covers a cell only while the matching items returned there remain cached.
+ *   covers a cell only while the matching items returned there remain cached. A truncated search
+ *   also has to have been checked for the query's exact `dateRange`, which can be narrower than
+ *   its `datetime`: scenes between the two never count as covering anything.
  * - Gap-fill discovery: when the first page is truncated and part of the viewport has
  *   no scene with cloud cover <= `gapCloudCover`, each follow-up search queries a fresh `MultiPoint`
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
@@ -1570,6 +1667,7 @@ export class LazyStacCatalog {
     collections;
     limit;
     baseQuery;
+    /** The constructor's `datetime`, which applies to every query that sets none. */
     baseDatetime;
     padFraction;
     maxItems;
@@ -1813,7 +1911,9 @@ export class LazyStacCatalog {
                         continue;
                     if (r.retryAt === undefined)
                         return r;
-                    retry ??= r;
+                    // A failed follow-up holds back only searches for the range it was made for.
+                    if (this.assessmentHolds(r, r.params.exact, params.exact))
+                        retry ??= r;
                 }
                 return retry;
             };
@@ -1826,7 +1926,7 @@ export class LazyStacCatalog {
                 const area = intersectRects(assessView, r.bounds);
                 if (!area || params.maxGapRequests <= 0)
                     return;
-                const state = assessedState(r, area);
+                const state = assessedState(r, area, (made) => this.assessmentHolds(r, made, params.exact));
                 if (state === "partial")
                     partial = true;
                 else if (state === "no")
@@ -1857,7 +1957,7 @@ export class LazyStacCatalog {
     /**
      * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
      * item matching `query` (default: the catalog's base search) inside those bounds, so the
-     * region then counts as covered for `query` and any stricter cloud cap.
+     * region then counts as covered for `query` and any stricter cloud cap or narrower datetime.
      */
     addItems(items, coveredBounds3857, query = {}) {
         if (!coveredBounds3857)
@@ -1973,6 +2073,8 @@ export class LazyStacCatalog {
                 for (const task of grid.assess) {
                     const running = [...this.inFlight].find((s) => s.assess?.region === task.region && bboxContains(s.assess.view, task.view));
                     if (running) {
+                        if (!sameRange(running.params.exact, params.exact))
+                            sharedNonExact.push(running);
                         relied.push(running);
                         waits.push(this.wait(running, opts.signal));
                     }
@@ -1995,7 +2097,8 @@ export class LazyStacCatalog {
                     const sameGapView = isExact &&
                         (params.maxGapRequests <= 0 ||
                             !waiterGapView ||
-                            (search.gapView !== undefined && bboxContains(search.gapView, waiterGapView)));
+                            (sameRange(search.params.exact, params.exact) &&
+                                search.gapView !== undefined && bboxContains(search.gapView, waiterGapView)));
                     if (!sameGapView)
                         sharedNonExact.push(search);
                     relied.push(search);
@@ -2068,7 +2171,7 @@ export class LazyStacCatalog {
      * Cached items whose bbox intersects the viewport and that match `query` as the STAC API would
      * filter them: `maxCloudCover` drops items above the cap or without `eo:cloud_cover`, and
      * `datetime` (an instant or `start/end` interval, open ends `..`) drops items whose acquisition
-     * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
+     * time lies outside it, as does `dateRange`. Absent fields do not filter. Returned items are LRU-touched.
      */
     visibleItems(viewportBounds3857, query = {}) {
         const views = clippedViews(viewportBounds3857);
@@ -2078,9 +2181,10 @@ export class LazyStacCatalog {
             ? query.maxCloudCover
             : undefined;
         const interval = query.datetime !== undefined ? parseDatetimeInterval(query.datetime) : null;
+        const { exact } = this.searchParams(query);
         const hits = [];
         for (const entry of this.itemsById.values()) {
-            if (!matchesCoverage(entry.meta, views, cap, interval))
+            if (!matchesCoverage(entry.meta, views, cap, interval) || !inRange(exact, entry.meta.timestamp))
                 continue;
             hits.push(entry);
         }
@@ -2270,6 +2374,7 @@ export class LazyStacCatalog {
         }
         const stacQuery = cap !== undefined ? { ...(rest ?? {}), "eo:cloud_cover": { lte: cap } } : rest;
         const datetime = query.datetime ?? this.baseDatetime;
+        const exact = dateRangeBounds(query.dateRange);
         const limit = query.limit ?? this.limit;
         const gapCloudCover = Number.isFinite(query.gapCloudCover) ? query.gapCloudCover : this.gapCloudCover;
         const maxGapRequests = Number.isFinite(query.maxGapRequests) && query.maxGapRequests >= 0
@@ -2278,7 +2383,9 @@ export class LazyStacCatalog {
             maxGapRequests, gapCloudCover, gapAssets: query.gapAssets,
             key: JSON.stringify([this.collections, limit, datetime ?? null, stacQuery ?? null, gapCloudCover, maxGapRequests, query.gapAssets]),
             familyKey: JSON.stringify([this.collections, datetime ?? null, rest ?? null]),
+            scopeKey: JSON.stringify([this.collections, rest ?? null]),
             cloud: cap ?? Number.POSITIVE_INFINITY,
+            exact: exact.some(Number.isFinite) ? exact : undefined,
             request: {
                 collections: this.collections,
                 limit,
@@ -2333,11 +2440,11 @@ export class LazyStacCatalog {
                 region.retryAt = Date.now() + GAP_RETRY_MS;
             else {
                 this.linkReused(region, reused);
-                this.markAssessed(region, view);
+                this.markAssessed(region, view, params.exact);
             }
             return request;
         }
-        return this.launch(params, region.cells[0], region.level, timeoutMs, task, (signal) => this.assessRegion(region, view, request, reused, metas, signal));
+        return this.launch(params, region.cells[0], region.level, timeoutMs, task, (signal) => this.assessRegion(params, region, view, request, reused, metas, signal));
     }
     launch(params, cells, level, timeoutMs, assess, run, gapView) {
         const controller = new AbortController();
@@ -2407,28 +2514,49 @@ export class LazyStacCatalog {
         }
     }
     /**
-     * One discovery of a cell rectangle: the search itself, then bounded gap-fill searches if its page
-     * was truncated and holes remain in `view`. Everything is cached at once; an abort caches
+     * One discovery of a cell rectangle: the search itself, repeated with exact time bounds if its page
+     * was truncated and overran them, then bounded gap-fill searches if holes remain in `view`. Everything is cached at once; an abort caches
      * nothing.
      */
     async discover(params, cells, level, view, req, signal, force = false, stagePage) {
         const generation = this.catalogGeneration;
-        const first = await this.request(req, signal);
+        let first = await this.request(req, signal);
         this.assertLive(generation, signal);
         // A short page without matched counts can also reflect a server-side cap.
         // In fill mode check its drawable extent before trusting it as exhaustive.
-        const uncertain = (params.gapCloudCover !== undefined || params.gapAssets !== undefined) && first.features.length > 0 &&
-            first.complete === undefined && first.numberMatched === undefined && first.context?.matched === undefined;
-        const complete = !uncertain && isComplete(first, req.limit);
-        const cursor = oldestIfDescending(first.features);
-        const found = [...first.features];
+        const exhaustive = (page) => {
+            const uncertain = (params.gapCloudCover !== undefined || params.gapAssets !== undefined) && page.features.length > 0 &&
+                page.complete === undefined && page.numberMatched === undefined && page.context?.matched === undefined;
+            return !uncertain && isComplete(page, req.limit);
+        };
+        const complete = exhaustive(first);
+        let found = [...first.features];
         let failed = false, remaining = false;
+        // Scenes the filter will drop took up a truncated page: search the exact range for the rest.
+        const datetime = complete ? undefined
+            : exactDatetime(params, first.features.map((item) => (item ? getItemTimestamp(item) : null)));
+        const retry = Boolean(datetime) && datetime !== req.datetime;
+        if (retry) {
+            try {
+                first = await this.request({ ...req, datetime: datetime }, signal);
+                // Both pages hold the scenes inside the range: count each once against `maxItems`.
+                const again = new Set(first.features.filter(Boolean).map(itemKey));
+                found = [...found.filter((item) => item && !again.has(itemKey(item))), ...first.features];
+            }
+            catch {
+                if (signal.aborted && !isTimeoutError(signal.reason))
+                    throw signal.reason;
+                failed = true;
+            }
+            this.assertLive(generation, signal);
+        }
+        const cursor = oldestIfDescending(first.features);
         let stagedAdded = 0;
         const reused = new Map();
         const metas = new Map();
         const gapEnabled = params.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1];
-        if (!complete && gapEnabled) {
-            const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
+        if (!complete && !failed && !(retry && exhaustive(first)) && gapEnabled) {
+            const followUp = this.gapRequest(params, view, found, cursor, reused, metas);
             if (followUp === null)
                 failed = true;
             else if (followUp) {
@@ -2457,8 +2585,9 @@ export class LazyStacCatalog {
                     region.gapPass = 1;
                 }
                 else
-                    this.markAssessed(region, view);
-                region.cursor = cursor;
+                    this.markAssessed(region, view, params.exact);
+                // A page cut to one exact range says nothing about scenes just outside it.
+                region.cursor = retry ? null : cursor;
             }
             if (failed)
                 region.retryAt = Date.now() + GAP_RETRY_MS;
@@ -2490,10 +2619,37 @@ export class LazyStacCatalog {
             this.itemsById.set(id, entry);
         }
     }
-    markAssessed(region, rect, retryAt) {
+    /**
+     * Whether the search just made for `searched` also answers `live`, the same query with another
+     * `dateRange`. When that search certified nothing (its follow-ups are disabled or ran out), the
+     * scenes it could have returned decide.
+     */
+    rangeHolds(viewportBounds3857, searched, live) {
+        if (this.isCovered(viewportBounds3857, live))
+            return true;
+        if (this.isCovered(viewportBounds3857, searched))
+            return false;
+        const made = this.searchParams(searched).exact, wanted = this.searchParams(live).exact;
+        const areas = clippedViews(viewportBounds3857).map((view) => {
+            const level = gridLevel(view);
+            return cellBounds(cellRect(this.padded(view), level), level);
+        });
+        const times = [];
+        for (const { meta } of this.itemsById.values())
+            if (matchesCoverage(meta, areas, undefined, null))
+                times.push(meta.timestamp);
+        return timesHold(times, made, wanted);
+    }
+    /**
+     * Whether an assessment of truncated `region` for the exact range `made` also answers `wanted`.
+     */
+    assessmentHolds(region, made, wanted) {
+        return timesHold(Array.from(region.itemIds, (id) => this.itemsById.get(id)?.meta.timestamp ?? null), made, wanted);
+    }
+    markAssessed(region, rect, exact, retryAt) {
         const now = Date.now();
         const kept = (region.assessed ?? []).filter((a) => (a.retryAt === undefined || a.retryAt > now) && !(rectsEqual(a.rect, rect)));
-        kept.push(retryAt === undefined ? { rect } : { rect, retryAt });
+        kept.push(retryAt === undefined ? { rect, exact } : { rect, exact, retryAt });
         region.assessed = kept.slice(-MAX_ASSESSED);
     }
     /** Distinguish a failed request (cooldown) from a spent budget (resume on revisit). */
@@ -2530,11 +2686,11 @@ export class LazyStacCatalog {
         return { failed: false, remaining: true };
     }
     /** Gap-fill the holes of `view` beside the cached first page of `region`. */
-    async assessRegion(region, view, request, reused, metas, signal) {
+    async assessRegion(params, region, view, request, reused, metas, signal) {
         const generation = this.catalogGeneration;
         const page = [...metas.keys()];
         const initial = page.length;
-        const { failed, remaining } = await this.fillGaps(region.params, view, page, request, reused, metas, signal, generation, region.gapPass);
+        const { failed, remaining } = await this.fillGaps(params, view, page, request, reused, metas, signal, generation, region.gapPass);
         const found = page.slice(initial);
         this.assertLive(generation, signal);
         if (!this.fetchedRegions.includes(region)) {
@@ -2545,7 +2701,7 @@ export class LazyStacCatalog {
             if (remaining)
                 region.gapPass = (region.gapPass ?? 0) + 1;
             else
-                this.markAssessed(region, view, failed ? Date.now() + GAP_RETRY_MS : undefined);
+                this.markAssessed(region, view, params.exact, failed ? Date.now() + GAP_RETRY_MS : undefined);
             this.linkReused(region, reused);
         }
         return { added: this.cacheItems(found, region, metas, true), complete: false, partial: failed || remaining };
@@ -2594,6 +2750,8 @@ export class LazyStacCatalog {
         const metaOf = (item) => metas.get(item) ?? this.metaOf(item);
         const eligible = [...pool.values()].filter(item => {
             const meta = metaOf(item);
+            if (!inRange(params.exact, meta.timestamp))
+                return false;
             if (!meta.footprint || meta.vague || !meta.boundsParts3857.some(b => bboxesIntersect(b, view)))
                 return false;
             if (optical && (meta.cloud === null || meta.cloud > target))
@@ -2666,7 +2824,10 @@ export class LazyStacCatalog {
         const query = optical && Number.isFinite(target)
             ? { ...(params.request.query ?? {}), "eo:cloud_cover": { lte: target } }
             : params.request.query;
-        const datetime = olderThan(params.request.datetime, cursor);
+        const exact = exactDatetime(params, Array.from(metas.values(), (m) => m.timestamp));
+        if (exact === null)
+            return undefined;
+        const datetime = olderThan(exact, cursor);
         return {
             ...params.request,
             limit,
@@ -2804,15 +2965,29 @@ export class LazyStacCatalog {
     }
 }
 /**
- * True when a complete `region`'s search answers a search with `params`: identical parameters,
- * or a complete (untruncated) search of the same family whose cloud cap is at least as loose.
+ * True when a complete `region`'s search answers a search with `params`: identical parameters, or a
+ * complete (untruncated) search of the same scope whose cloud cap and datetime are at least as loose.
  */
 function regionCovers(region, params) {
     if (!region.complete)
         return false;
     if (region.params.key === params.key)
         return true;
-    return region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
+    return region.params.scopeKey === params.scopeKey && region.params.cloud >= params.cloud &&
+        datetimeContains(region.params.request.datetime, params.request.datetime);
+}
+/** Whether a search over the `outer` datetime (absent: all times) finds everything one over `inner` does. */
+function datetimeContains(outer, inner) {
+    if (!outer || outer === inner)
+        return true;
+    const a = parseDatetimeInterval(outer);
+    const b = inner ? parseDatetimeInterval(inner) : null;
+    if (!a || !b)
+        return false;
+    // Bounds are whole milliseconds. Ends within the same one must not differ below it.
+    const [start, end] = datetimeEnds(outer), [innerStart, innerEnd] = datetimeEnds(inner);
+    return (a[0] < b[0] || (a[0] === b[0] && (start === innerStart || !SUB_MS.test(start)))) &&
+        (a[1] > b[1] || (a[1] === b[1] && (end === innerEnd || !SUB_MS.test(innerEnd))));
 }
 function replacesRegion(region, r) {
     // A complete region subsumes what it contains. A truncated one answers only its exact

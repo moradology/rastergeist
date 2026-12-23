@@ -87,7 +87,7 @@ export interface StacDateRange {
 export interface StacMosaicFilter {
     /** Maximum acceptable `eo:cloud_cover` percentage (0..100, inclusive). */
     maxCloudCover?: number;
-    /** Inclusive datetime window for `properties.datetime`. */
+    /** Inclusive datetime window for `properties.datetime`. A date-only `end` includes that whole UTC day. */
     dateRange?: StacDateRange;
     /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
     sortBy?: "cloud" | "newest";
@@ -240,6 +240,14 @@ export declare function isCogAsset(asset: StacAsset | undefined, requireHttps?: 
  * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
  */
 export declare function parseDatetimeInterval(value: string): [number, number] | null;
+/**
+ * The STAC API `datetime` interval to search for `dateRange`, narrowed to the interval `within`
+ * (a catalog's own `datetime`). Undefined when `dateRange` does not narrow `within`, or leaves
+ * nothing of it. The interval is widened to whole hours (minutes for ranges under a day): a range
+ * that follows the clock then keeps its coverage key between searches, and the filter still
+ * applies the exact bounds.
+ */
+export declare function dateRangeDatetime(dateRange: StacDateRange | undefined, within?: string): string | undefined;
 export declare function stacRowMatcher(bbox?: readonly number[], datetime?: string, cloudCap?: number): (item: StacItem) => boolean;
 /** True for rejections caused by an abort signal (`AbortError`), not a timeout or HTTP error. */
 export declare function isAbortError(err: unknown): boolean;
@@ -361,6 +369,11 @@ export interface CoverageQuery {
     maxCloudCover?: number;
     /** Optional STAC datetime filter string (default: the catalog's `datetime`). */
     datetime?: string;
+    /**
+     * The exact window that `datetime` was widened from (see `dateRangeDatetime`). It is not part of
+     * the coverage key, but only scenes inside it count as covering the viewport.
+     */
+    dateRange?: StacDateRange;
     /** Override the discovery pass limit, including zero to disable follow-ups. */
     maxGapRequests?: number;
     /** Target visible gaps at this cloud threshold instead of the adaptive threshold. */
@@ -487,7 +500,9 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   only if it was searched with exactly the same parameters, or if its search was complete (not
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
- *   covers a cell only while the matching items returned there remain cached.
+ *   covers a cell only while the matching items returned there remain cached. A truncated search
+ *   also has to have been checked for the query's exact `dateRange`, which can be narrower than
+ *   its `datetime`: scenes between the two never count as covering anything.
  * - Gap-fill discovery: when the first page is truncated and part of the viewport has
  *   no scene with cloud cover <= `gapCloudCover`, each follow-up search queries a fresh `MultiPoint`
  *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
@@ -512,7 +527,8 @@ export declare class LazyStacCatalog {
     private collections;
     private readonly limit;
     private readonly baseQuery?;
-    private readonly baseDatetime?;
+    /** The constructor's `datetime`, which applies to every query that sets none. */
+    readonly baseDatetime?: string;
     private readonly padFraction;
     private readonly maxItems;
     private readonly maxRegions;
@@ -583,7 +599,7 @@ export declare class LazyStacCatalog {
     /**
      * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
      * item matching `query` (default: the catalog's base search) inside those bounds, so the
-     * region then counts as covered for `query` and any stricter cloud cap.
+     * region then counts as covered for `query` and any stricter cloud cap or narrower datetime.
      */
     addItems(items: readonly StacItem[], coveredBounds3857?: readonly [number, number, number, number], query?: CoverageQuery): number;
     private newRegion;
@@ -594,7 +610,7 @@ export declare class LazyStacCatalog {
      * Cached items whose bbox intersects the viewport and that match `query` as the STAC API would
      * filter them: `maxCloudCover` drops items above the cap or without `eo:cloud_cover`, and
      * `datetime` (an instant or `start/end` interval, open ends `..`) drops items whose acquisition
-     * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
+     * time lies outside it, as does `dateRange`. Absent fields do not filter. Returned items are LRU-touched.
      */
     visibleItems(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): StacItem[];
     buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltVisibleMosaic;
@@ -617,8 +633,8 @@ export declare class LazyStacCatalog {
     /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
     private request;
     /**
-     * One discovery of a cell rectangle: the search itself, then bounded gap-fill searches if its page
-     * was truncated and holes remain in `view`. Everything is cached at once; an abort caches
+     * One discovery of a cell rectangle: the search itself, repeated with exact time bounds if its page
+     * was truncated and overran them, then bounded gap-fill searches if holes remain in `view`. Everything is cached at once; an abort caches
      * nothing.
      */
     private discover;
@@ -627,6 +643,16 @@ export declare class LazyStacCatalog {
     /** True while every cached scene a claim relied on is still the one it was planned against. */
     private reusedHolds;
     private linkReused;
+    /**
+     * Whether the search just made for `searched` also answers `live`, the same query with another
+     * `dateRange`. When that search certified nothing (its follow-ups are disabled or ran out), the
+     * scenes it could have returned decide.
+     */
+    rangeHolds(viewportBounds3857: readonly [number, number, number, number], searched: CoverageQuery, live: CoverageQuery): boolean;
+    /**
+     * Whether an assessment of truncated `region` for the exact range `made` also answers `wanted`.
+     */
+    private assessmentHolds;
     private markAssessed;
     /** Distinguish a failed request (cooldown) from a spent budget (resume on revisit). */
     private fillGaps;

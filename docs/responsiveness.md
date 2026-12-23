@@ -249,7 +249,7 @@ superseded ones.
   query, cloud cap, limit). A covered region satisfies a request if it was
   searched with exactly the same parameters, or if its search was complete
   (`numberMatched <= returned`, or fewer than `limit` returned) with the same
-  collections, datetime and base query and a cloud cap at least as loose. A
+  collections and base query and a datetime and cloud cap at least as loose. A
   stricter search never covers a looser one: widening `maxCloudCover` from 50
   to 80 queries again, while narrowing 80 to 50 is served from the cache.
   `isCovered(bounds, query)` and `visibleItems(bounds, query)` take the same
@@ -278,6 +278,16 @@ superseded ones.
   filters *after* its `await`, so slider moves made during a search are kept.
   `onDiscovery` reports `searching` / `settled`, so a UI can mark its scene
   list stale during a search.
+- **Date range.** `getFilter().dateRange` is sent as the search's `datetime`
+  and is part of the coverage key, so a historical range is searched rather
+  than looked for in the newest page. A complete search or `addItems` seed that
+  contains the range still answers it from the cache. The range is widened to
+  whole hours (minutes for ranges under a day), so a rolling "last 30 days" is
+  not searched again on every refresh, and it never reaches beyond the
+  catalog's own `datetime`. Scenes in the widened margin never count as covering
+  the viewport: a truncated page that contains any is searched again with the
+  exact bounds, and coverage found that way answers another range in the same
+  hour only if its scenes lie in that range too. A date-only `end` includes that whole UTC day.
 - **Query button.** An in-flight counter keeps it disabled while any search is
   pending, so no settle order can leave it stuck.
 - **Helpers.** `createStyleKeeper` keeps the last valid `vmin`/`vmax` while an

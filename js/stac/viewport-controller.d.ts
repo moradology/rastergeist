@@ -101,8 +101,12 @@ export declare function declutterLabels<B extends LabelBox>(
 
 /** The catalog surface the controller uses; `LazyStacCatalog` implements it. */
 export interface ViewportCatalog<M extends BuiltMosaic = BuiltMosaic> {
+  /** The catalog's own `datetime`. A filter's `dateRange` narrows it and never widens it. */
+  readonly baseDatetime?: string;
   rerank?(): void;
   isCovered(bounds: Bounds3857, query?: CoverageQuery): boolean;
+  /** Whether a search just made for `searched` also answers `live`, which differs only in `dateRange`. */
+  rangeHolds?(bounds: Bounds3857, searched: CoverageQuery, live: CoverageQuery): boolean;
   ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean; partial?: boolean }>;
   readHeaderPacks?(bounds: Bounds3857, opts: CoverageQuery, signal: AbortSignal): Promise<void>;
   buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): M;
@@ -242,7 +246,8 @@ export declare class StacViewportController<M extends BuiltMosaic = BuiltVisible
   /** True while the latest refresh is waiting on a STAC search. */
   readonly searching: boolean;
   /** With fillViewport and a finite cloud cap, apply fillCloudFloor to the first page and
-   * use the filter cap for follow-ups. Otherwise apply stacCloudFloor. */
+   * use the filter cap for follow-ups. Otherwise apply stacCloudFloor. The filter's `dateRange`
+   * becomes `datetime`, widened to whole hours (minutes under a day) so a rolling range keeps its coverage. */
   stacQuery(): CoverageQuery;
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
   build(bounds?: Bounds3857, opts?: ViewportBuildOptions): M;
