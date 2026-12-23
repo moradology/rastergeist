@@ -180,7 +180,8 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   onTelemetry?: (telemetry: RastergeistTelemetry) => void;
   /**
    * Access scope from `createRequestContext()`. Closing it retires the worker tree and GPU bands,
-   * fails the layer with `RequestContextClosedError` and suppresses the context-restore re-add.
+   * fails the layer with `RequestContextClosedError` and suppresses the context-restore re-add. The
+   * scope holds the layer only while it is added; a removed layer fails when it is added back.
    * Route hooks reach every worker incarnation through its own MessagePort broker.
    */
   requests?: RequestContext;

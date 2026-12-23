@@ -131,6 +131,7 @@ export class RastergeistLayer {
     // The access scope (`createRequestContext`). Closing it retires the worker tree and GPU
     // bands, fails the layer and suppresses the context-restore re-add.
     this._requests = null;
+    this._requestsOff = null; // set while added or a re-add is pending: an open scope must not retain removed layers
     this._broker = null;
     this._workerGen = 0;
     this._scopeClosed = false;
@@ -139,7 +140,6 @@ export class RastergeistLayer {
       if (!isRequestContext(o.requests)) throw new TypeError("`requests` must come from createRequestContext()");
       o.requests.assertOpen();
       this._requests = o.requests;
-      this._requestsOff = o.requests.onClose(() => this._closeScope());
     }
     this._listeners = new Map();
     this._source = null;
@@ -228,7 +228,7 @@ export class RastergeistLayer {
     paint.patches.length = 0;
   }
 
-  /** After a frame that drew: report the plan's first paint if its uploaded pixels are in view. */
+  /** After a frame that drew: record the plan's first paint if its uploaded pixels are in view. */
   _probePaint(stats, u64, center, drawnAt) {
     const paint = this._paint, r = this._renderer;
     if (paint.ms !== null || paint.qid === null || !(stats.draws > 0)) return;
@@ -252,7 +252,6 @@ export class RastergeistLayer {
     paint.ms = drawnAt - paint.at;
     paint.strips.clear();
     paint.patches.length = 0;
-    this._emit("firstPaint", { type: "firstPaint", viewportId: this._viewportId, firstPaintMs: paint.ms });
   }
 
   // ------------------------------------------------------------------ lifecycle state
@@ -321,6 +320,10 @@ export class RastergeistLayer {
       this._fail(new RequestContextClosedError());
       return;
     }
+    if (this._requests) {
+      // A closing context still calls a subscriber that an earlier one unsubscribed.
+      const off = this._requestsOff = this._requests.onClose(() => { if (this._requestsOff === off) this._closeScope(); });
+    }
     this._guard = new GLStateGuard(gl);
     try {
       this._caps = this._runProbe();
@@ -358,6 +361,8 @@ export class RastergeistLayer {
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
     const scope = frameGuardScope(renderer, this._queue, this._queueHead, this._uploadBudget.bytes, Boolean(this._source?.scenes));
+    const unpainted = this._paint.ms === null;
+    let failure = null;
     this._guard.save(scope, verify);
     try {
       if (pending) this._drainUploads();
@@ -370,10 +375,16 @@ export class RastergeistLayer {
         this._noteHealthy(false);
       }
     } catch (error) {
-      this._onRenderError(error);
+      failure = error;
     } finally {
       this._guard.restore(verify);
     }
+    // Listeners run only now, with MapLibre's GL state back: they may remove the layer or add it again.
+    if (failure) this._onRenderError(failure);
+    else if (unpainted && this._paint.ms !== null) {
+      this._emit("firstPaint", { type: "firstPaint", viewportId: this._viewportId, firstPaintMs: this._paint.ms });
+    }
+    if (this._renderer !== renderer) return;
     if (this._pendingAck) this._ack();
     const remaining = this._queue.length > this._queueHead;
     if (remaining || flashing) this._requestRepaint();
@@ -392,11 +403,15 @@ export class RastergeistLayer {
       this._cursor=this._cursorModule=null;
     }
     const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
-    const above = lost && this._restoreOnContextLoss ? this._layersAbove(map) : undefined;
+    const above = lost && this._restoreOnContextLoss && !this._requests?.closed ? this._layersAbove(map) : undefined;
     clearTimeout(this._planTimer);
     for (const [type, fn] of this._mapHandlers) map?.off?.(type, fn);
     this._mapHandlers = [];
     this._disposeGpu();
+    if (this._guard) { // `getTelemetry()` still reports the counters; the GL context is let go
+      const { checks, leaks, lastLeak } = this._guard;
+      this._guard = { checks, leaks, lastLeak };
+    }
     this._terminateWorker();
     this._queue = [];
     this._queueHead = this._queuedBytes = 0;
@@ -404,11 +419,12 @@ export class RastergeistLayer {
     if (!this._failed && this._state !== "detached") this._transition(this._lost ? "removed-lost" : "removed");
     this.map = null;
     this._gl = null;
-    this._emit("context", { state: "removed" });
     // MapLibre v5 destroys the style on context loss (calling onRemove while the style still lists
     // the layer) and cannot restore custom layers itself. Re-add this layer once the restored style
     // is ready. `removeLayer` and `map.remove()` take the layer out of the style first: no re-add.
     if (above && map?.once) this._scheduleReAdd(map, above);
+    else this._releaseScope();
+    this._emit("context", { state: "removed" }); // last: a listener may add the layer again
   }
 
   // ------------------------------------------------------------------ runtime controls
@@ -862,11 +878,17 @@ export class RastergeistLayer {
   _closeScope() {
     if (this._scopeClosed) return;
     this._scopeClosed = true;
+    this._cancelReAdd?.();
     this._post({ type: "closeScope", scopeId: this._requests?.scopeId });
     clearTimeout(this._planTimer);
     if (this._state !== "detached" && !this._failed) this._fail(new RequestContextClosedError());
     else this._terminateWorker();
     this._disposeGpu();
+  }
+
+  _releaseScope() {
+    this._requestsOff?.();
+    this._requestsOff = null;
   }
 
   /** `above`: ids of the layers that were above this one, nearest first. */
@@ -897,9 +919,11 @@ export class RastergeistLayer {
       }
     };
     const cancel = this._cancelReAdd = () => {
+      if (this._cancelReAdd !== cancel) return; // as in `readd`
       map.off?.(awaited, readd);
       map.off?.("remove", cancel);
       this._cancelReAdd = null;
+      this._releaseScope();
     };
     map.once(awaited, readd);
     map.once("remove", cancel);
@@ -979,7 +1003,9 @@ export class RastergeistLayer {
   _onRenderError(error) {
     this._t.errors++;
     this._t.lastError = error.message;
+    const renderer = this._renderer;
     this._emit("error", { message: error.message, error, fatal: false });
+    if (this._renderer !== renderer) return; // a listener removed the layer: nothing to recover
     // A replayed manifest alone cannot reset the attempt count (see `_noteHealthy`).
     // Consecutive null analytics readbacks are tracked separately so drawing composite pixels
     // between failures cannot reset the retry counter indefinitely.
