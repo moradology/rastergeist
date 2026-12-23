@@ -795,9 +795,19 @@ export function dirtyMapLibreState(gl) {
 // MapLibre map double
 // ------------------------------------------------------------------------------------------
 
+/**
+ * Style and listener rules follow MapLibre 4.7 and 5.24: `once` listeners run after the `on` ones; a
+ * custom layer is in the style before its `onAdd` and out of it before the `onRemove` of
+ * `removeLayer()`; `remove()` and `setStyle()` without a diff drop it without `onRemove`; and
+ * `isStyleLoaded()` also waits for every source, whose end only `idle` announces. A style that starts
+ * to load fires `styledataloading`, one that fails fires `error`, and `setStyle(null)` fires nothing.
+ */
 export class FakeMap {
   constructor({ zoom = 3, worldCopies = true } = {}) {
     this.listeners = new Map();
+    this.onceListeners = new Map();
+    this.implementations = new Map(); // custom layers by id
+    this.style = "loaded"; // null (none) | "loading" | "sources" (JSON loaded, sources loading) | "loaded"
     this.repaints = 0;
     this.zoom = zoom;
     this.worldCopies = worldCopies;
@@ -810,25 +820,100 @@ export class FakeMap {
     this.listeners.get(type).add(fn);
     return this;
   }
-  off(type, fn) { this.listeners.get(type)?.delete(fn); return this; }
+  off(type, fn) { this.listeners.get(type)?.delete(fn); this.onceListeners.get(type)?.delete(fn); return this; }
   once(type, fn) {
-    const wrapper = (...a) => { this.off(type, wrapper); fn(...a); };
-    return this.on(type, wrapper);
+    if (!this.onceListeners.has(type)) this.onceListeners.set(type, new Set());
+    this.onceListeners.get(type).add(fn);
+    return this;
   }
-  fire(type, event = {}) { for (const fn of [...(this.listeners.get(type) ?? [])]) fn({ type, ...event }); }
-  listenerCount() { let n = 0; for (const s of this.listeners.values()) n += s.size; return n; }
+  listens(type) { return Boolean(this.listeners.get(type)?.size || this.onceListeners.get(type)?.size); }
+  fire(type, event = {}) {
+    if (type === "error" && !this.listens(type)) console.error(event.error);
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn({ type, ...event });
+    for (const fn of [...(this.onceListeners.get(type) ?? [])]) {
+      this.onceListeners.get(type).delete(fn);
+      fn({ type, ...event });
+    }
+  }
+  listenerCount() {
+    let n = 0;
+    for (const s of [...this.listeners.values(), ...this.onceListeners.values()]) n += s.size;
+    return n;
+  }
   triggerRepaint() { this.repaints++; }
   getZoom() { return this.zoom; }
   getRenderWorldCopies() { return this.worldCopies; }
   fitBounds(b) { this.fitted = b; }
-  isStyleLoaded() { return true; }
-  getLayer(id) { return this.layers.includes(id) ? { id } : undefined; }
-  getLayersOrder() { return [...this.layers]; }
+  isStyleLoaded() { return this.style ? this.style === "loaded" : undefined; }
+  _needStyle(json = true) {
+    if (!this.style) throw new TypeError("Cannot read properties of null (style)");
+    if (json && this.style === "loading") throw new Error("Style is not done loading");
+  }
+  getLayer(id) {
+    this._needStyle(false);
+    return this.layers.includes(id) ? { id, implementation: this.implementations.get(id) } : undefined;
+  }
+  getLayersOrder() { this._needStyle(false); return [...this.layers]; }
   addLayer(layer, beforeId) {
+    this._needStyle();
+    if (this.layers.includes(layer.id)) {
+      this.fire("error", { error: new Error(`Layer "${layer.id}" already exists on this map.`) });
+      return;
+    }
     const i = beforeId ? this.layers.indexOf(beforeId) : -1;
     if (i >= 0) this.layers.splice(i, 0, layer.id); else this.layers.push(layer.id);
     this.added = { layer, beforeId };
+    this.implementations.set(layer.id, layer);
     layer.onAdd(this, this.gl);
+  }
+  removeLayer(id) {
+    this._needStyle();
+    if (!this.layers.includes(id)) {
+      this.fire("error", { error: new Error(`Cannot remove non-existing layer "${id}".`) });
+      return;
+    }
+    const layer = this.implementations.get(id);
+    this.layers.splice(this.layers.indexOf(id), 1);
+    this.implementations.delete(id);
+    layer?.onRemove(this, this.gl);
+    this.fire("styledata");
+  }
+  remove() {
+    this._dropStyle();
+    this.gl.loseContext();
+    this.fire("remove");
+  }
+  _dropStyle(next = null, layers = []) {
+    this.style = next;
+    this.layers = layers;
+    this.implementations.clear();
+  }
+  /** `setStyle(…, { diff: false })`; `loadStyle()` then `loadSources()` finish it, or `failStyle()`. */
+  setStyle(layers) {
+    if (!layers) return this._dropStyle();
+    this._dropStyle("loading", [...layers]);
+    this.fire("styledataloading");
+  }
+  failStyle(message = "Not Found (404)") { this.fire("error", { error: new Error(message) }); }
+  loadStyle() {
+    this.style = "sources";
+    this.fire("styledata");
+    this.fire("style.load");
+    this.fire("styledata"); // the style's first frame
+  }
+  loadSources() { this.style = "loaded"; this.fire("idle"); }
+  /** MapLibre v5: a lost context destroys the style (`onRemove`); the restore loads its JSON layers again. */
+  loseContext() {
+    this.gl.loseContext();
+    this.lostLayers = this.layers.filter((id) => !this.implementations.has(id));
+    for (const layer of this.implementations.values()) layer.onRemove(this, this.gl);
+    this._dropStyle();
+    this.fire("webglcontextlost");
+  }
+  restoreContext() {
+    this.gl.restoreContext();
+    this.setStyle(this.lostLayers);
+    this.fire("webglcontextrestored");
   }
 }
 

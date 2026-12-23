@@ -170,6 +170,7 @@ export class RastergeistLayer {
     this._state = "detached"; // see LAYER_TRANSITIONS; afterwards written only by _transition()
     this.map = null;
     this._gl = null;
+    this._listed = false; // whether the map's style listed this layer when it was added
     this._worker = null;
     this._renderer = null;
     this._guard = null;
@@ -292,11 +293,24 @@ export class RastergeistLayer {
   // ------------------------------------------------------------------ CustomLayerInterface
 
   onAdd(map, gl) {
-    if (this.map) throw new Error(`RastergeistLayer "${this.id}" is already added to a map`);
+    if (this.map) {
+      // `setStyle` without a diff drops the layer silently, so it may have left the other map's style.
+      const taken = () => new Error(`RastergeistLayer "${this.id}" is already added to a map`);
+      if (this.map !== map && !(this._listed && !this._inStyle(this.map))) throw taken();
+      // A map refuses an id its style already holds, so this map's style is a new one. The GL context
+      // is the same one: keep the worker and tiles.
+      if (this.map === map && !this._failed) return;
+      this.onRemove(this.map, this._gl);
+      if (this.map) throw taken(); // by a listener of that removal
+    }
     this._resetRuntime();
     this._transition("starting");
     this.map = map;
     this._gl = gl;
+    // `onRemove` follows `removeLayer` only: `map.remove()` and `setStyle` without a diff skip it.
+    this._listen("remove", () => this.onRemove(map, gl));
+    this._listed = this._inStyle(map);
+    if (this._listed) this._watchStyle(map, gl);
     if (!gl || typeof gl.texStorage2D !== "function" || typeof gl.bindVertexArray !== "function") {
       this._fail(new Error("RastergeistLayer requires a WebGL2 context (MapLibre GL JS v3+)"));
       return;
@@ -388,8 +402,9 @@ export class RastergeistLayer {
     this.map = null;
     this._gl = null;
     this._emit("context", { state: "removed" });
-    // MapLibre v5 destroys the style on context loss (calling onRemove) and cannot restore
-    // custom layers itself. Re-add this layer once the restored style is ready.
+    // MapLibre v5 destroys the style on context loss (calling onRemove while the style still lists
+    // the layer) and cannot restore custom layers itself. Re-add this layer once the restored style
+    // is ready. `removeLayer` and `map.remove()` take the layer out of the style first: no re-add.
     if (lost && beforeId !== undefined && map?.once) this._scheduleReAdd(map, beforeId);
   }
 
@@ -874,20 +889,61 @@ export class RastergeistLayer {
     map.once("webglcontextrestored", readd);
   }
 
+  /** Id of the layer above this one (null: none), or undefined when the map's style no longer lists this one. */
   _layerAbove(map) {
     try {
       const order = map.getLayersOrder?.() ?? map.style?._order ?? map.getStyle?.()?.layers?.map((l) => l.id) ?? [];
       const i = order.indexOf(this.id);
-      return i >= 0 ? order[i + 1] ?? null : null;
+      return i >= 0 ? order[i + 1] ?? null : undefined;
     } catch {
-      return null;
+      return undefined; // no style: the map was removed
     }
+  }
+
+  /** Whether the map's current style draws this very instance. */
+  _inStyle(map) {
+    try {
+      return map.getLayer(this.id)?.implementation === this;
+    } catch {
+      return false; // no style
+    }
+  }
+
+  /**
+   * Remove the layer once a style that replaced its own without a diff has loaded without it, or has
+   * failed to load. The verdict waits for a microtask: the app may re-add the layer from a
+   * `style.load` listener, or load another style from an `error` one. MapLibre fires no event at all
+   * for `setStyle(null)`.
+   */
+  _watchStyle(map, gl) {
+    const failure = ["error", null]; // its listener, while a style is loading; onRemove() drops it too
+    const settle = () => {
+      map.off("error", failure[1]);
+      failure[1] = null;
+      queueMicrotask(() => {
+        if (this._mapHandlers.includes(failure) && !failure[1] && !this._inStyle(map)) this.onRemove(map, gl);
+      });
+    };
+    this._mapHandlers.push(failure);
+    this._listen("style.load", settle);
+    this._listen("styledataloading", () => {
+      map.off("error", failure[1]);
+      const failed = failure[1] = (event) => {
+        if (failure[1] !== failed) return; // an earlier listener of this very event loads another style
+        settle();
+        // MapLibre logs an error only when nobody listens: do not hide this one.
+        if (map.listens && !map.listens("error")) console.error(event.error);
+      };
+      map.on("error", failed);
+    });
   }
 
   _listen(type, fn) {
     if (!this.map?.on) return;
-    this.map.on(type, fn);
-    this._mapHandlers.push([type, fn]);
+    // MapLibre still calls a listener that an earlier one of the very same event removed.
+    const entry = [type, () => { if (this._mapHandlers.includes(entry)) fn(); }];
+    this.map.on(...entry);
+    this._mapHandlers.push(entry);
   }
 
   _fail(error) {

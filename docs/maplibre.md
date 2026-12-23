@@ -52,6 +52,11 @@ How it fits together:
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which
   removes custom layers on loss, it re-adds itself at the same position once the restored style is loaded.
+- **Teardown.** `map.removeLayer()`, `map.remove()` and a `setStyle(…, { diff: false })` whose style loads without the
+  layer, or meets a map `error` event before it has loaded, all terminate its worker and release its GPU memory. Adding
+  the same instance back from a `style.load` listener keeps its worker and resident tiles. MapLibre fires no event for
+  `setStyle(null)` or for a style that never finishes loading, so the worker keeps running: call `map.removeLayer(id)`
+  first, or `layer.onRemove(map, map.getCanvas().getContext("webgl2"))` afterwards. A removed layer can be added again.
 - **Range defaults.** Scalar sources default to `range: "auto"` (viewport P2–P98). `rgb: true` without a range
   defaults to `[0, 255]`. `setSource` keeps an explicit scalar stretch, resets to `[0, 255]` when switching into RGB,
   and returns to auto when leaving RGB.

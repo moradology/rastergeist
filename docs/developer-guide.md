@@ -56,7 +56,7 @@ map.on("load", () => map.addLayer(layer, firstSymbolLayerId));          // add
 
 layer.setOpacity(0.8).setFilter("nearest").setRange(0, 1200).setHillshade({ enabled: true, strength: 0.5 }); // update
 const v = await layer.inspect(map.getCenter());                          // inspect
-map.removeLayer("dem");                                                  // remove (onRemove disposes the worker)
+map.removeLayer("dem");                                                  // remove (disposes the worker, as map.remove() does)
 ```
 
 `hillshade: { azimuth: 315 }` without `enabled: true` leaves hillshade **off**. Event payloads: `view` is
