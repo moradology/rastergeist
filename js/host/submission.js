@@ -97,10 +97,12 @@ export class Submission {
     }, 0);
   }
 
-  /** Drop a pending re-plan but keep the query (an analysis displaces the display). */
+  /** Drop a pending re-plan but keep the query. Returns whether there was one: a job that
+   * displaces the display schedules it again when it ends. */
   cancelReplan() {
-    if (this.#replanTimer === null) return;
+    if (this.#replanTimer === null) return false;
     clearTimeout(this.#replanTimer);
     this.#replanTimer = null;
+    return true;
   }
 }
