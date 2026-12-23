@@ -1088,7 +1088,7 @@ test("RGB mosaic bilinear filterUpgrade interrupted by probe does not prematurel
   assert.equal(s.filter, "exact");
 });
 
-test("planner-side localJpeg.decode receives run.abort.signal and aborts on retire without poisoning JpegFallback.failed", async t => {
+test("planner-side localJpeg.decode aborts on a hard cancel without poisoning JpegFallback.failed", async t => {
   const h = await setup(t, { hold: true });
   let decodeCalls = 0;
   let closedCount = 0;
@@ -1140,7 +1140,7 @@ test("planner-side localJpeg.decode receives run.abort.signal and aborts on reti
 
   await h.send({ type: "cancel" });
   await flush();
-  assert.equal(closedCount, 1, "retire() must abort localJpeg.decode via run.abort.signal and close ImageDecoder");
+  assert.equal(closedCount, 1, "a hard cancel must abort localJpeg.decode and close ImageDecoder");
   releaseFirst({ image: goodFrame });
   await flush();
 

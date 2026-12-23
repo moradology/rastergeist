@@ -1987,7 +1987,12 @@ impl Engine {
                         .query
                         .as_ref()
                         .and_then(|q| q.phase.run())
-                        .is_some_and(|run| !run.units.has_ready() && run.units.none_live());
+                        .is_some_and(|run| !run.units.has_ready() && run.units.none_live())
+                    // A superseded query's host decodes still land and free their charge.
+                    && !self
+                        .blocks
+                        .values()
+                        .any(|b| b.residency(0, 0) == Residency::AwaitingHost);
                 if no_progress {
                     return Err(PlanError::BudgetInfeasible {
                         needed: self.arena.used().saturating_add(net_needed),
