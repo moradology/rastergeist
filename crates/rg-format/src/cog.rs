@@ -306,7 +306,14 @@ impl CogIndex {
 
         let (nodata, nodata_f64, nodata_i64, nodata_u64, nodata_raw) = match parts.nodata {
             Some(nd) => {
-                let f = nd.as_f64();
+                // Samples are compared with the sentinel exactly, so a Float32 image's tag is
+                // rounded to the f32 its writer stored. A tag beyond f32 stays and matches nothing.
+                let f = nd.as_f64().map(|v| match ifds[0].sample_type {
+                    SampleType::Float32 => {
+                        crate::source::typed_fill(v, SampleType::Float32).unwrap_or(v)
+                    }
+                    _ => v,
+                });
                 let i = nd.as_i64();
                 let u = nd.as_u64();
                 let raw = nd.into_raw();
@@ -1118,6 +1125,70 @@ mod tests {
         let idx = parse_cog(&file).unwrap();
         let sizes: Vec<(u32, u32)> = idx.ifds.iter().map(|d| (d.width, d.height)).collect();
         assert_eq!(sizes, [(16, 16), (8, 8), (8, 4)]);
+    }
+
+    /// One 1x1 strip holding a zero sample, tagged with `nodata`.
+    fn nodata_tiff(bits: u16, format: u16, nodata: &str) -> Vec<u8> {
+        let text = [nodata.as_bytes(), b"\0\0\0\0"].concat();
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, 1),
+            (257, 4, 1, 1),
+            (258, 3, 1, bits.into()),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, 134),
+            (278, 4, 1, 1),
+            (279, 4, 1, u32::from(bits / 8)),
+            (339, 3, 1, format.into()),
+            (42113, 2, text.len() as u32, 142),
+        ];
+        let mut file = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, kind, count, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(count.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 12]);
+        file.extend(text);
+        file
+    }
+
+    #[test]
+    fn float32_nodata_tag_names_the_stored_f32() {
+        let nodata = |bits, format, text: &str| {
+            let cog = parse_cog(&nodata_tiff(bits, format, text)).unwrap();
+            assert_eq!(cog.nodata_raw.as_deref(), Some(text));
+            cog.nodata_f64.unwrap()
+        };
+        for (text, stored) in [
+            ("-9999", -9999f32),
+            ("-9999.9", -9999.9),
+            ("-9999.8999999999996", -9999.9),
+            ("0.1", 0.1),
+            ("1e+20", 1e20),
+            ("-3.4e+38", -3.4e38),
+            ("-3.39999999999999996e+38", -3.4e38),
+            // Common spellings of the lowest f32, on both sides of it.
+            ("-3.4028234663852886e+38", f32::MIN),
+            ("-3.40282346638529011e+38", f32::MIN),
+            ("-3.4028235e+38", f32::MIN),
+            ("-inf", f32::NEG_INFINITY),
+            // Precision or range lost in the f32, as in GDAL and the Zarr readers.
+            ("16777217", 16_777_216.),
+            ("1e-300", 0.),
+        ] {
+            assert_eq!(nodata(32, 3, text), f64::from(stored), "{text}");
+        }
+        assert!(nodata(32, 3, "nan").is_nan());
+        // No finite f32 is near these, and they must not start to match infinity.
+        assert_eq!(nodata(32, 3, "1e+39"), 1e39);
+        assert_eq!(nodata(32, 3, "-1.7976931348623157e+308"), f64::MIN);
+        // Only Float32 samples were rounded by their writer.
+        assert_eq!(nodata(64, 3, "-9999.9"), -9999.9);
+        assert_eq!(nodata(64, 3, "-3.4028235e+38"), -3.4028235e38);
+        assert_eq!(nodata(16, 1, "0.1"), 0.1);
+        assert_eq!(nodata(32, 2, "16777217"), 16_777_217.);
     }
 
     #[test]
