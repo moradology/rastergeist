@@ -711,6 +711,11 @@ fn level_meshes(
             refine_perimeter,
             camera,
             pieces,
+            max_points: if adaptive {
+                scene::MAX_SCENE_POINTS
+            } else {
+                u64::MAX
+            },
         };
         let mut tiles = vec![];
         let mut err = 0f64;

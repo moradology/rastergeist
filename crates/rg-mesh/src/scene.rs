@@ -38,6 +38,11 @@ use std::collections::BTreeMap;
 const CELLS: [u8; 7] = [1, 2, 4, 8, 16, 32, 64];
 /// The public quarter-pixel contract, accepted at the finest grid.
 const MAX_ERROR_PX: f64 = 0.25;
+/// Projections one scene may make, over every tessellation tried for its mesh
+/// and tiles, before it is a [`PlanError::GeometryLimit`]. The vertex limit ends
+/// a failing scene mesh within 2^24, but the work of its tiles grows with their
+/// number: a 16,384 px raster in 256 px tiles across the antimeridian needs over 2^26.
+pub(crate) const MAX_SCENE_POINTS: u64 = 1 << 27;
 /// Largest cross-axis term of a level transform still treated as axis aligned,
 /// in level texels across the whole mesh.
 const MAX_SHEAR_TEXELS: f64 = 1e-6;
@@ -388,6 +393,7 @@ fn build_scene(
             refine_perimeter: false,
             camera,
             pieces,
+            max_points: MAX_SCENE_POINTS,
         };
         match mesh::build(&proj, spec, &domain, config) {
             // A grid too coarse for its chart: refine.

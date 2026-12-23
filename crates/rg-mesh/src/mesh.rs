@@ -207,6 +207,8 @@ pub(super) struct MeshConfig<'a> {
     pub refine_perimeter: bool,
     pub camera: Camera3857,
     pub pieces: &'a [Bounds],
+    /// Projections the plan may have made before adaptive cells give up.
+    pub max_points: u64,
 }
 
 /// A builder's output before it has a level and a topology.
@@ -387,6 +389,13 @@ impl<'a, 'b> Builder<'a, 'b> {
             .samples
             .entry((uv[0].to_bits(), uv[1].to_bits()))
             .or_insert_with(|| Self::project(self.proj, self.draft.tile, uv))
+    }
+    /// Every tessellation counts against the work of its plan.
+    fn check_work(&self) -> Result<(), PlanError> {
+        if self.proj.points.get() > self.config.max_points {
+            return Err(PlanError::GeometryLimit);
+        }
+        Ok(())
     }
     fn middle(&mut self, a: Sample, b: Sample) -> Sample {
         self.sample([(a.uv[0] + b.uv[0]) * 0.5, (a.uv[1] + b.uv[1]) * 0.5])
@@ -571,6 +580,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     || (r.y1 == self.proj.grid.height && a.uv[1] == f64::from(r.height()))))
     }
     fn triangle(&mut self, t: [Sample; 3]) -> Result<(), PlanError> {
+        self.check_work()?;
         let pairs = t.map(|p| self.pack(p));
         let packed = pairs.map(|(_, oracle)| oracle);
         let t = pairs.map(|(corner, _)| corner);
@@ -1048,6 +1058,7 @@ fn build_at(
             Domain::Regular(_) => local_origin(proj, tile),
             _ => origin,
         };
+        b.check_work()?;
         let next = match (b.tessellate(current), current) {
             // A regular grid fits in u16 even at n=32. Its only geometry
             // limit here is a chart discontinuity found by the probes.
@@ -1170,6 +1181,7 @@ mod tests {
             refine_perimeter: false,
             camera,
             pieces,
+            max_points: u64::MAX,
         }
     }
 
@@ -1422,6 +1434,114 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_cells_stop_at_the_projection_limit() {
+        // 5,760 km of Lambert conformal Canada at 8 km per camera pixel.
+        let src = CrsModel::from_epsg(3979).unwrap();
+        with_ifd(src, [-2_600_000., 3_900_000.], 11_250., |proj| {
+            let tile = spec(proj, 0, 0);
+            let domain = Domain::for_ifd(proj).refined(proj).unwrap();
+            let [x, y] = local_origin(proj, tile);
+            let half = 512. * 8_000.;
+            let camera = Camera3857 {
+                bounds: [x - half, y - half, x + half, y + half],
+                width: 1024,
+                height: 1024,
+            };
+            let pieces = [camera.bounds];
+            let attempt = |max_points| {
+                let start = proj.points.get();
+                let config = MeshConfig {
+                    max_points: start + max_points,
+                    ..config(camera, &pieces)
+                };
+                let mesh = build(proj, tile, &domain, config).map(|m| m.unwrap().0);
+                (mesh, proj.points.get() - start)
+            };
+            let (mesh, needed) = attempt(1 << 40);
+            assert!(mesh.is_ok() && needed > 20_000, "{needed}");
+            let (mesh, spent) = attempt(5_000);
+            assert!(matches!(mesh, Err(PlanError::GeometryLimit)));
+            // One more triangle's probes at most.
+            assert!((5_000..5_100).contains(&spent), "{spent}");
+        });
+    }
+
+    #[test]
+    fn uniform_grids_and_rings_stop_at_the_projection_limit() {
+        for (epsg, corner, res, cells, ring) in [
+            (32633, [300_000., 4_230_000.], 450., 32, false),
+            (3413, [-3_850_000., 5_850_000.], 25_000., 8, true),
+        ] {
+            let src = CrsModel::from_epsg(epsg).unwrap();
+            with_ifd(src, corner, res, |proj| {
+                let domain = Domain::for_ifd(proj);
+                assert_eq!(matches!(domain, Domain::Ring(_)), ring);
+                let tile = spec(proj, 0, 0);
+                let [x, y] = local_origin(proj, tile);
+                let half = 512. * res;
+                let camera = Camera3857 {
+                    bounds: [x - half, y - half, x + half, y + half],
+                    width: 1024,
+                    height: 1024,
+                };
+                let pieces = [camera.bounds];
+                let attempt = |max_points| {
+                    let start = proj.points.get();
+                    let config = MeshConfig {
+                        cells,
+                        max_points: start + max_points,
+                        ..config(camera, &pieces)
+                    };
+                    let mesh = build(proj, tile, &domain, config);
+                    (mesh.map(|m| m.unwrap().0), proj.points.get() - start)
+                };
+                let (mesh, needed) = attempt(1 << 40);
+                assert!(mesh.is_ok() && needed > 6_000, "{needed}");
+                let (mesh, spent) = attempt(1_500);
+                assert!(matches!(mesh, Err(PlanError::GeometryLimit)));
+                // One more triangle's probes at most.
+                assert!(spent < 1_600, "{epsg}: {spent} of {needed}");
+            });
+        }
+    }
+
+    #[test]
+    fn projection_limit_leaves_room_for_a_tiled_antimeridian_raster() {
+        // Australia to beyond the antimeridian: every tile is adaptive.
+        let size = [16_384, 14_895, 256, 256];
+        let src = CrsModel::from_epsg(3577).unwrap();
+        let res = 11_000_000. / 16_384.;
+        with_grid(src, [-5_000_000., 1_000_000.], res, Some(size), |proj| {
+            let domain = Domain::for_ifd(proj);
+            assert!(matches!(domain, Domain::Seam(_)));
+            let camera = Camera3857 {
+                bounds: [-97_000_000., -75_000_000., 128_000_000., 66_000_000.],
+                width: 2880,
+                height: 1800,
+            };
+            let pieces = camera.pieces().unwrap();
+            // Every tenth tile each way, at each tessellation the level tries.
+            for (ty, tx) in (0..59)
+                .step_by(10)
+                .flat_map(|y| (0..64).step_by(10).map(move |x| (y, x)))
+            {
+                for cells in [8, 16, 32] {
+                    let config = MeshConfig {
+                        cells,
+                        ..config(camera, &pieces)
+                    };
+                    build(proj, spec(proj, tx, ty), &domain, config).unwrap();
+                }
+            }
+            let level = proj.points.get() * (59 * 64) / (6 * 7);
+            assert!(
+                (1 << 26..crate::scene::MAX_SCENE_POINTS).contains(&level),
+                "{level}"
+            );
+        });
+    }
+
+    #[test]
     fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
         let cog = rg_format::parse_cog(include_bytes!(
             "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
@@ -1456,6 +1576,7 @@ mod tests {
                 refine_perimeter: true,
                 camera,
                 pieces: &[],
+                max_points: u64::MAX,
             };
             let mut b = Builder::new(
                 &proj,
