@@ -599,7 +599,7 @@ impl Engine {
             })?;
             if let BlockState::Settled { block, extent, .. } = &cb.state {
                 if block.spec.encoding.is_jpeg()
-                    && let Some(q) = self.query.as_mut()
+                    && let Some(q) = self.reader(&key)
                 {
                     q.stats.decode_paths.zune_jpeg += 1;
                 }
@@ -619,9 +619,7 @@ impl Engine {
         block: &DecodedBlock,
         extent: BlockExtent,
     ) {
-        if let Some(q) = self.query.as_mut()
-            && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
-        {
+        if let Some(q) = self.reader(&key) {
             let es = &mut q.stats.early_stop;
             es.rows_decoded += u64::from(block.rows);
             if let BlockExtent::Prefix(rows) = extent {

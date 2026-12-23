@@ -1020,6 +1020,169 @@ fn downloaded_native_jpeg_awaiting_host_survives_supersede_but_not_cancel() {
     e.assert_arena_accounting();
 }
 
+/// A two-tile JPEG COG whose left tile waits on the host decoder while a
+/// replacement query, which reads only the right tile, has the engine.
+fn superseded_external_decode(bytes: &[u8]) -> (Engine, BlockKey, u32) {
+    replaced_external_decode(bytes, 8)
+}
+
+/// As [`superseded_external_decode`]; the replacement reads from column `x0` on.
+fn replaced_external_decode(bytes: &[u8], x0: u32) -> (Engine, BlockKey, u32) {
+    let len = bytes.len() as u32;
+    let mut e = setup(Compression::Jpeg, 8, &[len, len], 0);
+    let tile = |x0, x1| QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+        window: Rect::new(x0, 0, x1, 8),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output: OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+    };
+    e.set_external_jpeg(true);
+    e.submit(tile(0, 8));
+    let id = loop {
+        match next(&mut e) {
+            Action::Fetch { id, .. } => break id,
+            Action::Cancel { .. } => {}
+            a => panic!("expected planner GET, got {a:?}"),
+        }
+    };
+    e.response_begin(id, &meta(0, u64::from(len))).unwrap();
+    e.ingest_bytes(id, bytes).unwrap();
+    e.fetch_end(id, Ok(()));
+    let Action::ExternalDecode {
+        key, generation, ..
+    } = next(&mut e)
+    else {
+        panic!("expected external JPEG")
+    };
+    // Nothing is left for the replacement until the host answers.
+    e.arena.set_budget(e.arena.used());
+    e.submit(tile(x0, 16));
+    (e, key, generation)
+}
+
+#[test]
+fn replacement_waits_for_arena_held_by_superseded_external_decodes() {
+    let (mut e, key, generation) = superseded_external_decode(&gray_jpeg());
+    let a = next(&mut e);
+    assert!(matches!(a, Action::Idle), "expected to wait, got {a:?}");
+    assert_eq!(e.residency(&key), Some(Residency::AwaitingHost));
+    e.external_failed(key, generation).unwrap();
+    let a = next(&mut e);
+    assert!(matches!(a, Action::Fetch { .. }), "expected the next GET, got {a:?}");
+    e.assert_arena_accounting();
+}
+
+#[test]
+fn corrupt_superseded_external_decode_does_not_fail_an_unrelated_replacement() {
+    let mut bytes = gray_jpeg();
+    bytes.truncate(20);
+    let (mut e, key, generation) = superseded_external_decode(&bytes);
+    e.external_failed(key, generation).unwrap();
+    assert!(!e.blocks.contains_key(&key));
+    let a = next(&mut e);
+    assert!(matches!(a, Action::Fetch { .. }), "expected the next GET, got {a:?}");
+    e.assert_arena_accounting();
+}
+
+#[test]
+fn corrupt_external_decode_fails_a_replacement_only_while_it_still_needs_the_tile() {
+    let mut bytes = gray_jpeg();
+    bytes.truncate(20);
+    for hidden in [false, true] {
+        let (mut e, key, generation) = replaced_external_decode(&bytes, 0);
+        assert!(matches!(next(&mut e), Action::Idle));
+        let run = e.query.as_ref().unwrap().phase.run().unwrap();
+        let on_tile: Vec<_> = (0..run.plan.units.len())
+            .filter(|&i| run.plan.units[i].block_keys().contains(&key))
+            .map(|i| i..i + 1)
+            .collect();
+        assert!(!on_tile.is_empty() && on_tile.len() < run.plan.units.len());
+        if hidden {
+            // A tile above proved these units hidden after the host took the decode.
+            e.skip_units(on_tile);
+        }
+        let result = e.external_failed(key, generation);
+        let a = next(&mut e);
+        if hidden {
+            result.unwrap();
+            assert!(matches!(a, Action::Fetch { .. }), "expected the next GET, got {a:?}");
+        } else {
+            assert!(result.is_err());
+            assert!(matches!(a, Action::Failed { .. }), "expected a failure, got {a:?}");
+        }
+        e.assert_arena_accounting();
+    }
+}
+
+#[test]
+fn superseded_decodes_do_not_count_for_a_query_that_never_reads_them() {
+    for native in [true, false] {
+        let (mut e, key, generation) = superseded_external_decode(&gray_jpeg());
+        assert!(matches!(next(&mut e), Action::Idle));
+        if native {
+            let epoch = e.epoch;
+            assert!(
+                e.ingest_rows(u8::MAX, epoch, key, generation, 0, &[7; 64])
+                    .unwrap()
+            );
+            assert!(
+                e.remote_block_event(
+                    u8::MAX,
+                    epoch,
+                    key,
+                    generation,
+                    rg_decode::BlockEnd::Settled { rows: 8 },
+                )
+                .unwrap()
+            );
+        } else {
+            e.external_failed(key, generation).unwrap();
+        }
+        assert_eq!(e.residency(&key), Some(Residency::Warm));
+        let paths = e.query.as_ref().unwrap().stats.decode_paths;
+        assert_eq!(paths, crate::DecodePaths::default());
+        e.assert_arena_accounting();
+    }
+}
+
+/// A decode that lands after its tile was hidden is not the query's work. One whose tile fed a
+/// unit is, even at zero remaining uses.
+#[test]
+fn a_late_decode_counts_only_if_its_tile_fed_a_unit() {
+    for (fed, native) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut e, key, generation) = replaced_external_decode(&gray_jpeg(), 0);
+        assert!(matches!(next(&mut e), Action::Idle));
+        if fed {
+            let run = e.query.as_mut().unwrap().phase.run_mut().unwrap();
+            run.units.force(0, crate::query::UnitState::Done);
+        } else {
+            e.skip_units(vec![0..1]);
+        }
+        assert_eq!(e.remaining_uses(&key), 0);
+        if native {
+            let (epoch, end) = (e.epoch, rg_decode::BlockEnd::Settled { rows: 8 });
+            e.ingest_rows(u8::MAX, epoch, key, generation, 0, &[7; 64]).unwrap();
+            e.remote_block_event(u8::MAX, epoch, key, generation, end).unwrap();
+        } else {
+            e.external_failed(key, generation).unwrap();
+        }
+        let stats = &e.query.as_ref().unwrap().stats;
+        let paths = stats.decode_paths;
+        let count = u32::from(fed);
+        let want = if native { [count, 0, 0] } else { [0, count, count] };
+        let got = [paths.native_jpeg, paths.zune_jpeg, paths.native_fallbacks];
+        assert_eq!(got, want, "fed {fed}, native {native}");
+        assert_eq!(stats.early_stop.rows_decoded, 8 * u64::from(count));
+        e.assert_arena_accounting();
+    }
+}
+
 #[test]
 fn metadata_pressure_preserves_queued_and_dispatched_external_decode() {
     let bytes = gray_jpeg();

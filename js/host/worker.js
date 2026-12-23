@@ -297,7 +297,6 @@ class Run {
     this.endedBy = null;   // the submission retiring this run
     this.filter = null;
     this.viewportId = undefined;
-    this.abort = new AbortController();
   }
   get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
   /** Live and not being retired: the only state in which a pump or slice wait may proceed. */
@@ -320,7 +319,6 @@ class Run {
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
-      this.abort.abort(`run ${state}`);
       decodePool?.armIdle();
       if (diskCacheOptions.diskCache !== "off") void byteCache.flush().catch(() => {});
       this.gate?.open("retire");
@@ -395,6 +393,8 @@ function pumpBackground() {
     if (rec.code === POLL.fetch && rec.class === "speculative") {
       const bypassL2 = Boolean(sourceMeta.get(sourceOwner(rec.source))?.cacheOff);
       void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class, { mode: rec.mode, bypassL2 });
+    } else if (rec.code === POLL.externalDecode) {
+      void externalDecode(rec);
     } else if (rec.code === POLL.cancel) {
       activeControllers.get(rec.fetchId)?.abort();
       decodePool?.cancel(rec.fetchId);
@@ -1345,9 +1345,19 @@ function configureDecoders() {
   });
 }
 
+// Browser JPEG decodes in flight. They belong to the engine's decode epoch, not to the run that
+// issued them: a superseded or finished run's tile stays reserved until its rows or
+// `externalFailed` arrive, and its successor waits for them. Only retire("abort"), which ends the
+// epoch, aborts them all. Each reserved tile is charged to the arena, which bounds how many can
+// pile up; the deadline hands a tile the browser never answers for to the WASM decoder.
+const jpegDecodes = new Set();
+const JPEG_DEADLINE_MS = 10_000;
 async function externalDecode(rec) {
   const owner = abi.handle, {spec} = rec;
   const run = current;
+  const ctrl = new AbortController();
+  const deadline = setTimeout(() => ctrl.abort(), JPEG_DEADLINE_MS);
+  jpegDecodes.add(ctrl);
   const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
   try {
     const canUpload = () => fresh() && run === current && run.active && run.state === "streaming" &&
@@ -1368,7 +1378,7 @@ async function externalDecode(rec) {
         }
         return true;
       } : undefined;
-    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap, signal: run.abort.signal});
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap, signal: ctrl.signal});
     if (pixels === null || !fresh()) return;
     const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
     for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
@@ -1377,8 +1387,14 @@ async function externalDecode(rec) {
     }
     if (fresh()) abi.remoteBlock({...rec, worker:255, end:0, rows:spec.height});
   } catch {
-    if (!run.abort.signal.aborted && fresh()) abi.externalFailed(rec);
-  } finally { current.pump?.(); }
+    // A tile the WASM decoder rejects too fails its query, which reports it at the next poll:
+    // the command's own rejection only repeats that.
+    try { if (fresh()) abi.externalFailed(rec); } catch {}
+  } finally {
+    clearTimeout(deadline);
+    jpegDecodes.delete(ctrl);
+    current.pump?.();
+  }
 }
 
 // Planner exports that startup (the Abi scratch buffers, the engine, configureDecoders())
@@ -1479,7 +1495,6 @@ function retire(kind, by = null) {
     run.retiring = true;
     run.endedBy = by;
   }
-  run.abort.abort("retire");
   const job = run.job;
   run.job = null;
   if (job) {
@@ -1510,6 +1525,7 @@ function retire(kind, by = null) {
     applyPrefetchPolicy();
     for (const ctrl of activeControllers.values()) ctrl.abort();
     activeControllers.clear();
+    for (const ctrl of jpegDecodes) ctrl.abort();
   }
   if (abi?.handle) {
     if (kind === "abort") { abi.cancelActive(); localJpeg?.clear(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }

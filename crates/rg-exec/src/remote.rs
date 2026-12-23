@@ -508,7 +508,7 @@ impl Engine {
         let mut cb = self.blocks.remove(&key).unwrap();
         let before = cb.state.allocated_bytes();
         if cb.state.spec().encoding.is_jpeg()
-            && let Some(q) = self.query.as_mut()
+            && let Some(q) = self.reader(&key)
         {
             if matches!(
                 cb.state,
@@ -722,6 +722,14 @@ impl Engine {
         }
     }
 
+    /// The active query, if a unit of it reads `key`: a decode can outlive the query it was for,
+    /// or every unit that wanted it.
+    pub(super) fn reader(&mut self, key: &BlockKey) -> Option<&mut ActiveQuery> {
+        self.query
+            .as_mut()
+            .filter(|q| crate::blocks::share_is_live(q.phase.run(), key))
+    }
+
     /// Re-decode the retained JPEG with zune if the external implementation fails.
     pub fn external_failed(&mut self, key: BlockKey, generation: u32) -> Result<(), ExecError> {
         if let Some(cb) = self
@@ -732,7 +740,7 @@ impl Engine {
         {
             if std::mem::take(native_jpeg) {
                 self.jpeg_fallback.insert((key.source, key.ifd));
-                if let Some(q) = self.query.as_mut() {
+                if let Some(q) = self.reader(&key) {
                     q.stats.decode_paths.native_fallbacks += 1;
                 }
             }
@@ -755,7 +763,7 @@ impl Engine {
             unreachable!()
         };
         self.jpeg_fallback.insert((key.source, key.ifd));
-        if let Some(q) = self.query.as_mut() {
+        if let Some(q) = self.reader(&key) {
             q.stats.decode_paths.native_fallbacks += 1;
         }
         let allocated_bytes = dest.buf.len();
@@ -773,7 +781,7 @@ impl Engine {
         self.arena.release(extra);
         match result {
             Ok(block) => {
-                if let Some(q) = self.query.as_mut() {
+                if let Some(q) = self.reader(&key) {
                     q.stats.decode_paths.zune_jpeg += 1;
                 }
                 let extent = BlockExtent::of(&block);
@@ -789,9 +797,13 @@ impl Engine {
             }
             Err(e) => {
                 self.arena.release(allocated_bytes);
-                if let Some(q) = self.query.as_mut() {
-                    q.fail(ExecError::Format(e));
-                }
+                // The tile can outlive its query: a replacement that never reads it, or whose
+                // units on it are all done or hidden, goes on.
+                let wanted = self.remaining_uses(&key) > 0 || self.pins(&key) > 0;
+                let Some(q) = self.query.as_mut().filter(|_| wanted) else {
+                    return Ok(());
+                };
+                q.fail(ExecError::Format(e));
                 Err(ExecError::Format(FormatError::FailedBlock))
             }
         }
