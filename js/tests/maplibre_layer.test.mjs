@@ -2641,6 +2641,22 @@ describe("7. Paged native (Manifest v4)", () => {
     return { ...h, paints, viewportId, f, res, north, frame };
   }
 
+  test("a firstPaint listener may remove the layer: the frame ends cleanly", (t) => {
+    const h = paintPlan(t), errors = [];
+    h.layer.on("error", (e) => errors.push(e.message));
+    h.frame(h.cam.matrix, h.f.strip(0, 0, 0, 0, 16));
+    const before = h.gl.state();
+    h.layer.on("firstPaint", () => {
+      assertSameState(h.gl.state(), before);
+      h.layer.onRemove(h.map, h.gl);
+    });
+    h.frame(h.north(24));
+    assert.equal(h.paints.length, 1);
+    assert.deepEqual(errors, []);
+    assertSameState(h.gl.state(), before);
+    assert.equal(h.layer.getTelemetry().state, "removed");
+  });
+
   test("rows uploaded while the camera did not show them count on the frame that does, without a new plan (#60)", (t) => {
     const h = paintPlan(t);
     // Rows 0..15 arrive and frames draw the raster's visible (still empty) rows: not a paint.
@@ -3519,6 +3535,33 @@ test("MapLibre null readAnalytics() triggers bounded _onRenderError/_resync reco
   assert.match(errors[0].message, /analytics readback/i);
   assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
 });
+
+for (const readd of [false, true]) {
+  test(`an error listener that removes the layer${readd ? " and adds it again" : ""} during render() leaves the GL state intact`, (t) => {
+    const h = setup(t, { dirty: true });
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._renderer.readAnalytics = () => null;
+    h.worker.emit({ type: "relay", epoch: h.layer._epoch,
+      ops: [{ op: "stackAnalytics", query: 7, request: [0, 0, 16, 16], address: 0 }] });
+    const errors = [], before = h.gl.state();
+    h.layer.on("error", (e) => {
+      errors.push(e.message);
+      assertSameState(h.gl.state(), before); // listeners already see MapLibre's state
+      h.map.implementations.set("cog", h.layer);
+      h.map.removeLayer("cog");
+      if (readd) h.map.addLayer(h.layer, "labels");
+    });
+    h.layer.render(h.gl, h.cam.matrix);
+    assertSameState(h.gl.state(), before);
+    assert.deepEqual(errors, ["Analytics readback failed"]);
+    assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
+    assert.ok(h.worker.terminated);
+    assert.equal(h.workers.length, readd ? 2 : 1);
+    const { state, resyncs } = h.layer.getTelemetry();
+    assert.deepEqual({ state, resyncs }, { state: readd ? "starting" : "removed", resyncs: 0 }, "no recovery of the removed layer");
+    if (readd) assert.deepEqual(h.workers[1].posted.map((m) => m.type), ["init"]);
+  });
+}
 
 test("MapLibre repeated composite-draw + null readAnalytics() cycles hit the bounded failure cap", (t) => {
   const h = setup(t);

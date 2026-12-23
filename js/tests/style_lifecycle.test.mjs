@@ -6,6 +6,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
 import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
+import { createRequestContext } from "../rastergeist.js";
 import { FakeMap, FakeWorker, MockWebGL2 } from "./maplibre_harness.mjs";
 
 const BASEMAP = ["background", "labels"];
@@ -377,5 +378,117 @@ describe("MapLibre v5 context loss: the style is destroyed, then reloaded from J
     h.map.fire("styledata");
     assert.deepEqual(h.map.layers, BASEMAP);
     assert.equal(live(h), 0);
+  });
+});
+
+describe("what a removed layer leaves behind", () => {
+  function scoped() {
+    const context = createRequestContext(), held = new Set();
+    const requests = Object.create(context, { onClose: { value(fn) {
+      const off = context.onClose(fn);
+      held.add(fn);
+      return () => { held.delete(fn); off(); };
+    } } });
+    return { requests, held };
+  }
+
+  test("an open request context holds a layer only while it is added", async (t) => {
+    const { requests, held } = scoped();
+    const h = setup(t, { requests });
+    h.create();
+    assert.equal(held.size, 1, "a layer that was never added is not held");
+    h.map.removeLayer("cog");
+    assert.equal(held.size, 0);
+    h.map.addLayer(h.layer, "labels");
+    assert.equal(held.size, 1);
+    await requests.close();
+    assert.equal(h.layer.getTelemetry().state, "failed", "the scope still reaches a re-added layer");
+    assert.equal(live(h), 0);
+  });
+
+  test("closing the request context cancels a pending re-add", async (t) => {
+    const { requests, held } = scoped();
+    const h = setup(t, { requests });
+    h.map.loseContext();
+    assert.equal(held.size, 1);
+    await requests.close();
+    assert.equal(h.map.listenerCount(), 0);
+    assert.equal(h.layer.getTelemetry().state, "failed");
+  });
+
+  test("a listener that adds the layer back from its removal keeps exactly one subscription", async (t) => {
+    const { requests, held } = scoped();
+    const h = setup(t, { requests });
+    let again = true;
+    h.layer.on("context", (e) => {
+      if (e.state === "removed" && again) { again = false; h.map.addLayer(h.layer, "labels"); }
+    });
+    h.map.removeLayer("cog");
+    assert.ok(h.layer.map === h.map);
+    assert.equal(held.size, 1);
+    assert.equal(live(h), 1);
+    h.map.removeLayer("cog");
+    assert.equal(held.size, 0, "the first subscription is not left behind");
+    h.map.addLayer(h.layer, "labels");
+    await requests.close();
+    assert.equal(h.layer.getTelemetry().state, "failed", "the scope still reaches the layer");
+  });
+
+  test("a listener that moves the layer to another map on a context loss cancels the re-add", (t) => {
+    const { requests, held } = scoped();
+    const h = setup(t, { requests }), next = new FakeMap();
+    next.gl = new MockWebGL2({});
+    h.layer.on("context", (e) => { if (e.state === "removed" && h.layer.map === null && !next.added) next.addLayer(h.layer); });
+    h.map.loseContext();
+    assert.ok(h.layer.map === next);
+    assert.equal(h.map.listenerCount(), 0);
+    assert.equal(held.size, 1);
+    next.removeLayer("cog");
+    assert.equal(held.size, 0);
+  });
+
+  test("a listener that moves the layer to another map as its map is removed keeps the new subscription", async (t) => {
+    const { requests, held } = scoped();
+    const h = setup(t, { requests }), next = new FakeMap();
+    next.gl = new MockWebGL2({});
+    h.map.once("remove", () => next.addLayer(h.layer));
+    h.map.loseContext(); // the pending re-add listens for the removal too, after the app
+    h.map.remove();
+    assert.ok(h.layer.map === next);
+    assert.equal(h.map.listenerCount(), 0);
+    assert.equal(held.size, 1);
+    assert.equal(live(h), 1);
+    await requests.close();
+    assert.equal(live(h), 0, "the scope still reaches the layer");
+  });
+
+  test("a layer that an earlier subscriber removes as the request context closes stays removed", async (t) => {
+    const { requests, held } = scoped(), errors = [];
+    let h;
+    requests.onClose(() => h.map.removeLayer("cog"));
+    h = setup(t, { requests });
+    h.layer.on("error", (e) => errors.push(e.message));
+    await requests.close();
+    assert.equal(held.size, 1, "the subscriber above");
+    assert.equal(h.layer.getTelemetry().state, "removed");
+    assert.deepEqual(errors, []);
+    assert.equal(live(h), 0);
+  });
+
+  test("a context lost after the request context closed schedules no re-add", async (t) => {
+    const { requests } = scoped();
+    const h = setup(t, { requests });
+    await requests.close();
+    h.map.loseContext();
+    assert.equal(h.map.listenerCount(), 0);
+  });
+
+  test("the GL context is let go, the state-hygiene counters stay", (t) => {
+    const h = setup(t);
+    const { checks } = h.layer.getTelemetry().stateHygiene;
+    assert.ok(checks > 0);
+    h.map.removeLayer("cog");
+    assert.equal(h.layer.getTelemetry().stateHygiene.checks, checks);
+    assert.ok(!Object.values(h.layer).some((v) => v === h.map.gl || v?.gl === h.map.gl));
   });
 });
