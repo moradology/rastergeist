@@ -356,16 +356,20 @@ impl SourceIndex {
     pub fn extras(&self, l: u16) -> &[u16] {
         self.tiff_level(l).map_or(&[], |d| &d.extra_samples)
     }
+    /// First alpha sample paired with `band`, and whether it premultiplies `band`. Alpha
+    /// samples have no pair. Unspecified (0) extra samples do: a grayscale-tagged stack
+    /// declares every band after its first that way. TIFF defines associated alpha for color
+    /// only, so those keep their stored values.
     pub fn alpha(&self, l: u16, band: u16) -> Option<(u16, bool)> {
         let ifd = self.tiff_level(l)?;
         let first = usize::from(ifd.samples_per_pixel).checked_sub(ifd.extra_samples.len())?;
-        if usize::from(band) >= first {
+        let extra = usize::from(band).checked_sub(first);
+        if extra.is_some_and(|i| matches!(ifd.extra_samples.get(i), None | Some(1 | 2))) {
             return None;
         }
-        ifd.extra_samples
-            .iter()
-            .enumerate()
-            .find_map(|(i, &kind)| matches!(kind, 1 | 2).then_some(((first + i) as u16, kind == 1)))
+        ifd.extra_samples.iter().enumerate().find_map(|(i, &kind)| {
+            matches!(kind, 1 | 2).then_some(((first + i) as u16, kind == 1 && extra.is_none()))
+        })
     }
     pub fn jpeg_tables(&self, l: u16) -> Option<&[u8]> {
         self.tiff_level(l)?.jpeg_tables.as_deref()

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { setImmediate as flush } from "node:timers/promises";
 import { RastergeistClient } from "../../dist/rastergeist.js";
 import { gpu } from "./gl_mock.mjs";
+import { NativeSession } from "./raw_expr_harness.mjs";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
 const wasm = await readFile(new URL("../wasm/rg_analysis.wasm", workerUrl));
@@ -101,4 +102,42 @@ test("Float32 nodata text that is not exactly an f32 masks the stored sentinel",
   for (const [i, tag] of tags.entries())
     assert.deepEqual(await read(client, i),
       { mean: 7, validPixels: half, maskedPixels: half, drill: [false, true] }, tag);
+});
+
+// Straight alpha over the same samples. A grayscale-tagged file declares bands 1 and 2 as
+// unspecified extra samples; an RGB-tagged one declares them as color.
+const stack = x => [10, 20, 30, x < SIDE / 2 ? 0 : 255];
+const tagged = [{ photometric: 1, extra: [0, 0, 2] }, { photometric: 2, extra: [2] }]
+  .map(tags => tiff({ type: "Uint8", ...tags }, stack));
+
+test("alpha hides every band of a grayscale-tagged stack in statistics and drills", async t => {
+  const client = await setup(t, tagged);
+  for (const file of tagged.keys())
+    for (const band of [0, 1, 2])
+      assert.deepEqual(await read(client, file, band),
+        { mean: 10 * (band + 1), validPixels: half, maskedPixels: half, drill: [false, true] });
+});
+
+test("RGB from extra bands keeps alpha with raw GPU bands enabled", async () => {
+  const { instance } = await WebAssembly.instantiate(wasm, {});
+  for (const file of tagged) {
+    const session = new NativeSession(instance.exports, [file], true);
+    let hidden = 0, shown = 0;
+    const upload = (desc, pixels) => {
+      const [, , , , , , count, width] = desc;
+      assert.equal(pixels.length, 4 * count * width, "evaluated RGBA8 strips, not raw bands");
+      for (let i = 0; i < count * width; i++) {
+        const rgba = [...pixels.subarray(4 * i, 4 * i + 4)];
+        if (i % width < SIDE / 2) hidden += rgba.every(v => v === 0);
+        else shown += rgba.join() === "20,30,20,255";
+      }
+    };
+    try {
+      await session.run(["x", "y", "z"], [0, 0, 0],
+        { layer() {}, setScenes() {}, manifest() {}, upload }, { bands: [1, 2, 1] });
+    } finally {
+      session.dispose();
+    }
+    assert.deepEqual([hidden, shown], [half, half]);
+  }
 });

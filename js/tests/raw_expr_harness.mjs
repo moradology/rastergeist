@@ -21,7 +21,7 @@ export class NativeSession {
       env = { x: 0, y: 1, z: 2 };
     const rgb = Array.isArray(formulas);
     const ir = rgb ? formulas.map(f => compileFormula(f, env)) : compileFormula(formulas, env);
-    const bindings = slots.flatMap(i => [this.sources[i], 0]);
+    const bindings = slots.flatMap((i, k) => [this.sources[i], options.bands?.[k] ?? 0]);
     const args = {
       bounds,
       width: 128,

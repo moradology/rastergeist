@@ -633,6 +633,42 @@ mod tests {
     }
 
     #[test]
+    fn unspecified_extra_samples_pair_with_the_first_alpha() {
+        // Per band of a four-band file: the alpha band and whether it premultiplies the value.
+        let straight = |alpha| Some((alpha, false));
+        for (extra, pairs) in [
+            (vec![0, 0, 2], [straight(3), straight(3), straight(3), None]),
+            (vec![0, 0, 1], [Some((3, true)), straight(3), straight(3), None]),
+            (vec![2, 0], [straight(2), straight(2), None, straight(2)]),
+            (vec![0, 1, 2], [Some((2, true)), straight(2), None, None]),
+            (vec![0, 2, 2], [straight(2), straight(2), None, None]),
+            (vec![0, 0, 0], [None; 4]),
+        ] {
+            for planar in [false, true] {
+                let ifd = data(4, planar, extra.clone()).build();
+                let srcs = sources(vec![CogIndexBuilder::from_ifd(ifd).epsg(3857).build()]);
+                for (band, pair) in (0..).zip(pairs) {
+                    let deps =
+                        series_deps(&srcs, vec![InputBinding::fixed(SourceId(0), 0, band)], 6, 2);
+                    let alpha = deps.iter().find_map(|d| {
+                        let DepRole::Alpha { associated } = d.1 else {
+                            return None;
+                        };
+                        let plane = if planar { d.2.block_idx / 4 } else { d.3.into() };
+                        Some((plane, associated))
+                    });
+                    assert_eq!(deps.len(), 1 + usize::from(pair.is_some()));
+                    assert_eq!(alpha, pair, "{extra:?} planar {planar} band {band}");
+                    assert_eq!(
+                        deps,
+                        render_deps(&srcs, &[resolved(0, band)], 6, 2).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sparse_planar_alpha_tile_skips_the_value_like_render() {
         let mut ifd = data(4, true, vec![2]).build();
         let mut counts = ifd.tile_byte_counts.to_vec();

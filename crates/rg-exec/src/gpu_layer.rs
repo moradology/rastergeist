@@ -310,3 +310,55 @@ impl Expression {
         payload
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    #[test]
+    fn grayscale_stack_with_alpha_never_uses_raw_bands() {
+        let level = rg_plan::SceneLevel {
+            ifd: 0,
+            dims: [8; 2],
+            tile: [8; 2],
+            anchor: [0; 2],
+            phase: [0.; 2],
+            scale: [1.; 2],
+            octave: 0.,
+        };
+        let mesh = SceneMesh::from_parts(
+            [0.; 2],
+            rg_core::Rect::new(0, 0, 8, 8),
+            vec![level],
+            vec![],
+            vec![],
+        );
+        for (extra, raw) in [
+            ([0, 0, 2], [false, false, false, true]),
+            ([0, 0, 0], [true; 4]),
+        ] {
+            let mut engine = crate::Engine::new(crate::Config::default());
+            let ifd = IfdMetaBuilder::new(8, 8)
+                .tile_size(8, 8)
+                .bands(4)
+                .extra_samples(extra.to_vec())
+                .bbox([0., 0., 8., 8.])
+                .offsets_and_counts(vec![4096], vec![256])
+                .build();
+            let id = rg_core::SourceId(1);
+            engine.register_source_index(id, CogIndexBuilder::from_ifd(ifd).epsg(3857).build());
+            let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+            let program = QueryProgram::Scalar(program);
+            assert_eq!(
+                [0, 1, 2, 3].map(|band| {
+                    let binding = [InputBinding::fixed(id, 0, band)];
+                    Expression::resolve(&engine.sources, &binding, &program, 0, Some(&mesh), true)
+                        .is_some()
+                }),
+                raw,
+                "{extra:?}"
+            );
+        }
+    }
+}

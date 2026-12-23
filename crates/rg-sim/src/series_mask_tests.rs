@@ -155,14 +155,18 @@ fn plain_cog() -> (CogIndex, Vec<u8>) {
 
 /// Real RGBA GeoTIFF (ExtraSamples = 2) with overviews.
 fn rgba_cog() -> (CogIndex, Vec<u8>) {
+    four_band_cog(GeoTiffPhotometric::Rgb, &[2])
+}
+
+fn four_band_cog(photometric: GeoTiffPhotometric, extra: &[u16]) -> (CogIndex, Vec<u8>) {
     let spec = GeoTiffSpec {
         width: SIDE,
         height: SIDE,
         sample: GeoTiffSample::U8,
         bands: 4,
         layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[2],
+        photometric,
+        extra_samples: extra,
         sample_format_tag: true,
         nodata: None,
         bbox: [0., 0., f64::from(SIDE), f64::from(SIDE)],
@@ -190,7 +194,7 @@ fn rgba_cog() -> (CogIndex, Vec<u8>) {
     .to_vec();
     let cog = parse_cog(&file).unwrap();
     assert!(cog.ifds.len() > 1, "writer emitted overviews");
-    assert!(cog.ifds.iter().all(|d| d.extra_samples == [2]));
+    assert!(cog.ifds.iter().all(|d| d.extra_samples == extra));
     (cog, file)
 }
 
@@ -652,4 +656,56 @@ fn cursor_inspect_matches_rendered_mask_and_alpha() {
         }
     }
     assert!(shown > 10 && hidden > 5, "{shown} {hidden}");
+}
+
+/// Bands 1 and 2 of a grayscale-tagged file are unspecified extra samples. They read like the
+/// same pixels tagged RGB with straight alpha. Associated alpha hides them too, but does not
+/// premultiply them.
+#[test]
+fn grayscale_stack_alpha_hides_bands_after_the_first() {
+    for alpha in [1, 2] {
+        let mut world = World::new(
+            31,
+            vec![
+                four_band_cog(GeoTiffPhotometric::MinIsBlack, &[0, 0, alpha]),
+                four_band_cog(GeoTiffPhotometric::Rgb, &[2]),
+            ],
+        );
+        let full = Rect::new(0, 0, SIDE, SIDE);
+        let mut run = |source| {
+            let bind = |b| InputBinding::fixed(SourceId(source), 0, b);
+            let texels = world.render(
+                |e| {
+                    let p = |i| Program::compile(&Expr::band(i)).unwrap();
+                    e.submit_rgb(
+                        [1, 2, 1].map(bind).to_vec(),
+                        full,
+                        None,
+                        ResampleMode::Nearest,
+                        [p(0), p(1), p(2)],
+                        RgbStretch::uniform(0., 255., 1.),
+                    )
+                },
+                full,
+            );
+            let points: Vec<_> = lattice(SIDE)
+                .map(|(px, py)| {
+                    let at = center(px, py, 1);
+                    let hit = world.engine.inspect_point_3857(at.0, at.1).unwrap();
+                    let stack = [scene(vec![bind(1)]), scene(vec![bind(2)])];
+                    let drill = world.drill(&stack, at, SeriesLevel::Fixed(0), &Expr::band(0));
+                    (hit.valid, hit.rgba, drill.iter().map(words).collect::<Vec<_>>())
+                })
+                .collect();
+            for ((px, py), (valid, _, _)) in lattice(SIDE).zip(&points) {
+                assert_eq!(*valid, (px / 2 + py / 2) % 3 != 0, "({px}, {py})");
+            }
+            (texels, points)
+        };
+        let (texels, points) = run(0);
+        assert_eq!(texels[0], [0; 4]);
+        assert_eq!(texels[2][3], 128);
+        let rgb = run(1);
+        assert!(texels == rgb.0 && points == rgb.1);
+    }
 }
