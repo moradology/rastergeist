@@ -370,6 +370,12 @@ export declare class RastergeistLayer {
   // CustomLayerInterface
   onAdd(map: MapLike, gl: WebGL2RenderingContext | WebGLRenderingContext): void;
   render(gl: WebGL2RenderingContext | WebGLRenderingContext, matrixOrOptions: Mat4Like | MapLibreV5RenderOptions): void;
+  /**
+   * Stop the worker and release GPU memory and listeners; the layer can be added again. Runs by itself
+   * on `map.removeLayer()`, on `map.remove()`, and when a style set without a diff has loaded without
+   * the layer or met a map `error` before it loaded. MapLibre reports neither `map.setStyle(null)` nor a style
+   * that never finishes loading: call `map.removeLayer(id)` before, or this method after, those.
+   */
   onRemove(map: MapLike, gl: WebGL2RenderingContext | WebGLRenderingContext): void;
 
   // Source
