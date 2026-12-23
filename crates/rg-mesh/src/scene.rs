@@ -226,6 +226,7 @@ pub fn plan_scene_mesh(
         src: &src,
         compatible: &compatible,
         pieces: &camera.pieces()?,
+        points: &Cell::new(0),
     };
     build_scene(&scene, camera, rect, view.resolved_ifd)
 }
@@ -238,6 +239,7 @@ struct SceneInputs<'a> {
     src: &'a CrsModel,
     compatible: &'a [(f64, u16, bool)],
     pieces: &'a [rg_core::mercator::Bounds],
+    points: &'a Cell<u64>,
 }
 
 /// Build the paged display geometry directly on the source lattice. The outer
@@ -300,7 +302,6 @@ pub fn plan_paged_scene_with_masks(
             }));
         }
     }
-    view.proj_points = points.get();
     let mesh = match rect {
         Some(rect) => {
             let scene = SceneInputs {
@@ -309,6 +310,7 @@ pub fn plan_paged_scene_with_masks(
                 src: &proj.src,
                 compatible: &compatible,
                 pieces: &pieces,
+                points: &points,
             };
             build_scene(&scene, camera, rect, ifd)?
         }
@@ -331,8 +333,8 @@ pub fn plan_paged_scene_with_masks(
         view.tiles = tiles;
         view.assign_tile_ids();
         view.mesh_cells = cells;
-        view.proj_points = points.get();
     }
+    view.proj_points = points.get();
     Ok((view, mesh))
 }
 
@@ -348,17 +350,17 @@ fn build_scene(
         src,
         compatible,
         pieces,
+        points,
     } = *scene;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cache = &grids[&primary];
     let cog = cache.source;
     let reference = cache.require(primary, reference_ifd)?;
-    let points = Cell::new(0);
     let proj = Projection {
         src: Cow::Borrowed(src),
         ifd: cog.level(reference_ifd).unwrap(),
         grid: Cow::Borrowed(reference),
-        points: &points,
+        points,
     };
     let spec = NativeTileSpec {
         tile_id: 0,
