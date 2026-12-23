@@ -3729,8 +3729,7 @@ function olderThan(datetime: string | undefined, before: number | null): string 
     Number.POSITIVE_INFINITY,
   ];
   if (before < start || before >= end) return datetime;
-  const from = Number.isFinite(start) ? new Date(start).toISOString() : "..";
-  return `${from}/${new Date(before).toISOString()}`;
+  return `${endText(start, datetimeEnds(datetime)[0])}/${new Date(before).toISOString()}`;
 }
 
 function groundAreaKm2(b: readonly [number, number, number, number]): number {

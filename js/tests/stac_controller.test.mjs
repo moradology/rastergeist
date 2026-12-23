@@ -1212,6 +1212,14 @@ describe("filter.dateRange is searched, not only applied to the cache", () => {
     }
   });
 
+  test("a follow-up keeps the start of the catalog datetime below the millisecond", async () => {
+    const start = "2026-09-01T00:00:00.0009Z";
+    const [w, s, , n] = ITEM_A.bbox;
+    const h = onePerPage([["2026-09-10T00:00:00Z", [w, s, -120.1, n]], "2026-09-05T00:00:00Z"], undefined, { datetime: `${start}/..` });
+    await h.controller.refresh();
+    assert.deepEqual(h.bodies.map((b) => b.datetime).slice(0, 2), [`${start}/..`, `${start}/2026-09-10T00:00:00.000Z`]);
+  });
+
   test("ends that differ below the millisecond are never taken for equal", () => {
     const covers = (outer, inner) => {
       const { catalog } = harness();
