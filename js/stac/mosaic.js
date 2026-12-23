@@ -3046,8 +3046,7 @@ function olderThan(datetime, before) {
     ];
     if (before < start || before >= end)
         return datetime;
-    const from = Number.isFinite(start) ? new Date(start).toISOString() : "..";
-    return `${from}/${new Date(before).toISOString()}`;
+    return `${endText(start, datetimeEnds(datetime)[0])}/${new Date(before).toISOString()}`;
 }
 function groundAreaKm2(b) {
     const lat = epsg3857ToLonLat(0, (b[1] + b[3]) / 2)[1];
