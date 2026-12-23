@@ -82,7 +82,10 @@ if (built.mosaic.length > 0) {                     // empty results: nothing to 
 ```
 
 - **Painter order.** `mosaic`/`scenes` are bottom first and index-aligned; the last scene is on top. A scene's nodata
-  reveals the scene beneath. `sortBy: "cloud"` puts the clearest scene on top; `"newest"` the most recent.
+  reveals the scene beneath, and so does a pixel that its TIFF alpha band makes fully transparent. `sortBy: "cloud"` puts the clearest scene on top; `"newest"` the most recent.
+- **Composites ignore source alpha.** `composite` reductions (`"mean"`, `"median"`, `"count"`, ...) and scalar mosaics whose
+  scenes need different calibrations exclude nodata and internally masked samples only. A pixel hidden by a TIFF alpha
+  band still contributes its stored value, so give such scenes a nodata value or an internal mask.
 - **Exclusions.** `built.excluded` lists `{ id, reason }` with reason `missing-asset`, `band-scaling` or `scene-cap`.
   Scenes whose `raster:bands` scale/offset differ from the reference are dropped because one `env` serves every scene.
 - **Limits.** At most `MAX_MOSAIC_SCENES` (1024) scenes (bottom-most dropped) and `MAX_SCENE_INPUTS` (16) inputs per scene.
