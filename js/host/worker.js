@@ -1450,7 +1450,16 @@ function ensureWasm() {
       pixelView = view;
       abi = new Abi(ex, eng);
       abi.onTerminal = ({ query, kind, outcome }) => {
-        if (current.live && current.qid === query && current.kind === kind) current.to(outcome);
+        if (!current.live || current.qid !== query || current.kind !== kind) return;
+        // The engine drops a render whose undelivered manifest a residency change (a resized
+        // drawable, say) made stale. Nobody asked for that: plan the view again. A cancel
+        // while a manifest installs is that install failing, and is reported.
+        const dropped = outcome === "cancelled" && current.displays && !current.retiring && !current.job;
+        current.to(outcome);
+        if (dropped && submission.token) {
+          submission.replan({ ...submission.token.planned, dropped: true });
+          scheduleReplan();
+        }
       };
       limits = abi.limits();
       configureDecoders();
@@ -1655,8 +1664,11 @@ function canRestyleOverview(signature, desired) {
 }
 
 function needsReplan(planned, desired) {
+  // The engine gave the plan up (`abi.onTerminal`): plan again whatever the style. A job that
+  // runs now does so when it ends.
+  const dropped = Boolean(planned?.dropped) && !(current.live && current.oneShot);
   if (!planned || planned.kind === "composite" || planned.kind === "patches" || !pagedActive()) {
-    return { replan: false, filterUpgrade: false };
+    return { replan: dropped, filterUpgrade: false };
   }
   const mosaic = planned.kind === "mosaic";
   const upgradingBilinear = current.live && current.filter === "upgrading" && desired.bilinear;
@@ -1664,7 +1676,20 @@ function needsReplan(planned, desired) {
   const needsPages = !mosaic || !isLocal() || (native?.pagedScenes?.some(scene => scene.levels.length > 1) ?? false);
   const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
   const filterChanged = !upgradingBilinear && desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
-  return { replan: filterChanged || lutExposed, filterUpgrade };
+  return { replan: dropped || filterChanged || lutExposed, filterUpgrade };
+}
+
+// Submit the displayed query again on a later macrotask, if its plan is still out of date by then.
+function scheduleReplan() {
+  submission.scheduleReplan(({ msg: latest, planned }) => {
+    if (surface.name !== "active" || relay?.suspended) return;
+    let desired;
+    try { desired = resolveStyle(latest); } catch { return; }
+    const check = needsReplan(planned, desired);
+    if (!check.replan) return;
+    void submit({ ...latest, coldReload: false, forceReplay: false },
+      { camera: replayCamera(), filterUpgrade: check.filterUpgrade, resubmit: true });
+  });
 }
 
 // Re-bin the completed sketch of `query` for a style (empty once the engine dropped the query).
@@ -1888,7 +1913,6 @@ async function probe(msg) {
 }
 
 function analyze(msg) {
-  submission.cancelReplan();
   const fail = message => self.postMessage({type:"analysisError", seq:msg.seq, message: redactMessage(message)});
   try {
     if (msg.operation === "zonal") {
@@ -1927,6 +1951,8 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
     submittedQid = 0;
     return current = new Run(kind === "series" ? "render" : kind, qid, "planning", { manifests: false });
   }, kind);
+  // The job is newer than a re-plan still scheduled for the display, which resumes after it.
+  const replan = submission.cancelReplan();
   run.oneShot = kind;
   let completed, httpGets = 0, bytesMeta = 0;
   run.onEnd = state => {
@@ -1934,6 +1960,7 @@ function runOneShot(msg, {kind, cacheOffSources, submit, started, sample, end, f
     // closures holding the request geometry and terminal buffer immediately.
     run.onEnd = run.pump = run.onBytes = null;
     end(run, state, completed, bytesMeta, httpGets);
+    if (replan && submission.token) scheduleReplan();
   };
   started?.();
   // Bound the number of cells between opportunities to handle cancellation.
@@ -2657,15 +2684,7 @@ self.onmessage = async (ev) => {
       if (plan.filterUpgrade && native && surface.name === "active" && nativeMode) {
         applyStyle({ ...resolved, lut: null, bilinear: false });
       }
-      submission.scheduleReplan(({ msg: latest, planned }) => {
-        if (surface.name !== "active" || relay?.suspended) return;
-        let desired;
-        try { desired = resolveStyle(latest); } catch { return; }
-        const check = needsReplan(planned, desired);
-        if (!check.replan) return;
-        void submit({ ...latest, coldReload: false, forceReplay: false },
-          { camera: replayCamera(), filterUpgrade: check.filterUpgrade, resubmit: true });
-      });
+      scheduleReplan();
     }
     return;
   }
