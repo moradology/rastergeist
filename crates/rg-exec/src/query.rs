@@ -119,6 +119,16 @@ impl QueryProgram {
         }
     }
 
+    /// Whether `scene` evaluates input `slot`. The opacity of a bound input that no
+    /// expression reads never hides the result.
+    pub(crate) fn reads(&self, scene: usize, slot: u8) -> bool {
+        self.rgb_at(scene)
+            .map_or(self.programs(), |rgb| &rgb[..])
+            .iter()
+            .flat_map(Program::insns)
+            .any(|i| matches!(i.op, rg_expr::Op::Band { input_idx, .. } if input_idx == slot))
+    }
+
     /// Histograms are scalar-only; RGB queries never configure one.
     pub(crate) fn scalar(&self) -> Option<&Program> {
         match self {

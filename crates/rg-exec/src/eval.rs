@@ -278,7 +278,19 @@ impl Engine {
                 Ok(())
             };
 
-            let companions = unit.deps.iter().any(|d| d.role != rg_plan::DepRole::Value);
+            // The alpha of an input that the expression never reads cannot hide its result.
+            let companion = |d: &rg_plan::BlockDep| d.role != rg_plan::DepRole::Value;
+            let mut read = Vec::new();
+            let deps = if unit.deps.iter().any(companion) {
+                read.extend(unit.deps.iter().copied().filter(|d| {
+                    !matches!(d.role, rg_plan::DepRole::Alpha { .. })
+                        || q.program.reads(usize::from(unit.scene.0), d.input_idx)
+                }));
+                &read
+            } else {
+                &unit.deps
+            };
+            let companions = deps.iter().any(companion);
             let mut opacity = Vec::new();
             let aligned = |slots: usize| -> Vec<_> {
                 (0..if companions { slots } else { 0 })
@@ -316,7 +328,7 @@ impl Engine {
             {
                 warped_rows(
                     &self.blocks,
-                    &unit.deps,
+                    deps,
                     meta,
                     warps,
                     unit.output_rect,
@@ -346,8 +358,7 @@ impl Engine {
                     tile.map(|t| analytics.native().map_or(0, |h| h.group(t.tile_id) as u32));
                 let declared_slots =
                     scene.map_or(0, |s| self.residency.bands().declared_inputs(q.id, s));
-                let slots = unit
-                    .deps
+                let slots = deps
                     .iter()
                     .map(|d| d.input_idx as usize + 1)
                     .max()
@@ -356,7 +367,7 @@ impl Engine {
                     .max(q.program.max_inputs(usize::from(unit.scene.0)))
                     .max(declared_slots);
                 let needs_mirrors =
-                    !companions && fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
+                    !companions && fill_reg.is_none() && histogram_only && deps.len() < slots;
                 // Evicting an unrelated warm pool also advances the generation.
                 // An installed scene for this query still owns its mirrors.
                 let stale_mirrors = needs_mirrors
@@ -384,7 +395,7 @@ impl Engine {
                     } else {
                         None
                     };
-                    let raw_deps: &[_] = if companions { &[] } else { &unit.deps };
+                    let raw_deps: &[_] = if companions { &[] } else { deps };
                     let dep_specs: Vec<_> = raw_deps
                         .iter()
                         .map(|dep| BlockRows::spec(&self.blocks, &dep.block))
@@ -401,7 +412,7 @@ impl Engine {
                             q.id,
                             scene.unwrap_or(0),
                             tile.unwrap(),
-                            &unit.deps,
+                            deps,
                         )
                     } else {
                         Vec::new()
@@ -434,7 +445,7 @@ impl Engine {
                                 band.view(spec.sample_type, spec.byte_order, spec.nodata);
                         }
                         let row_views = if companions {
-                            read_aligned(&mut windows, &self.blocks, &unit.deps, local_y)?;
+                            read_aligned(&mut windows, &self.blocks, deps, local_y)?;
                             masked.extend(windows.iter().map(InputWindow::view));
                             &masked
                         } else if !mirrored.is_empty() {
@@ -545,11 +556,10 @@ impl Engine {
                 }
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
-                let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
+                let tile_x = deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 // A mosaic scene's slots can alias one physical binding, which the
                 // query's deduplicated input list holds only once: size by slot index.
-                let slots = unit
-                    .deps
+                let slots = deps
                     .iter()
                     .map(|d| d.input_idx as usize + 1)
                     .max()
@@ -560,7 +570,7 @@ impl Engine {
                 // Full-width unmasked strips can bind contiguous rows once.
                 let full_width = !companions
                     && fused.is_some()
-                    && unit.deps.iter().all(|dep| {
+                    && deps.iter().all(|dep| {
                         dep.tile_x_off == 0
                             && BlockRows::spec(&self.blocks, &dep.block).width as usize == w
                     });
@@ -568,7 +578,7 @@ impl Engine {
                 for y in (0..h).step_by(rows.max(1)) {
                     let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
                     if companions {
-                        read_aligned(&mut windows, &self.blocks, &unit.deps, y)?;
+                        read_aligned(&mut windows, &self.blocks, deps, y)?;
                         row_views.clear();
                         row_views.extend(windows.iter().map(InputWindow::view));
                         evaluate(&row_views, 0, dst)?;
@@ -588,7 +598,7 @@ impl Engine {
                         }
                         continue;
                     }
-                    for dep in &unit.deps {
+                    for dep in deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let first = dep.row_start + y as u32;
                         row_views[dep.input_idx as usize] = self
@@ -1112,3 +1122,6 @@ mod validity_tests;
 
 #[cfg(test)]
 mod series_companion_tests;
+
+#[cfg(test)]
+mod scalar_alpha_tests;

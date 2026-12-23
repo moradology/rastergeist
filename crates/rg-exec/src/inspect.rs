@@ -211,8 +211,8 @@ pub(super) fn transparent(opacity: f32) -> bool {
 /// each value. With companions, every input is staged as one `f32` lane exactly as
 /// the render's aligned companion path stages its windows: nodata and a mask sample
 /// `<= 0` invalidate the input, associated alpha un-premultiplies it, and the
-/// minimum opacity over all inputs hides the output when the displayed texel
-/// would be fully transparent.
+/// minimum opacity over the inputs that the expression reads hides the output
+/// when the displayed texel would be fully transparent.
 #[cfg_attr(feature = "pixel-grid", inline(never))]
 pub(super) fn evaluate_point_with(
     blocks: &impl BlockRows,
@@ -258,7 +258,9 @@ pub(super) fn evaluate_point_with(
                 }
                 rg_plan::DepRole::Alpha { associated } => {
                     let a = rg_kernel::source_opacity(sample, spec.sample_type);
-                    opacity = Some(opacity.map_or(a, |o| o.min(a)));
+                    if program.reads(scene, c.input_idx) {
+                        opacity = Some(opacity.map_or(a, |o| o.min(a)));
+                    }
                     if associated && a > 0. {
                         values[i] /= a;
                     }
