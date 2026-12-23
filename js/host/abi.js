@@ -702,7 +702,8 @@ export class Abi {
   /**
    * Submit a query; returns its QueryId or throws `AbiError` with the engine's message.
    * `options` are per query: `{ histogram: { min, max, bins }, palette: Uint8Array(1024),
-   * nearestFilter, residentAnalytics }`. `nearestFilter`: the renderer samples mosaic textures
+   * nearestFilter, residentAnalytics }`. `palette`: viewport ramp 6 indexes it by the raw value,
+   * 7 stretches it over [vmin, vmax]. `nearestFilter`: the renderer samples mosaic textures
    * nearest, so lower tiles hidden by resident pixels need not stay planned as bilinear gutter
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.

@@ -54,8 +54,9 @@ pub struct SubmitOptions {
     /// Viewport analytics `(min, max, num_bins)` for native camera / mosaic queries;
     /// `None` or `num_bins == 0` disables them.
     pub native_histogram: Option<(f32, f32, u32)>,
-    /// A 1024-byte RGBA8 LUT that `ramp = 6` selects (viewport queries); other lengths are
-    /// ignored.
+    /// A 1024-byte RGBA8 LUT for viewport queries: `ramp = 6` indexes it by the raw value,
+    /// `ramp = 7` stretches it over `[vmin, vmax]`. Other lengths are ignored, and `ramp = 7`
+    /// is rejected without a palette.
     pub custom_palette: Option<Vec<u8>>,
     /// Select the nearest paged mip. For mosaics, hidden tiles need not be
     /// kept as bilinear gutter donors when the host samples nearest.

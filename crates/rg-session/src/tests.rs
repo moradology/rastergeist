@@ -524,6 +524,34 @@ fn supersede_active_without_replacement() {
 // ---- rejection / error scoping ---------------------------------------------------------
 
 #[test]
+fn a_continuous_palette_ramp_without_its_palette_is_rejected() {
+    let mut s = session();
+    let mut sub = viewport(&[1]);
+    if let Submit::Viewport { ramp, .. } = &mut sub {
+        *ramp = 7;
+    }
+    for (custom_palette, accepted) in [
+        (None, false),
+        (Some(vec![7; 10]), false),
+        (Some(vec![7; 1024]), true),
+    ] {
+        let options = SubmitOptions {
+            custom_palette,
+            ..Default::default()
+        };
+        let events = s.command(Cmd::SubmitWith(sub.clone(), options));
+        match events.last() {
+            Some(Event::Submitted { .. }) => assert!(accepted),
+            Some(Event::Rejected { error }) => {
+                assert!(!accepted);
+                assert_eq!(error, "ramp 7 needs a 1024-byte palette");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
 fn rejected_submit_reports_its_own_error_and_disturbs_nothing() {
     let mut s = session();
     let junk = vec![0xffu8; 3];
