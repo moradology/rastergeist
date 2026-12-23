@@ -501,6 +501,8 @@ pub struct Engine {
     blocks: BlockStore,
     /// Last decoder generation handed out (see `CachedBlock::generation`).
     decoder_generation: u32,
+    /// GET whose chunk `ingest_blocks` is decoding, and whether a block on it stopped.
+    demuxing: Option<(FetchId, bool)>,
     /// Strip whose rows the host is writing between reserve and commit.
     strip_reservation: Option<(StripId, usize)>,
     /// Host-supplied monotonic clock for `QueryStats::timeline`.
@@ -631,6 +633,7 @@ impl Engine {
             zarr: Default::default(),
             blocks: BTreeMap::new(),
             decoder_generation: 0,
+            demuxing: None,
             strip_reservation: None,
             clock_ms: None,
             arena,

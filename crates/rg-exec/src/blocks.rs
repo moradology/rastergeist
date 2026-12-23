@@ -470,6 +470,7 @@ impl Engine {
         }
 
         let mut advanced_keys = Vec::new();
+        self.demuxing = Some((id, false));
         for slice in ingest.slices {
             if self.append_compressed(id, &slice, chunk) {
                 if slice.finishes_share {
@@ -485,6 +486,7 @@ impl Engine {
             ) {
                 Ok(advanced) => advanced,
                 Err(err) => {
+                    self.demuxing = None;
                     if !background && let Some(q) = self.query.as_mut() {
                         q.fail(ExecError::FetchFailed(id, err.to_string()));
                     }
@@ -498,6 +500,11 @@ impl Engine {
             if advanced {
                 advanced_keys.push(slice.key);
             }
+        }
+        if let Some((_, true)) = self.demuxing.take()
+            && self.settle_stopped_fetch(id)
+        {
+            self.limit_detached();
         }
 
         for key in advanced_keys {
@@ -646,29 +653,40 @@ impl Engine {
 
         let mut detached = false;
         for id in self.fetches.abandon(key, generation) {
-            let Some(fetch) = self.fetches.get(&id) else {
-                continue;
-            };
-            let (cursor, end) = (fetch.cursor, fetch.range.end);
-            if cursor >= end {
-                continue;
-            }
-            let background = fetch.is_background();
-            if fetch.pending_shares().next().is_none() {
-                if !background && let Some(q) = self.query.as_mut() {
-                    q.stats.early_stop.fetches_cancelled += 1;
-                    q.stats.early_stop.bytes_cancelled += end - cursor;
-                }
-                self.discard_fetch(id, true);
-            } else if !background && self.has_run() {
-                // The rest only serves blocks of an earlier query: stop counting it as
-                // this query's work, and let the drain policy decide whether it may finish.
-                detached |= self.reassign_fetch(id) == OwnerChange::Detached;
+            match &mut self.demuxing {
+                Some((demuxing, stopped)) if *demuxing == id => *stopped = true,
+                _ => detached |= self.settle_stopped_fetch(id),
             }
         }
         if detached {
             self.limit_detached();
         }
+    }
+
+    /// A block of `id` stopped: cancel the GET when no block on it needs another byte,
+    /// else narrow it to the wanted ones. Returns whether it detached. The cursor covers
+    /// a whole chunk before its slices are decoded, so `ingest_blocks` settles the GET it
+    /// is demuxing only after the last slice.
+    fn settle_stopped_fetch(&mut self, id: FetchId) -> bool {
+        let Some(fetch) = self.fetches.get(&id) else {
+            return false;
+        };
+        let (cursor, end) = (fetch.cursor, fetch.range.end);
+        if cursor >= end {
+            return false;
+        }
+        let background = fetch.is_background();
+        if fetch.pending_shares().next().is_none() {
+            if !background && let Some(q) = self.query.as_mut() {
+                q.stats.early_stop.fetches_cancelled += 1;
+                q.stats.early_stop.bytes_cancelled += end - cursor;
+            }
+            self.discard_fetch(id, true);
+            return false;
+        }
+        // The rest only serves blocks of an earlier query: stop counting it as
+        // this query's work, and let the drain policy decide whether it may finish.
+        !background && self.has_run() && self.reassign_fetch(id) == OwnerChange::Detached
     }
 
     fn has_run(&self) -> bool {

@@ -968,6 +968,84 @@ fn a_shared_range_stops_counting_as_foreground_once_its_new_blocks_stop() {
 }
 
 #[test]
+fn a_stopped_tile_keeps_the_wanted_tiles_of_the_same_read() {
+    // Three tiles in one GET for a 16-row strip. A two-tile replacement view adopts the GET.
+    // Tile 0 stops at its horizon inside a read that also carries all of tile 1, the last
+    // tile the new view wants: tile 1 must be decoded before the GET is given up.
+    let file = cog_file(
+        768,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
+    let cog = parse_cog(&file).unwrap();
+    let ifd = cog.full_res();
+    let head = 64;
+    let rest = ifd.tile_offsets[1] + u64::from(ifd.tile_byte_counts[1]) - ifd.tile_offsets[0] - head;
+    for chunk in [256, rest, rest + 256] {
+        let mut engine = Engine::new(Config::default());
+        engine.register_source_index(SRC, cog.clone());
+        let mut host = Host::new(file.clone());
+        host.submit(&mut engine, Rect::new(0, 0, 768, 16));
+        assert_eq!(host.live.len(), 1);
+        let id = *host.live.keys().next().unwrap();
+        host.feed(&mut engine, id, head);
+        host.submit(&mut engine, Rect::new(0, 0, 512, 16));
+        let stats = host.run(&mut engine, chunk);
+        assert_eq!(stats.early_stop.partial_refetches, 0, "{chunk}-byte reads");
+        // The unwanted tail is given up at once, and nothing stays charged for it.
+        assert_eq!(host.cancels.len(), 1, "{chunk}-byte reads");
+        assert!(host.live.is_empty(), "{chunk}-byte reads");
+        engine.try_set_budget(0, 1).unwrap();
+        assert_eq!(engine.arena_used(), 0, "{chunk}-byte reads");
+    }
+}
+
+#[test]
+fn a_late_joined_tile_survives_a_stop_in_the_same_read() {
+    // File order: tiles 0, 3, 2, 1. The first view reads tiles 0 to 2 in one GET. The next
+    // view wants tiles 2 and 3, and tile 3 joins the GET late, so it is decoded after tile 2.
+    // One read carries all of tile 3 and tile 2's needed rows: tile 2 stops first.
+    let base = cog_file(
+        512,
+        128,
+        128,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
+    let mut cog = parse_cog(&base).unwrap();
+    let mut file = base.clone();
+    let ifd = &mut Arc::make_mut(&mut cog.ifds)[0];
+    let mut offsets = ifd.tile_offsets.to_vec();
+    for idx in [0, 3, 2, 1] {
+        let (off, len) = (offsets[idx] as usize, ifd.tile_byte_counts[idx] as usize);
+        offsets[idx] = file.len() as u64;
+        file.extend_from_slice(&base[off..off + len]);
+    }
+    ifd.tile_offsets = offsets.clone().into();
+    let mut engine = Engine::new(Config::default());
+    engine.register_source_index(SRC, cog);
+    let mut host = Host::new(file);
+    host.submit(&mut engine, Rect::new(0, 0, 384, 16));
+    assert_eq!(host.live.len(), 1, "tiles 0 to 2 share one GET");
+    let id = *host.live.keys().next().unwrap();
+    host.feed(&mut engine, id, 64);
+    host.submit(&mut engine, Rect::new(256, 0, 512, 16));
+    assert_eq!(host.live.len(), 1, "tile 3 joined the GET");
+    let cursor = (offsets[2] + offsets[1]) / 2;
+    host.feed(&mut engine, id, cursor - offsets[0] - 64);
+    assert!(host.done.is_some(), "every wanted row was in that read");
+    assert_eq!(
+        mismatched_rows(host.window, &host.canvas),
+        Vec::<u32>::new()
+    );
+    // Nobody wants the rest of tile 2 or tile 1.
+    assert_eq!(host.cancels, vec![(id, cursor)]);
+    assert!(host.live.is_empty());
+}
+
+#[test]
 fn multiplexed_first_paint_never_splits_an_early_stop_block() {
     // Over HTTP/2 the first visible tile may get two readers: a prefix GET for its first
     // row band and a suffix GET for the rest. A block that stops at its horizon must not
