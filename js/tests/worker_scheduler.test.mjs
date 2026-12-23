@@ -644,6 +644,60 @@ test("ungated 64-scene desktop mosaic preserves exact HTTP ranges with decode wo
   }
 });
 
+test("a pooled read that ends while its Cancel waits behind the upload gate does not strand later renders", async (t) => {
+  let ready = 0, ports = 0, waiting = 0, ended = 0, lanes, release;
+  const bothReady = new Promise((resolve) => { lanes = resolve; });
+  const bodies = new Promise((resolve) => { release = resolve; });
+  const h = await worker(t, {
+    deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+    gpuOptions: { size: 16384 },
+    async serve(start, end, _signal, url) {
+      await bothReady;
+      // Of the first mosaic, only scene 7 is delivered. The other block reads wait.
+      if (start > 0 && /\/old[0-6]\./.test(url)) { waiting++; await bodies; }
+      return new Response(tiff.subarray(start, end), {
+        status: 206, headers: { ETag: '"scene"', "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
+      });
+    },
+  });
+  h.g.uploadCost = 5; // one strip closes the upload gate until the next frame
+  const step = async () => {
+    for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
+      const { port1, port2 } = new MessageChannel();
+      t.after(() => { port1.close(); port2.close(); });
+      port1.on("message", (m) => {
+        if (m.type === "ready" && ++ready === 2) lanes();
+        if (m.type === "end") ended++;
+      });
+      serveDecoder(port2);
+      await h.send({ type: "decodePorts", token, ports: [port1] });
+      ports++;
+    }
+    await flush();
+  };
+  const render = (name, viewportId) => h.send({ ...query, type: "nativeMosaic3857", viewportId,
+    scenes: Array.from({ length: 8 }, (_, i) => ({ url: `https://test.invalid/${name}${i}.tif` })),
+    slowMo: "paced" });
+  await render("old", 1);
+  for (let i = 0, seen = 0; i < 1000; i++) {
+    await step();
+    if (waiting === 7 && h.g.segments > seen) break;
+    seen = h.g.segments;
+    h.frame();
+  }
+  assert.equal(waiting, 7, "seven pooled reads are in flight");
+  // No frame runs: the new render's gate is closed, so its Cancels stay queued past every `end`.
+  await render("new", 2);
+  const before = ended;
+  release();
+  for (let i = 0; i < 1000 && ended < before + 7; i++) await step();
+  assert.ok(ended >= before + 7, "the workers finished the superseded reads");
+  for (let i = 0; i < 20; i++) await step();
+  for (let i = 0; i < 1000 && !h.count("done"); i++) { await step(); h.frame(); }
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+  assert.equal(h.count("done"), 1, "the new render completes");
+});
+
 test("a pinned block resumes at the decoder cursor after a partial body", async t => {
   const requests = [];
   let suffix;

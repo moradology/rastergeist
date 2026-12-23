@@ -1328,9 +1328,11 @@ function configureDecoders() {
           if (!fromL2 && m.sample?.rtt > 0 && m.sample.end > m.sample.start)
             abi.observeFetch(id,m.sample.rtt,m.sample.start,m.sample.end);
           if (m.ok) abi.fetchEnd(id,true);
-          else {
-            abi.fetchFail(id,redactMessage(m.cause));
-            abi.remoteCancelled({...m, freed:0});
+          else abi.fetchFail(id,redactMessage(m.cause));
+          // The route closes here, so a Cancel still queued in the engine never reaches the
+          // worker: `end` is its acknowledgement. Without a cancelling lease this is a no-op.
+          abi.remoteCancelled({...m, freed:0});
+          if (!m.ok) {
             // Stale generations never reach here (the pool fences them): forward the typed cause.
             reportRequestError(m.diagnostic, { url: route.url, kind: requestKind(route.source), stamp: route.stamp,
               protectedRead: sourceMeta.get(sourceOwner(route.source))?.access === "protected" || Boolean(requestAgent?.route(route.url, requestKind(route.source))) });
