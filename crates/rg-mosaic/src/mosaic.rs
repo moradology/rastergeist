@@ -1462,6 +1462,9 @@ pub struct MosaicPlanner {
     overlap: bool,
 }
 
+/// Charge of one projection made while fitting a scene, in native pixels: a sample costs
+/// about as much as decoding this many.
+const PROJECTION_COST: u64 = 64;
 /// Charge of one overlap batch: a full poll slice, so every batch yields cleanly.
 const OVERLAP_STEP_COST: u64 = 1_000_000;
 
@@ -1715,7 +1718,10 @@ impl MosaicPlanner {
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         if let Some(id) = remaining.pop() {
             let (view, mesh) = fit(&scenes[id].inputs, self.camera, self.analytics)?;
-            let step_cost = view.proj_points.max(tiles_area(&view.tiles));
+            let step_cost = view
+                .proj_points
+                .saturating_mul(PROJECTION_COST)
+                .max(tiles_area(&view.tiles));
             if let Some(mesh) = mesh {
                 layout.view.proj_points += view.proj_points;
                 layout.view.row_streaming &= view.row_streaming;

@@ -271,6 +271,65 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_fits_one_continental_scene() {
+        // Canada misses the quarter pixel on every uniform grid, so each fit
+        // is long. Display-only fits have no analytics tiles to charge either.
+        let mut engine = Engine::new(Config {
+            gpu_expr: false,
+            ..Default::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.set_paged_native(true, 256);
+        let scenes: Vec<_> = (0..3)
+            .map(|id| {
+                let level = IfdMetaBuilder::new(128, 108)
+                    .tile_size(128, 128)
+                    .bbox([-2_600_010., -885_060., 3_099_990., 3_914_940.])
+                    .offsets_and_counts(vec![4096], vec![128 * 128])
+                    .build();
+                let index = CogIndexBuilder::from_ifds(vec![level]).epsg(3979).build();
+                engine.register_source_index(SourceId(id), index);
+                MosaicScene {
+                    inputs: vec![InputBinding::auto(SourceId(id), 0)],
+                    bounds: None,
+                }
+            })
+            .collect();
+        let half = [720. * 8_227., 450. * 8_227.];
+        engine.submit_native_mosaic_with_sketch(
+            scenes,
+            Camera3857 {
+                bounds: [
+                    -10_300_000. - half[0],
+                    9_450_000. - half[1],
+                    -10_300_000. + half[0],
+                    9_450_000. + half[1],
+                ],
+                width: 1440,
+                height: 900,
+            },
+            Program::compile(&Expr::band(0)).unwrap(),
+            Default::default(),
+            false,
+            None,
+        );
+        for _ in 0..20 {
+            let before = engine.scene_fits.fits;
+            let action = engine.poll(WorkBudget(1_000_000));
+            assert!(
+                engine.scene_fits.fits <= before + 1,
+                "several fits in a poll"
+            );
+            if matches!(action, Action::NativeView(_)) {
+                assert_eq!(engine.scene_fits.fits, 3);
+                return;
+            }
+            assert!(matches!(action, Action::Yield), "{action:?}");
+        }
+        panic!("no geometry");
+    }
+
+    #[test]
     fn exact_view_and_overview_required() {
         let id = SourceId(1);
         let sources = BTreeMap::from([(id, index().into())]);

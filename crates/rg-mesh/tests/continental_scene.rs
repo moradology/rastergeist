@@ -151,8 +151,13 @@ fn continental_rasters_draw_within_tolerance_at_world_scales() {
                     .unwrap_or_else(|e| panic!("EPSG:{epsg} at {res} m/px: {e}"))
             };
             let (view, mesh) = plan(true);
-            assert_eq!(mesh, plan(false).1);
+            let (display, drawn) = plan(false);
+            assert_eq!(mesh, drawn);
             let mesh = mesh.unwrap();
+            // The count covers the seven uniform grids that failed first.
+            let tried: usize = (0..7).map(|k| ((1 << k) + 1usize).pow(2)).sum();
+            assert!(display.proj_points > (tried + mesh.vertices.len()) as u64);
+            assert!(view.proj_points > display.proj_points);
             let d = &cog.ifds[usize::from(view.resolved_ifd)];
 
             let r = mesh.rect;
