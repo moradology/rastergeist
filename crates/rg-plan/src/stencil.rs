@@ -52,7 +52,7 @@ pub struct StencilUnit {
     /// Output routing (aligned window or native tile).
     pub output: StencilOutput,
     /// Checked upper bound on executor scratch memory (stage rings, contiguous stripe planes,
-    /// and kernel/accumulator scratch) in bytes for this unit.
+    /// kernel/accumulator scratch, and source alpha masks) in bytes for this unit.
     pub scratch_bytes: usize,
 }
 
@@ -67,6 +67,8 @@ pub struct StencilUnit {
 /// - Operator-specific kernel scratch (`StdAcc` `32 × (2·in_w + 5·out_w)` for `Std`,
 ///   `SpeckleScratch` compensated `f64` moments for `Lee`/`GammaMap`, Van Herk / deque
 ///   buffers for `Mean`/`Min`/`Max`, and `PlaneScratch` intermediates).
+///
+/// A unit that reads source alpha adds `alpha_scratch_bytes`.
 ///
 /// Returns `None` on arithmetic overflow.
 pub fn estimate_stencil_scratch_bytes(program: &SpatialProgram, core_width: u32) -> Option<usize> {
@@ -120,6 +122,13 @@ pub fn estimate_stencil_scratch_bytes(program: &SpatialProgram, core_width: u32)
     }
 
     Some(total)
+}
+
+/// Executor scratch for source alpha: a flag per stage and band slot, and one per
+/// pixel of a row with the widest halo.
+fn alpha_scratch_bytes(program: &SpatialProgram, core_width: u32) -> usize {
+    (program.stages().len() * 256 + 2 * rg_expr::MAX_EFFECTIVE_HALO as usize)
+        .saturating_add(core_width as usize)
 }
 
 /// Bitmask of physical input slots actually referenced by reachable stages of `program`.
@@ -277,11 +286,16 @@ impl PlanBuilder {
                 });
             }
 
+            let alpha = self.deps.iter().any(|d| matches!(d.role, DepRole::Alpha { .. }));
             let kind = UnitKind::Stencil(Box::new(StencilUnit {
                 core,
                 inputs: stencil_inputs,
                 output,
-                scratch_bytes,
+                scratch_bytes: if alpha {
+                    scratch_bytes.saturating_add(alpha_scratch_bytes(program, vis.width()))
+                } else {
+                    scratch_bytes
+                },
             }));
             self.finish_unit(out_rect, kind, format, arena_budget)?;
             y = y_end;
@@ -1123,6 +1137,27 @@ mod tests {
         let lee_prog = compile_spatial(&dag2, lee_root);
         let lee_est = estimate_stencil_scratch_bytes(&lee_prog, core_w).unwrap();
         assert!(lee_est > 64 * (core_w as usize + 4));
+    }
+
+    #[test]
+    fn source_alpha_adds_its_masks_to_the_scratch() {
+        let mut dag = SpatialDag::new();
+        let b0 = dag.band(0);
+        let mean = dag.focal_mean(b0, 2);
+        let prog = compile_spatial(&dag, mean);
+        let base = estimate_stencil_scratch_bytes(&prog, 16).unwrap();
+        // Band flags for each of the two stages, and pixel flags for a row with the widest halo.
+        for (extra, masks) in [(0, 0), (2, 2 * 256 + 16 + 512)] {
+            let ifd = IfdMetaBuilder::new(32, 32).tile_size(16, 16).bands(2);
+            let ifd = ifd.extra_samples(vec![extra]).build();
+            let source = SourceId(0);
+            let sources = [(source, CogIndexBuilder::from_ifd(ifd).build().into())].into();
+            let input = ResolvedBinding { source, ifd: 0, band: 0 };
+            let window = Rect::new(0, 0, 16, 16);
+            let format = PixelFormat::F32;
+            let plan = Plan::build_stencil_rows(&sources, &[input], &prog, window, 16, format, BIG_BUDGET).unwrap();
+            assert_eq!(plan.units[0].stencil_scratch_bytes(), base + masks);
+        }
     }
 
     #[test]

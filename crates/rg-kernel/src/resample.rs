@@ -43,7 +43,9 @@ impl SourceWindow {
     }
 
     /// Filter straight colors in associated space, then return straight values
-    /// for calibration and expressions. Coverage is separate from validity.
+    /// for calibration and expressions. Coverage is separate from validity: an
+    /// invalid result keeps the opacity of the texel that owns it, and a position
+    /// outside the window is opaque.
     pub fn resample_with_alpha(
         &self,
         mode: ResampleMode,
@@ -54,7 +56,7 @@ impl SourceWindow {
         mut alpha: Option<(&[f32], &mut [f32])>,
     ) {
         if let Some((_, dst)) = &mut alpha {
-            dst.fill(0.);
+            dst.fill(1.);
         }
         let w = self.width as i32;
         let h = self.height as i32;
@@ -79,10 +81,10 @@ impl SourceWindow {
                         continue;
                     }
                     let idx = (ly as usize) * self.width + (lx as usize);
+                    if let Some((src, dst)) = &mut alpha {
+                        dst[i] = src[idx];
+                    }
                     if self.valid[idx] != 0 {
-                        if let Some((src, dst)) = &mut alpha {
-                            dst[i] = src[idx];
-                        }
                         out_f[i] = self.values[idx];
                         out_m[i] = 0xFF;
                     } else {
@@ -107,6 +109,9 @@ impl SourceWindow {
                         continue;
                     }
                     let own = (y as usize) * self.width + (x as usize);
+                    if let Some((src, dst)) = &mut alpha {
+                        dst[i] = src[own];
+                    }
                     if (self.valid[own] == 0 || !self.values[own].is_finite())
                         && x.fract() != 0.0
                         && y.fract() != 0.0

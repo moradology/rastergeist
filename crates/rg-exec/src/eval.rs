@@ -211,19 +211,24 @@ impl Engine {
             let mut evaluated_lanes = 0u64;
             let mut evaluate = |views: &[RowView<'_>],
                                 x0: usize,
+                                opacity: &[f32],
                                 row: &mut [u8]|
              -> Result<(), rg_kernel::SampleError> {
                 if fill_reg.is_none() {
                     evaluated_lanes += (row.len() / bpp) as u64;
                 }
-                if fused.as_ref().is_some_and(|p| {
-                    p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
-                }) {
+                if opacity.is_empty()
+                    && fused.as_ref().is_some_and(|p| {
+                        p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
+                    })
+                {
                     return Ok(());
                 }
                 for (chunk, dst) in row.chunks_mut(LANES * bpp).enumerate() {
                     let len = dst.len() / bpp;
                     let cx0 = x0 + chunk * LANES;
+                    // Empty without source alpha.
+                    let alpha = opacity.get(chunk * LANES..chunk * LANES + len);
                     match &q.program {
                         QueryProgram::Scalar(prog)
                         | QueryProgram::Composite { value: prog, .. } => {
@@ -231,6 +236,9 @@ impl Engine {
                                 Some(reg) => reg,
                                 None => self.frame.eval_chunk(prog, views, cx0, len)?,
                             };
+                            if let Some(alpha) = alpha {
+                                mask_transparent(&mut self.frame, reg, alpha);
+                            }
                             if let Some(hist) = &mut unit_hist {
                                 self.frame.accumulate_histogram(reg, len, hist);
                             }
@@ -273,6 +281,9 @@ impl Engine {
                         }
                         #[cfg(feature = "stencils")]
                         QueryProgram::Spatial(_) => unreachable!("spatial unit handled by stencil executor"),
+                    }
+                    if let (PixelFormat::Rgba8, Some(alpha)) = (q.output.format, alpha) {
+                        rg_kernel::apply_opacity(dst, alpha);
                     }
                 }
                 Ok(())
@@ -340,13 +351,7 @@ impl Engine {
                     &mut self.native_stats,
                     |y, views, alpha| {
                         let row = &mut out[y * w * bpp..(y + 1) * w * bpp];
-                        evaluate(views, 0, row)?;
-                        if let (PixelFormat::Rgba8, Some(a)) = (q.output.format, alpha) {
-                            rg_kernel::apply_opacity(row, a);
-                        }
-                        #[cfg(feature = "contours")]
-                        analysis::mask_transparent(analyzing, row, alpha);
-                        Ok(())
+                        evaluate(views, 0, alpha.unwrap_or(&[]), row)
                     },
                 )?;
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
@@ -446,6 +451,7 @@ impl Engine {
                         }
                         let row_views = if companions {
                             read_aligned(&mut windows, &self.blocks, deps, local_y)?;
+                            row_opacity(&windows, &mut opacity);
                             masked.extend(windows.iter().map(InputWindow::view));
                             &masked
                         } else if !mirrored.is_empty() {
@@ -460,7 +466,7 @@ impl Engine {
                             &physical
                         };
                         let row_out_base = local_y * w * bpp;
-                        if let Some(plan) = &fused_camera {
+                        if let Some(plan) = fused_camera.as_ref().filter(|_| opacity.is_empty()) {
                             let row = if histogram_only {
                                 &mut scratch[..]
                             } else {
@@ -500,6 +506,9 @@ impl Engine {
                                 Some(reg) => reg,
                                 None => self.frame.eval_chunk(program, row_views, x, len)?,
                             };
+                            if let Some(alpha) = opacity.get(x..end) {
+                                mask_transparent(&mut self.frame, reg, alpha);
+                            }
                             let ranges =
                                 spans
                                     .iter()
@@ -544,11 +553,13 @@ impl Engine {
                             x = end;
                         }
                         masked = reset_views(masked);
-                        if !histogram_only && q.output.format == PixelFormat::Rgba8 {
-                            apply_row_opacity(
-                                &windows,
-                                &mut opacity,
+                        if !histogram_only
+                            && q.output.format == PixelFormat::Rgba8
+                            && !opacity.is_empty()
+                        {
+                            rg_kernel::apply_opacity(
                                 &mut out[row_out_base..row_out_base + w * 4],
+                                &opacity,
                             );
                         }
                     }
@@ -579,23 +590,11 @@ impl Engine {
                     let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
                     if companions {
                         read_aligned(&mut windows, &self.blocks, deps, y)?;
+                        row_opacity(&windows, &mut opacity);
                         row_views.clear();
                         row_views.extend(windows.iter().map(InputWindow::view));
-                        evaluate(&row_views, 0, dst)?;
+                        evaluate(&row_views, 0, &opacity, dst)?;
                         row_views = reset_views(row_views);
-                        if q.output.format == PixelFormat::Rgba8 {
-                            apply_row_opacity(&windows, &mut opacity, dst);
-                        }
-                        #[cfg(any(feature = "zonal-stats", feature = "contours"))]
-                        if analyzing {
-                            for alpha in windows.iter().filter_map(|w| w.alpha.as_deref()) {
-                                for (px, &a) in dst.chunks_exact_mut(4).zip(alpha) {
-                                    if inspect::transparent(a) {
-                                        px.copy_from_slice(&f32::NAN.to_le_bytes());
-                                    }
-                                }
-                            }
-                        }
                         continue;
                     }
                     for dep in deps {
@@ -612,7 +611,7 @@ impl Engine {
                             .view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
 
-                    evaluate(&row_views, tile_x, dst)?;
+                    evaluate(&row_views, tile_x, &[], dst)?;
                 }
             }
 
@@ -824,7 +823,7 @@ impl InputWindow {
         win.src_y0 = dy as i32;
         win.valid.fill(0);
         if let Some(alpha) = &mut self.alpha {
-            alpha.fill(0.);
+            alpha.fill(1.);
         }
         let (sx, sy) = (src.x0 + dx, src.y0 + dy);
         let taps = Rect::new(sx, sy, sx + sw, sy + sh);
@@ -835,7 +834,8 @@ impl InputWindow {
     }
 
     // register_input emits each tile's value first, then its mask and alpha.
-    // Sparse tiles have no entries and retain the initial zero validity.
+    // Sparse tiles have no entries and retain the initial zero validity, which
+    // hides nothing by itself: their opacity stays one.
     fn read(
         &mut self,
         blocks: &BlockStore,
@@ -855,7 +855,7 @@ impl InputWindow {
         };
         let win = &mut self.samples;
         if matches!(dep.role, DepRole::Alpha { .. }) && self.alpha.is_none() {
-            self.alpha = Some(vec![0.; win.values.len()]);
+            self.alpha = Some(vec![1.; win.values.len()]);
         }
         for sy in area.y0..area.y1 {
             let row = sy - by;
@@ -893,21 +893,38 @@ impl InputWindow {
     }
 }
 
+/// Invalidate the evaluated lanes that source alpha hides, before statistics or
+/// packing sees them. Inspection reports exactly these samples as invalid.
+fn mask_transparent(frame: &mut Frame, reg: usize, opacity: &[f32]) {
+    let mask = &mut frame.m[reg];
+    match frame.s[reg] {
+        rg_core::Summary::NoneValid => return,
+        rg_core::Summary::AllValid => mask.0.fill(0xFF),
+        rg_core::Summary::Mixed => {}
+    }
+    for (m, &a) in mask.0.iter_mut().zip(opacity) {
+        if inspect::transparent(a) {
+            *m = 0;
+        }
+    }
+    frame.s[reg] = rg_core::Summary::from_mask(mask, opacity.len());
+}
+
 // Shared alpha accompanies each color channel. Take the intersection once,
 // so repeated bindings never multiply the source opacity by itself.
-fn apply_row_opacity(windows: &[InputWindow], scratch: &mut Vec<f32>, row: &mut [u8]) {
+// Leaves `scratch` empty when no input carries alpha.
+fn row_opacity(windows: &[InputWindow], scratch: &mut Vec<f32>) {
+    scratch.clear();
     let mut alphas = windows.iter().filter_map(|win| win.alpha.as_deref());
     let Some(first) = alphas.next() else {
         return;
     };
-    scratch.clear();
     scratch.extend_from_slice(first);
     for alpha in alphas {
         for (a, &b) in scratch.iter_mut().zip(alpha) {
             *a = a.min(b);
         }
     }
-    rg_kernel::apply_opacity(row, scratch);
 }
 
 // End the row borrow while retaining the allocation via Vec's in-place collect.
@@ -976,7 +993,7 @@ pub(super) fn warped_rows(
         if !point_sample(warps[i].src_rect) {
             windows[i].read(blocks, dep, warps[i].src_rect)?;
         } else if matches!(dep.role, rg_plan::DepRole::Alpha { .. }) && windows[i].alpha.is_none() {
-            windows[i].alpha = Some(vec![0.; windows[i].samples.values.len()]);
+            windows[i].alpha = Some(vec![1.; windows[i].samples.values.len()]);
         }
     }
 
