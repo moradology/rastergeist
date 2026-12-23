@@ -1,5 +1,5 @@
 import { CreditPool, deadline, macrotask } from "./scheduler.js";
-import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
+import { timingTracker, networkSample, responseHeaders, rangeHeaders, rangeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.js";
 import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 import { createByteCache } from "./byte_cache.js";
 import { RequestHttpError, classifyResponse, diagnosticUrl, readsObject, redactText, requestErrorFor } from "./redact.js";

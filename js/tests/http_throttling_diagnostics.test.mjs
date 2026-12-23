@@ -10,7 +10,7 @@ import test, { describe } from "node:test";
 import { setImmediate as flush, setTimeout as sleep } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
 import { serveDecoder } from "../host/decode_worker.js";
-import { OriginCooldowns, MAX_ATTEMPTS, parseRetryAfter, rangeReader, responseHeaders } from "../host/fetch_timing.mjs";
+import { OriginCooldowns, MAX_ATTEMPTS, parseRetryAfter, rangeReader, responseHeaders } from "../host/fetch_timing.js";
 import { RequestAuthError, authorizedFetch, createRequestContext, normalizeHttp } from "../host/request_context.js";
 import { RequestAgent } from "../host/request_broker.js";
 import { RequestHttpError, requestErrorFor } from "../host/redact.js";

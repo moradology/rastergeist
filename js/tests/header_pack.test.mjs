@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { HeaderPackClient, discoverHeaderPack, embeddedHeaderPack, urlKey } from "../stac/header-pack.js";
 import { createRequestContext } from "../host/request_context.js";
 import { LazyStacCatalog } from "../stac/mosaic.js";
-import { responseHeaders } from "../host/fetch_timing.mjs";
+import { responseHeaders } from "../host/fetch_timing.js";
 
 function crc(data) {
   let c = -1;

@@ -4,7 +4,7 @@ import { crc32, update } from "../host/byte_cache_crc32.js";
 import { createByteCache } from "../host/byte_cache.js";
 import { hex64, openByteCacheDB } from "../host/byte_cache_idb.js";
 import { DecodePool } from "../host/decode_pool.js";
-import { responseHeaders } from "../host/fetch_timing.mjs";
+import { responseHeaders } from "../host/fetch_timing.js";
 import { azureSas, azureSig, azureUserSas, cloudCdn, cloudFront, gcsV4, sigV2, sigV2Session, sigV4, sigV4Sdk } from "./signed_urls.mjs";
 
 function compare(a, b) {

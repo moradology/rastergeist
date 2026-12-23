@@ -56,7 +56,7 @@
 // (workers retired, GPU bands released, catalog/pack/footer caches cleared, MapLibre re-adds
 // suppressed) and `generation` advances so late replies and cache writes are fenced.
 
-import { MAX_ATTEMPTS, OriginCooldowns, backoffMs, parseRetryAfter, sleepAbortable } from "./fetch_timing.mjs";
+import { MAX_ATTEMPTS, OriginCooldowns, backoffMs, parseRetryAfter, sleepAbortable } from "./fetch_timing.js";
 import { RequestHttpError, hasCredentials, identityKey, logicalUrl, withNetwork } from "./redact.js";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;

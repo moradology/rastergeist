@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DecodePool } from "../host/decode_pool.js";
-import { OriginCooldowns } from "../host/fetch_timing.mjs";
+import { OriginCooldowns } from "../host/fetch_timing.js";
 import { authorizedFetch, createRequestContext } from "../host/request_context.js";
 import { RequestAgent } from "../host/request_broker.js";
 
@@ -135,7 +135,7 @@ function interrupted(type = "basic", headers = { "Content-Range": "bytes 0-9/100
 }
 
 test("MEDIUM-10: a strict read's resume refuses a CORS-hidden Content-Range as range-invalid, never source-changed", async () => {
-  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.mjs");
+  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.js");
   const response = interrupted();
   const initial = responseHeaders(response, 7n, 0n, 9n, { strictRange: true });
   const changed = [];
@@ -148,7 +148,7 @@ test("MEDIUM-10: a strict read's resume refuses a CORS-hidden Content-Range as r
 });
 
 test("MEDIUM-10: a 412 or changed-ETag resume rejects with source-changed even when the engine notification throws", async () => {
-  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.mjs");
+  const { rangeReader, responseHeaders } = await import("../host/fetch_timing.js");
   for (const resumed of [
     () => new Response(null, { status: 412 }),
     () => new Response("x", { status: 206, headers: { "Content-Range": "bytes 4-9/100", ETag: '"v2"', "Content-Length": "6" } }),

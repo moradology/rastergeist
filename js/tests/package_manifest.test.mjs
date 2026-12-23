@@ -78,6 +78,14 @@ test("shipped modules and declarations only import shipped files", () => {
   }
 });
 
+test("no shipped browser file is .mjs", () => {
+  // Stock nginx has no MIME type for .mjs, and browsers refuse such a module or worker import.
+  // The package is `type: module`, so .js serves both. The CLI only runs in Node.
+  const cli = rel(pkg.bin["rastergeist-copy-assets"]);
+  assert.equal(pkg.type, "module");
+  assert.deepEqual(pkg.files.filter((f) => f.endsWith(".mjs") && f !== cli), []);
+});
+
 test("package has zero runtime dependencies", () => {
   assert.deepEqual(pkg.dependencies ?? {}, {});
 });

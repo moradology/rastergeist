@@ -6,7 +6,7 @@
 import { sampleSize, sampleBins, readGrid, summarizeGrid } from "./gl/viewport_stats.js";
 import { NativeRenderer } from "./gl_native.js";
 import * as pixelViewMod from "./gl/pixel_view.js";
-import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.mjs";
+import { networkSample, timingTracker, responseHeaders, rangeHeaders, rangeReader, wholeReader, parseRetryAfter, MAX_ATTEMPTS } from "./fetch_timing.js";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import { StripCoverage, boundsRegion, drawnCopy, gridRect, keepNewest, overviewView, rectsMeet } from "./gl/coverage.js";
