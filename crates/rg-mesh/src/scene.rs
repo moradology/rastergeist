@@ -323,6 +323,7 @@ pub fn plan_paged_scene_with_masks(
             (ifd == 0).then_some(footprints.as_slice()),
             MeshLevel::Fine,
             false,
+            true,
             u64::MAX,
             None,
         )?;
@@ -366,10 +367,19 @@ fn build_scene(
         ty: 0,
         valid_rect: rect,
     };
-    let domain = mesh::Domain::for_ifd(&proj);
+    let mut domain = mesh::Domain::for_ifd(&proj);
     let mut built = None;
     let mut hidden = false;
-    for (i, &cells) in CELLS.iter().enumerate() {
+    let mut inaccurate = false;
+    for (i, &cells) in CELLS.iter().chain(&[1]).enumerate() {
+        if i == CELLS.len() {
+            // Uniform cells miss a continental outline by a little. Spend the
+            // vertices where the projection bends instead.
+            let Some(refined) = domain.refined(&proj).filter(|_| inaccurate) else {
+                break;
+            };
+            domain = refined;
+        }
         let config = MeshConfig {
             cells,
             role: MeshLevel::Fine,
@@ -384,13 +394,14 @@ fn build_scene(
             // Nothing of the rectangle reaches the camera at this tessellation.
             Ok(None) => hidden = true,
             Ok(Some((m, refinement_error))) => {
-                let last = i + 1 == CELLS.len();
+                let last = i + 1 >= CELLS.len();
                 if refinement_error <= mesh::TARGET_ERROR_PX
                     || (last && refinement_error <= MAX_ERROR_PX)
                 {
                     built = Some((m, cells));
                     break;
                 }
+                inaccurate = last;
             }
         }
     }

@@ -440,6 +440,7 @@ impl LevelSearch<'_> {
             (idx == 0).then_some(self.footprints),
             role,
             paired,
+            false,
             budget,
             self.occlusion,
         )
@@ -654,6 +655,8 @@ fn level_meshes(
     traced: Option<&[Footprint]>,
     role: MeshLevel,
     refine_perimeter: bool,
+    // Try adaptive cells, like the scene mesh, where uniform ones fall short.
+    adaptive: bool,
     budget: u64,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<LevelOutcome, PlanError> {
@@ -694,8 +697,14 @@ fn level_meshes(
     {
         return Ok(LevelOutcome::Empty);
     }
-    let domain = mesh::Domain::for_ifd(proj);
-    for cells in [8, 16, 32] {
+    let mut domain = mesh::Domain::for_ifd(proj);
+    for cells in [8, 16, 32, 1] {
+        if cells == 1 {
+            let Some(refined) = domain.refined(proj).filter(|_| adaptive) else {
+                break;
+            };
+            domain = refined;
+        }
         let config = mesh::MeshConfig {
             cells,
             role,
@@ -789,7 +798,7 @@ fn level_meshes(
         }
         // Prefer the tighter refinement target while preserving the public
         // quarter-pixel contract at the finest supported shared grid.
-        if err <= mesh::TARGET_ERROR_PX || (cells == 32 && err <= 0.25) {
+        if err <= mesh::TARGET_ERROR_PX || (matches!(cells, 32 | 1) && err <= 0.25) {
             // A kept tile's gutter consumers are hidden only by upper fine
             // coverage padded in camera pixels, and its neighbour is omitted.
             let [cx, cy] = mix(

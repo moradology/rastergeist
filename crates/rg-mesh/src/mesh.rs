@@ -908,6 +908,15 @@ impl Domain {
         matches!(self, Self::Regular(_) | Self::Local(_))
     }
 
+    /// Adaptive cells on one origin for the IFD, for a regular grid that its
+    /// finest uniform subdivision leaves inaccurate.
+    pub(super) fn refined(&self, proj: &Projection) -> Option<Self> {
+        let [_, _, w, h] = proj.rect();
+        self.is_regular()
+            .then(|| proj.forward([w * 0.5, h * 0.5]))?
+            .map(|p| Self::Seam(seam_origin(p)))
+    }
+
     pub(super) fn for_ifd(proj: &Projection) -> Self {
         let [_, _, w, h] = proj.rect();
         // A common origin makes the packed offsets of shared vertices identical
