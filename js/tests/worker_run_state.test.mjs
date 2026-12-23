@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
-import { responseHeaders } from "../host/fetch_timing.mjs";
+import { responseHeaders } from "../host/fetch_timing.js";
 import { gpu } from "./gl_mock.mjs";
 import { RelayForwarder } from "../../dist/host/relay.js";
 

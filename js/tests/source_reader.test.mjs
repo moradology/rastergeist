@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseHttpDateSecs, responseHeaders, wholeReader } from "../host/fetch_timing.mjs";
+import { parseHttpDateSecs, responseHeaders, wholeReader } from "../host/fetch_timing.js";
 import { Abi } from "../host/abi.js";
 
 test("whole GET never accepts partial content or exposes an over-limit chunk", async () => {

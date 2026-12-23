@@ -12,7 +12,7 @@
 // (`decoderRequests`), handled by `RequestAgent.serveDecoder` outside the lane's serialized
 // strip queue, so a slow signer never blocks slab returns or cancellations.
 
-import { OriginCooldowns } from "./fetch_timing.mjs";
+import { OriginCooldowns } from "./fetch_timing.js";
 import {
   PROVIDER_TIMEOUT_MS, RequestContextClosedError, RequestRejectedError, authorizedFetch, checkTarget, findRoute,
   objectKey, requestFields, rpcError,

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { matchFetchTiming, networkSample, timingTracker } from "./fetch_timing.mjs";
+import { matchFetchTiming, networkSample, timingTracker } from "./fetch_timing.js";
 
 const resource = startTime => ({ initiatorType: "fetch", startTime, requestStart: startTime + 15,
   responseStart: startTime + 20, responseEnd: startTime + 40, transferSize: 65536 });

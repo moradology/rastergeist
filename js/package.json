@@ -93,7 +93,7 @@
     "host/gl/pass_context.js",
     "host/gl/gl_scope.js",
     "host/scheduler.js",
-    "host/fetch_timing.mjs",
+    "host/fetch_timing.js",
     "host/byte_cache.js",
     "host/byte_cache_idb.js",
     "host/byte_cache_opfs.js",
