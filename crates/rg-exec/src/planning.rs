@@ -1561,7 +1561,7 @@ impl Engine {
                     combined: native.is_some().then(|| combined.clone()),
                     ..Default::default()
                 });
-                let grid = if let Some((mut view, mesh)) = native {
+                let grid = if let Some((mut view, mut mesh)) = native {
                     let cog = &sources[&primary.source];
                     self.native_stats.observe_camera_view(&view);
                     let mut tiles: Vec<_> = view.tiles.iter().map(|m| m.tile).collect();
@@ -1667,6 +1667,12 @@ impl Engine {
                                 root: false,
                             })
                             .collect();
+                        // Only the reduced level is ever streamed. Hide the others from
+                        // the shader, which would otherwise look for absent coarser pages.
+                        if let Some(m) = &mut mesh {
+                            m.levels = vec![m.levels[usize::from(m.ref_level)]];
+                            m.ref_level = 0;
+                        }
                         let group = self.residency.group(&combined);
                         let mut pages = self
                             .residency
