@@ -122,6 +122,7 @@ impl Builder<'_, '_> {
     }
 
     pub(super) fn adaptive(&mut self, t: [Sample; 3], depth: u8) -> Result<(), PlanError> {
+        self.check_work()?;
         // Beyond 24 bisections another split can round to the same f32 UV.
         if depth >= 24 {
             return Err(PlanError::GeometryLimit);

@@ -124,6 +124,10 @@ impl PolarRing {
                 theta.into_iter().fold(f64::NEG_INFINITY, f64::max).ceil() as i64,
             )
         };
+        // Visiting the lattice is work even where the tile clips it away.
+        if (last - first).max(0) as u64 * (end - start) as u64 > b.config.max_points {
+            return Err(PlanError::GeometryLimit);
+        }
         let radial = |i| (self.inner * (i as f64 * dr).exp()).min(outer);
         let proj = b.proj;
         let (grid, src) = (&proj.grid, &proj.src);
