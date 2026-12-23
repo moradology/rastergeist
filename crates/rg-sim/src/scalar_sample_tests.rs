@@ -1,6 +1,6 @@
 use super::*;
 use rg_core::{PixelFormat, Rect, SampleType};
-use rg_exec::{CompositeOp, MosaicScene, OutputSpec, SeriesLevel};
+use rg_exec::{CompositeOp, Config, MosaicScene, OutputSpec, SeriesLevel};
 use rg_expr::{Expr, Program};
 use rg_format::parse_cog;
 use rg_kernel::ResampleMode;
@@ -135,5 +135,65 @@ fn registered_complex_overview_rejected_only_when_selected() {
         rejected(&mut net, &mut engine, ty);
         let (pixels, _) = net.run_query(&mut engine, window(0)).unwrap();
         assert_eq!(&pixels[4..8], &8f32.to_le_bytes());
+    }
+}
+
+#[test]
+fn float32_nodata_text_masks_render_drill_and_hover() {
+    use rg_testkit::geotiff::*;
+    for (text, fill) in [
+        ("-9999", -9999f32),
+        ("-9999.8999999999996", -9999.9),
+        ("1e+20", 1e20),
+        ("-3.4e+38", -3.4e38),
+        ("-3.4028235e+38", f32::MIN),
+    ] {
+        let spec = GeoTiffSpec {
+            width: 16,
+            height: 16,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: Some(text),
+            bbox: [0., 0., 16., 16.],
+            epsg: 3857,
+        };
+        let bytes = write_geotiff_with_options(&spec, GeoTiffWriteOptions::default(), |buf| {
+            for i in 0..256 {
+                let v = if i % 16 < 8 { fill } else { 7. };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        })
+        .to_vec();
+        let mut net = SimNet::new(3, 97, 3001);
+        net.add_source(ID, bytes, "nodata");
+        let mut engine = Engine::new(Config::default());
+        engine.submit_probe(&[ID]);
+        net.drive(&mut engine, |_, a| panic!("probe emitted {a:?}"))
+            .unwrap();
+        let (pixels, _) = net.run_query(&mut engine, window(0)).unwrap();
+        for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let v = f32::from_le_bytes(*px);
+            assert!(if i % 16 < 8 { v.is_nan() } else { v == 7. }, "{text}: pixel {i} is {v}");
+        }
+        for (x, valid) in [(1.5, false), (9.5, true)] {
+            let hit = engine.inspect_point_3857(x, 8.5).unwrap();
+            assert_eq!(hit.valid, valid, "{text}: {hit:?}");
+            let scene = MosaicScene {
+                inputs: vec![InputBinding::auto(ID, 0)],
+                bounds: None,
+            };
+            let series = engine.inspect_stack_3857(
+                &[scene],
+                x,
+                8.5,
+                SeriesLevel::Finest,
+                &window(0).program,
+            );
+            assert_eq!(series[0].valid, valid, "{text}: {:?}", series[0]);
+        }
     }
 }
