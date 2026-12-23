@@ -249,13 +249,3 @@ impl VectorPort {
         Ok(VectorResult::Mvt(bytes))
     }
 }
-
-pub(crate) fn mask_transparent(analyzing: bool, row: &mut [u8], alpha: Option<&[f32]>) {
-    if analyzing && let Some(a) = alpha {
-        for (px, &opacity) in row.chunks_exact_mut(4).zip(a) {
-            if inspect::transparent(opacity) {
-                px.copy_from_slice(&f32::NAN.to_le_bytes());
-            }
-        }
-    }
-}

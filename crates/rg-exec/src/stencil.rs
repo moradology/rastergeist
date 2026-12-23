@@ -90,8 +90,11 @@ struct StencilScratch {
     /// Reusable per-local-input row buffers for pointwise stages reading physical bands.
     band_vals: Vec<Vec<f32>>,
     band_valid: Vec<Vec<u8>>,
-    /// Reusable per-row alpha accumulator for `DepRole::Alpha` unpremultiplication.
-    alpha_buf: Vec<f32>,
+    /// Per stage, whether it reads each band at its own pixel, directly or through other
+    /// pointwise stages, and the band has source alpha. Empty without alpha.
+    alpha_bands: Vec<[bool; 256]>,
+    /// Reusable per-row flags of pixels that source alpha hides. Empty without alpha.
+    hidden: Vec<bool>,
     /// Reusable contiguous `NaN`-masked input plane for stencil kernel evaluation.
     nan_plane: Vec<f32>,
     /// Reusable single-row `NaN`-masked output buffer for stencil kernel evaluation.
@@ -106,9 +109,12 @@ struct StencilScratch {
 }
 
 impl StencilScratch {
-    fn new(program: &SpatialProgram, core_width: u32) -> Self {
+    fn new(program: &SpatialProgram, core_width: u32, deps: &[BlockDep]) -> Self {
         let core_w = core_width as usize;
         let mut rings = Vec::with_capacity(program.stages().len());
+        let has_alpha = deps.iter().any(|d| matches!(d.role, DepRole::Alpha { .. }));
+        let alpha_stages = if has_alpha { program.stages().len() } else { 0 };
+        let mut alpha_bands = Vec::<[bool; 256]>::with_capacity(alpha_stages);
         let mut max_pw_inputs = 0usize;
         let mut max_pw_width = core_w;
         let mut max_plane_px = 0usize;
@@ -122,8 +128,24 @@ impl StencilScratch {
             rings.push(RowRing::new(out_w, cap));
             max_out_w = max_out_w.max(out_w);
 
+            let mut alpha = [false; 256];
             match &stage.kind {
                 StageKind::Pointwise { inputs, .. } => {
+                    for &inp in inputs {
+                        match inp {
+                            StageInput::Band(b) => {
+                                alpha[usize::from(b)] = deps.iter().any(|d| {
+                                    d.input_idx == b && matches!(d.role, DepRole::Alpha { .. })
+                                });
+                            }
+                            StageInput::Stage(id) if has_alpha => {
+                                for (a, &through) in alpha.iter_mut().zip(&alpha_bands[id.0 as usize]) {
+                                    *a |= through;
+                                }
+                            }
+                            StageInput::Stage(_) => {}
+                        }
+                    }
                     max_pw_inputs = max_pw_inputs.max(inputs.len());
                     max_pw_width = max_pw_width.max(out_w);
                 }
@@ -137,6 +159,9 @@ impl StencilScratch {
                     }
                 }
             }
+            if has_alpha {
+                alpha_bands.push(alpha);
+            }
         }
 
         let band_vals = (0..max_pw_inputs).map(|_| vec![0.0; max_pw_width]).collect();
@@ -146,7 +171,8 @@ impl StencilScratch {
             rings,
             band_vals,
             band_valid,
-            alpha_buf: Vec::new(),
+            alpha_bands,
+            hidden: Vec::with_capacity(if has_alpha { max_pw_width } else { 0 }),
             nan_plane: vec![0.0; max_plane_px],
             out_nan: vec![0.0; max_out_w],
             slope_buf: if needs_slope_aspect {
@@ -188,7 +214,7 @@ pub(crate) struct StencilCursor {
 
 /// Assemble one physical input row at `(global_y, x_start..x_start + width)` from the unit's
 /// planned `BlockDep`s into `dst_vals` and `dst_valid`. Out-of-bounds pixels outside the
-/// physical IFD extent remain invalid (`valid = 0`).
+/// physical IFD extent remain invalid (`valid = 0`). Transparent pixels are flagged in `hidden`.
 #[allow(clippy::too_many_arguments)]
 fn assemble_physical_row(
     blocks: &BlockStore,
@@ -201,7 +227,7 @@ fn assemble_physical_row(
     width: usize,
     dst_vals: &mut [f32],
     dst_valid: &mut [u8],
-    alpha_buf: &mut Vec<f32>,
+    hidden: &mut Vec<bool>,
 ) -> Result<(), ExecError> {
     dst_vals[..width].fill(0.0);
     dst_valid[..width].fill(0);
@@ -220,8 +246,6 @@ fn assemble_physical_row(
     let row_rect = Rect::new(req_x0 as u32, gy, req_x1 as u32, gy + 1);
     let dst_base = (req_x0 - x_start) as usize;
 
-    let mut alpha_init = false;
-
     for dep in deps {
         if dep.input_idx != input_idx {
             continue;
@@ -237,10 +261,8 @@ fn assemble_physical_row(
             continue;
         };
 
-        if matches!(dep.role, DepRole::Alpha { .. }) && !alpha_init {
-            alpha_buf.resize(width, 0.0);
-            alpha_buf[..width].fill(0.0);
-            alpha_init = true;
+        if matches!(dep.role, DepRole::Alpha { .. }) {
+            hidden.resize(width, false);
         }
 
         let local_row = gy - by;
@@ -266,7 +288,7 @@ fn assemble_physical_row(
                 }
                 DepRole::Alpha { associated } => {
                     let a = rg_kernel::source_opacity(raw, spec.sample_type);
-                    alpha_buf[i] = a;
+                    hidden[i] |= crate::inspect::transparent(a);
                     if associated && a > 0.0 {
                         dst_vals[i] /= a;
                     }
@@ -411,13 +433,25 @@ fn compute_stage_row(
             }
 
             // 2. Assemble any physical band inputs into reusable scratch row buffers.
+            // An earlier stage's row replaces its own bands, which are read for `hidden` only.
+            scratch.hidden.clear();
             for (slot, &inp) in inputs.iter().enumerate() {
-                if let StageInput::Band(b) = inp {
-                    let (ifd_w, ifd_h) = ifd_dims[usize::from(b)];
+                let bands = match inp {
+                    StageInput::Band(b) => usize::from(b)..usize::from(b) + 1,
+                    StageInput::Stage(_) if scratch.alpha_bands.is_empty() => continue,
+                    StageInput::Stage(_) => 0..ifd_dims.len(),
+                };
+                for b in bands {
+                    if let StageInput::Stage(id) = inp
+                        && !scratch.alpha_bands[id.0 as usize][b]
+                    {
+                        continue;
+                    }
+                    let (ifd_w, ifd_h) = ifd_dims[b];
                     assemble_physical_row(
                         blocks,
                         deps,
-                        b,
+                        b as u8,
                         ifd_w,
                         ifd_h,
                         global_y,
@@ -425,7 +459,7 @@ fn compute_stage_row(
                         out_w,
                         &mut scratch.band_vals[slot],
                         &mut scratch.band_valid[slot],
-                        &mut scratch.alpha_buf,
+                        &mut scratch.hidden,
                     )?;
                 }
             }
@@ -471,6 +505,13 @@ fn compute_stage_row(
                     Validity::Mixed(mask) => dst_valid[x..x + len].copy_from_slice(&mask[..len]),
                 }
                 x += len;
+            }
+            // A transparent pixel is neither a neighbor nor an output, even where the
+            // expression replaces invalid samples.
+            for (valid, &hidden) in dst_valid.iter_mut().zip(&scratch.hidden) {
+                if hidden {
+                    *valid = 0;
+                }
             }
             clip_row_to_raster_bounds(x_start, primary_w, dst_vals, dst_valid);
             Ok(())
@@ -883,6 +924,8 @@ impl Engine {
             None => None,
         };
 
+        let deps = &self.query.as_ref()?.plan()?.units[unit_pos].deps;
+        let state = StencilScratch::new(&program, core.width(), deps);
         let strip = tile
             .filter(|_| !histogram_only)
             .map(|_| self.take_strip_buf(out_size));
@@ -897,7 +940,6 @@ impl Engine {
             q.stencil_charged = q.stencil_charged.saturating_add(total_charge);
         }
 
-        let state = StencilScratch::new(&program, core.width());
         let work_per_row = row_work_cost(&program, core.width());
         let cursor = Box::new(StencilCursor {
             unit_pos,
@@ -1139,5 +1181,42 @@ impl Engine {
             data: cursor.fragment,
             token,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    /// The planner charges a unit for everything its cursor allocates up front.
+    #[test]
+    fn scratch_fits_the_planned_bound_with_and_without_alpha() {
+        let mut dag = rg_expr::SpatialDag::new();
+        let b0 = dag.band(0);
+        let mean = dag.focal_mean(b0, 1);
+        let root = dag.add(b0, mean);
+        let programs = [mean, root].map(|root| dag.compile(root).unwrap().as_spatial().unwrap().clone());
+        for (program, alpha) in programs.iter().flat_map(|p| [(p, false), (p, true)]) {
+            let ifd = IfdMetaBuilder::new(8, 8).tile_size(8, 8).bands(2);
+            let ifd = ifd.extra_samples(vec![if alpha { 2 } else { 0 }]).build();
+            let source = rg_core::SourceId(0);
+            let sources = [(source, CogIndexBuilder::from_ifd(ifd).build().into())].into();
+            let input = rg_plan::ResolvedBinding { source, ifd: 0, band: 0 };
+            let column = Rect::new(3, 0, 4, 8);
+            let format = PixelFormat::F32;
+            let plan = rg_plan::Plan::build_stencil_rows(&sources, &[input], program, column, 8, format, 1 << 20)
+                .unwrap();
+            let unit = &plan.units[0];
+            assert_eq!(unit.deps.len(), 1 + usize::from(alpha));
+            let s = StencilScratch::new(program, column.width(), &unit.deps);
+            let rings: usize = s.rings.iter().map(|r| 4 * r.values.len() + r.valid.len()).sum();
+            let floats = s.band_vals.iter().map(Vec::len).sum::<usize>() + s.nan_plane.len() + s.out_nan.len();
+            let masks = size_of_val(&s.alpha_bands[..]) + s.hidden.capacity();
+            let used = rings + 4 * floats + s.band_valid.iter().map(Vec::len).sum::<usize>() + masks;
+            let planned = unit.stencil_scratch_bytes();
+            assert!(used <= planned, "alpha {alpha}: {used} bytes, {planned} planned");
+            assert_eq!(masks > 0, alpha, "{masks} bytes of masks");
+        }
     }
 }

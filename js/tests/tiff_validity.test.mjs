@@ -141,3 +141,20 @@ test("RGB from extra bands keeps alpha with raw GPU bands enabled", async () => 
     assert.deepEqual([hidden, shown], [half, half]);
   }
 });
+
+test("scalar words are nodata under transparent alpha, also through coalesce", async () => {
+  const { instance } = await WebAssembly.instantiate(wasm, {});
+  const [shown] = new Uint32Array(Float32Array.of(20).buffer);
+  for (const file of tagged) {
+    const session = new NativeSession(instance.exports, [file], true);
+    try {
+      for (const formula of ["x", "coalesce(x, 1)"]) {
+        const words = await session.run(formula, [0], null, { bands: [1] });
+        // R32UI words hold f32 bits ^ 0x7f800000, and zero is nodata.
+        assert.ok(words.every((w, i) => w === (i % SIDE < SIDE / 2 ? 0 : (shown ^ 0x7f800000) >>> 0)), formula);
+      }
+    } finally {
+      session.dispose();
+    }
+  }
+});
