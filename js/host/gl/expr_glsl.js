@@ -151,23 +151,30 @@ Lane compare(Lane a,Lane b,bool gt) { return Lane(float(!a.nan&&!b.nan&&(gt?a.x>
 Lane choose(Lane a,Lane b,Lane c) { Lane r=b; if(zero(a)) r=c; r.ok=r.ok&&a.ok; return r; }
 Lane coalesce(Lane a,Lane b) { if(a.ok) return a; return b; }
 uint packedWord(Lane a) { return a.ok && !a.nan && mag(a.x)<0x7f800000u ? floatBitsToUint(a.x)^0x7f800000u : 0u; }`;
+  // Two 64-byte register arrays, not one Lane[16]. Apple's OpenGL driver (Firefox 159 on macOS)
+  // discards every fragment of a program that discards after dynamically indexing a local
+  // array of more than 128 bytes, even when no discard condition holds.
   if (!segments) return common + `
 uvec3 interpret(int base) {
-  Lane regs[16];
-  for (int j=0;j<16;j++) regs[j]=missing();
+  float regX[16];
+  uint regFlags[16]; // 1: ok, 2: nan
+  for (int j=0;j<16;j++) { regX[j]=0.; regFlags[j]=0u; }
+  #define REG(i) Lane(regX[i],(regFlags[i]&1u)!=0u,(regFlags[i]&2u)!=0u)
   int count=int(word(base)), p=base+4+((count+3)&~3);
   for (int i=0;i<count;i++) {
     uint w=word(base+4+i);
-    Lane a=regs[(w>>12)&15u], b=regs[(w>>16)&15u], c=regs[(w>>20)&15u], r;
+    uint dst=(w>>8)&15u;
+    Lane a=REG((w>>12)&15u), b=REG((w>>16)&15u), c=REG((w>>20)&15u), r;
     switch (int(w&255u)) {
       ${operations.map((expr,i)=>`case ${i}: r=${expr}; ${paramCount[i] ? "p+="+paramCount[i]+";" : ""} break;`).join("\n")}
       default: r=missing(); break;
     }
-    regs[(w>>8)&15u]=r;
+    regX[dst]=r.x;
+    regFlags[dst]=uint(r.ok)|(uint(r.nan)<<1);
   }
   uint indices=word(base+1);
   uvec3 values=uvec3(0);
-  for(int j=0;j<int(word(base+2));j++) values[j]=packedWord(regs[(indices>>(8*j))&255u]);
+  for(int j=0;j<int(word(base+2));j++) values[j]=packedWord(REG((indices>>(8*j))&255u));
   return values;
 }
 uvec3 evaluate() {
