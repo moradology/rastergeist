@@ -1345,6 +1345,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.layer.onRemove(h.map, h.gl);
     const errors = [];
     h.layer.on("error", (e) => errors.push(e));
+    h.map.layers = ["background", "labels"];
     h.map.addLayer = () => { throw new Error("style gone"); };
     h.gl.restoreContext();
     h.map.fire("webglcontextrestored");

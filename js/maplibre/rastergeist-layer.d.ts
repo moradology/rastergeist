@@ -156,7 +156,12 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   maxWorldCopies?: number;
   /** Horizon clamp for pitched views, in multiples of the near footprint radius (default 6). */
   maxPitchExtent?: number;
-  /** Re-add the layer after MapLibre v5 removes it on WebGL context loss (default true). */
+  /**
+   * Re-add the layer after MapLibre v5 removes it on WebGL context loss (default true), below the
+   * nearest layer formerly above it that the restored style holds. Not if another layer has taken its
+   * id by then. v5 has no style to call `removeLayer` on until the restore; `layer.onRemove(map, gl)`,
+   * `map.remove()` and closing the layer's `requests` cancel the re-add.
+   */
   restoreOnContextLoss?: boolean;
   /**
    * Use the GPU virtual page pool (Manifest v4): the layer's view lives in one

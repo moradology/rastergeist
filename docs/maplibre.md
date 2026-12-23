@@ -51,7 +51,9 @@ How it fits together:
 - **Planner bounds** come from unprojecting the screen corners and edges onto the ground (horizon-clamped for steep
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which
-  removes custom layers on loss, it re-adds itself at the same position once the restored style is loaded.
+  removes custom layers on loss, it re-adds itself once the restored style is loaded, below the nearest layer formerly
+  above it that is back, so adjacent Rastergeist layers keep their order. It stays removed if another layer has taken
+  its id, or after `map.remove()`, `layer.onRemove(map, gl)` or closing its request context.
 - **Teardown.** `map.removeLayer()`, `map.remove()` and a `setStyle(…, { diff: false })` whose style loads without the
   layer, or meets a map `error` event before it has loaded, all terminate its worker and release its GPU memory. Adding
   the same instance back from a `style.load` listener keeps its worker and resident tiles. MapLibre fires no event for
