@@ -134,6 +134,7 @@ export class RastergeistLayer {
     this._broker = null;
     this._workerGen = 0;
     this._scopeClosed = false;
+    this._cancelReAdd = null; // set while a context-restore re-add is pending
     if (o.requests !== undefined && o.requests !== null) {
       if (!isRequestContext(o.requests)) throw new TypeError("`requests` must come from createRequestContext()");
       o.requests.assertOpen();
@@ -303,6 +304,7 @@ export class RastergeistLayer {
       this.onRemove(this.map, this._gl);
       if (this.map) throw taken(); // by a listener of that removal
     }
+    this._cancelReAdd?.();
     this._resetRuntime();
     this._transition("starting");
     this.map = map;
@@ -381,6 +383,7 @@ export class RastergeistLayer {
   }
 
   onRemove(map, gl) {
+    this._cancelReAdd?.();
     if (this._cursor) {
       const a=this._cursor;
       a.x.rg_engine_free(a.handle);
@@ -389,7 +392,7 @@ export class RastergeistLayer {
       this._cursor=this._cursorModule=null;
     }
     const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
-    const beforeId = lost && this._restoreOnContextLoss ? this._layerAbove(map) : undefined;
+    const above = lost && this._restoreOnContextLoss ? this._layersAbove(map) : undefined;
     clearTimeout(this._planTimer);
     for (const [type, fn] of this._mapHandlers) map?.off?.(type, fn);
     this._mapHandlers = [];
@@ -405,7 +408,7 @@ export class RastergeistLayer {
     // MapLibre v5 destroys the style on context loss (calling onRemove while the style still lists
     // the layer) and cannot restore custom layers itself. Re-add this layer once the restored style
     // is ready. `removeLayer` and `map.remove()` take the layer out of the style first: no re-add.
-    if (lost && beforeId !== undefined && map?.once) this._scheduleReAdd(map, beforeId);
+    if (above && map?.once) this._scheduleReAdd(map, above);
   }
 
   // ------------------------------------------------------------------ runtime controls
@@ -866,35 +869,48 @@ export class RastergeistLayer {
     this._disposeGpu();
   }
 
-  _scheduleReAdd(map, beforeId) {
-    const closed = () => this._scopeClosed || Boolean(this._requests?.closed);
+  /** `above`: ids of the layers that were above this one, nearest first. */
+  _scheduleReAdd(map, above) {
+    let awaited = "webglcontextrestored";
     const readd = () => {
-      if (this.map || closed()) return;
-      const tryAdd = () => {
-        if (this.map || closed()) return;
-        if (map.isStyleLoaded && !map.isStyleLoaded()) {
-          map.once("styledata", tryAdd);
-          return;
-        }
-        try {
-          map.addLayer(this, beforeId && map.getLayer?.(beforeId) ? beforeId : undefined);
-          this._t.contextRestores++;
-          this._analyticsFails = 0;
-        } catch (error) {
-          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error, fatal: true });
-        }
-      };
-      tryAdd();
+      if (this._cancelReAdd !== cancel) return; // cancelled by an earlier listener of this very event
+      // The restore reloads the style JSON, which is all `addLayer` needs. `isStyleLoaded()` stays
+      // false until every source's tiles are in, and no `styledata` announces that.
+      if (awaited !== "style.load" && map.isStyleLoaded && !map.isStyleLoaded()) {
+        map.once(awaited = "style.load", readd);
+        return;
+      }
+      cancel();
+      if (this._scopeClosed || this._requests?.closed) return;
+      try {
+        if (map.getLayer?.(this.id)) return; // the app put another layer in its place
+        // Other custom layers may not be back yet: go below the nearest layer that is. Each one that
+        // re-adds itself this way ends up in its old position, whichever comes first.
+        const t = this._t; // onAdd() replaces it
+        map.addLayer(this, above.find((id) => map.getLayer?.(id)));
+        if (this._t === t) throw new Error("the map refused the layer"); // it fires "error" and returns
+        if (this._failed) return; // reported by onAdd(), and perhaps removed by the app since
+        this._t.contextRestores++;
+        this._analyticsFails = 0;
+      } catch (error) {
+        this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error, fatal: true });
+      }
     };
-    map.once("webglcontextrestored", readd);
+    const cancel = this._cancelReAdd = () => {
+      map.off?.(awaited, readd);
+      map.off?.("remove", cancel);
+      this._cancelReAdd = null;
+    };
+    map.once(awaited, readd);
+    map.once("remove", cancel);
   }
 
-  /** Id of the layer above this one (null: none), or undefined when the map's style no longer lists this one. */
-  _layerAbove(map) {
+  /** Ids of the layers above this one, nearest first, or undefined when the map's style no longer lists this one. */
+  _layersAbove(map) {
     try {
       const order = map.getLayersOrder?.() ?? map.style?._order ?? map.getStyle?.()?.layers?.map((l) => l.id) ?? [];
       const i = order.indexOf(this.id);
-      return i >= 0 ? order[i + 1] ?? null : undefined;
+      return i >= 0 ? order.slice(i + 1) : undefined;
     } catch {
       return undefined; // no style: the map was removed
     }

@@ -1,4 +1,4 @@
-// RastergeistLayer across MapLibre's style lifecycle: map.remove() and style rebuilds.
+// RastergeistLayer across MapLibre's style lifecycle: map.remove(), style rebuilds and context loss.
 // `FakeMap` follows the event order of MapLibre 4.7 and 5.24.
 // Run: node --test js/tests/style_lifecycle.test.mjs
 
@@ -222,5 +222,160 @@ describe("map.remove() and styles replaced without a diff, which skip onRemove",
     assert.equal(live(h), 1);
     assert.ok(h.layer.map === h.map);
     assert.throws(() => h.layer.onAdd(new FakeMap(), h.map.gl), /already added to a map/);
+  });
+});
+
+describe("MapLibre v5 context loss: the style is destroyed, then reloaded from JSON", () => {
+  test("the layer returns on style.load, below the labels, while the sources are still loading", (t) => {
+    const h = setup(t);
+    h.map.loseContext();
+    assert.equal(live(h), 0);
+    h.map.restoreContext();
+    assert.equal(live(h), 0, "the style JSON is not loaded yet");
+    h.map.loadStyle();
+    assert.equal(h.map.isStyleLoaded(), false);
+    assert.deepEqual(h.map.layers, ["background", "cog", "labels"]);
+    assert.equal(live(h), 1);
+    assert.equal(h.layer.getTelemetry().contextRestores, 1);
+    h.map.loadSources();
+    h.map.fire("styledata");
+    assert.equal(h.workers.length, 2, "added once");
+    // The same holds for the next loss.
+    h.map.loseContext();
+    h.map.restoreContext();
+    h.map.loadStyle();
+    assert.deepEqual(h.map.layers, ["background", "cog", "labels"]);
+    assert.equal(h.workers.length, 3);
+  });
+
+  for (const how of ["on", "once"]) {
+    test(`an app that re-adds the layer from ${how}("style.load") gets no second add, and its removal is final`, (t) => {
+      const h = setup(t);
+      const errors = [];
+      h.map.on("error", (e) => errors.push(e));
+      h.layer.on("error", (e) => errors.push(e));
+      h.map[how]("style.load", () => { if (!h.map.getLayer("cog")) h.map.addLayer(h.layer, "labels"); });
+      h.map.loseContext();
+      h.map.restoreContext();
+      h.map.loadStyle();
+      assert.deepEqual(h.map.layers, ["background", "cog", "labels"]);
+      assert.equal(h.workers.length, 2);
+      h.map.removeLayer("cog");
+      h.map.loadSources();
+      h.map.fire("styledata");
+      assert.deepEqual(h.map.layers, BASEMAP, "nothing brings the removed layer back");
+      assert.equal(live(h), 0);
+      assert.equal(errors.length, 0);
+    });
+  }
+
+  test("another layer under the same id, another map, or onRemove() cancels the pending re-add", (t) => {
+    const replaced = setup(t);
+    const other = replaced.create();
+    replaced.map.on("style.load", () => replaced.map.addLayer(other, "labels"));
+    const errors = [];
+    replaced.map.on("error", (e) => errors.push(e));
+    const moved = setup(t), next = new FakeMap();
+    next.gl = new MockWebGL2({});
+    const cancelled = setup(t);
+    for (const h of [replaced, moved, cancelled]) h.map.loseContext();
+    next.addLayer(moved.layer);
+    next.removeLayer("cog");
+    cancelled.layer.onRemove(cancelled.map, cancelled.map.gl);
+    for (const h of [replaced, moved, cancelled]) {
+      h.map.restoreContext();
+      h.map.loadStyle();
+      h.map.loadSources();
+      assert.ok(h.layer.map === null);
+    }
+    assert.deepEqual(replaced.map.layers, ["background", "cog", "labels"]);
+    assert.equal(live(replaced), 1);
+    assert.equal(errors.length, 0);
+    for (const h of [moved, cancelled]) {
+      assert.deepEqual(h.map.layers, BASEMAP);
+      assert.equal(live(h), 0);
+      assert.equal(h.map.listenerCount(), 0);
+    }
+  });
+
+  for (const first of ["cog", "top"]) {
+    test(`adjacent custom layers keep their order when "${first}" returns first`, (t) => {
+      const map = new FakeMap();
+      map.gl = new MockWebGL2({});
+      map.layers = [...BASEMAP];
+      const make = (id) => new RastergeistLayer({ id, url: "https://example.test/dem.tif", workerFactory: (url) => new FakeWorker(url) });
+      const cog = make("cog"), top = make("top");
+      // MapLibre removes, and so restores, layers in the order they were added.
+      if (first === "cog") { map.addLayer(cog, "labels"); map.addLayer(top, "labels"); }
+      else { map.addLayer(top, "labels"); map.addLayer(cog, "top"); }
+      const order = ["background", "cog", "top", "labels"];
+      assert.deepEqual(map.layers, order);
+      for (let loss = 0; loss < 2; loss++) {
+        map.loseContext();
+        map.restoreContext();
+        map.loadStyle();
+        assert.deepEqual(map.layers, order);
+      }
+      map.remove();
+      assert.equal(map.listenerCount(), 0);
+    });
+  }
+
+  test("map.remove() before the restore, or before the restored style loads, leaves no listener", (t) => {
+    for (const restored of [false, true]) {
+      const h = setup(t);
+      h.map.loseContext();
+      if (restored) h.map.restoreContext();
+      h.map.remove();
+      assert.equal(h.map.listenerCount(), 0, "the dead map is not held by a pending re-add");
+      assert.ok(h.layer.map === null);
+    }
+  });
+
+  test("an ordinary layer that has taken the id, or a refused add, is not counted as a restore", (t) => {
+    const taken = setup(t), refused = setup(t), mapErrors = [], layerErrors = [];
+    taken.map.on("error", (e) => mapErrors.push(e));
+    taken.map.on("style.load", () => taken.map.layers.push("cog"));
+    refused.map.on("error", () => {});
+    refused.layer.on("error", (e) => layerErrors.push(e));
+    refused.map.on("style.load", () => {
+      refused.map.addLayer = () => refused.map.fire("error", { error: new Error("invalid layer") });
+    });
+    for (const h of [taken, refused]) {
+      h.map.loseContext();
+      h.map.restoreContext();
+      h.map.loadStyle();
+      assert.ok(h.layer.map === null);
+      assert.equal(live(h), 0);
+      assert.equal(h.layer.getTelemetry().contextRestores, 0);
+    }
+    assert.equal(mapErrors.length, 0, "no duplicate id is attempted");
+    assert.deepEqual(layerErrors.map((e) => [e.fatal, e.message]),
+      [[true, "Re-adding after context restore failed: the map refused the layer"]]);
+  });
+
+  test("a re-add that fails its self-test reports that error alone, also when the app then removes the layer", (t) => {
+    const h = setup(t), errors = [];
+    h.layer.on("error", (e) => { errors.push(e.message); h.map.removeLayer("cog"); });
+    h.map.loseContext();
+    h.layer._probe = () => { throw new Error("no driver"); };
+    h.map.restoreContext();
+    h.map.loadStyle();
+    assert.deepEqual(errors, ["no driver"]);
+    assert.deepEqual(h.map.layers, BASEMAP);
+    assert.equal(h.layer.getTelemetry().contextRestores, 0);
+    assert.equal(h.map.listenerCount(), 0);
+  });
+
+  test("MapLibre v4: a layer removed while the context is lost stays removed", (t) => {
+    const h = setup(t);
+    h.map.gl.loseContext();
+    h.map.fire("webglcontextlost"); // v4 keeps the style
+    h.map.removeLayer("cog");
+    h.map.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    h.map.fire("styledata");
+    assert.deepEqual(h.map.layers, BASEMAP);
+    assert.equal(live(h), 0);
   });
 });
