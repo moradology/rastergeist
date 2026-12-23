@@ -583,6 +583,11 @@ export declare function normalizeMosaic(
   limit?: number,
 ): { inputs: SourceInput[]; id?: string; datetime?: string; bounds3857?: Bounds3857 }[];
 
+/**
+ * How a stack of scenes reduces to one value per pixel. Reductions read stored samples: nodata
+ * and internal masks exclude a sample, but a TIFF alpha band does not, so transparent pixels
+ * still contribute to every operation, including `"count"`. Give such scenes a nodata value.
+ */
 export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
   { op: "percentile"; q: number } |
   { op: "best"; key: string; env?: FormulaEnv; maximize?: boolean };
@@ -636,6 +641,7 @@ export interface RenderOptions extends StyleOptions {
    * Use false to force native, true or limits to force bounded batches.
    * The default limits are 48 MiB of scratch and 16 scenes per batch. */
   overview?: boolean | { scratchCap?: number; maxBatchScenes?: number };
+  /** Reduce the mosaic per pixel. Ignores source alpha, see {@link CompositeSpec}. */
   composite?: CompositeSpec;
   /** Target coordinate grid (`"mercator"` default, or `"pixel"` for PixelGrid2D). */
   targetGrid?: TargetGrid;
