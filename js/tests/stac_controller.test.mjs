@@ -1023,3 +1023,303 @@ test("fill mode checks a short western page using the active asset band", async 
   assert.equal(h.controller.build().footprintCoverage, 1);
   assert.equal(h.catalog.isCovered(VIEW_A, h.controller.stacQuery()), true);
 });
+
+describe("filter.dateRange is searched, not only applied to the cache", () => {
+  /** A STAC API over `count` monthly scenes, newest first, honouring datetime and limit. */
+  function archive() {
+    const months = (from, count, cloud) => Array.from({ length: count }, (_, i) => {
+      const item = makeItem(`${from}-${i}`, ITEM_A.bbox, cloud);
+      item.properties.datetime = new Date(Date.UTC(from, i, 15, 18)).toISOString();
+      return item;
+    });
+    const all = [...months(2021, 12, 5), ...months(2024, 36, 5)].reverse();
+    const bodies = [];
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      const [from, to] = (body.datetime ?? "../..").split("/").map((s, i) => (s === ".." ? [-Infinity, Infinity][i] : Date.parse(s)));
+      const hits = all.filter((f) => { const t = Date.parse(f.properties.datetime); return t >= from && t <= to; });
+      return { ok: true, status: 200, statusText: "OK",
+        json: async () => ({ features: hits.slice(0, body.limit), numberMatched: hits.length }) };
+    };
+    return { bodies, fetchImpl };
+  }
+  const setup = (dateRange, options = {}) => {
+    const api = archive();
+    const h = harness({ catalog: new LazyStacCatalog({ fetchImpl: api.fetchImpl, limit: 10, maxGapRequests: 0, ...options }) });
+    h.state.filter = { maxCloudCover: 25, dedupeByGridCode: false, dateRange };
+    return { ...h, bodies: api.bodies };
+  };
+
+  for (const fillViewport of [false, true]) {
+    test(`a range older than the first page is found and covered (fillViewport: ${fillViewport})`, async () => {
+      const h = setup({ start: "2021-06-01T00:00:00Z", end: "2021-08-01T00:00:00Z" });
+      h.state.filter.fillViewport = fillViewport;
+      await h.controller.refresh();
+      assert.equal(h.bodies[0].datetime, "2021-06-01T00:00:00.000Z/2021-08-01T00:00:00.000Z");
+      assert.deepEqual(h.renders.at(-1).ids.sort(), ["2021-5", "2021-6"]);
+      assert.equal(h.renders.at(-1).phase, "final");
+      const posts = h.bodies.length;
+      await h.controller.refresh();
+      assert.equal(h.bodies.length, posts, "the same range is covered");
+      h.state.filter.dateRange = { start: "2021-01-01T00:00:00Z", end: "2021-03-01T00:00:00Z" };
+      assert.equal(h.catalog.isCovered(VIEW_A, h.controller.stacQuery()), false, "another range is not");
+      await h.controller.refresh();
+      assert.deepEqual(h.renders.at(-1).ids.sort(), ["2021-0", "2021-1"]);
+    });
+  }
+
+  test("open, unparseable, inverted and out-of-calendar ends give a valid RFC 3339 interval or none", () => {
+    const h = setup();
+    const sent = (dateRange) => { h.state.filter.dateRange = dateRange; return h.controller.stacQuery().datetime; };
+    assert.equal(sent({ start: "2021-06-01" }), "2021-06-01T00:00:00.000Z/..");
+    assert.equal(sent({ end: new Date("2021-06-01T00:00:00Z") }), "../2021-06-01T00:00:00.000Z");
+    assert.equal(sent({ start: "2021-06-01T02:00:00+02:00", end: "2021-06-30" }), "2021-06-01T00:00:00.000Z/2021-07-01T00:00:00.000Z");
+    assert.equal(sent({ start: "2021-06-01T10:00:00Z", end: "2021-06-01T10:20:30Z" }), "2021-06-01T10:00:00.000Z/2021-06-01T10:21:00.000Z");
+    assert.equal(sent({ start: "soon", end: "2021-06-01T00:00:00Z" }), "../2021-06-01T00:00:00.000Z");
+    assert.equal(sent({ start: new Date(-8.64e15), end: "2021-06-01T00:00:00Z" }), "../2021-06-01T00:00:00.000Z");
+    for (const none of [undefined, {}, { start: "soon" }, { start: new Date(-8.64e15), end: new Date(8.64e15) },
+      { start: "2021-06-02", end: "2021-06-01" }]) {
+      assert.equal("datetime" in (sent(none), h.controller.stacQuery()), false);
+    }
+  });
+
+  test("the range narrows the catalog's own datetime and never widens it", async () => {
+    const h = setup({ start: "2021-10-01T00:00:00Z" }, { datetime: "2021-01-01T00:00:00Z/2021-12-31T00:00:00Z" });
+    assert.equal(h.controller.stacQuery().datetime, "2021-10-01T00:00:00.000Z/2021-12-31T00:00:00.000Z");
+    await h.controller.refresh();
+    assert.deepEqual(h.renders.at(-1).ids.sort(), ["2021-10", "2021-11", "2021-9"]);
+    for (const dateRange of [{ start: "2020-01-01" }, { start: "2024-01-01" }]) { // wider, disjoint
+      h.state.filter.dateRange = dateRange;
+      assert.equal(h.controller.stacQuery().datetime, undefined, "the catalog's datetime applies as given");
+    }
+    await h.controller.refresh();
+    assert.equal(h.bodies.at(-1).datetime, "2021-01-01T00:00:00Z/2021-12-31T00:00:00Z");
+    assert.deepEqual(h.renders.at(-1).ids, []);
+  });
+
+  test("a complete search or seed answers a narrower range without a request, and no wider one", async () => {
+    const h = setup(undefined, { limit: 100 });
+    await h.controller.refresh();
+    assert.equal(h.bodies.length, 1);
+    h.state.filter.dateRange = { start: "2021-06-01T00:00:00Z", end: "2021-08-01T00:00:00Z" };
+    await h.controller.refresh();
+    assert.equal(h.bodies.length, 1, "the undated search returned every scene");
+    assert.equal(h.infos.at(-1).phase, "final");
+    assert.deepEqual(h.renders.at(-1).ids.sort(), ["2021-5", "2021-6"]);
+
+    const { catalog } = harness();
+    const year = "2024-01-01T00:00:00Z/2025-01-01T00:00:00Z";
+    const covered = (datetime) => catalog.isCovered(VIEW_A, { maxCloudCover: 25, datetime });
+    catalog.addItems([], VIEW_A, { maxCloudCover: 25, datetime: year });
+    for (const inside of [year, "2024-01-01T00:00:00Z", "2024-03-01T00:00:00Z/2024-04-01T00:00:00Z"]) {
+      assert.equal(covered(inside), true, inside);
+    }
+    for (const outside of [undefined, "../2024-04-01T00:00:00Z", "2024-03-01T00:00:00Z/..", "2024-12-01T00:00:00Z/2025-02-01T00:00:00Z", "soon"]) {
+      assert.equal(covered(outside), false, outside);
+    }
+  });
+
+  /** A newest-first STAC API over full-view scenes at `times` (or `[time, bbox]`), one per page. */
+  function onePerPage(times, dateRange, options = {}) {
+    const all = times.map((entry) => {
+      const [datetime, bbox = ITEM_A.bbox] = [entry].flat();
+      const item = makeItem(datetime.slice(8, 16), bbox);
+      item.properties.datetime = datetime;
+      return item;
+    });
+    const bodies = [];
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      const [from, to] = (body.datetime ?? "../..").split("/").map((s, i) => (s === ".." ? [-Infinity, Infinity][i] : Date.parse(s)));
+      const hits = all.filter((f) => { const t = Date.parse(f.properties.datetime); return t >= from && t <= to; });
+      return { ok: true, status: 200, statusText: "OK",
+        json: async () => ({ features: hits.slice(0, 1), numberMatched: hits.length }) };
+    };
+    const h = harness({ catalog: new LazyStacCatalog({ fetchImpl, limit: 1, maxGapRequests: 3, ...options }) });
+    h.state.filter = { maxCloudCover: 25, dedupeByGridCode: false, fillViewport: true, dateRange };
+    return { ...h, bodies, covered: () => h.catalog.isCovered(VIEW_A, h.controller.stacQuery()) };
+  }
+
+  for (const options of [{}, { maxGapRequests: 1 }, { maxGapRequests: 0 }, { datetime: "2026-09-01T00:00:00Z/2026-10-01T00:00:00Z" }]) {
+    test(`a scene just outside the exact range cannot stand in for one inside it: ${JSON.stringify(options)}`, async () => {
+      const h = onePerPage(["2026-10-01T00:00:00Z", "2026-09-30T22:30:00Z"], { start: "2026-09-01", end: "2026-09-30" }, options);
+      await h.controller.refresh();
+      assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 1, ids: ["30T22:30"] });
+      assert.equal(h.bodies.length, 2, "the widened search, then the exact one");
+      assert.equal(h.covered(), options.maxGapRequests !== 0, "without follow-ups a truncated page is never coverage");
+    });
+  }
+
+  test("a page searched again with exact bounds counts once against maxItems", async () => {
+    const [w, s, e, n] = ITEM_A.bbox;
+    const scene = (id, datetime, bbox) => ({ ...makeItem(id, bbox), properties: { datetime, "eo:cloud_cover": 5 } });
+    const scenes = [scene("late", "2026-10-01T00:00:00Z", [w, s, -120.1, n]),
+      ...Array.from({ length: 20 }, (_, i) => scene(`w${i}`, `2026-09-20T10:${59 - i}:00Z`, [w, s, -120.1, n]))];
+    const pages = [scenes.slice(0, 20), scenes.slice(1), [scene("east", "2026-09-05T00:00:00Z", [-120.1, s, e, n])]];
+    const catalog = new LazyStacCatalog({ limit: 20, maxItems: 40, maxGapRequests: 1,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ features: structuredClone(pages.shift()), numberMatched: 30 }) }) });
+    const { controller, state } = harness({ catalog });
+    state.filter = { maxCloudCover: 25, fillViewport: true, dateRange: { start: "2026-09-01", end: "2026-09-30" } };
+    await controller.refresh();
+    assert.equal(pages.length, 0, "the eastern hole still gets its follow-up");
+    assert.equal(controller.build().footprintCoverage, 1);
+  });
+
+  test("coverage found for one exact range answers another in the same hour only where it holds", async () => {
+    const [w, s, , n] = ITEM_A.bbox;
+    const h = onePerPage(["2026-09-10T10:55:00Z", "2026-09-10T10:40:00Z", ["2026-09-10T10:10:00Z", [w, s, -120.1, n]]],
+      { start: "2026-09-01", end: "2026-09-10T10:20:00Z" });
+    const shown = async (end) => {
+      h.state.filter.dateRange = { start: "2026-09-01", end };
+      await h.controller.refresh();
+      assert.equal(h.covered(), true, end);
+      return h.renders.at(-1).ids.sort();
+    };
+    assert.deepEqual(await shown("2026-09-10T10:20:00Z"), ["10T10:10"]);
+    const posts = h.bodies.length;
+    assert.deepEqual(await shown("2026-09-10T10:20:00Z"), ["10T10:10"]);
+    assert.equal(h.bodies.length, posts, "the same range is covered");
+    h.state.filter.dateRange = { start: "2026-09-01", end: "2026-09-10T10:50:00Z" };
+    assert.equal(h.covered(), false, "10:40 was never looked for");
+    assert.ok((await shown("2026-09-10T10:50:00Z")).includes("10T10:40"));
+    h.state.filter.dateRange = { start: "2026-09-01", end: "2026-09-10T10:20:00Z" };
+    assert.equal(h.covered(), false, "10:40 filled the view and is now outside");
+    assert.deepEqual(await shown("2026-09-10T10:20:00Z"), ["10T10:10"]);
+  });
+
+  test("joining a search made for another exact range still finds this one's scenes", async () => {
+    const h = onePerPage(["2026-09-10T10:55:00Z", "2026-09-10T10:40:00Z", "2026-09-10T10:10:00Z"]);
+    const query = (end) => ({ datetime: "2026-09-01T00:00:00Z/2026-09-10T11:00:00Z", dateRange: { end } });
+    const [late, early] = [query("2026-09-10T11:00:00Z"), query("2026-09-10T10:20:00Z")];
+    const [, joined] = await Promise.all([late, early].map((q) => h.catalog.ensureCoverage(VIEW_A, q)));
+    assert.equal(joined.shared, true);
+    assert.deepEqual(h.catalog.visibleItems(VIEW_A, early).map((i) => i.id), ["10T10:10"]);
+    assert.equal(h.catalog.isCovered(VIEW_A, early), true);
+  });
+
+  test("a truncated page of a range that follows the clock is searched once", async () => {
+    for (const maxGapRequests of [3, 0]) {
+      const h = onePerPage(["2026-12-15T10:00:00Z", "2026-12-10T10:00:00Z"], undefined, { maxGapRequests });
+      let now = Date.parse("2026-12-20T10:15:00.123Z");
+      h.controller.getFilter = () => ({ ...h.state.filter, fillViewport: maxGapRequests > 0,
+        dateRange: { start: new Date((now += 1234) - 30 * 86400000), end: new Date(now) } });
+      await h.controller.refresh();
+      assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 1, ids: ["15T10:00"] });
+      assert.equal(h.bodies.length, 1);
+      assert.equal(h.covered(), maxGapRequests > 0);
+    }
+  });
+
+  test("ends that differ below the millisecond are never taken for equal", () => {
+    const covers = (outer, inner) => {
+      const { catalog } = harness();
+      catalog.addItems([], VIEW_A, { datetime: outer });
+      return catalog.isCovered(VIEW_A, { datetime: inner });
+    };
+    const day = "2026-09-01T00:00:00";
+    assert.equal(covers(`${day}.0001Z`, `${day}.0009Z`), false);
+    assert.equal(covers(`${day}.0005Z/..`, `${day}.0001Z/..`), false);
+    assert.equal(covers(`../${day}.0001Z`, `../${day}.0005Z`), false);
+    assert.equal(covers(`../${day}Z`, `../${day}.0005Z`), false);
+    assert.equal(covers(`${day}Z/..`, `${day}.0005Z/..`), true);
+    assert.equal(covers(`../${day}.0005Z`, `../${day}Z`), true);
+    assert.equal(covers(`${day}.0005Z/..`, `${day}.0005Z/2026-09-02T00:00:00Z`), true);
+    // Narrowing a catalog's own datetime keeps the ends it does not move.
+    const h = harness({ catalog: new LazyStacCatalog({ datetime: `${day}.0005Z/2026-10-01T00:00:00.0009Z` }) });
+    const sent = (dateRange) => { h.state.filter.dateRange = dateRange; return h.controller.stacQuery().datetime; };
+    assert.equal(sent({ end: "2026-09-10T00:00:00Z" }), `${day}.0005Z/2026-09-10T00:00:00.000Z`);
+    assert.equal(sent({ start: "2026-09-10T00:00:00Z" }), "2026-09-10T00:00:00.000Z/2026-10-01T00:00:00.0009Z");
+  });
+
+  for (const maxGapRequests of [3, 0]) {
+    test(`an exact range edited during its search is judged by the scenes found (maxGapRequests: ${maxGapRequests})`, async () => {
+      const edit = async (times, end, edited) => {
+        const [w, s, , n] = ITEM_A.bbox; // 10:10 covers only the west
+        const h = onePerPage(times.map((t) => [`2026-09-10T${t}:00Z`, ...(t === "10:10" ? [[w, s, -120.1, n]] : [])]), { start: "2026-09-01", end: `2026-09-10T${end}:00Z` }, { maxGapRequests });
+        const pending = h.controller.refresh();
+        h.state.filter.dateRange = { start: "2026-09-01", end: `2026-09-10T${edited}:00Z` };
+        const { drifted } = await pending;
+        return { h, drifted, last: h.renders.at(-1) };
+      };
+      // Narrowed past the scene found, then widened past the end the search had been cut back to.
+      for (const [end, edited, found] of [["10:50", "10:20", "10:10"], ["10:20", "10:50", "10:40"]]) {
+        const { h, drifted, last } = await edit(["10:55", "10:40", "10:10"], end, edited);
+        assert.deepEqual([drifted, last?.phase ?? "preview", h.discovery.at(-1).covered], [true, "preview", false], edited);
+        assert.equal(h.controller.fetching, 0, "an edit is reported, not searched again by itself");
+        await h.controller.refresh();
+        assert.equal(h.renders.at(-1).phase, "final");
+        assert.ok(h.renders.at(-1).ids.includes(`10T${found}`));
+      }
+      const { drifted, last } = await edit(["10:40", "10:10"], "10:50", "10:45");
+      assert.deepEqual([drifted, last], [undefined, { phase: "final", seq: 1, ids: ["10T10:40"] }], "the answer still holds");
+    });
+  }
+
+  for (const maxGapRequests of [3, 0]) for (const kind of ["string", "Date", "accessor"]) {
+    test(`an exact range edited in place during its search is judged the same (maxGapRequests: ${maxGapRequests}, ${kind})`, async () => {
+      const at = (time) => `2026-09-10T${time}:00Z`;
+      for (const [end, edited] of [["10:50", "10:20"], ["10:20", "10:50"]]) {
+        const [w, s, , n] = ITEM_A.bbox;
+        const h = onePerPage([at("10:55"), at("10:40"), [at("10:10"), [w, s, -120.1, n]]],
+          { start: "2026-09-01", end: kind === "Date" ? new Date(at(end)) : at(end) }, { maxGapRequests });
+        if (kind === "accessor") { // as in a class instance, which has no `end` of its own
+          let time = at(end);
+          h.state.filter.dateRange = Object.create({ start: "2026-09-01", get end() { return time; }, set end(t) { time = t; } });
+        }
+        const pending = h.controller.refresh();
+        const { dateRange } = h.state.filter;
+        if (kind === "Date") dateRange.end.setTime(Date.parse(at(edited)));
+        else dateRange.end = at(edited);
+        assert.equal((await pending).drifted, true, edited);
+        assert.equal(h.renders.at(-1)?.phase ?? "preview", "preview");
+        assert.equal(h.discovery.at(-1).covered, false);
+      }
+    });
+  }
+
+  test("a failed follow-up holds back no search for another exact range", async () => {
+    const [w, s, , n] = ITEM_A.bbox;
+    const h = onePerPage([["2026-09-10T10:40:00Z", [w, s, -120.1, n]], "2026-09-10T10:10:00Z"], { end: "2026-09-10T10:50:00Z" });
+    const { backend } = h.catalog;
+    const search = backend.search;
+    backend.search = (req, opts) => (req.intersects ? Promise.reject(new Error("offline")) : search.call(backend, req, opts));
+    assert.equal((await h.controller.refresh()).partial, true);
+    assert.equal(h.covered(), true, "held back for its own range");
+    backend.search = search;
+    h.state.filter.dateRange = { end: "2026-09-10T10:20:00Z" };
+    assert.equal(h.covered(), false);
+    await h.controller.refresh();
+    assert.deepEqual(h.renders.at(-1).ids, ["10T10:10"]);
+  });
+
+  test("a failed follow-up beside a cached page holds back no search for another exact range", async () => {
+    const h = onePerPage(["2026-09-10T10:40:00Z", "2026-09-10T10:33:00Z"], { end: "2026-09-10T10:50:00Z" });
+    await h.controller.refresh();
+    const { backend } = h.catalog;
+    const search = backend.search;
+    backend.search = () => Promise.reject(new Error("offline"));
+    h.state.filter.dateRange = { end: "2026-09-10T10:30:00Z" };
+    assert.equal((await h.controller.refresh()).partial, true);
+    assert.equal(h.covered(), true, "held back for its own range");
+    backend.search = search;
+    h.state.filter.dateRange = { end: "2026-09-10T10:35:00Z" };
+    assert.equal(h.covered(), false);
+    await h.controller.refresh();
+    assert.deepEqual(h.renders.at(-1).ids, ["10T10:33"]);
+  });
+
+  test("a range that follows the clock settles, and stays covered within the hour", async () => {
+    const h = setup();
+    let now = Date.parse("2026-12-20T10:15:00.123Z");
+    h.controller.getFilter = () => ({ maxCloudCover: 25, dedupeByGridCode: false,
+      dateRange: { start: new Date((now += 1234) - 90 * 86400000), end: new Date(now) } });
+    await h.controller.refresh();
+    assert.equal(h.bodies[0].datetime, "2026-09-21T10:00:00.000Z/2026-12-20T11:00:00.000Z");
+    assert.deepEqual(h.infos.at(-1).phase, "final");
+    assert.deepEqual(h.renders.at(-1).ids.sort(), ["2024-33", "2024-34", "2024-35"]);
+    await h.controller.refresh();
+    assert.equal(h.bodies.length, 1);
+  });
+});

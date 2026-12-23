@@ -76,6 +76,16 @@ test("filters by maxCloudCover and rejects items missing cloud metadata", () => 
   );
 });
 
+test("a date-only dateRange end includes that whole UTC day; a full timestamp stays exact", () => {
+  const items = ["2026-08-31T23:59:59Z", "2026-09-01T00:00:00Z", "2026-09-30T23:59:59.999Z", "2026-10-01T00:00:00Z"]
+    .map((datetime, i) => makeItem({ id: `i${i}`, datetime, gridCode: `G${i}` }));
+  const ids = (dateRange) => filterAndOrderStacItems(items, { dateRange }).map((i) => i.id).sort();
+  assert.deepEqual(ids({ start: "2026-09-01", end: "2026-09-30" }), ["i1", "i2"]);
+  assert.deepEqual(ids({ end: "2026-09-30" }), ["i0", "i1", "i2"]);
+  assert.deepEqual(ids({ start: "2026-09-01", end: "2026-09-30T00:00:00Z" }), ["i1"]);
+  assert.deepEqual(ids({ start: "2026-09-01", end: new Date("2026-09-30") }), ["i1"]);
+});
+
 test("filters by inclusive dateRange", () => {
   const items = [
     makeItem({ id: "too-old", datetime: "2026-08-31T23:59:59Z", gridCode: "G1" }),

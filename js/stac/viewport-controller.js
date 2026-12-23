@@ -21,6 +21,8 @@
 //   or is replaced by a cache-only refresh, and the post-search render is flagged `searched: true`,
 //   so a UI can update even when that render is deduplicated.
 
+import { dateRangeDatetime } from "./mosaic.js";
+
 /** True when `style.vmin`/`style.vmax` are finite and ordered. */
 export function isValidStyle(style) {
   return Boolean(style) && Number.isFinite(style.vmin) && Number.isFinite(style.vmax) && style.vmin < style.vmax;
@@ -97,6 +99,12 @@ function defaultSchedule(cb) {
   else setTimeout(cb, 16);
 }
 
+/** A copy of `dateRange`, whose owner may edit it (and its `Date`s) in place during a search. */
+function copyRange({ start, end }) {
+  const copy = (time) => (time instanceof Date ? new Date(time) : time);
+  return { start: copy(start), end: copy(end) };
+}
+
 const isAbort = (err) => err?.name === "AbortError";
 
 export class StacViewportController {
@@ -168,19 +176,24 @@ export class StacViewportController {
 
   /**
    * Fill mode already keys discovery by the slider value. It can use a tighter
-   * cloud floor to avoid spending the first page on ineligible scenes.
+   * cloud floor to avoid spending the first page on ineligible scenes. A `dateRange` is
+   * searched too, since a truncated page of the newest scenes need not reach it.
    */
   stacQuery() {
     const filter = this.getFilter();
+    const dateRange = filter?.dateRange ? copyRange(filter.dateRange) : undefined;
+    const datetime = dateRangeDatetime(dateRange, this.catalog.baseDatetime);
+    // The search is widened to a stable interval; coverage is still judged by the exact range.
+    const time = { ...(datetime ? { datetime } : {}), ...(dateRange ? { dateRange } : {}) };
     const cloud = Number(filter?.maxCloudCover);
     if (filter?.fillViewport && Number.isFinite(cloud)) {
       const assets = this.getAssets?.() ?? this.assets;
       const defaults = assets.length === 2 && assets[0] === "red" && assets[1] === "nir";
       return { maxCloudCover: Math.max(this.fillCloudFloor, cloud), gapCloudCover: cloud,
         ...(!defaults ? { gapAssets: assets } : {}),
-        ...(this.fillGapRequests !== undefined ? { maxGapRequests: this.fillGapRequests } : {}) };
+        ...(this.fillGapRequests !== undefined ? { maxGapRequests: this.fillGapRequests } : {}), ...time };
     }
-    return { maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0) };
+    return { maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0), ...time };
   }
 
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
@@ -215,8 +228,12 @@ export class StacViewportController {
     return built;
   }
 
-  /** Cache-search identity of the live viewport: a change means the answer no longer applies. */
-  _discoveryKey(bounds, query) {
+  /**
+   * Cache-search identity of the live viewport: a change means the answer no longer applies. The
+   * exact `dateRange` is left out, since a range that follows the clock changes on every read:
+   * the catalog judges whether the answer holds for it (`rangeHolds`).
+   */
+  _discoveryKey(bounds, { dateRange, ...query }) {
     return JSON.stringify([bounds, query]);
   }
 
@@ -311,7 +328,8 @@ export class StacViewportController {
       const liveBounds = this.getBounds();
       const liveQuery = this.stacQuery();
       const partial = result.partial === true;
-      const drifted = this._discoveryKey(liveBounds, liveQuery) !== key;
+      const drifted = this._discoveryKey(liveBounds, liveQuery) !== key ||
+        this.catalog.rangeHolds?.(liveBounds, query, liveQuery) === false;
       const built = this._build(liveBounds, effectiveOpts);
       if (drifted && !this.catalog.isCovered(liveBounds, liveQuery)) {
         // The search answered another viewport/filter: show what is cached, but do not claim
