@@ -525,8 +525,15 @@ function scheduleSample(render) {
   }, 100);
 }
 // Run `fn` on a later macrotask: never start a run (and its synchronous first pump) inside the
-// pump of the run it replaces.
-const macrotask = (fn) => setTimeout(fn, 0);
+// pump of the run it replaces, nor over a probe, drill or analysis that took over since.
+const macrotask = (fn) => setTimeout(() => {
+  if (!current.live || !current.oneShot) return fn();
+  const { onEnd } = current;
+  current.onEnd = (...end) => {
+    onEnd(...end);
+    macrotask(fn);
+  };
+}, 0);
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
 // Phase two of a render submit: the engine accepted it as `qid`. This is the only point a submit
 // un-blanks a cleared frame; one that throws first is rejected and leaves the display as it was.
@@ -3731,10 +3738,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const message = rec.message || "Engine returned failure state";
     if (nativeMode && (code === POLL.gridMismatch || code === POLL.gpuBudget)) {
       // The replacement run's first pump must not start inside this one: re-plan on a macrotask,
-      // unless the host has submitted (or cancelled) since.
+      // unless the view was planned again (or cancelled) since.
       const token = submission.token;
       macrotask(() => {
-        if (!token || submission.token?.epoch !== token.epoch || surface.name !== "active") return;
+        if (!token || submission.token?.planned !== token.planned || surface.name !== "active") return;
         try {
           fallback(msg, message, { qid: failedQid, camera: liveCamera() });
         } catch (err) {

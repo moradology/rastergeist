@@ -83,7 +83,7 @@ async function setup(t, init = {}) {
     width: 256, height: 256, sources: ["https://tiles.s3.amazonaws.com/a.tif"], irBytes: ir("b0"),
     rgbIrBytes: ["b0", "b0 * 0.5", "b0 + 1"].map(ir), arenaBytes: 1 << 24, bandRows: 16,
     vmin: 0, vmax: 255, rampKind: 0, slowMo: "off", ...extra });
-  return { g, events, of, view, send, frame, until, finish: () => { open = true; } };
+  return { g, events, of, view, send, frame, until, finish: () => { open = true; }, hold: () => { open = false; } };
 }
 
 /** View 1 has spent this frame's upload budget, and half of a shared GET is still to come. */
@@ -162,6 +162,45 @@ test("an analysis the engine rejects does not end the render it interrupts", asy
   assert.ok(await h.until(() => h.of("done").some((e) => e.viewportId === 1)), "the view finishes");
   assert.deepEqual([h.of("analysisError").length, h.of("error"), h.of("replayStarted").length], [1, [], 1]);
 });
+
+test("a planner fallback waits for a probe sent after the render failed", async (t) => {
+  const h = await setup(t);
+  h.finish();
+  await h.view(1);
+  assert.ok(await h.until(() => h.of("done").length));
+  h.hold();
+  await h.view(2, { gpuBytes: 65536 });
+  await h.send({ type: "runLog" });
+  assert.equal(h.of("runLog").at(-1).log.at(-1).state, "failed", "the view does not fit its GPU budget");
+  assert.deepEqual(h.of("fallback"), [], "the fallback is only scheduled");
+  await h.send({ type: "probe", sources: [other[0].url], seq: 7 });
+  await sleep(5);
+  h.finish();
+  assert.ok(await h.until(() => h.of("done").some((e) => e.viewportId === 2)), "Screen Patches finish the view");
+  const order = h.events.map((e) => e.type).filter((type) => /^probe|fallback/.test(type));
+  assert.deepEqual(order, ["probed", "fallback"]);
+});
+
+for (const probed of [false, true]) {
+  test(`a view planned again before its fallback ran${probed ? ", behind a probe," : ""} falls back once`, async (t) => {
+    const h = await setup(t);
+    h.finish();
+    await h.view(1);
+    assert.ok(await h.until(() => h.of("done").length));
+    h.hold();
+    await h.view(2, { gpuBytes: 65536 });
+    if (probed) {
+      await h.send({ type: "probe", sources: [other[0].url], seq: 7 });
+      await sleep(5); // the fallback waits for the probe now
+    }
+    for (const hidden of [true, false]) await h.send({ type: "visibility", hidden });
+    h.finish();
+    await sleep(5);
+    await h.until(() => false);
+    const order = h.events.filter((e) => e.viewportId === 2).map((e) => e.type).filter((type) => /^(replayStarted|fallback|done|error)$/.test(type));
+    assert.deepEqual(order, ["replayStarted", "fallback", "done"]);
+  });
+}
 
 test("a cancel ends a render that waits for a probe", async (t) => {
   const h = await loading(t);
