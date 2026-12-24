@@ -153,6 +153,16 @@ test("a rejected analysis leaves the render dropped before it to be planned agai
   assert.deepEqual([h.of("analysisError").length, h.of("replayStarted").length], [1, 1]);
 });
 
+test("an analysis the engine rejects does not end the render it interrupts", async (t) => {
+  const h = await loading(t, { analysis: true });
+  await h.send({ type: "analysis", operation: "contours", inputs: other, irBytes: new Uint8Array([9]), width: 16, height: 16,
+    bounds: [0, 0, 128, 128], levels: [100], output: "geojson", tileBounds: [0, 0, 128, 128], layer: "contours",
+    extent: 4096, buffer: 64, resample: 0, seq: 7 });
+  h.finish();
+  assert.ok(await h.until(() => h.of("done").some((e) => e.viewportId === 1)), "the view finishes");
+  assert.deepEqual([h.of("analysisError").length, h.of("error"), h.of("replayStarted").length], [1, [], 1]);
+});
+
 test("a cancel ends a render that waits for a probe", async (t) => {
   const h = await loading(t);
   await h.view(2, { width: 200, height: 200 });
