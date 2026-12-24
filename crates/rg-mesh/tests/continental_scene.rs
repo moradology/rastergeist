@@ -273,3 +273,50 @@ fn continental_clip_masks_match_every_pixel_centre() {
         assert!((10_000..d.width * d.height).contains(&visible), "{visible}");
     }
 }
+
+/// A single level of `tile`-sized tiles.
+fn flat(epsg: u16, extent: [f64; 4], size: [u32; 2], tile: [u32; 2]) -> CogIndex {
+    let mut cog = pyramid(epsg, extent, size);
+    let mut d = cog.ifds[0].clone();
+    [d.tile_width, d.tile_height] = tile;
+    (d.tiles_across, d.tiles_down) = (size[0].div_ceil(tile[0]), size[1].div_ceil(tile[1]));
+    cog.ifds = [d].into_iter().collect();
+    cog
+}
+
+fn view_of([x, y]: [f64; 2], res: f64, [width, height]: [u32; 2]) -> Camera3857 {
+    let half = [width, height].map(|n| f64::from(n) / 2. * res);
+    Camera3857 {
+        bounds: [x - half[0], y - half[1], x + half[0], y + half[1]],
+        width,
+        height,
+    }
+}
+
+#[test]
+fn a_world_wide_raster_draws_whatever_its_width_rounds_to() {
+    // Half a texel off the antimeridian, like ERA5. At some widths, rounding puts one side
+    // of the raster a whole turn away from the other.
+    let extent = [-180.125, -90.125, 179.875, 90.125];
+    for width in (1_325..1_345).chain(4_120..4_130) {
+        let mut cog = flat(3857, extent, [width, width / 2], [512, 512]);
+        cog.geo_keys.model_type = Some(2);
+        cog.geo_keys.projected_cs_type = None;
+        cog.geo_keys.geographic_type = Some(4326);
+        let sources = BTreeMap::from([(SourceId(1), cog.into())]);
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        for x in [0., 19_900_000.] {
+            let camera = view_of([x, 5_000_000.], 40_000., [800, 600]);
+            let (_, mesh) = plan_paged_scene_with_masks(&sources, &inputs, camera, false).unwrap();
+            let mesh = mesh.unwrap();
+            let level = &mesh.levels[usize::from(mesh.ref_level)];
+            // The reference level samples itself.
+            let shift = f64::from(level.anchor[0]) + f64::from(level.phase[0]);
+            assert!(
+                (shift - f64::from(mesh.rect.x0)).abs() < 1e-3,
+                "{width}: {level:?}"
+            );
+            assert!((level.scale[0] - 1.).abs() < 1e-6, "{width}: {level:?}");
+        }
+    }
+}
