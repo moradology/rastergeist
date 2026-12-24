@@ -145,16 +145,26 @@ export function isCogAsset(asset, requireHttps = true) {
     const cleanUrl = href.split(/[?#]/, 1)[0] ?? "";
     return /\.tiff?$/i.test(cleanUrl);
 }
+/** `Date.parse` that keeps microseconds, as a fraction of the result; it drops further digits. */
+function parseEpochMs(text) {
+    let micros = 0;
+    const ms = Date.parse(String(text).replace(/(\.\d{3})(\d+)/, (_, kept, rest) => {
+        micros = Number(rest.slice(0, 3).padEnd(3, "0"));
+        return kept;
+    }));
+    return ms + micros / 1000;
+}
 function parseTimestamp(value) {
     if (value === null || value === undefined)
         return null;
-    const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+    const ms = value instanceof Date ? value.getTime() : parseEpochMs(value);
     return Number.isFinite(ms) ? ms : null;
 }
+function itemDatetime(item) {
+    return item.properties?.datetime ?? item.properties?.start_datetime ?? item.properties?.end_datetime;
+}
 function getItemTimestamp(item) {
-    return parseTimestamp(item.properties?.datetime ??
-        item.properties?.start_datetime ??
-        item.properties?.end_datetime);
+    return parseTimestamp(itemDatetime(item));
 }
 function getCloudCover(item) {
     const value = item.properties?.["eo:cloud_cover"];
@@ -682,7 +692,8 @@ function dedupeWithinGridCells(bestFirst, sortBy, metaOf) {
 }
 /**
  * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
- * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed. Microseconds are
+ * kept as a fraction.
  */
 export function parseDatetimeInterval(value) {
     const parts = value.trim().split("/");
@@ -693,7 +704,7 @@ export function parseDatetimeInterval(value) {
         if (parts.length === 2 && (s === "" || s === "..")) {
             return i === 0 ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
         }
-        return Date.parse(s);
+        return parseEpochMs(s);
     });
     const start = ends[0];
     const end = ends[ends.length - 1];
@@ -709,7 +720,7 @@ function dateRangeBounds(dateRange) {
     const start = parseTimestamp(dateRange?.start) ?? Number.NEGATIVE_INFINITY;
     const end = parseTimestamp(dateRange?.end) ?? Number.POSITIVE_INFINITY;
     const wholeDay = typeof dateRange?.end === "string" && /^\d{4}-\d\d-\d\d$/.test(dateRange.end);
-    return [start, wholeDay ? end + DAY_MS - 1 : end];
+    return [start, wholeDay ? end + DAY_MS - 1 + 0.999 : end];
 }
 /**
  * The STAC API `datetime` interval to search for `dateRange`, narrowed to the interval `within`
@@ -739,7 +750,7 @@ function datetimeEnds(datetime) {
     const ends = (datetime ?? "../..").split("/").map((end) => end.trim() || "..");
     return [ends[0], ends[ends.length - 1]];
 }
-/** An end parsed as `ms`, kept as `written` when milliseconds cannot express it. */
+/** An end parsed as `ms`, kept as `written` when it has digits below the millisecond. */
 function endText(ms, written) {
     return SUB_MS.test(written) ? written : rfc3339(ms);
 }
@@ -786,14 +797,16 @@ function exactDatetime(params, times) {
         return null;
     const [first, last] = datetimeEnds(datetime);
     const from = early && exact[0] > base[0] ? rfc3339(exact[0]) : first;
-    // The filter compares whole milliseconds, so the last one is searched to its end.
-    const to = late && exact[1] < base[1] ? rfc3339(exact[1]).replace("Z", "999Z") : last;
+    const to = late && exact[1] < base[1] ? rfc3339(exact[1]) : last;
     return `${from}/${to}`;
 }
 /** RFC 3339 has four-digit years only; anything beyond them, like an infinite end, is open. */
 function rfc3339(ms) {
-    const text = Number.isFinite(ms) ? new Date(ms).toISOString() : "";
-    return /^\d{4}-/.test(text) ? text : "..";
+    const whole = Math.floor(ms), micros = Math.round((ms - whole) * 1000);
+    const text = Number.isFinite(ms) ? new Date(whole).toISOString() : "";
+    if (!/^\d{4}-/.test(text))
+        return "..";
+    return micros ? text.replace("Z", `${String(micros).padStart(3, "0")}Z`) : text;
 }
 /** Shared bbox, acquisition-interval and cloud semantics for cached and static catalog rows. */
 function matchesCoverage(meta, views, cap, interval) {
@@ -2984,7 +2997,7 @@ function datetimeContains(outer, inner) {
     const b = inner ? parseDatetimeInterval(inner) : null;
     if (!a || !b)
         return false;
-    // Bounds are whole milliseconds. Ends within the same one must not differ below it.
+    // Bounds are whole microseconds. Ends within the same one must not differ below it.
     const [start, end] = datetimeEnds(outer), [innerStart, innerEnd] = datetimeEnds(inner);
     return (a[0] < b[0] || (a[0] === b[0] && (start === innerStart || !SUB_MS.test(start)))) &&
         (a[1] > b[1] || (a[1] === b[1] && (end === innerEnd || !SUB_MS.test(innerEnd))));
@@ -3025,7 +3038,10 @@ function localClearCloud(clouds) {
         return GAP_CLOUD_UNKNOWN;
     return Math.min(GAP_CLOUD_MAX, Math.max(GAP_CLOUD_MIN, quantile));
 }
-/** The oldest timestamp of a newest-first page, or null if the page is not ordered that way. */
+/**
+ * The oldest timestamp of a newest-first page, or null if the page is not ordered that way. One
+ * below the millisecond is rounded up to the next: other scenes may share that millisecond.
+ */
 function oldestIfDescending(items) {
     let previous = Number.POSITIVE_INFINITY;
     for (const item of items) {
@@ -3034,7 +3050,9 @@ function oldestIfDescending(items) {
             return null;
         previous = ts;
     }
-    return Number.isFinite(previous) ? previous : null;
+    if (!Number.isFinite(previous))
+        return null;
+    return SUB_MS.test(itemDatetime(items[items.length - 1])) ? Math.floor(previous) + 1 : previous;
 }
 /** `datetime` narrowed to end at `before`; unchanged when that cannot be expressed. */
 function olderThan(datetime, before) {

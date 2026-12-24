@@ -295,6 +295,7 @@ superseded ones.
   the viewport: a truncated page that contains any is searched again with the
   exact bounds, and coverage found that way answers another range in the same
   hour only if its scenes lie in that range too. A date-only `end` includes that whole UTC day.
+  Times are compared to the microsecond.
 - **Query button.** An in-flight counter keeps it disabled while any search is
   pending, so no settle order can leave it stuck.
 - **Helpers.** `createStyleKeeper` keeps the last valid `vmin`/`vmax` while an

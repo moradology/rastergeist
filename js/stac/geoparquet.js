@@ -412,7 +412,8 @@ export class GeoParquetBackend {
       if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
       throw new RangeError("GeoParquet searches support bbox spatial queries");
     }
-    const time = req.datetime ? parseDatetimeInterval(req.datetime) : null;
+    // Partition and row-group times are whole milliseconds; `local` compares the rest.
+    const time = req.datetime ? parseDatetimeInterval(req.datetime)?.map(Math.floor) : null;
     const cap = req.query?.["eo:cloud_cover"]?.lte;
     const local = stacRowMatcher(req.bbox, req.datetime, finite(cap) ? cap : undefined);
     const predicate = queryPredicate(req.query);

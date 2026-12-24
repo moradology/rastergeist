@@ -1220,6 +1220,61 @@ describe("filter.dateRange is searched, not only applied to the cache", () => {
     assert.deepEqual(h.bodies.map((b) => b.datetime).slice(0, 2), [`${start}/..`, `${start}/2026-09-10T00:00:00.000Z`]);
   });
 
+  /** Whole nanoseconds, to compare as an API with more precision than `Date.parse` does. */
+  const nanos = (t) => BigInt(Date.parse(t.replace(/\.\d+/, ""))) * 1000000n + BigInt((/\.(\d+)/.exec(t)?.[1] ?? "").padEnd(9, "0"));
+
+  for (const [west, east] of [[".0009Z", ".0005Z"], [".0000009Z", ".0000005Z"]]) {
+    test(`a second scene within the first page's last millisecond is still found (${west}, ${east})`, async () => {
+      const [w, s, e, n] = ITEM_A.bbox;
+      const second = "2026-09-10T10:00:00";
+      const all = [["west", west, [w, s, -120.1, n]], ["east", east, [-120.1, s, e, n]]].map(([id, time, bbox]) => {
+        const item = makeItem(id, bbox);
+        item.properties.datetime = second + time;
+        return item;
+      });
+      const h = harness({ catalog: new LazyStacCatalog({ limit: 1, maxGapRequests: 3, fetchImpl: async (_url, init) => {
+        const { datetime, intersects } = JSON.parse(init.body);
+        const [from, to] = datetime.split("/").map(nanos);
+        const hits = all.filter(({ bbox: b, properties: { datetime: t } }) => nanos(t) >= from && nanos(t) <= to &&
+          (!intersects || intersects.coordinates.some(([x]) => x >= b[0] && x <= b[2])));
+        return { ok: true, json: async () => ({ features: hits.slice(0, 1), numberMatched: hits.length }) };
+      } }) });
+      h.state.filter = { maxCloudCover: 25, fillViewport: true, dateRange: { start: "2026-09-01", end: "2026-09-30" } };
+      await h.controller.refresh();
+      assert.deepEqual(h.renders.at(-1).ids.sort(), ["east", "west"]);
+      assert.equal(h.controller.build().footprintCoverage, 1);
+      assert.equal(h.catalog.isCovered(VIEW_A, h.controller.stacQuery()), true);
+    });
+  }
+
+  test("a range below the millisecond is searched outwards and compared exactly", async () => {
+    const h = onePerPage([]);
+    const at = "2026-09-10T10:00:00";
+    const sent = (dateRange) => { h.state.filter.dateRange = dateRange; return h.controller.stacQuery().datetime; };
+    assert.equal(sent({ start: `${at}.0009Z`, end: `${at}.0009Z` }), `${at}.000Z/2026-09-10T10:01:00.000Z`);
+    const items = ["0001", "0009"].map((f) => { const i = makeItem(f, ITEM_A.bbox); i.properties.datetime = `${at}.${f}Z`; return i; });
+    h.catalog.addItems(items);
+    const shown = (query) => h.catalog.visibleItems(VIEW_A, query).map((i) => i.id);
+    assert.deepEqual(shown({ dateRange: { end: `${at}.0001Z` } }), ["0001"]);
+    assert.deepEqual(shown({ datetime: `${at}.0002Z/..` }), ["0009"]);
+  });
+
+  test("a truncated page is searched again up to the range's exact microsecond", async () => {
+    const at = "2026-09-10T10:00:00";
+    const h = onePerPage([]);
+    const bodies = [];
+    h.catalog.backend.search = async ({ datetime }) => {
+      bodies.push(datetime);
+      const [from, to] = datetime.split("/").map((t) => (t === ".." ? 0n : nanos(t)));
+      const hits = [`${at}.0009Z`, `${at}.0004Z`].filter((t) => nanos(t) >= from && nanos(t) <= to);
+      return { features: hits.slice(0, 1).map((t) => { const i = makeItem(t.slice(-5, -1), ITEM_A.bbox); i.properties.datetime = t; return i; }), numberMatched: hits.length };
+    };
+    h.state.filter.dateRange = { end: `${at}.0005Z` };
+    await h.controller.refresh();
+    assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 1, ids: ["0004"] });
+    assert.deepEqual(bodies, ["../2026-09-10T11:00:00.000Z", `../${at}.000500Z`]);
+  });
+
   test("ends that differ below the millisecond are never taken for equal", () => {
     const covers = (outer, inner) => {
       const { catalog } = harness();

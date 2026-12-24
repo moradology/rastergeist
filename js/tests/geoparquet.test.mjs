@@ -337,6 +337,17 @@ test("sort keys retain INT64 precision, fractional seconds and UTC offsets", asy
   }
 });
 
+test("a datetime below the millisecond prunes no partition or row group that holds it", async () => {
+  const at = "2025-02-01T01:00:00";
+  const store = partition(), api = reader([item("early", { datetime: `${at}.0001Z` }), item("late", { datetime: `${at}.0009Z` })]);
+  store.manifest.partitions[0].datetime = [`${at}.0001Z`, `${at}.0009Z`];
+  const original = api.readFooter.bind(api);
+  api.readFooter = (b) => ({ ...original(b), rowGroups: [
+    { rowStart: 0, rowEnd: 2, stats: { datetime: { ...stats(`${at}.0001Z`, `${at}.0009Z`), nullCount: 0 } } }] });
+  const result = await new GeoParquetBackend({ ...store, reader: api }).search({ datetime: `${at}.0005Z/..` });
+  assert.deepEqual(result.features.map(f => f.id), ["late"]);
+});
+
 test("footer tail-window hit completes in 1 RTT and large footer falls back to exact prefix range", async () => {
   // 1. Small footer fits inside a 64-byte tail window -> 1 RTT for footer.
   const smallBytes = new Uint8Array(1024);
