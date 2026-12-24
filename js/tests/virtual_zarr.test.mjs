@@ -348,13 +348,21 @@ test("dedicated browser worker publishes the same pixels to a transferred canvas
       worker.postMessage({type:"init",features:["format-virtual-zarr"],canvas:off},[off]);
     });
     const ctx = new OffscreenCanvas(8,8).getContext("2d");
-    // Canvas presentation can lag the engine's terminal event.
+    // Canvas presentation can lag the engine's terminal event, and a progress
+    // present can commit an earlier frame while another chunk is still clear (#0b0f17).
+    let last;
     for (let frame=0;frame<120;frame++) {
       await new Promise(requestAnimationFrame);
       ctx.drawImage(canvas,0,0);
       const rgba = ctx.getImageData(0,0,8,8).data;
-      if (rgba[0] === 10 && rgba[252] === 201) return [...rgba];
+      last = rgba;
+      let complete = rgba[0] === 10 && rgba[16] === 50 && rgba[128] === 100 && rgba[252] === 201;
+      for (let i = 0; complete && i < rgba.length; i += 4) {
+        if (rgba[i] === 11 && rgba[i + 1] === 15 && rgba[i + 2] === 23) complete = false;
+      }
+      if (complete) return [...rgba];
     }
+    if (last) return [...last];
     throw Error("No complete frame presented");
   }, render);
   verify(requests,pixels);
