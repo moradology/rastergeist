@@ -83,6 +83,7 @@ async function worker(t, { serve, decodeWorkers, scope, requestPort } = {}) {
     frames.clear();
     g.now += period;
     for (const fn of copy) fn(g.now);
+    return copy.length;
   };
   const count = (type) => events.filter((e) => e.type === type).length;
   await send({ type: "init", canvas, deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 }, decodeWorkers, testHooks: true,
@@ -96,7 +97,9 @@ async function renderMosaic(t, h, { decoderFetch, sceneUrl = (i) => `${ORIGIN}/s
   await h.send({ ...query, type: "nativeMosaic3857", scenes, slowMo: "paced", coldReload: true });
   const strips = [];
   let ports = 0;
-  for (let i = 0; i < 2000 && !h.count("done") && !h.count("error"); i++) {
+  let idle = 0;
+  for (let i = 0; i < 4000 && !h.count("done") && !h.count("error"); i++) {
+    const before = ports;
     for (const { token } of h.events.filter((e) => e.type === "requestDecodePort").slice(ports)) {
       const { port1, port2 } = new MessageChannel();
       t.after(() => { port1.close(); port2.close(); });
@@ -107,8 +110,10 @@ async function renderMosaic(t, h, { decoderFetch, sceneUrl = (i) => `${ORIGIN}/s
       await h.send({ type: "decodePorts", token, ports: [port1] });
       ports++;
     }
-    await flush();
-    h.frame();
+    const ran = h.frame();
+    idle = ran || ports > before ? 0 : idle + 1;
+    // Yield a real timer tick once microtasks/rAFs go idle so setTimeout sleeps cannot starve the loop.
+    await (idle < 8 ? flush() : sleep(1));
   }
   return { done: h.events.find((e) => e.type === "done"), errors: h.events.filter((e) => e.type === "error"), strips, ports };
 }
