@@ -16,7 +16,7 @@ pub use rg_mesh::{
 };
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
-    MeshTopology, MeshVertex, NativeView, SceneFit, SceneLevel, SceneMesh, TileMesh,
+    MeshTopology, MeshVertex, NativeView, SceneFit, SceneLevel, SceneMesh, TileMesh, clip_masks,
     plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
     plan_paged_scene, plan_paged_scene_with_masks, plan_scene_mesh,
 };

@@ -193,6 +193,9 @@ fn paged_mosaic(
     Ok((plan.manifest, extra))
 }
 
+/// Native pixels of a single view whose analytics masks one step clips.
+const MASK_STEP_PIXELS: u64 = 1 << 24;
+
 impl Engine {
     /// Record a failed planning step in the query's phase.
     pub(crate) fn apply_step_failure(&mut self, err: PlanError) {
@@ -1017,7 +1020,7 @@ impl Engine {
                             self.native_gpu_bytes.min(pool)
                         })
                 });
-                let mut raw_work = None;
+                let mut raw_work = stage.mosaic_raw_work.take();
                 let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => (|| {
@@ -1238,8 +1241,29 @@ impl Engine {
                     let run_camera_analytics = *analytics && q.program.scalar().is_some();
                     if run_camera_analytics {
                         // Underlay tiles get empty masks, so coarse units never count.
-                        let mut masks =
-                            view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
+                        // An ordinary viewport takes one step. A larger one yields in between.
+                        let mut area = 0;
+                        let done = stage.masks.len();
+                        let mut end = done;
+                        while end < view.tiles.len() && area < MASK_STEP_PIXELS {
+                            area += view.tiles[end].tile.valid_rect.area();
+                            end += 1;
+                        }
+                        let (step, points) = rg_plan::clip_masks(
+                            &view.tiles[done..end],
+                            view.resolved_ifd,
+                            *camera,
+                            &self.sources.indices()[&q.inputs[0].source],
+                        )?;
+                        stage.masks.extend(step);
+                        view.proj_points += points;
+                        if end < view.tiles.len() {
+                            stage.mosaic_raw_work = raw_work;
+                            stage.staged = Some(StagedView::Camera(view));
+                            step_cost = rg_mosaic::FULL_STEP_COST;
+                            return Ok(None);
+                        }
+                        let mut masks = std::mem::take(&mut stage.masks);
                         // Neither do tiles outside the view.
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
                         #[cfg(feature = "stencils")]

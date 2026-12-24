@@ -207,6 +207,8 @@ pub(crate) struct PlanStage {
     pub(crate) staged: Option<StagedView>,
     /// The paged scene fit of a single view or composite, between two polls.
     pub(crate) fit: rg_plan::SceneFit,
+    /// Analytics masks of the first tiles of a staged single view.
+    pub(crate) masks: Vec<ClipMask>,
     /// Manifest tile id -> display rows the host already holds: a partial
     /// prefix to resume, or the full height of a complete texture whose words
     /// the host supplies for viewport analytics.
@@ -217,6 +219,7 @@ pub(crate) struct PlanStage {
     /// Visible scenes still awaiting admission. Some(0) marks the full second wave.
     pub(crate) deferred_scenes: Option<usize>,
     pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
+    /// Raw band work of a published mosaic, or of a single view with masks left to clip.
     pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
     pub(crate) pack_actions: VecDeque<Action>,
     pub(crate) pack_plan_error: Option<PlanError>,
@@ -228,6 +231,7 @@ impl PlanStage {
             target,
             staged: None,
             fit: Default::default(),
+            masks: Vec::new(),
             retained_rows: BTreeMap::new(),
             paged: None,
             deferred_scenes: None,
