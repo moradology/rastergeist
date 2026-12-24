@@ -379,8 +379,11 @@ export declare class RastergeistLayer {
   /**
    * Stop the worker and release GPU memory and listeners; the layer can be added again. Runs by itself
    * on `map.removeLayer()`, on `map.remove()`, and when a style set without a diff has loaded without
-   * the layer or met a map `error` before it loaded. MapLibre reports neither `map.setStyle(null)` nor a style
-   * that never finishes loading: call `map.removeLayer(id)` before, or this method after, those.
+   * the layer or met a map `error` before it loaded. After `map.setStyle(null)`, which MapLibre does not
+   * report, it runs one to two seconds later (later where the browser slows timers down, as in a
+   * background tab). Another style set within a second always prevents that; the layer then stays until
+   * that style has loaded. A style that never finishes loading is not detected: call
+   * `map.removeLayer(id)` before, or this method after, setting it.
    */
   onRemove(map: MapLike, gl: WebGL2RenderingContext | WebGLRenderingContext): void;
 
