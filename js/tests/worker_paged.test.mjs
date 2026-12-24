@@ -19,7 +19,8 @@ const query = (compileFormula, edits = {}) => ({ type: "nativeTiles3857", source
   irBytes: compileFormula("b0", { b0: 0 }), bounds: [1000, 1936, 1064, 2000], width: 192, height: 192, dpr: 1,
   arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false, ...edits });
 
-async function worker(t, { pagedNative, fault = {}, testHooks = true } = {}) {
+// `contextOnce`: the canvas hands out its context once and then throws, as Firefox does.
+async function worker(t, { pagedNative, fault = {}, testHooks = true, contextOnce = false } = {}) {
   const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
   const g = gpu(fault), events = [], frames = new Map();
@@ -37,7 +38,11 @@ async function worker(t, { pagedNative, fault = {}, testHooks = true } = {}) {
     width: { get: () => w, set: (n) => { w = n; resized(); } },
     height: { get: () => h, set: (n) => { h = n; resized(); } },
   });
-  canvas.getContext = () => g.gl;
+  let contexts = 0;
+  canvas.getContext = () => {
+    if (contextOnce && contexts++) throw new DOMException("Cannot update created context", "InvalidStateError");
+    return g.gl;
+  };
   const saved = {};
   for (const [key, value] of Object.entries({ self: scope,
     requestAnimationFrame(fn) { frames.set(++serial, fn); return serial; },
@@ -863,4 +868,22 @@ test("testContextLoss uses WEBGL_lose_context when the extension exists", { skip
   await h.send({ type: "testContextLoss" });
   assert.ok(!h.events.some((e) => e.type === "contextLossUnavailable"));
   assert.equal(h.g.gl.isContextLost(), true);
+});
+
+test("a restored context draws again when the canvas refuses a second getContext (Firefox)", { skip }, async (t) => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const fault = {};
+  const h = await worker(t, { pagedNative: { pageSize: 16 }, fault, contextOnce: true });
+  await h.render(query(compileFormula));
+  for (let round = 1; round <= 2; round++) {
+    const done = h.count("done");
+    fault.lost = true;
+    h.lose();
+    fault.lost = false;
+    h.restore();
+    await h.until(() => h.count("done") > done);
+    assert.equal(h.count("restored"), round);
+    assert.ok(!h.events.some((e) => e.type === "context" && e.state === "failed"));
+    assertParity(h, await h.counters(), `after restore ${round}`);
+  }
 });

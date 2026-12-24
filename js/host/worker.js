@@ -246,6 +246,10 @@ function l2Diagnostics() {
 // Dual-texture WebGL2 compositor (patches.js holds its layers and textures).
 let canvas = null;
 let gl = null;
+// The canvas's one WebGL2 context, kept while `gl` is null (lost, or a failed restore). A context
+// survives its own loss: restoring revives this same object. Never ask the canvas for it again,
+// because Firefox throws InvalidStateError on every later getContext of a transferred canvas.
+let canvasGl = null;
 let glProg = null;
 let uFrontXfLoc = null;
 let uBackXfLoc = null;
@@ -1066,7 +1070,7 @@ function drawable2d(offscreen) {
 }
 
 function initWebGL2(offscreen) {
-  const ctx = requestContext(offscreen, "webgl2", {
+  const ctx = canvasGl ??= requestContext(offscreen, "webgl2", {
     alpha: false,
     antialias: false,
     depth: false,
@@ -2440,6 +2444,7 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "init") {
     canvas = msg.canvas;
+    canvasGl = null;
     testHooks = !!msg.testHooks;
     singleViewport = msg.singleViewport === true;
     settledFramesOnly = testHooks && msg.settledFramesOnly === true;

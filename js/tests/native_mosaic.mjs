@@ -5,7 +5,7 @@ import { runBrowser } from "./native_stage3.mjs";
 
 export async function verifyMosaic(worker, canvas, compileFormula, base) {
   let renders = 0;
-  async function request(expect, message, transfer = []) {
+  async function request(expect, message, transfer = [], target = worker) {
     return new Promise((resolve, reject) => {
       if (expect === "done") renders++;
       let strips = 0;
@@ -15,14 +15,14 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
       const timer = setTimeout(() => reject(Error(
         `Timed out waiting for ${expect} on render ${renders} (${message.type}, ${strips} strips)`
       )), timeoutMs);
-      worker.onmessage = ({ data }) => {
+      target.onmessage = ({ data }) => {
         if (data.type === "progress") strips = data.fragsEmitted;
         if (data.type !== expect && data.type !== "error" && data.type !== "pixelsUnavailable") return;
         clearTimeout(timer);
         if (data.type !== expect) reject(Error(data.message ?? data.reason));
         else resolve(data);
       };
-      worker.postMessage(message, transfer);
+      target.postMessage(message, transfer);
     });
   }
   await request("ready", { type: "init", canvas, testHooks: true, settledFramesOnly: true }, [canvas]);
@@ -37,9 +37,9 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   };
   // Compare only full-quality frames: under load the mobile governor may shed
   // resolution or taps, and recovers once the paused renderer goes idle.
-  const frame = async () => {
+  const frame = async (target = worker) => {
     for (let i = 0; ; i++) {
-      const f = await request("pixels", { type: "readPixels" });
+      const f = await request("pixels", { type: "readPixels" }, [], target);
       if (f.glError) throw Error("Mosaic readback GL error " + f.glError);
       const taps = f.counters?.maxTaps;
       if ((taps === undefined || taps === 24) && f.width === query.width) return f.pixels;
@@ -49,16 +49,35 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   };
   // Independent framebuffer oracle: read four separate native layers, then
   // select the highest valid pixel. The grayscale LUT cannot produce the blue background.
+  //
+  // The layers come from a second worker without a pan ring (`singleViewport`), so they draw into
+  // the canvas framebuffer, which has stencil like the mosaic's ring. A single view's own ring has
+  // none, and Mesa's llvmpipe (Firefox on Linux) interpolates v_px with other low bits when the
+  // target has a depth-stencil attachment: a few dozen of these 1024² pixel centres lie close
+  // enough to a texel edge to pick the neighbouring texel. GL promises equal fragments only for
+  // equal state, so the oracle matches the state instead of tolerating the difference.
+  // gpu_pan_cache.test.mjs compares ring frames with direct draws.
   const expected = new Uint8Array(query.width * query.height * 4);
   let overlap = 0, bottomUploads;
-  for (const [idx, scene] of scenes.slice(0, 4).entries()) {
-    const single = await request("done", { ...query, type: "nativeTiles3857", sources: [scene.url] });
-    if (idx === 0) bottomUploads = single.fragsEmitted;
-    const rgba = await frame();
-    for (let i = 0; i < rgba.length; i += 4) {
-      if (idx && rgba[i] === rgba[i + 2] && expected[i] === expected[i + 2]) overlap++;
-      if (idx === 0 || rgba[i] === rgba[i + 2]) expected.set(rgba.subarray(i, i + 4), i);
+  const layers = new Worker(base + "/host/worker.js", { type: "module" });
+  try {
+    const surface = document.createElement("canvas");
+    document.body.append(surface);
+    const offscreen = surface.transferControlToOffscreen();
+    await request("ready", { type: "init", canvas: offscreen, testHooks: true, settledFramesOnly: true,
+      singleViewport: true }, [offscreen], layers);
+    for (const [idx, scene] of scenes.slice(0, 4).entries()) {
+      const single = await request("done", { ...query, type: "nativeTiles3857", sources: [scene.url] }, [], layers);
+      if (single.proof.panCacheBytes !== 0) throw Error("The layer oracle must draw without a pan ring");
+      if (idx === 0) bottomUploads = single.fragsEmitted;
+      const rgba = await frame(layers);
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (idx && rgba[i] === rgba[i + 2] && expected[i] === expected[i + 2]) overlap++;
+        if (idx === 0 || rgba[i] === rgba[i + 2]) expected.set(rgba.subarray(i, i + 4), i);
+      }
     }
+  } finally {
+    layers.terminate();
   }
   if (!overlap) throw Error("Missing valid overlap control");
   // A metadata or block GET for the fifth entry must fail the test.
