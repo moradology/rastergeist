@@ -1456,10 +1456,7 @@ function ensureWasm() {
         // while a manifest installs is that install failing, and is reported.
         const dropped = outcome === "cancelled" && current.displays && !current.retiring && !current.job;
         current.to(outcome);
-        if (dropped && submission.token) {
-          submission.replan({ ...submission.token.planned, dropped: true });
-          scheduleReplan();
-        }
+        if (dropped) replanDropped();
       };
       limits = abi.limits();
       configureDecoders();
@@ -1547,13 +1544,17 @@ function retire(kind, by = null) {
 // install finishes cleanly before the engine supersedes the predecessor (preserving shared
 // in-flight GETs), then run `submitFn` (`by` is the kind of run it submits). If `submitFn`
 // throws before the replacement is installed, abort the predecessor through the session so no
-// retiring run is ever stranded.
+// retiring run is ever stranded, and plan the view it displayed again.
 function replaceRun(submitFn, by) {
   retire("settle", by);
   try {
     return submitFn();
   } catch (err) {
-    if (current.live && current.retiring) retire("abort");
+    if (current.live && current.retiring) {
+      const { displays } = current;
+      retire("abort");
+      if (displays) replanDropped();
+    }
     throw err;
   }
 }
@@ -1677,6 +1678,13 @@ function needsReplan(planned, desired) {
   const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
   const filterChanged = !upgradingBilinear && desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
   return { replan: dropped || filterChanged || lutExposed, filterUpgrade };
+}
+
+// The displayed render ended before its view was complete, and the host asked for neither.
+function replanDropped() {
+  if (!submission.token) return;
+  submission.replan({ ...submission.token.planned, dropped: true });
+  scheduleReplan();
 }
 
 // Submit the displayed query again on a later macrotask, if its plan is still out of date by then.
