@@ -194,7 +194,7 @@ impl PolarRing {
 
 // Clip each edge against a whole slab before proceeding to the other axis.
 // Intersections always use the same low -> high endpoint order on either tile.
-fn clip_rect(quad: &[(Point, Option<f64>); 4], rect: Bounds) -> Vec<(Point, Option<f64>)> {
+pub(crate) fn clip_rect(quad: &[(Point, Option<f64>)], rect: Bounds) -> Vec<(Point, Option<f64>)> {
     let mut poly = quad.to_vec();
     for axis in 0..2 {
         let mut clipped = Vec::with_capacity(poly.len() + 2);

@@ -21,11 +21,22 @@
 //! construction (one tessellation, no seams between tiles). The scene draws
 //! with one instanced call whatever the number of tiles, levels or world
 //! copies.
+//!
+//! A rectangle much larger than the view, or one that a hard projection bends,
+//! can take millions of projections or more vertices than an index holds. Past
+//! [`MAX_WHOLE_POINTS`] the mesh is *guarded* instead: adaptive cells that stay
+//! clear of the widened camera are dropped before they are refined, and the
+//! work is spread over steps ([`SceneFit`]). Its open edges lie off screen.
+use crate::cover::{Conservativeness, mesh_box};
 use crate::mesh::{self, GeometryKey, MeshConfig, MeshVertex};
-use crate::{Camera3857, MeshLevel, NativeView, Projection};
+use crate::{
+    Camera3857, LevelOutcome, MeshLevel, MeshTopology, NativeView, Projection, TileCoverage,
+    TileMesh, meets,
+};
 use pure_proj::CrsModel;
+use rg_core::mercator::{Bounds, EMPTY, extend};
 use rg_core::{Rect, SourceId};
-use rg_format::SourceIndex;
+use rg_format::{LevelIndex, SourceIndex};
 use rg_georef::{
     Footprint, GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, SourceGrids,
     ViewProjection, resolve_cached_grid, source_grids,
@@ -36,6 +47,8 @@ use std::collections::BTreeMap;
 
 /// Subdivisions per rectangle edge tried in turn, coarsest first.
 const CELLS: [u8; 7] = [1, 2, 4, 8, 16, 32, 64];
+/// Subdivisions a guarded mesh starts from: faces small enough to tell whether they can show.
+const GUARDED_CELLS: u8 = 8;
 /// The public quarter-pixel contract, accepted at the finest grid.
 const MAX_ERROR_PX: f64 = 0.25;
 /// Projections one scene may make, over every tessellation tried for its mesh
@@ -43,6 +56,11 @@ const MAX_ERROR_PX: f64 = 0.25;
 /// a failing scene mesh within 2^24, but the work of its tiles grows with their
 /// number: a 16,384 px raster in 256 px tiles across the antimeridian needs over 2^26.
 pub(crate) const MAX_SCENE_POINTS: u64 = 1 << 27;
+/// Projections spent on meshes of the whole rectangle before the camera bounds the work.
+/// Analytics tiles get half as many again for meshes of their own.
+const MAX_WHOLE_POINTS: u64 = 5 << 15;
+/// Projections after which a guarded mesh waits for the next step.
+const STEP_POINTS: u64 = 1 << 17;
 /// Largest cross-axis term of a level transform still treated as axis aligned,
 /// in level texels across the whole mesh.
 const MAX_SHEAR_TEXELS: f64 = 1e-6;
@@ -72,7 +90,7 @@ pub struct SceneMesh {
     pub origin: Point,
     /// Outward-rounded `[left, bottom, right, top]` offsets from the origin.
     pub bounds: [f32; 4],
-    /// Reference-level texels the mesh covers. Its corner is the scene anchor:
+    /// Reference-level texels the mesh covers, as far as it is not guarded. Its corner is the scene anchor:
     /// `q` runs over `[0, width] x [0, height]`.
     pub rect: Rect,
     pub levels: Vec<SceneLevel>,
@@ -114,6 +132,89 @@ impl SceneMesh {
             error: 0.,
             key,
         }
+    }
+
+    /// This mesh's faces shared out among the tiles of its reference level: geometry for clip
+    /// masks where a mesh of every tile takes too much work.
+    fn shares(
+        &self,
+        level: &LevelIndex,
+        ifd: u16,
+        pieces: &[Bounds],
+        camera: Camera3857,
+    ) -> Vec<TileMesh> {
+        let size = [level.tile_width, level.tile_height];
+        let first = [self.rect.x0 / size[0], self.rect.y0 / size[1]];
+        let corner = [self.rect.x0, self.rect.y0].map(f64::from);
+        let across = self.rect.width().div_ceil(size[0]);
+        // The faces that reach into each tile, and twice the area they cover of it.
+        let mut tiles = Vec::new();
+        tiles.resize_with(
+            (across * self.rect.height().div_ceil(size[1])) as usize,
+            || (Vec::new(), 0.),
+        );
+        for face in self.indices.chunks_exact(3) {
+            let mut b = EMPTY;
+            let mut uv = [([0.; 2], None); 3];
+            for (p, &i) in uv.iter_mut().zip(face) {
+                let px = self.vertices[usize::from(i)].px;
+                p.0 = [corner[0] + f64::from(px[0]), corner[1] + f64::from(px[1])];
+                extend(&mut b, p.0);
+            }
+            for ty in b[1] as u32 / size[1]..(b[3].ceil() as u32).div_ceil(size[1]) {
+                for tx in b[0] as u32 / size[0]..(b[2].ceil() as u32).div_ceil(size[0]) {
+                    let r = NativeTileSpec::physical(level, tx, ty);
+                    let poly = mesh::clip_rect(&uv, [r.x0, r.y0, r.x1, r.y1].map(f64::from));
+                    let mut area = 0.;
+                    for pair in poly.windows(2) {
+                        let [a, b, c] = [poly[0].0, pair[0].0, pair[1].0];
+                        area += (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    }
+                    if area > 0. {
+                        let tile = &mut tiles[((ty - first[1]) * across + tx - first[0]) as usize];
+                        tile.0.extend_from_slice(face);
+                        tile.1 += area;
+                    }
+                }
+            }
+        }
+        // The tile that last took each vertex, and its index there.
+        let mut taken = vec![(u32::MAX, 0); self.vertices.len()];
+        let mut shares = Vec::new();
+        for (i, (mut indices, covered)) in (0..).zip(tiles) {
+            let (tx, ty) = (first[0] + i % across, first[1] + i / across);
+            let r = NativeTileSpec::physical(level, tx, ty);
+            let mut vertices = Vec::new();
+            for index in &mut indices {
+                let at = usize::from(*index);
+                if taken[at].0 != i {
+                    taken[at] = (i, vertices.len() as u16);
+                    let mut v = self.vertices[at];
+                    v.px[0] = (corner[0] - f64::from(r.x0) + f64::from(v.px[0])) as f32;
+                    v.px[1] = (corner[1] - f64::from(r.y0) + f64::from(v.px[1])) as f32;
+                    vertices.push(v);
+                }
+                *index = taken[at].1;
+            }
+            let tile = NativeTileSpec {
+                tile_id: 0,
+                primary_ifd: ifd,
+                tx,
+                ty,
+                valid_rect: r,
+            };
+            let mut mesh =
+                TileMesh::from_parts(tile, MeshLevel::Fine, self.origin, vertices, indices);
+            mesh.topology = MeshTopology::Explicit(self.key);
+            mesh.error = self.error;
+            if covered < 2. * r.area() as f64 * (1. - 1e-9) {
+                mesh.coverage = TileCoverage::Partial;
+            }
+            if meets(pieces, mesh_box(&mesh, Conservativeness::Footprint(camera))) {
+                shares.push(mesh);
+            }
+        }
+        shares
     }
 
     /// The level a strip of `ifd` belongs to.
@@ -247,15 +348,24 @@ pub fn plan_scene_mesh(
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let src = rg_georef::crs_from_geo_keys(&grids[&primary].source.geo_keys())?;
     let compatible = compatible_levels(&grids, inputs)?;
+    let points = Cell::new(0);
     let scene = SceneInputs {
         grids: &grids,
         inputs,
         src: &src,
         compatible: &compatible,
         pieces: &camera.pieces()?,
-        points: &Cell::new(0),
+        points: &points,
     };
-    build_scene(&scene, camera, rect, view.resolved_ifd)
+    let mut fit = SceneFit::default();
+    loop {
+        let mesh = build_scene(&scene, camera, rect, view.resolved_ifd, &mut fit)?;
+        if fit.paused.is_none() {
+            return Ok(mesh.map(|(m, _)| m));
+        }
+        // A guarded mesh pauses at a count of its step alone.
+        fit.points += points.take();
+    }
 }
 
 /// Registration already resolved by the caller. The paged planner builds every
@@ -265,7 +375,7 @@ struct SceneInputs<'a> {
     inputs: &'a [InputBinding],
     src: &'a CrsModel,
     compatible: &'a [(f64, u16, bool)],
-    pieces: &'a [rg_core::mercator::Bounds],
+    pieces: &'a [Bounds],
     points: &'a Cell<u64>,
 }
 
@@ -287,6 +397,43 @@ pub fn plan_paged_scene_with_masks(
     camera: Camera3857,
     analytics: bool,
 ) -> Result<(NativeView, Option<SceneMesh>), PlanError> {
+    let mut fit = SceneFit::default();
+    loop {
+        if let Some(planned) = fit.step(sources, inputs, camera, analytics)? {
+            return Ok(planned);
+        }
+    }
+}
+
+/// A paged scene fit whose guarded mesh may take several steps.
+#[derive(Default)]
+pub struct SceneFit {
+    /// Projections made by earlier steps.
+    points: u64,
+    paused: Option<mesh::Paused>,
+}
+
+impl SceneFit {
+    /// Perform one bounded step of [`plan_paged_scene_with_masks`]. Every step of a fit takes
+    /// the same arguments. `None` asks for another one.
+    pub fn step(
+        &mut self,
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        camera: Camera3857,
+        analytics: bool,
+    ) -> Result<Option<(NativeView, Option<SceneMesh>)>, PlanError> {
+        plan_step(self, sources, inputs, camera, analytics)
+    }
+}
+
+fn plan_step(
+    fit: &mut SceneFit,
+    sources: &BTreeMap<SourceId, SourceIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    analytics: bool,
+) -> Result<Option<(NativeView, Option<SceneMesh>)>, PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let grids = source_grids(sources, inputs)?;
@@ -339,11 +486,15 @@ pub fn plan_paged_scene_with_masks(
                 pieces: &pieces,
                 points: &points,
             };
-            build_scene(&scene, camera, rect, ifd)?
+            build_scene(&scene, camera, rect, ifd, fit)?
         }
         None => None,
     };
-    if analytics && mesh.is_some() {
+    if fit.paused.is_some() {
+        fit.points += points.get();
+        return Ok(None);
+    }
+    if analytics && let Some((mesh, guarded)) = &mesh {
         let level = crate::level_meshes(
             &proj,
             ifd,
@@ -352,17 +503,26 @@ pub fn plan_paged_scene_with_masks(
             (ifd == 0).then_some(footprints.as_slice()),
             MeshLevel::Fine,
             false,
-            true,
+            Some(if *guarded {
+                0
+            } else {
+                MAX_WHOLE_POINTS * 3 / 2
+            }),
             u64::MAX,
             None,
-        )?;
-        let (tiles, cells, _) = level.fit().ok_or(PlanError::GeometryLimit)?;
-        view.tiles = tiles;
+        );
+        // The mesh in hand also serves where no grid of their own fits the tiles.
+        (view.tiles, view.mesh_cells) = match level.ok().and_then(LevelOutcome::fit) {
+            Some((tiles, cells, _)) => (tiles, cells),
+            None => (
+                mesh.shares(meta, ifd, &pieces, camera),
+                u32::from(mesh.cells),
+            ),
+        };
         view.assign_tile_ids();
-        view.mesh_cells = cells;
     }
-    view.proj_points = points.get();
-    Ok((view, mesh))
+    view.proj_points = fit.points + points.get();
+    Ok(Some((view, mesh.map(|(m, _)| m))))
 }
 
 fn build_scene(
@@ -370,7 +530,8 @@ fn build_scene(
     camera: Camera3857,
     rect: Rect,
     reference_ifd: u16,
-) -> Result<Option<SceneMesh>, PlanError> {
+    fit: &mut SceneFit,
+) -> Result<Option<(SceneMesh, bool)>, PlanError> {
     let SceneInputs {
         grids,
         inputs,
@@ -396,11 +557,21 @@ fn build_scene(
         ty: 0,
         valid_rect: rect,
     };
+    let config = MeshConfig {
+        cells: GUARDED_CELLS,
+        role: MeshLevel::Fine,
+        refine_perimeter: false,
+        camera,
+        pieces,
+        max_points: MAX_WHOLE_POINTS,
+    };
     let mut domain = mesh::Domain::for_ifd(&proj);
     let mut built = None;
-    let mut hidden = false;
     let mut inaccurate = false;
     for (i, &cells) in CELLS.iter().chain(&[1]).enumerate() {
+        if fit.paused.is_some() {
+            break;
+        }
         if i == CELLS.len() {
             // Uniform cells miss a continental outline by a little. Spend the
             // vertices where the projection bends instead.
@@ -409,20 +580,13 @@ fn build_scene(
             };
             domain = refined;
         }
-        let config = MeshConfig {
-            cells,
-            role: MeshLevel::Fine,
-            refine_perimeter: false,
-            camera,
-            pieces,
-            max_points: MAX_SCENE_POINTS,
-        };
+        let config = MeshConfig { cells, ..config };
         match mesh::build(&proj, spec, &domain, config) {
-            // A grid too coarse for its chart: refine.
+            // A grid too coarse for its chart: refine. Without work left, all the others fail.
             Err(PlanError::GeometryLimit) => continue,
             Err(err) => return Err(err),
             // Nothing of the rectangle reaches the camera at this tessellation.
-            Ok(None) => hidden = true,
+            Ok(None) => {}
             Ok(Some((m, refinement_error))) => {
                 let last = i + 1 >= CELLS.len();
                 if refinement_error <= mesh::TARGET_ERROR_PX
@@ -435,12 +599,23 @@ fn build_scene(
             }
         }
     }
-    let Some((m, cells)) = built else {
-        return if hidden {
-            Ok(None)
-        } else {
-            Err(PlanError::GeometryLimit)
+    let guarded = built.is_none();
+    if guarded {
+        let config = MeshConfig {
+            max_points: MAX_SCENE_POINTS.saturating_sub(fit.points),
+            ..config
         };
+        let guard = camera.guard().pieces()?;
+        let paused = &mut fit.paused;
+        match mesh::build_guarded(&proj, spec, config, &guard, STEP_POINTS, paused)? {
+            Some((_, error)) if error > MAX_ERROR_PX => return Err(PlanError::GeometryLimit),
+            Some((m, _)) => built = Some((m, GUARDED_CELLS)),
+            // Paused, or nothing of the rectangle reaches the camera.
+            None => {}
+        }
+    }
+    let Some((m, cells)) = built else {
+        return Ok(None);
     };
     let mut levels = Vec::new();
     for &(_, ifd, _) in compatible {
@@ -462,7 +637,7 @@ fn build_scene(
         levels.push(root);
     }
     let key = GeometryKey::of(m.origin, &m.vertices, &m.indices);
-    Ok(Some(SceneMesh {
+    let mesh = SceneMesh {
         origin: m.origin,
         bounds: m.bounds,
         rect,
@@ -476,5 +651,6 @@ fn build_scene(
         cells,
         error: m.error,
         key,
-    }))
+    };
+    Ok(Some((mesh, guarded)))
 }

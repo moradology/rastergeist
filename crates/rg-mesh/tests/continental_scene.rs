@@ -3,7 +3,7 @@ use pure_proj::CrsModel;
 use rg_core::{Affine2D, SourceId};
 use rg_format::{CogIndex, parse_cog};
 use rg_georef::InputBinding;
-use rg_mesh::{Camera3857, ClipMask, MeshVertex, plan_paged_scene_with_masks};
+use rg_mesh::{Camera3857, ClipMask, MeshVertex, plan_paged_scene_with_masks, plan_scene_mesh};
 use std::collections::BTreeMap;
 
 
@@ -284,12 +284,182 @@ fn flat(epsg: u16, extent: [f64; 4], size: [u32; 2], tile: [u32; 2]) -> CogIndex
     cog
 }
 
+const CANADA: [f64; 4] = [-2_600_010., -885_060., 3_099_990., 3_914_940.];
+
+/// Web Mercator position of a pixel-edge coordinate of a north-up EPSG:3979 raster.
+fn canada_pixel([u, v]: [f64; 2], [w, h]: [u32; 2]) -> [f64; 2] {
+    canada_to_mercator([
+        CANADA[0] + u * (CANADA[2] - CANADA[0]) / f64::from(w),
+        CANADA[3] - v * (CANADA[3] - CANADA[1]) / f64::from(h),
+    ])
+}
+
 fn view_of([x, y]: [f64; 2], res: f64, [width, height]: [u32; 2]) -> Camera3857 {
     let half = [width, height].map(|n| f64::from(n) / 2. * res);
     Camera3857 {
         bounds: [x - half[0], y - half[1], x + half[0], y + half[1]],
         width,
         height,
+    }
+}
+
+#[test]
+fn a_view_deep_inside_one_tile_draws_every_pixel_and_survives_short_pans() {
+    let size = [594, 500];
+    let sources = BTreeMap::from([(SourceId(1), flat(3979, CANADA, size, size).into())]);
+    let inputs = [InputBinding::auto(SourceId(1), 0)];
+    for (center, res) in [
+        ([-10_600_000., 8_600_000.], 306.),
+        ([-9_000_000., 7_400_000.], 1_223.),
+        ([-13_900_000., 10_600_000.], 38.),
+    ] {
+        let camera = view_of(center, res, [1440, 900]);
+        let (view, mesh) = plan_paged_scene_with_masks(&sources, &inputs, camera, true).unwrap();
+        let (_, drawn) = plan_paged_scene_with_masks(&sources, &inputs, camera, false).unwrap();
+        assert_eq!(mesh, drawn);
+        let mesh = mesh.unwrap();
+        assert!(
+            mesh.error <= 0.25 && view.proj_points < 400_000,
+            "{}",
+            view.proj_points
+        );
+        let faces = triangles([0, 0], mesh.origin, &mesh.vertices, &mesh.indices);
+        // Pixel centres of the camera and of an eighth of a view around it.
+        let [x0, y0, ..] = camera.bounds;
+        for (col, row) in (-180..1620)
+            .step_by(37)
+            .flat_map(|col| (-112..1012).step_by(37).map(move |row| (col, row)))
+        {
+            let p = [
+                x0 + (f64::from(col) + 0.5) * res,
+                y0 + (f64::from(row) + 0.5) * res,
+            ];
+            let mut covering = 0;
+            let mut inside = false;
+            for t in &faces {
+                let [a, b, c] = t.map(|c| c.1);
+                let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                };
+                let weights = [cross(p, b, c), cross(a, p, c), cross(a, b, p)]
+                    .map(|area| area / cross(a, b, c));
+                if weights.iter().all(|w| *w >= 0.) {
+                    covering += 1;
+                    let at = [0, 1].map(|i| (0..3).map(|k| weights[k] * t[k].0[i]).sum::<f64>());
+                    let [x, y] = canada_pixel(at, size);
+                    let error = (x - p[0]).hypot(y - p[1]) / res;
+                    // The f32 raster coordinates hold a texel this size to 1/30,000.
+                    let error = error - 9_600. / 30_000. / res * 2.;
+                    assert!(error <= 0.25, "{error} px at {col}, {row}");
+                    inside |= at.iter().all(|v| *v > 1.);
+                }
+            }
+            assert!(
+                covering > 0 && inside,
+                "nothing drawn at {col}, {row} of {res} m/px"
+            );
+        }
+        // The guard snaps to quarter views, so most short pans keep the uploaded buffers.
+        let kept = (1..=10)
+            .filter(|i| {
+                let shift = f64::from(*i) * 14.4 * res;
+                let camera = view_of([center[0] + shift, center[1]], res, [1440, 900]);
+                let plan = plan_paged_scene_with_masks(&sources, &inputs, camera, false);
+                plan.unwrap().1.unwrap().key == mesh.key
+            })
+            .count();
+        assert!(kept >= 3, "{kept}");
+    }
+}
+
+#[test]
+fn scenes_of_many_tiles_share_one_mesh_and_clip_every_pixel_centre() {
+    // Seven hundred one-row strips, and ten thousand small tiles.
+    for (tile, center, res) in [
+        ([512, 1], [-10_300_000., 9_450_000.], 8_227.),
+        ([512, 1], [-9_300_000., 8_600_000.], 8_227.),
+        ([5, 7], [-10_300_000., 9_450_000.], 8_227.),
+    ] {
+        let size = [512, 700];
+        let cog = flat(3979, CANADA, size, tile);
+        let sources = BTreeMap::from([(SourceId(1), cog.into())]);
+        let camera = view_of(center, res, [700, 600]);
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        let (mut view, _) = plan_paged_scene_with_masks(&sources, &inputs, camera, true).unwrap();
+        // A grid of its own for every tile takes over 400 projections each.
+        assert!(view.tiles.len() > 300, "{}", view.tiles.len());
+        assert!(view.proj_points < 300_000, "{}", view.proj_points);
+        let masks = view.clip_masks(camera, &sources[&SourceId(1)]).unwrap();
+        // No strip lies inside the view, but most of the small tiles do.
+        assert_eq!(masks.contains(&ClipMask::Full), tile == [5, 7]);
+        let mut masked = vec![false; (size[0] * size[1]) as usize];
+        for (mask, tile) in masks.iter().zip(&view.tiles) {
+            let r = tile.tile.valid_rect;
+            for v in 0..r.height() {
+                let full = [0..r.width()];
+                let spans = match mask {
+                    ClipMask::Empty => &[][..],
+                    ClipMask::Full => &full,
+                    ClipMask::Rows(rows) => rows.row(v as usize),
+                };
+                for u in spans.iter().cloned().flatten() {
+                    masked[((r.y0 + v) * size[0] + r.x0 + u) as usize] = true;
+                }
+            }
+        }
+        let [x0, y0, x1, y1] = camera.bounds;
+        for (i, &masked) in masked.iter().enumerate() {
+            let [u, v] = [i as u32 % size[0], i as u32 / size[0]];
+            let [x, y] = canada_pixel([u, v].map(|c| f64::from(c) + 0.5), size);
+            let clearance = [x - x0, x1 - x, y - y0, y1 - y];
+            assert!(clearance.iter().all(|c| c.abs() > 1e-3));
+            assert_eq!(masked, clearance.iter().all(|c| *c > 0.), "pixel {u}, {v}");
+        }
+    }
+}
+
+#[test]
+fn no_tessellation_path_escapes_the_work_limit() {
+    // Regular tiles, a polar ring and a chart across the antimeridian, all in view.
+    for (epsg, extent, size, tile, res) in [
+        (
+            32633,
+            [300_000., 4_000_000., 530_000., 4_230_000.],
+            [3_000, 3_000],
+            [15, 15],
+            400.,
+        ),
+        (
+            3413,
+            [-3_850_000., -5_350_000., 3_750_000., 5_850_000.],
+            [304, 448],
+            [304, 448],
+            1_200.,
+        ),
+        (
+            3577,
+            [-5e6, -9e6, 6e6, 1e6],
+            [4_096, 3_724],
+            [256, 256],
+            19_568.,
+        ),
+    ] {
+        let sources = BTreeMap::from([(SourceId(1), flat(epsg, extent, size, tile).into())]);
+        let src = CrsModel::from_epsg(epsg.into()).unwrap();
+        let (x, y) = src
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point((extent[0] + extent[2]) / 2., (extent[1] + extent[3]) / 2.)
+            .ok()
+            .unwrap();
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        let camera = view_of([x, y.min(18e6)], res, [1440, 900]);
+        let (view, mesh) = plan_paged_scene_with_masks(&sources, &inputs, camera, true).unwrap();
+        assert!(mesh.unwrap().error <= 0.25);
+        assert!(
+            view.proj_points < 1_300_000,
+            "EPSG:{epsg}: {}",
+            view.proj_points
+        );
     }
 }
 
@@ -319,4 +489,82 @@ fn a_world_wide_raster_draws_whatever_its_width_rounds_to() {
             assert!((level.scale[0] - 1.).abs() < 1e-6, "{width}: {level:?}");
         }
     }
+}
+
+#[test]
+fn deep_views_of_coarse_global_grids_draw_at_every_zoom() {
+    // Longitude is linear, so that only f32 vertex placement limits the width of a face, and
+    // latitude alone takes many more splits than any one edge needs bisections.
+    let degrees = [-180., -90., 180., 90.];
+    let era5 = [-180.125, -90.125, 179.875, 90.125];
+    for (extent, size, tile, centre) in [
+        (degrees, [3_600, 1_800], [512, 512], [1_124_326.857, 5_653_062.539]),
+        (degrees, [3_600, 1_800], [3_600, 1], [1_124_326.857, 5_653_062.539]),
+        (era5, [1_440, 721], [1_440, 721], [-3_681_852.756, 16_939_182.559]),
+    ] {
+        let mut cog = flat(3857, extent, size, tile);
+        cog.geo_keys.model_type = Some(2);
+        cog.geo_keys.projected_cs_type = None;
+        cog.geo_keys.geographic_type = Some(4326);
+        let sources = BTreeMap::from([(SourceId(1), cog.into())]);
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        for zoom in 17..=22 {
+            let res = 78_271.516964 / f64::from(1 << zoom);
+            let camera = view_of(centre, res, [1440, 900]);
+            let plan = plan_paged_scene_with_masks(&sources, &inputs, camera, false);
+            let (_, mesh) = plan.unwrap_or_else(|e| panic!("{tile:?} at zoom {zoom}: {e}"));
+            assert!(mesh.unwrap().error <= 0.25);
+        }
+    }
+}
+
+#[test]
+fn masks_share_the_scene_mesh_where_no_tile_grid_fits() {
+    // Views of a few metres in texels of 27 km and 48 km, whose tiles place vertices far away.
+    for (epsg, extent, size, tile, centre, res, view) in [
+        (
+            3857,
+            [-781_912.746, -2_601_667.283, 20_036_962.148, 18_738_850.566],
+            [757, 1_034],
+            [757, 1_034],
+            [15_922_128.824, 3_086_331.077],
+            0.024_94,
+            [280, 106],
+        ),
+        (
+            3395,
+            [-16_320_233., -11_113_069., -695_885., 10_590_420.],
+            [325, 360],
+            [325, 41],
+            [-8_992_527.853, -11_153_318.735],
+            0.236,
+            [366, 174],
+        ),
+    ] {
+        let sources = BTreeMap::from([(SourceId(1), flat(epsg, extent, size, tile).into())]);
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        let camera = view_of(centre, res, view);
+        let (_, drawn) = plan_paged_scene_with_masks(&sources, &inputs, camera, false).unwrap();
+        let plan = plan_paged_scene_with_masks(&sources, &inputs, camera, true);
+        let (view, mesh) = plan.unwrap_or_else(|e| panic!("EPSG:{epsg}: {e}"));
+        assert_eq!(mesh, drawn);
+        assert!(!view.tiles.is_empty());
+    }
+}
+
+#[test]
+fn a_hard_scene_mesh_of_a_planned_view_ends() {
+    // Australia and the south polar cap, whose mesh takes several steps.
+    let extent = [-5_000_000., -9_000_000., 6_000_000., 1_000_000.];
+    let sources = BTreeMap::from([(SourceId(1), flat(3577, extent, [4096; 2], [256; 2]).into())]);
+    let inputs = [InputBinding::auto(SourceId(1), 0)];
+    let camera = view_of([16_000_000., -10_000_000.], 19_568., [1440, 900]);
+    let (view, paged) = plan_paged_scene_with_masks(&sources, &inputs, camera, true).unwrap();
+    // A fit that never ends must fail the test instead of hanging it.
+    let (done, planned) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(plan_scene_mesh(&sources, &inputs, camera, &view)));
+    let mesh = planned
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the fit ends");
+    assert_eq!(mesh.unwrap(), paged);
 }

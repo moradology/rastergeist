@@ -4,6 +4,7 @@ use super::*;
 
 mod adaptive;
 mod ring;
+pub(crate) use ring::clip_rect;
 
 // Leave headroom below 0.25 px for f32 UVs and off-probe extrema.
 pub(super) const TARGET_ERROR_PX: f64 = 0.19;
@@ -187,6 +188,59 @@ struct Sample {
     world: Option<Point>,
 }
 
+/// A projected pixel-edge coordinate, or the vertex made of one of its world copies.
+#[derive(Clone, Copy)]
+struct Slot {
+    p: Sample,
+    copy: i32,
+    index: u16,
+}
+
+/// Open addressing on coordinate and copy, NaN when vacant. Refinement is depth first, so
+/// projections start afresh in a full table. The u16 vertices of a mesh never fill one.
+#[derive(Default)]
+struct Table {
+    slots: Vec<Slot>,
+    len: usize,
+}
+
+impl Table {
+    /// The entry, or the vacant slot where it belongs.
+    fn find(&mut self, uv: Point, copy: i32) -> &mut Slot {
+        if self.len * 2 >= self.slots.len() {
+            let vacant = Slot {
+                p: Sample {
+                    uv: [f64::NAN; 2],
+                    world: None,
+                },
+                copy: 0,
+                index: 0,
+            };
+            let size = (self.slots.len() * 2).clamp(1 << 10, 1 << 17);
+            let old = std::mem::replace(&mut self.slots, vec![vacant; size]);
+            self.len = 0;
+            if old.len() < size {
+                for s in old {
+                    if !s.p.uv[0].is_nan() {
+                        *self.find(s.p.uv, s.copy) = s;
+                        self.len += 1;
+                    }
+                }
+            }
+        }
+        let mask = self.slots.len() - 1;
+        let hash =
+            (uv[0].to_bits() ^ uv[1].to_bits().rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut i = (hash >> 40) as usize & mask;
+        while !self.slots[i].p.uv[0].is_nan()
+            && (self.slots[i].p.uv != uv || self.slots[i].copy != copy)
+        {
+            i = (i + 1) & mask;
+        }
+        &mut self.slots[i]
+    }
+}
+
 /// An emitted (or deferred perimeter) triangle. `corners` carry solved cap
 /// ordinates; `oracle` is the fresh projection at the packed f32 UVs.
 #[derive(Clone, Copy)]
@@ -234,8 +288,14 @@ struct Builder<'a, 'b> {
     draft: MeshDraft,
     /// Grid dimension while the geometry can still use the shared index buffer.
     shared_grid: Option<u8>,
-    vertices: BTreeMap<(u64, u64, i32), u16>,
-    samples: BTreeMap<(u64, u64), Sample>,
+    vertices: Table,
+    samples: Table,
+    /// Adaptive faces left to refine and their depths, the next one last.
+    pending: Vec<([Sample; 3], u8)>,
+    /// What the last of them was divided into.
+    parts: Vec<[Sample; 3]>,
+    /// Camera pieces outside which adaptive faces are dropped. Empty keeps them all.
+    guard: &'a [Bounds],
     resolution: Point,
     visible: bool,
     rebase_caps: bool,
@@ -272,8 +332,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 origin_error: 0.,
             },
             shared_grid: domain.is_regular().then_some(config.cells),
-            vertices: BTreeMap::new(),
-            samples: BTreeMap::new(),
+            vertices: Table::default(),
+            samples: Table::default(),
+            pending: Vec::new(),
+            parts: Vec::new(),
+            guard: &[],
             resolution,
             visible: false,
             rebase_caps: false,
@@ -318,7 +381,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             let uv = uvs[k];
             let world = (xs[k].is_finite() && ys[k].is_finite()).then_some([xs[k], ys[k]]);
             let p = Sample { uv, world };
-            self.samples.insert((uv[0].to_bits(), uv[1].to_bits()), p);
+            self.samples.find(uv, 0).p = p;
+            self.samples.len += 1;
             // Preseed ordinary grids in row-major order to share a GL index buffer.
             if domain.is_regular() && side(p) == 0 {
                 self.vertex(p, origin_x)?;
@@ -332,13 +396,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let c = [grid[i], grid[i + 1], grid[i + stride + 1], grid[i + stride]];
                 for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
                     if matches!(domain, Domain::Seam(_)) {
-                        self.adaptive(t, 0)?;
+                        self.pending.push((t, 0));
                     } else {
                         self.triangle(t)?;
                     }
                 }
             }
         }
+        self.pending.reverse();
         Ok(())
     }
 
@@ -385,10 +450,14 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn sample(&mut self, uv: Point) -> Sample {
-        *self
-            .samples
-            .entry((uv[0].to_bits(), uv[1].to_bits()))
-            .or_insert_with(|| Self::project(self.proj, self.draft.tile, uv))
+        let slot = self.samples.find(uv, 0);
+        if slot.p.uv != uv {
+            slot.p = Self::project(self.proj, self.draft.tile, uv);
+            let p = slot.p;
+            self.samples.len += 1;
+            return p;
+        }
+        slot.p
     }
     /// Every tessellation counts against the work of its plan.
     fn check_work(&self) -> Result<(), PlanError> {
@@ -414,16 +483,21 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn vertex(&mut self, p: Sample, reference: f64) -> Result<u16, PlanError> {
         let [x, y] = p.world.unwrap();
         let k = ((reference - x) / WORLD).round() as i32;
-        let key = (p.uv[0].to_bits(), p.uv[1].to_bits(), k);
-        if let Some(&i) = self.vertices.get(&key) {
-            return Ok(i);
+        let slot = self.vertices.find(p.uv, k);
+        if slot.p.uv == p.uv {
+            return Ok(slot.index);
         }
         // WebGL2 reserves the all-ones index for fixed primitive restart.
         if self.draft.vertices.len() >= usize::from(u16::MAX) {
             return Err(PlanError::GeometryLimit);
         }
         let i = self.draft.vertices.len() as u16;
-        self.vertices.insert(key, i);
+        *slot = Slot {
+            p,
+            copy: k,
+            index: i,
+        };
+        self.vertices.len += 1;
         let oy = self.draft.origin[1];
         // Tiles of a regular IFD in one anchor cell share their origin. A
         // vertex on a seam between them has the same pixel-edge coordinate,
@@ -551,11 +625,15 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn pack(&mut self, p: Sample) -> (Sample, Sample) {
         // Measure the interpolant on the UVs actually consumed by WebGL.
         let uv = p.uv.map(|x| f64::from(x as f32));
-        let oracle = if p.uv == uv && !p.world.is_some_and(|q| q[1].abs() == CAP) {
+        let mut oracle = if p.uv == uv && !p.world.is_some_and(|q| q[1].abs() == CAP) {
             p
         } else {
             self.sample(uv)
         };
+        // Rounding can cross the limb of the projection, where the unrounded point still holds.
+        if !self.guard.is_empty() {
+            oracle.world = oracle.world.or(p.world);
+        }
         // Keep the solved cap ordinate through UV packing. The error oracle
         // still uses the actual projection at the rounded UV.
         let mut corner = oracle;
@@ -614,10 +692,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.discard_area();
             return Ok(());
         }
-        let ref_x = center.world.map_or(self.draft.origin[0], |p| {
+        let ref_x = center.world.or(a.world).map_or(self.draft.origin[0], |p| {
             wrap_near(p[0], self.draft.origin[0], WORLD)
         });
-        let valid = probes.clone().all(|p| p.world.is_some());
+        // Guarded cells follow the limb: only rounding takes their other probes across it.
+        let needed = if self.guard.is_empty() { 7 } else { 3 };
+        let valid = probes.clone().take(needed).all(|p| p.world.is_some());
         let mut bounds = EMPTY;
         for p in probes.filter_map(|s| s.world) {
             extend(&mut bounds, [wrap_near(p[0], ref_x, WORLD), p[1]]);
@@ -1059,7 +1139,10 @@ fn build_at(
             _ => origin,
         };
         b.check_work()?;
-        let next = match (b.tessellate(current), current) {
+        let next = match (
+            b.tessellate(current).and_then(|()| b.refine(u64::MAX)),
+            current,
+        ) {
             // A regular grid fits in u16 even at n=32. Its only geometry
             // limit here is a chart discontinuity found by the probes.
             (Err(PlanError::GeometryLimit), Domain::Regular(_) | Domain::Local(_)) => {
@@ -1083,6 +1166,53 @@ fn build_at(
         };
         fallback = Some(Domain::Seam(next));
     }
+}
+
+/// A guarded tessellation between two steps.
+pub(super) struct Paused {
+    draft: MeshDraft,
+    vertices: Table,
+    samples: Table,
+    pending: Vec<([Sample; 3], u8)>,
+    visible: bool,
+}
+
+/// Tessellate only what `guard` can show of one tile, adaptively, and pause at `pause`
+/// projections. The result stands once `paused` is empty.
+pub(super) fn build_guarded(
+    proj: &Projection,
+    tile: NativeTileSpec,
+    config: MeshConfig,
+    guard: &[Bounds],
+    pause: u64,
+    paused: &mut Option<Paused>,
+) -> Result<Option<(TileMesh, f64)>, PlanError> {
+    // Either cap may be in view, so no chart needs a second attempt.
+    let [x, y] = local_origin(proj, tile);
+    let domain = Domain::Seam([x, two_cap_origin(y)]);
+    let mut b = Builder::new(proj, tile, &domain, config);
+    b.guard = guard;
+    if let Some(p) = paused.take() {
+        b.draft = p.draft;
+        b.vertices = p.vertices;
+        b.samples = p.samples;
+        b.pending = p.pending;
+        b.visible = p.visible;
+    } else {
+        b.tessellate(&domain)?;
+    }
+    b.refine(pause)?;
+    if b.pending.is_empty() {
+        return Ok(b.finish());
+    }
+    *paused = Some(Paused {
+        draft: b.draft,
+        vertices: b.vertices,
+        samples: b.samples,
+        pending: b.pending,
+        visible: b.visible,
+    });
+    Ok(None)
 }
 
 #[cfg(test)]

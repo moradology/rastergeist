@@ -413,9 +413,9 @@ impl Engine {
                             scenes,
                             budget,
                             Some(&mut self.mask_cache),
-                            |inputs, _, masks| {
+                            |fit, inputs, _, masks| {
                                 self.scene_fits
-                                    .fit(sources, inputs, display, masks, q.resample)
+                                    .advance(fit, sources, inputs, display, masks, q.resample)
                             },
                         )
                     } else {
@@ -1022,7 +1022,7 @@ impl Engine {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => (|| {
                         if paged {
-                            return rg_plan::plan_paged_scene_with_masks(
+                            return stage.fit.step(
                                 self.sources.indices(),
                                 &q.inputs,
                                 *camera,
@@ -1036,9 +1036,13 @@ impl Engine {
                             self.native_gpu_bytes,
                             have,
                         )?;
-                        Ok((view, None))
+                        Ok(Some((view, None)))
                     })()
-                    .and_then(|(view, mesh)| {
+                    .and_then(|fitted| {
+                        let Some((view, mesh)) = fitted else {
+                            step_cost = rg_mosaic::FULL_STEP_COST;
+                            return Ok(None);
+                        };
                         self.native_stats.observe_camera_view(&view);
                         let overflow = |o: residency::Overflow| PlanError::ResidencyOverflow {
                             needed: o.needed,
@@ -1548,8 +1552,12 @@ impl Engine {
                 } else {
                     // Select the common physical level against the whole stack. A
                     // registration mismatch uses the same viewport warp as a single image.
-                    match rg_plan::plan_paged_scene_with_masks(sources, &combined, *camera, true) {
-                        Ok(result) => Some(result),
+                    match stage.fit.step(sources, &combined, *camera, true) {
+                        Ok(None) => {
+                            step_cost = rg_mosaic::FULL_STEP_COST;
+                            return Ok(None);
+                        }
+                        Ok(result) => result,
                         Err(PlanError::GridMismatch { .. }) => None,
                         Err(e) => return Err(e),
                     }
