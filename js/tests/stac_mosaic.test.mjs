@@ -86,6 +86,15 @@ test("a date-only dateRange end includes that whole UTC day; a full timestamp st
   assert.deepEqual(ids({ start: "2026-09-01", end: new Date("2026-09-30") }), ["i1"]);
 });
 
+test("dateRange compares scene times to the microsecond", () => {
+  const items = ["10:00:00.0001Z", "10:00:00.0009Z", "23:59:59.9999995Z"]
+    .map((time, i) => makeItem({ id: `i${i}`, datetime: `2026-09-10T${time}`, gridCode: `G${i}` }));
+  const ids = (dateRange) => filterAndOrderStacItems(items, { dateRange }).map((i) => i.id).sort();
+  assert.deepEqual(ids({ end: "2026-09-10T10:00:00.0001Z" }), ["i0"]);
+  assert.deepEqual(ids({ start: "2026-09-10T12:00:00.000500+02:00", end: "2026-09-10T10:00:00.0009Z" }), ["i1"]);
+  assert.deepEqual(ids({ start: "2026-09-10", end: "2026-09-10" }), ["i0", "i1", "i2"]);
+});
+
 test("filters by inclusive dateRange", () => {
   const items = [
     makeItem({ id: "too-old", datetime: "2026-08-31T23:59:59Z", gridCode: "G1" }),

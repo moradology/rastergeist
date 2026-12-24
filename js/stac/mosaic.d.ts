@@ -87,7 +87,7 @@ export interface StacDateRange {
 export interface StacMosaicFilter {
     /** Maximum acceptable `eo:cloud_cover` percentage (0..100, inclusive). */
     maxCloudCover?: number;
-    /** Inclusive datetime window for `properties.datetime`. A date-only `end` includes that whole UTC day. */
+    /** Inclusive datetime window for `properties.datetime`. A date-only `end` includes that whole UTC day. Compared to the microsecond. */
     dateRange?: StacDateRange;
     /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
     sortBy?: "cloud" | "newest";
@@ -237,7 +237,8 @@ export declare function extractEpsg(item: StacItem): number | null;
 export declare function isCogAsset(asset: StacAsset | undefined, requireHttps?: boolean): boolean;
 /**
  * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
- * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed. Microseconds are
+ * kept as a fraction.
  */
 export declare function parseDatetimeInterval(value: string): [number, number] | null;
 /**

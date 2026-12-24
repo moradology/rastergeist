@@ -129,7 +129,7 @@ export interface StacDateRange {
 export interface StacMosaicFilter {
   /** Maximum acceptable `eo:cloud_cover` percentage (0..100, inclusive). */
   maxCloudCover?: number;
-  /** Inclusive datetime window for `properties.datetime`. A date-only `end` includes that whole UTC day. */
+  /** Inclusive datetime window for `properties.datetime`. A date-only `end` includes that whole UTC day. Compared to the microsecond. */
   dateRange?: StacDateRange;
   /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
   sortBy?: "cloud" | "newest";
@@ -403,18 +403,28 @@ export function isCogAsset(
   return /\.tiff?$/i.test(cleanUrl);
 }
 
+/** `Date.parse` that keeps microseconds, as a fraction of the result; it drops further digits. */
+function parseEpochMs(text: string): number {
+  let micros = 0;
+  const ms = Date.parse(String(text).replace(/(\.\d{3})(\d+)/, (_, kept: string, rest: string) => {
+    micros = Number(rest.slice(0, 3).padEnd(3, "0"));
+    return kept;
+  }));
+  return ms + micros / 1000;
+}
+
 function parseTimestamp(value: string | Date | null | undefined): number | null {
   if (value === null || value === undefined) return null;
-  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  const ms = value instanceof Date ? value.getTime() : parseEpochMs(value);
   return Number.isFinite(ms) ? ms : null;
 }
 
+function itemDatetime(item: StacItem): string | undefined {
+  return item.properties?.datetime ?? item.properties?.start_datetime ?? item.properties?.end_datetime;
+}
+
 function getItemTimestamp(item: StacItem): number | null {
-  return parseTimestamp(
-    item.properties?.datetime ??
-      item.properties?.start_datetime ??
-      item.properties?.end_datetime,
-  );
+  return parseTimestamp(itemDatetime(item));
 }
 
 function getCloudCover(item: StacItem): number | null {
@@ -973,7 +983,8 @@ function dedupeWithinGridCells(
 
 /**
  * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
- * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed. Microseconds are
+ * kept as a fraction.
  */
 export function parseDatetimeInterval(value: string): [number, number] | null {
   const parts = value.trim().split("/");
@@ -983,7 +994,7 @@ export function parseDatetimeInterval(value: string): [number, number] | null {
     if (parts.length === 2 && (s === "" || s === "..")) {
       return i === 0 ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
     }
-    return Date.parse(s);
+    return parseEpochMs(s);
   });
   const start = ends[0]!;
   const end = ends[ends.length - 1]!;
@@ -999,7 +1010,7 @@ function dateRangeBounds(dateRange: StacDateRange | undefined): [number, number]
   const start = parseTimestamp(dateRange?.start) ?? Number.NEGATIVE_INFINITY;
   const end = parseTimestamp(dateRange?.end) ?? Number.POSITIVE_INFINITY;
   const wholeDay = typeof dateRange?.end === "string" && /^\d{4}-\d\d-\d\d$/.test(dateRange.end);
-  return [start, wholeDay ? end + DAY_MS - 1 : end];
+  return [start, wholeDay ? end + DAY_MS - 1 + 0.999 : end];
 }
 
 /**
@@ -1031,7 +1042,7 @@ function datetimeEnds(datetime: string | undefined): [string, string] {
   return [ends[0]!, ends[ends.length - 1]!];
 }
 
-/** An end parsed as `ms`, kept as `written` when milliseconds cannot express it. */
+/** An end parsed as `ms`, kept as `written` when it has digits below the millisecond. */
 function endText(ms: number, written: string): string {
   return SUB_MS.test(written) ? written : rfc3339(ms);
 }
@@ -1078,15 +1089,16 @@ function exactDatetime(params: SearchParams, times: readonly (number | null)[]):
   if (Math.max(base[0]!, exact[0]) > Math.min(base[1]!, exact[1])) return null;
   const [first, last] = datetimeEnds(datetime);
   const from = early && exact[0] > base[0]! ? rfc3339(exact[0]) : first;
-  // The filter compares whole milliseconds, so the last one is searched to its end.
-  const to = late && exact[1] < base[1]! ? rfc3339(exact[1]).replace("Z", "999Z") : last;
+  const to = late && exact[1] < base[1]! ? rfc3339(exact[1]) : last;
   return `${from}/${to}`;
 }
 
 /** RFC 3339 has four-digit years only; anything beyond them, like an infinite end, is open. */
 function rfc3339(ms: number): string {
-  const text = Number.isFinite(ms) ? new Date(ms).toISOString() : "";
-  return /^\d{4}-/.test(text) ? text : "..";
+  const whole = Math.floor(ms), micros = Math.round((ms - whole) * 1000);
+  const text = Number.isFinite(ms) ? new Date(whole).toISOString() : "";
+  if (!/^\d{4}-/.test(text)) return "..";
+  return micros ? text.replace("Z", `${String(micros).padStart(3, "0")}Z`) : text;
 }
 
 /** Shared bbox, acquisition-interval and cloud semantics for cached and static catalog rows. */
@@ -3666,7 +3678,7 @@ function datetimeContains(outer: string | undefined, inner: string | undefined):
   const a = parseDatetimeInterval(outer);
   const b = inner ? parseDatetimeInterval(inner) : null;
   if (!a || !b) return false;
-  // Bounds are whole milliseconds. Ends within the same one must not differ below it.
+  // Bounds are whole microseconds. Ends within the same one must not differ below it.
   const [start, end] = datetimeEnds(outer), [innerStart, innerEnd] = datetimeEnds(inner);
   return (a[0] < b[0] || (a[0] === b[0] && (start === innerStart || !SUB_MS.test(start)))) &&
     (a[1] > b[1] || (a[1] === b[1] && (end === innerEnd || !SUB_MS.test(innerEnd))));
@@ -3710,7 +3722,10 @@ function localClearCloud(clouds: readonly number[]): number {
   return Math.min(GAP_CLOUD_MAX, Math.max(GAP_CLOUD_MIN, quantile));
 }
 
-/** The oldest timestamp of a newest-first page, or null if the page is not ordered that way. */
+/**
+ * The oldest timestamp of a newest-first page, or null if the page is not ordered that way. One
+ * below the millisecond is rounded up to the next: other scenes may share that millisecond.
+ */
 function oldestIfDescending(items: readonly StacItem[]): number | null {
   let previous = Number.POSITIVE_INFINITY;
   for (const item of items) {
@@ -3718,7 +3733,8 @@ function oldestIfDescending(items: readonly StacItem[]): number | null {
     if (ts === null || ts > previous) return null;
     previous = ts;
   }
-  return Number.isFinite(previous) ? previous : null;
+  if (!Number.isFinite(previous)) return null;
+  return SUB_MS.test(itemDatetime(items[items.length - 1]!)!) ? Math.floor(previous) + 1 : previous;
 }
 
 /** `datetime` narrowed to end at `before`; unchanged when that cannot be expressed. */
