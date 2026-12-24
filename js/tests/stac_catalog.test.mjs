@@ -2093,6 +2093,76 @@ test("a new item leaving the identical seam request settles the view", async () 
   assert.equal(catalog.stacQueries, 2);
 });
 
+/** A STAC API over `scenes` in the given order that reports how many match. */
+const gapServer = (scenes) => async (_, init) => {
+  const { bbox, intersects, datetime = "../..", limit } = JSON.parse(init.body);
+  const [from, to] = datetime.split("/").map((end, i) => (end === ".." ? [-Infinity, Infinity][i] : Date.parse(end)));
+  const features = scenes.filter(({ bbox: b, properties }) => {
+    const time = Date.parse(properties.datetime);
+    return time >= from && time <= to &&
+      (bbox || intersects.coordinates.some(([x, y]) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]));
+  });
+  return { ...ok([]), json: async () => ({ type: "FeatureCollection", features: features.slice(0, limit), numberMatched: features.length }) };
+};
+
+for (const maxGapRequests of [1, 6]) {
+  test(`a full answer for one side of the holes does not settle the other (maxGapRequests: ${maxGapRequests})`, async () => {
+    const catalog = new LazyStacCatalog({ limit: 1, maxGapRequests, fetchImpl: gapServer([
+      makeItem("middle", [-120.2, 38.7, -120, 39.4]), makeItem("southwest", [-120.6, 38.7, -120.2, 39.05]),
+      makeItem("east", [-120, 38.7, -119.6, 39.4]), makeItem("northwest", [-120.6, 39.05, -120.2, 39.4])]) });
+    let visits = 0;
+    while (!catalog.isCovered(TAHOE)) {
+      assert.ok(++visits <= 4, "the view settles");
+      await catalog.ensureCoverage(TAHOE);
+    }
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, { filter: { fillViewport: true } }).footprintCoverage, 1);
+    assert.equal(catalog.stacQueries, 4, "each scene took one request");
+  });
+}
+
+test("a first page of scenes from one time does not hide newer ones from its follow-up", async () => {
+  const datetime = "2026-10-01T00:00:00Z";
+  const catalog = new LazyStacCatalog({ limit: 2, fetchImpl: gapServer([
+    makeItem("w1", [-120.6, 38.7, -120.1, 39.4], { datetime }), makeItem("w2", [-120.6, 38.7, -120.1, 39.4], { datetime }),
+    makeItem("east", [-120.1, 38.7, -119.6, 39.4], { datetime: "2026-10-02T00:00:00Z" })]) });
+  await catalog.ensureCoverage(TAHOE);
+  assert.equal(catalog.buildVisibleMosaic(TAHOE, { filter: { fillViewport: true } }).footprintCoverage, 1);
+});
+
+for (const { limit, cap = limit, maxGapRequests, matched = true, requests } of [
+  { limit: 1, requests: 2 }, { limit: 1, maxGapRequests: 3, requests: 3 },
+  { limit: 1, maxGapRequests: 3, matched: false, requests: 2 },
+  { limit: 40, cap: 1, requests: 2 }, { limit: 40, cap: 1, maxGapRequests: 3, requests: 2 },
+  { limit: 40, cap: 1, matched: false, requests: 2 },
+]) {
+  test(`a first page of one scene does not hide newer ones: ${JSON.stringify({ limit, cap, maxGapRequests, matched })}`, async () => {
+    const answer = gapServer([makeItem("west", [-120.6, 38.7, -120.1, 39.4], { datetime: "2026-10-01T00:00:00.000Z" }),
+      makeItem("east", [-120.1, 38.7, -119.6, 39.4], { datetime: "2026-10-01T00:00:00.001Z" })]);
+    const catalog = new LazyStacCatalog({ limit, maxGapRequests, fetchImpl: async (url, init) => {
+      const page = await (await answer(url, { body: JSON.stringify({ ...JSON.parse(init.body), limit: cap }) })).json();
+      if (!matched) delete page.numberMatched;
+      return { ...ok([]), json: async () => page };
+    } });
+    // Without a count, only a search for a cloud cover doubts a page shorter than its limit.
+    const query = matched ? {} : { gapCloudCover: 20 };
+    assert.equal((await catalog.ensureCoverage(TAHOE, query)).partial, false);
+    assert.equal(catalog.buildVisibleMosaic(TAHOE, { filter: { fillViewport: true } }).footprintCoverage, 1);
+    assert.equal(catalog.isCovered(TAHOE, query), true);
+    assert.equal(catalog.stacQueries, requests);
+  });
+}
+
+test("a first page of one scene does not hide newer ones from a later view of it", async () => {
+  const at = (id, [w, e], day) => makeItem(id, [w, 38.7, e, 39.4], { datetime: `2026-10-0${day}T00:00:00Z` });
+  const catalog = new LazyStacCatalog({ limit: 1, maxGapRequests: 1, fetchImpl: gapServer([
+    at("west", [-120.6, -120.1], 1), at("east", [-120.1, -119.6], 2)]) });
+  const part = (w, e) => bboxTo3857([w, 38.95, e, 39.0]);
+  await catalog.ensureCoverage(part(-120.14, -120.11)); // covered by the first page alone
+  const view = part(-120.12, -120.09);
+  await catalog.ensureCoverage(view);
+  assert.equal(catalog.buildVisibleMosaic(view, { filter: { fillViewport: true } }).footprintCoverage, 1);
+});
+
 test("a disabled gap budget keeps the truncated page without certifying its holes", async () => {
   const catalog = new LazyStacCatalog({
     limit: 1, maxGapRequests: 0,

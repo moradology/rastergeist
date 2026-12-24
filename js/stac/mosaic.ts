@@ -2233,7 +2233,7 @@ interface CoveredRegion {
   assessed?: Array<{ rect: Rect; exact: TimeRange; retryAt?: number }>;
   /** Rotate supplemental searches across remaining holes on repeated visits. */
   gapPass?: number;
-  /** Oldest timestamp of the first page (the cursor for gap-fill follow-ups), if it was ordered and not cut to an exact range. */
+  /** Oldest timestamp of the first page (the cursor for the first gap-fill follow-up), if it was ordered and not cut to an exact range. */
   cursor?: number | null;
 }
 
@@ -3105,8 +3105,7 @@ export class LazyStacCatalog {
       const entry = this.itemsById.get(id);
       if (entry) page.push(entry.item);
     }
-    const cursor = region.gapPass ? null : region.cursor ?? null;
-    const request = this.gapRequest(params, view, page, cursor, reused, metas, region.gapPass);
+    const request = this.gapRequest(params, view, page, region.cursor ?? null, reused, metas, region.gapPass);
     if (!request) {
       if (request === null) region.retryAt = Date.now() + GAP_RETRY_MS;
       else {
@@ -3224,7 +3223,7 @@ export class LazyStacCatalog {
     };
     const complete = exhaustive(first);
     let found = [...first.features];
-    let failed = false, remaining = false;
+    let failed = false, remaining = false, pass = 0;
     // Scenes the filter will drop took up a truncated page: search the exact range for the rest.
     const datetime = complete ? undefined
       : exactDatetime(params, first.features.map((item) => (item ? getItemTimestamp(item) : null)));
@@ -3241,7 +3240,13 @@ export class LazyStacCatalog {
       }
       this.assertLive(generation, signal);
     }
-    const cursor = oldestIfDescending(first.features);
+    // One scene shows no order, so its time could hide newer ones. With `limit: 1` it bounds the
+    // follow-up all the same if the server says that more match and the budget lets another ask
+    // without it, or if the server says nothing and the budget is that one follow-up.
+    const lone = first.features.length === 1;
+    const more = lone && !isComplete(first, undefined);
+    const bounded = !lone || (req.limit === 1 && more === (params.maxGapRequests > 1));
+    const cursor = bounded ? oldestIfDescending(first.features) : null;
     let stagedAdded = 0;
     const reused = new Map<string, number>();
     const metas = new Map<StacItem, ItemMeta>();
@@ -3253,7 +3258,8 @@ export class LazyStacCatalog {
         if (stagePage && first.features.length) {
           stagedAdded = stagePage(first.features, metas);
         }
-        ({ failed, remaining } = await this.fillGaps(params, view, found, followUp, reused, metas, signal, generation));
+        ({ failed, remaining, pass } = await this.fillGaps(
+          params, view, found, followUp, reused, metas, signal, generation, 0, more && cursor !== null));
       }
     }
     // One synchronous commit: nothing below the guard awaits. A catalog that was reset (or a
@@ -3272,10 +3278,10 @@ export class LazyStacCatalog {
       if (!complete) {
         if (remaining) {
           region.assessed = [];
-          region.gapPass = 1;
+          region.gapPass = pass;
         } else this.markAssessed(region, view, params.exact);
-        // A page cut to one exact range says nothing about scenes just outside it.
-        region.cursor = retry ? null : cursor;
+        // A page cut to one exact range says nothing about scenes just outside it, nor one scene about order.
+        region.cursor = retry || remaining || lone ? null : cursor;
       }
       if (failed) region.retryAt = Date.now() + GAP_RETRY_MS;
       this.linkReused(region, reused);
@@ -3342,20 +3348,24 @@ export class LazyStacCatalog {
     region.assessed = kept.slice(-MAX_ASSESSED);
   }
 
-  /** Distinguish a failed request (cooldown) from a spent budget (resume on revisit). */
+  /**
+   * Distinguish a failed request (cooldown) from a spent budget (resume at `pass` on revisit). A
+   * last page for one side of the holes (see `gapRequest`) settles only that side, so all of them
+   * are asked for next, as they are after a first page that `guessed` its time bound.
+   */
   private async fillGaps(
     params: SearchParams, view: Rect, found: StacItem[], request: StacSearchRequest,
     reused: Map<string, number>, metas: Map<StacItem, ItemMeta>, signal: AbortSignal, generation: number,
-    startPass = 0,
-  ): Promise<{ failed: boolean; remaining: boolean }> {
+    pass = 0, guessed = false,
+  ): Promise<{ failed: boolean; remaining: boolean; pass: number }> {
     const seen = new Set(found.filter(Boolean).map(itemKey));
-    for (let pass = 0; pass < params.maxGapRequests; pass++) {
+    for (let n = 0; n < params.maxGapRequests; n++) {
       let page: StacFeatureCollection;
       try {
         page = await this.request(request, signal);
       } catch {
         if (signal.aborted && !isTimeoutError(signal.reason)) throw signal.reason;
-        return { failed: true, remaining: false };
+        return { failed: true, remaining: false, pass };
       }
       this.assertLive(generation, signal);
       const before = found.length;
@@ -3364,14 +3374,17 @@ export class LazyStacCatalog {
         seen.add(itemKey(item));
         found.push(item);
       }
-      if (found.length === before || isComplete(page, request.limit)) return { failed: false, remaining: false };
       // Resume only if a truncated page made progress and left a different request.
-      const next = this.gapRequest(params, view, found, null, reused, metas, startPass + pass + 1);
-      if (!next) return { failed: next === null, remaining: false };
-      if (JSON.stringify(next) === JSON.stringify(request)) return { failed: false, remaining: false };
+      const spent = found.length === before || isComplete(page, request.limit);
+      if (spent && !pass && !guessed) return { failed: false, remaining: false, pass };
+      guessed = false;
+      pass = spent ? 0 : pass + 1;
+      const next = this.gapRequest(params, view, found, null, reused, metas, pass);
+      if (!next) return { failed: next === null, remaining: false, pass };
+      if (JSON.stringify(next) === JSON.stringify(request)) return { failed: false, remaining: false, pass };
       request = next;
     }
-    return { failed: false, remaining: true };
+    return { failed: false, remaining: true, pass };
   }
 
   /** Gap-fill the holes of `view` beside the cached first page of `region`. */
@@ -3387,7 +3400,7 @@ export class LazyStacCatalog {
     const generation = this.catalogGeneration;
     const page = [...metas.keys()];
     const initial = page.length;
-    const { failed, remaining } = await this.fillGaps(
+    const { failed, remaining, pass } = await this.fillGaps(
       params, view, page, request, reused, metas, signal, generation, region.gapPass,
     );
     const found = page.slice(initial);
@@ -3397,8 +3410,10 @@ export class LazyStacCatalog {
       return { added: 0, complete: false, partial: failed };
     }
     if (this.reusedHolds(reused)) {
-      if (remaining) region.gapPass = (region.gapPass ?? 0) + 1;
-      else this.markAssessed(region, view, params.exact, failed ? Date.now() + GAP_RETRY_MS : undefined);
+      if (remaining) {
+        region.gapPass = pass;
+        region.cursor = null;
+      } else this.markAssessed(region, view, params.exact, failed ? Date.now() + GAP_RETRY_MS : undefined);
       this.linkReused(region, reused);
     }
     return { added: this.cacheItems(found, region, metas, true), complete: false, partial: failed || remaining };
@@ -3733,7 +3748,8 @@ function oldestIfDescending(items: readonly StacItem[]): number | null {
     if (ts === null || ts > previous) return null;
     previous = ts;
   }
-  if (!Number.isFinite(previous)) return null;
+  // Several scenes of one time show no order.
+  if (!Number.isFinite(previous) || (items.length > 1 && previous === getItemTimestamp(items[0]!))) return null;
   return SUB_MS.test(itemDatetime(items[items.length - 1]!)!) ? Math.floor(previous) + 1 : previous;
 }
 

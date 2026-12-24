@@ -655,7 +655,11 @@ export declare class LazyStacCatalog {
      */
     private assessmentHolds;
     private markAssessed;
-    /** Distinguish a failed request (cooldown) from a spent budget (resume on revisit). */
+    /**
+     * Distinguish a failed request (cooldown) from a spent budget (resume at `pass` on revisit). A
+     * last page for one side of the holes (see `gapRequest`) settles only that side, so all of them
+     * are asked for next, as they are after a first page that `guessed` its time bound.
+     */
     private fillGaps;
     /** Gap-fill the holes of `view` beside the cached first page of `region`. */
     private assessRegion;
