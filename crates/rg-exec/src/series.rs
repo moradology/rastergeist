@@ -206,7 +206,7 @@ impl Engine {
             .map(|(i, inputs)| {
                 let calibrated = overrides
                     .get(i)
-                    .or_else(|| program.rgb_at(i).map(|rgb| &rgb[0]))
+                    .or_else(|| program.at(i).first())
                     .map(|p| QueryProgram::Scalar(p.clone()));
                 let program = calibrated.as_ref().unwrap_or(program);
                 let scene = SceneIndex(i as u16);

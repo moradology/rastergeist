@@ -1166,16 +1166,19 @@ impl Host {
                 height,
                 ir,
             },
-            3 | 4 => Submit::NativeMosaic {
-                bindings: scenes,
-                counts: None,
-                n_scenes: n_scenes as u32,
-                envelopes: None,
-                bounds,
-                width,
-                height,
-                ir,
-            },
+            3 | 4 => {
+                options.scene_values = self.scene_irs(n_scenes);
+                Submit::NativeMosaic {
+                    bindings: scenes,
+                    counts: None,
+                    n_scenes: n_scenes as u32,
+                    envelopes: None,
+                    bounds,
+                    width,
+                    height,
+                    ir,
+                }
+            }
             5 | 6 => {
                 let op = self.rng.range(0, 8) as u32;
                 options.scene_values = self.scene_irs(n_scenes);

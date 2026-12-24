@@ -366,6 +366,142 @@ fn transparent_pixels_reveal_the_lower_mosaic_scene() {
     }
 }
 
+/// Every consumer applies the scale and offset of the scene that it samples.
+#[test]
+fn transparent_pixels_reveal_a_scene_with_another_calibration() {
+    let scenes: Vec<_> = (0..2)
+        .map(|s| MosaicScene {
+            inputs: vec![band(s, 0)],
+            bounds: Some([0., 0., f64::from(W), f64::from(H)]),
+        })
+        .collect();
+    let mut world = World::new(vec![file(1, true), file(1, false)]);
+    world.engine.submit_native_mosaic_with_pixels(
+        scenes,
+        camera(),
+        QueryProgram::SceneScalar(vec![
+            compile(&Expr::band_scaled(0, 2., 1.)),
+            compile(&Expr::band_scaled(0, 3., 2.)),
+        ]),
+        Default::default(),
+        Default::default(),
+        true,
+        Some((0., 1000., 10)),
+    );
+    let (strips, stats) = world.finish();
+    let lower: Vec<_> = (0..(W * H) as usize)
+        .map(|i| Some((value(i % W as usize) + 1.) * 2.))
+        .collect();
+    let upper = expected(|x| (value(x) + 2.) * 3.);
+    let mut tiles = BTreeMap::<u32, Vec<_>>::new();
+    for ((tile, _), pixels) in strips {
+        tiles.entry(tile).or_default().extend(words(&pixels));
+    }
+    let mut tiles: Vec<_> = tiles.into_values().collect();
+    tiles.sort_by_key(|t| t[0].is_none());
+    assert_eq!(tiles, [lower, upper.clone()]);
+    // Statistics count the topmost footprint, hidden pixels as invalid.
+    let sum: f64 = upper.into_iter().flatten().map(f64::from).sum();
+    let (sketch, hist) = (stats.sketch.unwrap(), stats.histogram.unwrap());
+    assert_eq!(sketch.valid_count(), AREA as u64 / 2);
+    assert_eq!((hist.valid_count, hist.sum), (AREA as u64 / 2, sum));
+    for (x, scene, value) in [(0.5, 0, 22.), (2.5, 1, 42.)] {
+        let hit = world.engine.inspect_point_3857(x, 0.5).unwrap();
+        assert_eq!((hit.valid, hit.scene, hit.value), (true, scene, value));
+    }
+}
+
+/// Two scenes of one file: where the calibration of the upper scene makes the expression
+/// invalid, the lower scene shows, whatever textures the host reports for their bindings.
+#[test]
+fn scenes_of_one_file_keep_their_own_validity() {
+    let scene = |s| MosaicScene {
+        inputs: vec![band(s, 0)],
+        bounds: Some([0., 0., f64::from(W), f64::from(H)]),
+    };
+    // Valid below 400.
+    let program = |offset| {
+        let v = || Expr::band_scaled(0, 1., offset);
+        let invalid = Expr::sqrt(Expr::constant(-1.));
+        compile(&Expr::select(Expr::cmp_lt(v(), Expr::constant(400.)), v(), invalid))
+    };
+    let tile = TileCoord {
+        ifd: 0,
+        tx: 0,
+        ty: 0,
+    };
+    let textures = |s| MosaicResidency::from([(vec![band(s, 0)], [tile].into())]);
+    // The offset of the upper scene, and the pixels it leaves to the lower one.
+    for (offset, holes) in [(200., 190..300), (1000., 0..300)] {
+        for (have, opaque) in [
+            (MosaicResidency::new(), MosaicResidency::new()),
+            (textures(0), MosaicResidency::new()),
+            (textures(0), textures(0)),
+        ] {
+            for histogram in [None, Some((0., 1000., 10))] {
+                let label = format!("{offset} {have:?} {opaque:?} {histogram:?}");
+                let mut world = World::new(vec![file(1, true)]);
+                world.engine.submit_native_mosaic_with_pixels(
+                    vec![scene(0), scene(0)],
+                    camera(),
+                    QueryProgram::SceneScalar(vec![program(0.), program(offset)]),
+                    have.clone(),
+                    rg_mosaic::ResidentPixels {
+                        opaque: opaque.clone(),
+                        bilinear: false,
+                    },
+                    histogram.is_some(),
+                    histogram,
+                );
+                let (strips, stats) = world.finish();
+                let mut tiles = BTreeMap::<u32, Vec<_>>::new();
+                for ((tile, _), pixels) in strips {
+                    tiles.entry(tile).or_default().extend(words(&pixels));
+                }
+                // Tiles are numbered in painter order.
+                let mut drawn = vec![None; (W * H) as usize];
+                for tile in tiles.values() {
+                    for (d, v) in drawn.iter_mut().zip(tile) {
+                        *d = v.or(*d);
+                    }
+                }
+                let shift = |x| if holes.contains(&x) { 0. } else { offset };
+                let want: Vec<_> = (0..(W * H) as usize)
+                    .map(|i| i % W as usize)
+                    .map(|x| Some(value(x) + shift(x)))
+                    .collect();
+                assert!(drawn == want, "{label}");
+                for x in [0, 189, 190, 299] {
+                    let hit = world.engine.inspect_point_3857(x as f64 + 0.5, 0.5).unwrap();
+                    let scene = u32::from(!holes.contains(&x));
+                    let at = (hit.valid, hit.scene, hit.value as f32);
+                    assert_eq!(at, (true, scene, value(x) + shift(x)), "{label} {x}");
+                }
+                // Statistics count the topmost footprint.
+                if let Some(hist) = stats.histogram {
+                    let valid = u64::from(H) * (W as usize - holes.len()) as u64;
+                    assert_eq!(hist.valid_count, valid, "{label}");
+                }
+            }
+        }
+    }
+
+    // Bindings that one program evaluates keep their textures.
+    for (scenes, offset) in [([0, 1], 200.), ([0, 0], 0.)] {
+        let mut world = World::new(vec![file(1, true), file(1, true)]);
+        world.engine.submit_native_mosaic_with_pixels(
+            scenes.map(scene).to_vec(),
+            camera(),
+            QueryProgram::SceneScalar(vec![program(0.), program(offset)]),
+            scenes.into_iter().flat_map(textures).collect(),
+            Default::default(),
+            false,
+            None,
+        );
+        assert!(world.finish().0.is_empty(), "{scenes:?}");
+    }
+}
+
 /// `x` is transparent where `y`, from an opaque file, is not.
 #[test]
 fn an_input_the_expression_never_reads_hides_nothing() {

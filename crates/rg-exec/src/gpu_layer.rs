@@ -196,7 +196,7 @@ impl Expression {
         let mut calibration = vec![[1f32.to_bits(), 0]; bindings.len()];
         let rgb = program.rgb_at(scene);
         let shared = rgb.and_then(gpu::join_rgb);
-        let channels = rgb.map_or_else(|| program.programs(), |p| p.as_slice());
+        let channels = program.at(scene);
         for p in shared.as_ref().map_or(channels, std::slice::from_ref) {
             if usize::from(p.num_inputs()) > bindings.len() {
                 return None;
@@ -219,7 +219,9 @@ impl Expression {
             QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
                 Some(*stretch)
             }
-            QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
+            QueryProgram::Scalar(_)
+            | QueryProgram::SceneScalar(_)
+            | QueryProgram::Composite { .. } => None,
             #[cfg(feature = "stencils")]
             QueryProgram::Spatial(_) => return None,
         };

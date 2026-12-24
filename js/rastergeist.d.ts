@@ -558,7 +558,7 @@ export interface SourceInput {
   /** Set to `"off"` to opt this source out of persistent L2 disk caching. */
   cache?: "off";
   /** Override the matching formula operand. Value = (raw + addOffset) * scale.
-   * Each RGB mosaic scene may supply its own coefficients. */
+   * Each mosaic scene may supply its own coefficients. */
   scale?: number;
   addOffset?: number;
   url: string;
@@ -587,6 +587,7 @@ export declare function normalizeMosaic(
  * How a stack of scenes reduces to one value per pixel. Reductions read stored samples: nodata
  * and internal masks exclude a sample, but a TIFF alpha band does not, so transparent pixels
  * still contribute to every operation, including `"count"`. Give such scenes a nodata value.
+ * `"first-valid"`, the default, draws the ordinary mosaic, where transparent pixels show the scene below.
  */
 export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
   { op: "percentile"; q: number } |
@@ -634,8 +635,7 @@ export interface InspectSeriesOptions {
 export interface RenderOptions extends StyleOptions {
   /** Standalone scalar mosaics only. Skip full analytics and emit sketch after
    * paint on a grid up to 256 px per side. done.sketch is null in this mode.
-   * Composites, including calibrated first-valid mosaics requiring per-scene
-   * programs, ignore this option and retain exact analytics on done. */
+   * Composites ignore this option and retain exact analytics on done. */
   viewportStats?: "sampled";
   /** Standalone RGB and sampled scalar mosaics switch automatically.
    * Use false to force native, true or limits to force bounded batches.

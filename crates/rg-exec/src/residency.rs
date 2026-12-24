@@ -653,10 +653,11 @@ impl ResidencyLedger {
         self.binding_group(inputs, None)
     }
 
-    /// Evaluated RGB pages with different programs cannot share a group,
+    /// Evaluated pages of scenes with different programs cannot share a group,
     /// even when the physical bindings are identical. Raw bands remain shared.
     pub fn evaluated_group(&mut self, inputs: &[InputBinding], scene: usize) -> GroupId {
-        let slot = (self.rgba && self.programs.len() > 3).then_some(scene);
+        let shared = if self.rgba { 3 } else { 1 };
+        let slot = (self.programs.len() > shared).then_some(scene);
         self.binding_group(inputs, slot)
     }
 

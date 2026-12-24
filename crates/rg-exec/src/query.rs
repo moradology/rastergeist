@@ -85,6 +85,8 @@ pub enum QueryProgram {
         op: CompositeOp,
     },
     Scalar(Program),
+    /// Scalar programs in canonical painter order, one per scene.
+    SceneScalar(Vec<Program>),
     Rgb {
         programs: [Program; 3],
         stretch: RgbStretch,
@@ -103,11 +105,17 @@ impl QueryProgram {
     pub fn programs(&self) -> &[Program] {
         match self {
             Self::Scalar(p) | Self::Composite { value: p, .. } => std::slice::from_ref(p),
+            Self::SceneScalar(programs) => programs,
             Self::Rgb { programs, .. } => programs,
             Self::SceneRgb { programs, .. } => programs.as_flattened(),
             #[cfg(feature = "stencils")]
             Self::Spatial(_) => &[],
         }
+    }
+
+    /// Whether scenes evaluate programs of their own, so that equal bindings differ.
+    pub(crate) fn per_scene(&self) -> bool {
+        matches!(self, Self::SceneScalar(_) | Self::SceneRgb { .. })
     }
 
     /// Select by canonical scene, independent of visibility or scheduling order.
@@ -119,19 +127,27 @@ impl QueryProgram {
         }
     }
 
+    /// The scalar program or RGB triplet that `scene` evaluates.
+    pub(crate) fn at(&self, scene: usize) -> &[Program] {
+        self.scalar(scene).map_or_else(
+            || self.rgb_at(scene).map_or(&[][..], |rgb| rgb),
+            std::slice::from_ref,
+        )
+    }
+
     /// Whether `scene` evaluates input `slot`. The opacity of a bound input that no
     /// expression reads never hides the result.
     pub(crate) fn reads(&self, scene: usize, slot: u8) -> bool {
-        self.rgb_at(scene)
-            .map_or(self.programs(), |rgb| &rgb[..])
+        self.at(scene)
             .iter()
             .flat_map(Program::insns)
             .any(|i| matches!(i.op, rg_expr::Op::Band { input_idx, .. } if input_idx == slot))
     }
 
-    /// Histograms are scalar-only; RGB queries never configure one.
-    pub(crate) fn scalar(&self) -> Option<&Program> {
+    /// The program of `scene`. Histograms are scalar-only; RGB queries never configure one.
+    pub(crate) fn scalar(&self, scene: usize) -> Option<&Program> {
         match self {
+            Self::SceneScalar(programs) => programs.get(scene),
             Self::Scalar(p) | Self::Composite { value: p, .. } => Some(p),
             Self::Rgb { .. } | Self::SceneRgb { .. } => None,
             #[cfg(feature = "stencils")]
@@ -143,14 +159,19 @@ impl QueryProgram {
     #[cfg(feature = "stencils")]
     pub(crate) fn is_scalar_analytics(&self) -> bool {
         match self {
-            Self::Scalar(_) | Self::Composite { .. } | Self::Spatial(_) => true,
+            Self::Scalar(_)
+            | Self::SceneScalar(_)
+            | Self::Composite { .. }
+            | Self::Spatial(_) => true,
             Self::Rgb { .. } | Self::SceneRgb { .. } => false,
         }
     }
 
     pub(crate) fn max_inputs(&self, scene: usize) -> usize {
         match self {
-            Self::Scalar(p) => p.num_inputs() as usize,
+            Self::Scalar(_) | Self::SceneScalar(_) => self
+                .scalar(scene)
+                .map_or(usize::MAX, |p| usize::from(p.num_inputs())),
             Self::Composite { value, op } => usize::from(value.num_inputs())
                 .max(op.key().map_or(0, |k| usize::from(k.num_inputs()))),
             Self::Rgb { .. } | Self::SceneRgb { .. } => {
@@ -1526,7 +1547,7 @@ impl Engine {
                 .any(|input| self.sources.packed(input.source) || self.is_zarr(input.source)))
         .then(|| target.clone());
         let mut target = target;
-        let overview = overview::Cursor::new(&mut target, None);
+        let overview = overview::Cursor::new(&mut target, program.per_scene(), None);
         if overview.is_some() {
             self.residency.clear();
         }
@@ -1619,8 +1640,12 @@ impl Engine {
         self.arena.begin_query();
 
         self.native_stats = NativeStats::default();
-        let invalid = matches!(&program, QueryProgram::SceneRgb { programs, .. }
-            if !matches!(&target, Target::Mosaic { scenes, .. } if !scenes.is_empty() && scenes.len() == programs.len()))
+        let per_scene = match &program {
+            QueryProgram::SceneRgb { programs, .. } => Some(programs.len()),
+            QueryProgram::SceneScalar(programs) => Some(programs.len()),
+            _ => None,
+        };
+        let invalid = per_scene.is_some_and(|n| !matches!(&target, Target::Mosaic { scenes, .. } if n > 0 && scenes.len() == n))
             || match &target {
                 Target::Mosaic { scenes, .. }
                 | Target::Composite { scenes, .. }
@@ -2592,6 +2617,7 @@ impl Engine {
     /// resident textures and the host's sampler state. Complete valid upper
     /// textures then hide lower tiles entirely (incremental pan). With the
     /// residency ledger in charge, `pixels.opaque` comes from the ledger.
+    /// Textures of bindings that scenes evaluate with different programs are drawn again.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_native_mosaic_with_pixels(
         &mut self,
@@ -2631,7 +2657,7 @@ impl Engine {
         strategy: MosaicStrategy,
     ) -> QueryId {
         let program = program.into();
-        let rgba = program.scalar().is_none();
+        let rgba = program.scalar(0).is_none();
         let analytics = analytics && !rgba;
         let display = camera.into();
         let camera = display.camera;
@@ -2928,7 +2954,7 @@ impl Engine {
         }
         let (programs, stretch): (&[Program], _) = match program {
             QueryProgram::Composite { .. } => return,
-            QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
+            QueryProgram::Scalar(_) | QueryProgram::SceneScalar(_) => (program.programs(), None),
             QueryProgram::Rgb { stretch, .. } | QueryProgram::SceneRgb { stretch, .. } => {
                 (program.programs(), Some(stretch))
             }

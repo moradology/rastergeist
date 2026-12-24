@@ -338,7 +338,7 @@ for (const mode of ["first-valid","best"]) test(`calibrated ${mode} publishes on
     {inputs:[{url,scale:3,addOffset:2},{url,scale:-1}]},
   ];
   await h.view({type:"nativeMosaic3857",scenes,irBytes:compileFormula("b0",env),
-    ...(mode==="best" ? {composite:{op:5,keyIr:compileFormula("b1",env),maximize:true}} : {})});
+    composite:mode==="best" ? {op:5,keyIr:compileFormula("b1",env),maximize:true} : {op:0}});
   for(let i=0;i<1000&&!h.events.some(e=>e.type==="done"||e.type==="error");i++) await flush();
   assert.ok(h.events.some(e=>e.type==="done"),JSON.stringify(h.events.filter(e=>e.type==="error")));
   const ops=h.events.flatMap(e=>e.ops??[]);
@@ -528,7 +528,7 @@ test("calibrated first-valid composite has planned.kind === composite and never 
     { inputs: [{ url: "https://t/a.tif", scale: 2, addOffset: 1 }] },
     { inputs: [{ url: "https://t/b.tif", scale: 3, addOffset: 2 }] },
   ];
-  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  await h.view({ type: "nativeMosaic3857", scenes, composite: { op: 0 }, rampKind: 0, resample: 0 });
   for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
   const before = h.events.length;
   await h.send({ type: "rendererState" });

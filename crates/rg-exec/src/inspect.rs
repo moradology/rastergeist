@@ -314,8 +314,10 @@ pub(super) fn evaluate_point_with(
         rgba: None,
     };
     match program {
-        QueryProgram::Scalar(prog) | QueryProgram::Composite { value: prog, .. } => {
-            let reg = frame.eval_chunk(prog, &views, 0, 1).ok()?;
+        QueryProgram::Scalar(_)
+        | QueryProgram::SceneScalar(_)
+        | QueryProgram::Composite { .. } => {
+            let reg = frame.eval_chunk(program.scalar(scene)?, &views, 0, 1).ok()?;
             // Pack exactly as native strips are packed so the readout is the rendered texel.
             let mut word = [0u8; 4];
             frame.pack_r32ui(reg, 1, &mut word);

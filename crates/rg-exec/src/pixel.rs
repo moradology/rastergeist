@@ -194,7 +194,7 @@ pub(crate) fn plan_pixel_target(
                     retained_rows.extend(ctx.residency.pages().readable_tiles());
                 }
             }
-            if analytics && program.scalar().is_some() {
+            if analytics && program.scalar(0).is_some() {
                 *staged = Some(StagedView::Camera(view));
                 None
             } else {
@@ -217,7 +217,7 @@ pub(crate) fn plan_pixel_target(
     };
     ctx.native_stats.tiles_visible = tiles.len() as u64;
 
-    if let (true, Some(prog)) = (analytics, program.scalar()) {
+    if let (true, Some(prog)) = (analytics, program.scalar(0)) {
         let mut masks =
             rg_plan::pixel_clip_masks(&view, camera, &ctx.sources[&inputs[0].source])?;
         masks.resize_with(tiles.len(), || ClipMask::Empty);

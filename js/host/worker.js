@@ -1799,11 +1799,12 @@ function prepareRenderPrograms(msg) {
     return { ...msg, rgbIrBytes, sceneValues };
   }
   const sceneValues = scenePrograms(msg.irBytes, scenes);
-  if (!mosaic) return sceneValues.length ? { ...msg, irBytes: sceneValues[0] } : msg;
   const sceneKeys = scenePrograms(msg.composite?.keyIr, scenes);
   if (!sceneValues.length && !sceneKeys.length) return msg;
-  // Calibrated first-valid uses the derived-layer display.
-  return { ...msg, composite: msg.composite ?? { op: 0 }, sceneValues, sceneKeys };
+  if (mosaic && msg.composite) return { ...msg, sceneValues, sceneKeys };
+  const irBytes = sceneValues[0];
+  const varies = sceneValues.some(p => p.some((byte, i) => byte !== irBytes[i]));
+  return varies ? { ...msg, sceneValues } : { ...msg, irBytes };
 }
 
 // Header probes and fetching point drills share the same cancellable network pump.
@@ -2983,7 +2984,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     height = planH;
     const exprKey = isRgb
       ? `rgb/${vmin}/${vmax}/${gamma}/${(msg.sceneValues ?? rgbIrBytes).map((b) => b.join(",")).join("|")}`
-      : irBytes.join(",");
+      : (!msg.composite && msg.sceneValues || [irBytes]).map((b) => b.join(",")).join("|");
     if (msg.composite) {
       display.touch();
       native.layer("composite", exprKey + "/" + JSON.stringify(msg.composite), false);
