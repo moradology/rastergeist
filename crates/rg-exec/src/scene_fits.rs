@@ -430,6 +430,58 @@ mod tests {
     }
 
     #[test]
+    fn a_large_view_clips_its_masks_over_several_polls() {
+        // A raster without overviews, all in view.
+        let side = 6_000;
+        let count = 6_000usize.div_ceil(256).pow(2);
+        let level = IfdMetaBuilder::new(side, side)
+            .tile_size(256, 256)
+            .bbox([300_000., 4_000_000., 360_000., 4_060_000.])
+            .offsets_and_counts(vec![4096; count], vec![256 * 256; count])
+            .build();
+        let index = || CogIndexBuilder::from_ifd(level.clone()).epsg(32633).build();
+        let camera = Camera3857 {
+            bounds: [1_400_000., 4_300_000., 1_510_000., 4_410_000.],
+            width: 1024,
+            height: 1024,
+        };
+        let mut engine = Engine::new(Config {
+            gpu_expr: false,
+            ..Default::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.set_paged_native(true, 256);
+        engine.register_source_index(SourceId(1), index());
+        let inputs = vec![InputBinding::auto(SourceId(1), 0)];
+        engine.submit_native_camera_with_sketch(
+            inputs.clone(),
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            vec![],
+            Some((0., 255., 32)),
+        );
+        let mut yields = None;
+        loop {
+            match engine.poll(WorkBudget(1_000_000)) {
+                Action::NativeView(_) => yields = Some(0),
+                Action::Yield => {
+                    if let Some(n) = &mut yields {
+                        *n += 1;
+                    }
+                }
+                Action::Fetch { .. } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(yields >= Some(1), "{yields:?} yields after the view");
+        let sources = BTreeMap::from([(SourceId(1), index().into())]);
+        let (mut view, _) =
+            rg_plan::plan_paged_scene_with_masks(&sources, &inputs, camera, true).unwrap();
+        view.clip_masks(camera, &sources[&SourceId(1)]).unwrap();
+        assert_eq!(engine.native_stats().proj_points, view.proj_points);
+    }
+
+    #[test]
     fn exact_view_and_overview_required() {
         let id = SourceId(1);
         let sources = BTreeMap::from([(id, index().into())]);

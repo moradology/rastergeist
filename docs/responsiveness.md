@@ -51,7 +51,7 @@ A paged scene (`rg-mesh` `SceneFit`) is fitted whole while that takes at most
 bends hard, then gets a mesh of only what the camera can show, widened by an
 eighth to three eighths of the view and snapped, so that short pans keep it.
 Such a fit pauses every 131,072 projections and each step is charged a full poll
-slice.
+slice. The analytics masks of a single view clip up to 16M native pixels a step.
 
 A poll's `WorkBudget` is measured in output pixels for decoding, and planning
 steps are charged in the same unit. `WorkBudget::UNLIMITED` therefore plans a
