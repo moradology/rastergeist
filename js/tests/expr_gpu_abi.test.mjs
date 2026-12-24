@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { GPU_ABI, GPU_OP, GPU_FACTS, GPU_DTYPE, decodeGpuHeader, decodeGpuInsn } from "../host/gl/expr_glsl.js";
+import { GPU_ABI, GPU_OP, GPU_FACTS, GPU_DTYPE, MAX_RAW_INPUTS, decodeGpuHeader, decodeGpuInsn } from "../host/gl/expr_glsl.js";
+import { rawSampling } from "../host/gl/raw_pass.js";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const fixture = name => read(`../../crates/rg-expr/tests/data/${name}.hex`).trim();
@@ -45,5 +46,25 @@ test("reject the same reserved header, operand and flag bits as Rust decode_gpu"
     } else {
       assert.throws(() => decodeGpuInsn(bad[index]), RangeError, row);
     }
+  }
+});
+
+// Apple's OpenGL driver, which Firefox 159 uses on macOS, discards every fragment of a program that
+// dynamically indexes a local array of more than 128 bytes before a discard. No CI job runs
+// Firefox on macOS, so the limit is checked on the source.
+test("no raw expression program declares an array over 128 bytes", () => {
+  const scalarBytes = type => /^[iub]?vec[234]$/.test(type) ? 4 * Number(type.at(-1)) : 4;
+  const words = new Uint32Array(golden);
+  const segment = { words: words.with(GPU_ABI.BINDINGS_WORD, 3 | MAX_RAW_INPUTS << GPU_ABI.INPUT_COUNT_SHIFT) };
+  const layer = { bindings: Array.from({ length: MAX_RAW_INPUTS }, () => ({ dtype: GPU_DTYPE.F32 })), segments: [segment] };
+  for (const compiled of [false, true]) {
+    const source = rawSampling(layer, compiled, true).replace(/\/\/.*/g, "").replace(/layout\(std140\)[^}]*\}/g, "");
+    const structs = Object.fromEntries(Array.from(source.matchAll(/struct (\w+) \{([^}]*)\}/g), ([, name, body]) =>
+      [name, body.split(";").filter(f => f.trim()).reduce((sum, f) => sum + scalarBytes(f.trim().split(" ")[0]), 0)]));
+    const arrays = Array.from(source.matchAll(/^\s*(\w+) (\w+)\[(\d+)\]\s*[;=]/gm), ([, type, name, n]) =>
+      [name, (structs[type] ?? scalarBytes(type)) * Number(n)]);
+    for (const [name, bytes] of arrays) assert.ok(bytes <= 128, `${name}: ${bytes} bytes`);
+    const names = arrays.map(([name]) => name);
+    for (const name of compiled ? ["inputs", "fine"] : ["inputs", "fine", "regX", "regFlags"]) assert.ok(names.includes(name), name);
   }
 });
