@@ -690,16 +690,16 @@ fn tiles_area(tiles: &[TileMesh]) -> u64 {
 fn visible_indices(
     scenes: &[MosaicScene],
     camera: Camera3857,
-    kind: CompositeKind,
+    unique: bool,
 ) -> Result<Vec<usize>, PlanError> {
-    // Equal bindings evaluate to identical values and validity everywhere. In
+    // Under one program (`unique`), equal bindings evaluate to identical values and validity. In
     // A/B/A the last A owns every valid A pixel; its holes also occur in the
     // first A. Plan that physical layer once, retaining its last painter index.
     let mut visible_ids = Vec::new();
     let mut last_occurrence = BTreeMap::new();
     for (id, scene) in scenes.iter().enumerate() {
         if scene.intersects(camera)? {
-            if kind.prunable() {
+            if unique {
                 last_occurrence.insert(scene.inputs.as_slice(), id);
             } else {
                 visible_ids.push(id);
@@ -734,7 +734,7 @@ impl MosaicFit {
         identity_band: bool,
         kind: CompositeKind,
     ) -> Result<Self, PlanError> {
-        let visible_ids = visible_indices(scenes, camera, kind)?;
+        let visible_ids = visible_indices(scenes, camera, kind.prunable())?;
         Ok(Self {
             camera,
             gpu,
@@ -1494,21 +1494,32 @@ impl MosaicPlanner {
         })
     }
 
+    /// Plan every visible scene, equal bindings included, for scenes that evaluate their own
+    /// programs.
+    pub fn with_scene_programs(mut self, scenes: &[MosaicScene]) -> Result<Self, PlanError> {
+        if let PlannerStage::Fit(fit) = &mut self.stage {
+            fit.visible_ids = visible_indices(scenes, self.camera, false)?;
+        }
+        Ok(self)
+    }
+
     pub fn paged(
         scenes: &[MosaicScene],
         camera: Camera3857,
         analytics: bool,
     ) -> Result<Self, PlanError> {
-        let ids = Self::paged_indices(scenes, camera)?;
+        let ids = Self::paged_indices(scenes, camera, false)?;
         Ok(Self::paged_batch(ids, camera, analytics))
     }
 
-    /// Unique intersecting bindings in canonical painter order.
+    /// Intersecting scenes in canonical painter order. Only the last of equal bindings is
+    /// kept, unless scenes evaluate their own programs (`per_scene`).
     pub fn paged_indices(
         scenes: &[MosaicScene],
         camera: Camera3857,
+        per_scene: bool,
     ) -> Result<Vec<usize>, PlanError> {
-        visible_indices(scenes, camera, CompositeKind::FirstValid)
+        visible_indices(scenes, camera, !per_scene)
     }
 
     /// Plan a slice of `paged_indices` against the same immutable scene stack.

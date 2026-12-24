@@ -311,7 +311,7 @@ Rust's residency ledger assigns slots and table windows and emits ordered Manife
 
 **Default analytics.** Native-center masks identify the exact pixels needed for viewport reductions. Display occlusion never removes an outstanding analytics dependency. A standalone R32UI pool can supply resident words in bounded readback strips. Rust computes the sketch and histogram.
 
-**Sampled analytics.** The STAC demo sets `viewportStats: "sampled"` on standalone scalar mosaics. Composites ignore this option and retain exact analytics in `done.sketch`. This includes calibrated first-valid scalar mosaics when per-scene calibration requires the derived-layer composite path.
+**Sampled analytics.** The STAC demo sets `viewportStats: "sampled"` on standalone scalar mosaics. Composites ignore this option and retain exact analytics in `done.sketch`.
 
 Eligible sampled mosaics omit native masks and reductions. The worker sends `done` with a null sketch, waits for the committed frame to paint and allows 100 ms for movement before summarizing the sample. One aspect-preserving grid covers the viewport, capped at 256 pixels per side and reduced further if GPU space is tight. One readback transfers at most 256 KiB. Resident views read asynchronously after paint. Overview accumulates the grid across batches and reads it at publication before releasing scratch. Cancellation skips subsequent grid draws and readback. A readback failure reports `statsError` after `done` and leaves the image available. Drawing the grid still costs up to one draw per scene.
 

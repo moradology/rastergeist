@@ -132,7 +132,11 @@ pub(crate) struct Cursor {
 }
 
 impl Cursor {
-    pub fn new(target: &mut Target, fitted: Option<Vec<usize>>) -> Option<Self> {
+    pub fn new(
+        target: &mut Target,
+        per_scene: bool,
+        fitted: Option<Vec<usize>>,
+    ) -> Option<Self> {
         let Target::Mosaic {
             strategy:
                 MosaicStrategy::Overview {
@@ -154,7 +158,7 @@ impl Cursor {
         let visible = match fitted {
             Some(ids) => ids,
             // Invalid envelopes still take the ordinary fallible planner path.
-            None => rg_mosaic::MosaicPlanner::paged_indices(scenes, *camera).ok()?,
+            None => rg_mosaic::MosaicPlanner::paged_indices(scenes, *camera, per_scene).ok()?,
         };
         // Scratch starts empty. Never carry a native texture map into batch clones.
         have.clear();

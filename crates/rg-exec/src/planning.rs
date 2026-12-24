@@ -11,7 +11,9 @@ fn apply_stats(
     inputs: StatsInputs<'_>,
     witnesses: Option<&mut BTreeSet<u32>>,
 ) -> (PruneReport, Option<ProvisionalStretch>) {
-    let Some(program) = program.scalar().filter(|_| inputs.sources.has_stats()) else {
+    // One program proves and estimates the whole plan.
+    let usable = !program.per_scene() && inputs.sources.has_stats();
+    let Some(program) = program.scalar(0).filter(|_| usable) else {
         return (PruneReport::default(), None);
     };
     // The sketch footprint needs the original block graph, including soon-to-be fills.
@@ -370,11 +372,11 @@ impl Engine {
                 };
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
-                    q.program.scalar().map(|p| p.insns()),
-                    Some([rg_expr::Insn {
+                    q.program.programs(),
+                    [p] if matches!(p.insns(), [rg_expr::Insn {
                         op: rg_expr::Op::Band { scale, add_offset, .. },
                         ..
-                    }]) if scale.get() == 1. && add_offset.get() == 0.
+                    }] if scale.get() == 1. && add_offset.get() == 0.)
                 );
                 // Budgeted steps: one scene fit, then (with analytics) a couple
                 // of tiles of masks, then the overlap DAG. An unfinished step
@@ -390,8 +392,15 @@ impl Engine {
                                     false,
                                 )
                             } else {
-                                match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
-                                    Ok(planner) => planner.with_min_scene(*admitted_from),
+                                match rg_mosaic::MosaicPlanner::paged_indices(
+                                    scenes,
+                                    *camera,
+                                    q.program.per_scene(),
+                                ) {
+                                    Ok(ids) => rg_mosaic::MosaicPlanner::paged_batch(
+                                        ids, *camera, *analytics,
+                                    )
+                                    .with_min_scene(*admitted_from),
                                     Err(e) => break 'step Err(e),
                                 }
                             }
@@ -404,7 +413,23 @@ impl Engine {
                             *analytics,
                             q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage,
                             rg_core::CompositeKind::FirstValid,
-                        ) {
+                        )
+                        .and_then(|planner| {
+                            if !q.program.per_scene() {
+                                return Ok(planner);
+                            }
+                            // The host reports textures, and their opacity, by binding. That
+                            // does not tell apart scenes that evaluate one binding differently,
+                            // so evaluate them again. Opacity counts for reported textures only.
+                            let mut programs = BTreeMap::new();
+                            for (id, scene) in scenes.iter().enumerate() {
+                                let program = q.program.at(id);
+                                if *programs.entry(&scene.inputs).or_insert(program) != program {
+                                    have.remove(&scene.inputs);
+                                }
+                            }
+                            planner.with_scene_programs(scenes)
+                        }) {
                             Ok(planner) => planner.with_min_scene(*admitted_from),
                             Err(e) => break 'step Err(e),
                         },
@@ -596,7 +621,7 @@ impl Engine {
                                     let fitted =
                                         planner.meshes().iter().map(|(id, _)| *id).collect();
                                     let cursor =
-                                        overview::Cursor::new(&mut stage.target, Some(fitted))
+                                        overview::Cursor::new(&mut stage.target, false, Some(fitted))
                                             .expect("eligible mosaic");
                                     q.overview = Some(cursor);
                                     if let Some(rendered) = &mut q.rendered {
@@ -739,7 +764,8 @@ impl Engine {
                             .is_some_and(|keys| keys.contains(&t.coord()))
                     };
                     let retained = &stage.retained_rows;
-                    if let (Some(mut masks), Some(program)) = (masks, q.program.scalar()) {
+                    // Only scalar programs plan masks.
+                    if let Some(mut masks) = masks {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
                         let mut tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
@@ -749,7 +775,10 @@ impl Engine {
                         groups.extend(stage.mosaic_extra.iter().map(|e| e.0));
                         let mut layers = BTreeMap::new();
                         for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
-                            if !matches!(mask, ClipMask::Empty) && !layers.contains_key(&id) {
+                            if !matches!(mask, ClipMask::Empty)
+                                && !layers.contains_key(&id)
+                                && let Some(program) = q.program.scalar(id)
+                            {
                                 let layer = self.histogram_cache.select(
                                     &scenes[id].inputs,
                                     program,
@@ -828,7 +857,8 @@ impl Engine {
                                         scene_id as u32,
                                         tile,
                                     );
-                                    planner.push_output(
+                                    planner.push_scene_output(
+                                        rg_core::SceneIndex(scene_id as u16),
                                         &scenes[scene_id].inputs,
                                         tile,
                                         NativeTileMode::HistogramOnly,
@@ -932,7 +962,7 @@ impl Engine {
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     let mut dynamic_floor = false;
-                    if !paged && let (Some(dag), Some(program)) = (dag, q.program.scalar()) {
+                    if !paged && let Some(dag) = dag {
                         let masks = native_hist.as_ref().map(|h| &h.masks);
                         // Lookups refresh recency, from within an `Fn` callback.
                         let validity = RefCell::new(&mut self.validity);
@@ -950,7 +980,7 @@ impl Engine {
                                     .then(|| {
                                         validity.borrow_mut().get(
                                             &scenes[ids[t]].inputs,
-                                            program,
+                                            q.program.scalar(ids[t])?,
                                             s.coord(),
                                         )
                                     })
@@ -1208,7 +1238,7 @@ impl Engine {
                                 #[cfg(feature = "stencils")]
                                 let scalar_analytics = q.program.is_scalar_analytics();
                                 #[cfg(not(feature = "stencils"))]
-                                let scalar_analytics = q.program.scalar().is_some();
+                                let scalar_analytics = q.program.scalar(0).is_some();
                                 if raw_work.is_none() && *analytics && scalar_analytics {
                                     stage.staged = Some(StagedView::Camera(view));
                                     None
@@ -1238,7 +1268,7 @@ impl Engine {
                     #[cfg(feature = "stencils")]
                     let run_camera_analytics = *analytics && q.program.is_scalar_analytics();
                     #[cfg(not(feature = "stencils"))]
-                    let run_camera_analytics = *analytics && q.program.scalar().is_some();
+                    let run_camera_analytics = *analytics && q.program.scalar(0).is_some();
                     if run_camera_analytics {
                         // Underlay tiles get empty masks, so coarse units never count.
                         // An ordinary viewport takes one step. A larger one yields in between.
@@ -1267,7 +1297,7 @@ impl Engine {
                         // Neither do tiles outside the view.
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
                         #[cfg(feature = "stencils")]
-                        let layer = q.program.scalar().and_then(|program| {
+                        let layer = q.program.scalar(0).and_then(|program| {
                             masks
                                 .iter()
                                 .any(|m| !matches!(m, ClipMask::Empty))
@@ -1282,7 +1312,7 @@ impl Engine {
                         });
                         #[cfg(not(feature = "stencils"))]
                         let layer = {
-                            let program = q.program.scalar().unwrap();
+                            let program = q.program.scalar(0).unwrap();
                             masks
                                 .iter()
                                 .any(|m| !matches!(m, ClipMask::Empty))
@@ -1774,7 +1804,7 @@ impl Engine {
                     });
                 let identity = |p: &Program| matches!(p.insns(),[rg_expr::Insn{op:rg_expr::Op::Band{input_idx:0,scale,add_offset,..},..}] if scale.get()==1. && add_offset.get()==0.);
                 let mask_only =
-                    q.program.scalar().is_some_and(identity) && scene_programs.iter().all(identity);
+                    q.program.scalar(0).is_some_and(identity) && scene_programs.iter().all(identity);
                 if q.codec_headers.needed(sources, &stack, op.kind())
                     && q.codec_headers.prepare(
                         sources,

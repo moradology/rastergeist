@@ -599,9 +599,8 @@ impl Engine {
                 histogram,
             );
         }
-        // The painter reuses a single expression and GPU layer across all scenes.
-        // With per-scene calibration, select the highest valid canonical index in
-        // the CPU reduction sink (the constant-key equivalence in Lemma 1).
+        // A calibrated or viewport first-valid reduction selects the highest valid
+        // canonical index in the CPU sink (the constant-key equivalence in Lemma 1).
         let op = if op.prunable() {
             CompositeOp::BestByKey {
                 key_expr: Program::compile(&Expr::constant(0.)).expect("constant key"),
@@ -1010,7 +1009,7 @@ impl Engine {
                     .last_rendered
                     .as_ref()
                     .and_then(|r| r.scene_programs.get(t))
-                    .unwrap_or(value.scalar()?);
+                    .unwrap_or(value.scalar(0)?);
                 let stats = crate::block_stats::StatsInputs {
                     sources: &self.sources,
                     external_jpeg: self.external_jpeg,

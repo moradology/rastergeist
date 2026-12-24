@@ -468,6 +468,18 @@ impl Session {
         if let Prepared::Mosaic {
             scenes, program, ..
         } = &mut prepared
+            && let rg_exec::QueryProgram::Scalar(_) = program
+            && !scene_values.is_empty()
+        {
+            *program = match crate::prepare::scene_programs(&scene_values, scenes) {
+                Ok(programs) => rg_exec::QueryProgram::SceneScalar(programs),
+                Err(error) => return vec![Event::Rejected { error }],
+            };
+            scene_values.clear();
+        }
+        if let Prepared::Mosaic {
+            scenes, program, ..
+        } = &mut prepared
             && let rg_exec::QueryProgram::Rgb { stretch, .. } = program
             && !scene_values.is_empty()
         {

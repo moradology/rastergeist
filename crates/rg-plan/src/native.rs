@@ -60,8 +60,21 @@ impl<'a> NativeRowPlanner<'a> {
         tile: NativeTileSpec,
         mode: NativeTileMode,
     ) -> Result<(), PlanError> {
+        self.push_scene_output(scene, inputs, tile, mode, NativeOutput::Display, &[])
+    }
+
+    /// [`Self::push_scene`] with explicit display routing.
+    pub fn push_scene_output(
+        &mut self,
+        scene: rg_core::SceneIndex,
+        inputs: &'a [InputBinding],
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+        display: NativeOutput,
+        resident: &[bool],
+    ) -> Result<(), PlanError> {
         let start = self.unit_count();
-        self.push(inputs, tile, mode)?;
+        self.push_output(inputs, tile, mode, display, resident)?;
         for unit in &mut self.plan.units[start..] {
             unit.scene = scene;
         }

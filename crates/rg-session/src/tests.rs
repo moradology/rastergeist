@@ -2140,6 +2140,47 @@ fn invalid_rgb_scene_programs_preserve_active_query() {
 }
 
 #[test]
+fn scalar_mosaic_takes_one_valid_program_per_scene() {
+    let mut s = session();
+    let (live, _) = submit(&mut s, viewport(&[1]));
+    let mut unbound = BAND0_IR.to_vec();
+    unbound[3] = 1;
+    let mosaic = |scene_values, scene_keys| {
+        Cmd::SubmitWith(
+            Submit::NativeMosaic {
+                bindings: vec![(1, 0), (2, 0)],
+                counts: Some(vec![1, 1]),
+                n_scenes: 2,
+                envelopes: None,
+                bounds: BBOX,
+                width: 64,
+                height: 64,
+                ir: BAND0_IR.to_vec(),
+            },
+            SubmitOptions {
+                scene_values,
+                scene_keys,
+                ..Default::default()
+            },
+        )
+    };
+    let valid = || vec![BAND0_IR.to_vec(); 2];
+    for (values, keys) in [
+        (vec![BAND0_IR.to_vec()], vec![]),
+        (vec![BAND0_IR.to_vec(), vec![0xff]], vec![]),
+        (vec![BAND0_IR.to_vec(), unbound], vec![]),
+        (valid(), valid()),
+    ] {
+        let events = s.command(mosaic(values, keys));
+        assert!(matches!(events.as_slice(), [Event::Rejected { .. }]));
+        assert_eq!(s.active(), Some(live));
+    }
+    let events = s.command(mosaic(valid(), vec![]));
+    assert!(!events.iter().any(|e| matches!(e, Event::Rejected { .. })));
+    assert_ne!(s.active(), Some(live));
+}
+
+#[test]
 fn registry_object_tracks_parent_and_separates_revisions() {
     let mut reg = crate::Registry::default();
     let s1 = reg.source("https://example.com/store.zarr", "\"v1\"");

@@ -199,12 +199,10 @@ impl Engine {
                 && unit_hist.is_none()
                 && unit_sketch.is_none()
                 && !histogram_only;
-            let fused = match &q.program {
-                QueryProgram::Scalar(prog) if r32ui_only && fill_reg.is_none() => {
-                    rg_kernel::R32uiPlan::compile(prog)
-                }
-                _ => None,
-            };
+            let scalar = q.program.scalar(usize::from(unit.scene.0));
+            let fused = scalar
+                .filter(|_| r32ui_only && fill_reg.is_none())
+                .and_then(rg_kernel::R32uiPlan::compile);
             // A sketch exists exactly for camera units with a non-empty clip mask.
             let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
@@ -230,11 +228,17 @@ impl Engine {
                     // Empty without source alpha.
                     let alpha = opacity.get(chunk * LANES..chunk * LANES + len);
                     match &q.program {
-                        QueryProgram::Scalar(prog)
-                        | QueryProgram::Composite { value: prog, .. } => {
+                        QueryProgram::Scalar(_)
+                        | QueryProgram::SceneScalar(_)
+                        | QueryProgram::Composite { .. } => {
                             let reg = match fill_reg {
                                 Some(reg) => reg,
-                                None => self.frame.eval_chunk(prog, views, cx0, len)?,
+                                None => self.frame.eval_chunk(
+                                    scalar.expect("validated scalar scene"),
+                                    views,
+                                    cx0,
+                                    len,
+                                )?,
                             };
                             if let Some(alpha) = alpha {
                                 mask_transparent(&mut self.frame, reg, alpha);
@@ -389,10 +393,7 @@ impl Engine {
                     // sketch and its moments are integer accumulators and need no order.
                     let mut strip_hist =
                         rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
-                    let program = q
-                        .program
-                        .scalar()
-                        .expect("camera histograms are scalar-only");
+                    let program = scalar.expect("camera histograms are scalar-only");
                     let fused_camera = if fill_reg.is_none()
                         && (histogram_only || q.output.format == PixelFormat::R32ui)
                     {
@@ -721,11 +722,15 @@ impl Engine {
             {
                 let t = tile.tile_id as usize;
                 let skipped = f.observe(t, out_rect, &data, plan, &run.units);
-                if let (Some((scene, spec, invalid)), scenes, Some(program)) =
-                    (f.completed(t, &run.units), &run.scenes, q.program.scalar())
+                if let Some((scene, spec, invalid)) = f.completed(t, &run.units)
+                    && let Some(program) = q.program.scalar(scene)
                 {
-                    self.validity
-                        .insert(&scenes[scene].inputs, program, spec.coord(), invalid);
+                    self.validity.insert(
+                        &run.scenes[scene].inputs,
+                        program,
+                        spec.coord(),
+                        invalid,
+                    );
                 }
                 let released = f.take_released();
                 self.release_units(released);
