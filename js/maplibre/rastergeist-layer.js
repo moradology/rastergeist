@@ -66,6 +66,17 @@ const TELEMETRY_STATES = {
   "removed-lost": "context-lost",
 };
 
+// Pause between two looks for a map left without a style (see `_checkStyle`).
+const STYLE_CHECK_MS = 1000;
+
+// A pending timer keeps whatever its callback closes over: here only a weak reference to the layer,
+// so that an abandoned map can still be collected.
+function scheduleStyleCheck(ref) {
+  const timer = setTimeout(() => ref.deref()?._checkStyle(ref), STYLE_CHECK_MS);
+  timer.unref?.(); // Node: do not hold the process
+  return timer;
+}
+
 // Store the ground points under the viewport corners when submitting a plan. The
 // cross product of the clip.x = nx*w and clip.y = ny*w planes at ground z = 0
 // gives homogeneous Mercator (x, y, w), including directions on the horizon.
@@ -172,6 +183,8 @@ export class RastergeistLayer {
     this.map = null;
     this._gl = null;
     this._listed = false; // whether the map's style listed this layer when it was added
+    this._styleTimer = 0;
+    this._styleless = false; // the last look found no style, and none has been set since
     this._worker = null;
     this._renderer = null;
     this._guard = null;
@@ -308,7 +321,7 @@ export class RastergeistLayer {
     this._transition("starting");
     this.map = map;
     this._gl = gl;
-    // `onRemove` follows `removeLayer` only: `map.remove()` and `setStyle` without a diff skip it.
+    // `onRemove` follows `removeLayer` only: `map.remove()`, `setStyle(null)` and `setStyle` without a diff skip it.
     this._listen("remove", () => this.onRemove(map, gl));
     this._listed = this._inStyle(map);
     if (this._listed) this._watchStyle(map, gl);
@@ -405,6 +418,7 @@ export class RastergeistLayer {
     const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
     const above = lost && this._restoreOnContextLoss && !this._requests?.closed ? this._layersAbove(map) : undefined;
     clearTimeout(this._planTimer);
+    clearTimeout(this._styleTimer);
     for (const [type, fn] of this._mapHandlers) map?.off?.(type, fn);
     this._mapHandlers = [];
     this._disposeGpu();
@@ -953,7 +967,7 @@ export class RastergeistLayer {
    * Remove the layer once a style that replaced its own without a diff has loaded without it, or has
    * failed to load. The verdict waits for a microtask: the app may re-add the layer from a
    * `style.load` listener, or load another style from an `error` one. MapLibre fires no event at all
-   * for `setStyle(null)`.
+   * for `setStyle(null)`: `_checkStyle` looks for that.
    */
   _watchStyle(map, gl) {
     const failure = ["error", null]; // its listener, while a style is loading; onRemove() drops it too
@@ -965,8 +979,10 @@ export class RastergeistLayer {
       });
     };
     this._mapHandlers.push(failure);
+    this._styleTimer = scheduleStyleCheck(new WeakRef(this));
     this._listen("style.load", settle);
     this._listen("styledataloading", () => {
+      this._styleless = false;
       map.off("error", failure[1]);
       const failed = failure[1] = (event) => {
         if (failure[1] !== failed) return; // an earlier listener of this very event loads another style
@@ -976,6 +992,25 @@ export class RastergeistLayer {
       };
       map.on("error", failed);
     });
+  }
+
+  /**
+   * Remove the layer from a map that has had no style for two looks in a row. An app that clears the
+   * style to set another one thus has at least STYLE_CHECK_MS to do so; then `_watchStyle` decides.
+   */
+  _checkStyle(ref) {
+    let none;
+    try {
+      none = !this.map.getLayer(this.id) && Boolean(this.map.isStyleLoaded) && this.map.isStyleLoaded() === undefined;
+    } catch {
+      none = true; // MapLibre 4 and 5: `getLayer` throws without a style, but not while one is loading
+    }
+    if (none && this._styleless) {
+      this.onRemove(this.map, this._gl);
+      return;
+    }
+    this._styleless = none;
+    this._styleTimer = scheduleStyleCheck(ref);
   }
 
   _listen(type, fn) {

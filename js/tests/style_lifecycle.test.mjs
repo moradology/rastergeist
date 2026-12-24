@@ -4,6 +4,8 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
 import { createRequestContext } from "../rastergeist.js";
@@ -223,6 +225,116 @@ describe("map.remove() and styles replaced without a diff, which skip onRemove",
     assert.equal(live(h), 1);
     assert.ok(h.layer.map === h.map);
     assert.throws(() => h.layer.onAdd(new FakeMap(), h.map.gl), /already added to a map/);
+  });
+});
+
+describe("setStyle(null), for which MapLibre fires no event", () => {
+  function timed(t, options) {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const warned = t.mock.method(console, "warn", () => {});
+    return { ...setup(t, options), warned, seconds: (n) => { for (let i = 0; i < n; i++) t.mock.timers.tick(1000); } };
+  }
+
+  test("the worker stops within two seconds, nothing is left behind and the instance can be added again", (t) => {
+    const h = timed(t);
+    h.seconds(60);
+    assert.equal(live(h), 1, "a map with its style is left alone");
+    h.map.setStyle(null);
+    h.seconds(1);
+    assert.equal(live(h), 1, "another style may follow");
+    h.seconds(1);
+    assert.equal(live(h), 0);
+    assert.ok(h.layer.map === null);
+    assert.equal(h.layer.getTelemetry().state, "removed");
+    assert.deepEqual(h.states, ["removed"]);
+    assert.equal(h.map.listenerCount(), 0);
+    assert.equal(h.warned.mock.callCount(), 0);
+    const looked = t.mock.method(h.map, "getLayer");
+    h.seconds(10);
+    assert.equal(looked.mock.callCount(), 0, "the check ends with the layer");
+    h.map.addLayer(h.layer);
+    assert.equal(live(h), 1);
+    h.map.setStyle(null);
+    h.seconds(2);
+    assert.equal(live(h), 0);
+  });
+
+  test("a style set within a second keeps the worker, however slowly it loads", async (t) => {
+    const h = timed(t);
+    h.map.on("style.load", () => h.map.addLayer(h.layer, "labels"));
+    for (let i = 0; i < 3; i++) { // each time one look falls between the two calls
+      h.map.setStyle(null);
+      h.seconds(1);
+      h.map.setStyle(BASEMAP);
+    }
+    h.map.setStyle(null);
+    h.seconds(1);
+    assert.equal(live(h), 1, "a style came in between: this is the first look at the new gap");
+    h.map.setStyle(BASEMAP);
+    h.seconds(120);
+    h.map.loadStyle();
+    await microtasks();
+    h.seconds(5);
+    assert.equal(h.workers.length, 1);
+    assert.equal(live(h), 1);
+    assert.deepEqual(h.states, []);
+  });
+
+  test("a layer added back to the cleared map keeps its worker", async (t) => {
+    const h = timed(t);
+    h.map.setStyle(null);
+    h.seconds(1);
+    h.map.addLayer(h.layer);
+    await microtasks();
+    h.seconds(5);
+    assert.equal(h.workers.length, 1);
+    assert.equal(live(h), 1);
+  });
+
+  test("a lost context alone never counts, and a cleared style is noticed while it is lost", (t) => {
+    const v4 = timed(t);
+    v4.map.gl.loseContext();
+    v4.map.fire("webglcontextlost"); // v4 keeps the style
+    v4.seconds(60);
+    assert.equal(live(v4), 1);
+    v4.map.setStyle(null);
+    v4.seconds(2);
+    assert.equal(live(v4), 0);
+    assert.equal(v4.map.listenerCount(), 0, "no re-add is pending");
+
+    const v5 = setup(t);
+    v5.map.setStyle(null);
+    v5.map.loseContext();
+    v5.map.restoreContext();
+    v4.seconds(2);
+    assert.equal(live(v5), 0);
+    assert.equal(v5.map.listenerCount(), 0);
+
+    const kept = setup(t);
+    kept.map.loseContext();
+    v4.seconds(60);
+    kept.map.restoreContext();
+    v4.seconds(60);
+    kept.map.loadStyle();
+    assert.equal(live(kept), 1, "the restore after a loss is not disturbed");
+    assert.ok(kept.layer.map === kept.map);
+  });
+
+  test("the pending check does not keep an abandoned layer alive", async () => {
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc");
+    const abandoned = (() => {
+      const map = new FakeMap();
+      map.gl = new MockWebGL2({});
+      const layer = new RastergeistLayer({ url: "https://example.test/dem.tif", workerFactory: (url) => new FakeWorker(url) });
+      map.addLayer(layer);
+      return new WeakRef(layer);
+    })();
+    for (let i = 0; i < 5 && abandoned.deref(); i++) {
+      await microtasks();
+      gc();
+    }
+    assert.ok(abandoned.deref() === undefined);
   });
 });
 

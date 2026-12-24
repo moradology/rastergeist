@@ -844,7 +844,10 @@ export class FakeMap {
   getZoom() { return this.zoom; }
   getRenderWorldCopies() { return this.worldCopies; }
   fitBounds(b) { this.fitted = b; }
-  isStyleLoaded() { return this.style ? this.style === "loaded" : undefined; }
+  isStyleLoaded() {
+    if (this.style) return this.style === "loaded";
+    console.warn("There is no style added to the map.");
+  }
   _needStyle(json = true) {
     if (!this.style) throw new TypeError("Cannot read properties of null (style)");
     if (json && this.style === "loading") throw new Error("Style is not done loading");
@@ -855,6 +858,11 @@ export class FakeMap {
   }
   getLayersOrder() { this._needStyle(false); return [...this.layers]; }
   addLayer(layer, beforeId) {
+    if (!this.style) { // MapLibre starts an empty style, synchronously
+      this.setStyle([]);
+      this.loadStyle();
+      this.style = "loaded";
+    }
     this._needStyle();
     if (this.layers.includes(layer.id)) {
       this.fire("error", { error: new Error(`Layer "${layer.id}" already exists on this map.`) });
@@ -888,7 +896,7 @@ export class FakeMap {
     this.layers = layers;
     this.implementations.clear();
   }
-  /** `setStyle(…, { diff: false })`; `loadStyle()` then `loadSources()` finish it, or `failStyle()`. */
+  /** `setStyle(null)`, which fires nothing, or `setStyle(…, { diff: false })`; `loadStyle()` then `loadSources()` finish it, or `failStyle()`. */
   setStyle(layers) {
     if (!layers) return this._dropStyle();
     this._dropStyle("loading", [...layers]);
@@ -905,14 +913,15 @@ export class FakeMap {
   /** MapLibre v5: a lost context destroys the style (`onRemove`); the restore loads its JSON layers again. */
   loseContext() {
     this.gl.loseContext();
-    this.lostLayers = this.layers.filter((id) => !this.implementations.has(id));
+    // A style whose JSON has not loaded is not restored; neither is no style at all.
+    this.lostLayers = this.style && this.style !== "loading" ? this.layers.filter((id) => !this.implementations.has(id)) : null;
     for (const layer of this.implementations.values()) layer.onRemove(this, this.gl);
     this._dropStyle();
     this.fire("webglcontextlost");
   }
   restoreContext() {
     this.gl.restoreContext();
-    this.setStyle(this.lostLayers);
+    if (this.lostLayers) this.setStyle(this.lostLayers);
     this.fire("webglcontextrestored");
   }
 }

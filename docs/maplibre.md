@@ -57,8 +57,11 @@ How it fits together:
 - **Teardown.** `map.removeLayer()`, `map.remove()` and a `setStyle(…, { diff: false })` whose style loads without the
   layer, or meets a map `error` event before it has loaded, all terminate its worker and release its GPU memory. Adding
   the same instance back from a `style.load` listener keeps its worker and resident tiles. MapLibre fires no event for
-  `setStyle(null)` or for a style that never finishes loading, so the worker keeps running: call `map.removeLayer(id)`
-  first, or `layer.onRemove(map, map.getCanvas().getContext("webgl2"))` afterwards. A removed layer can be added again.
+  `setStyle(null)`, so an added layer looks for it once a second and removes itself when the map has had no style for
+  two looks in a row: one to two seconds after the call, later where the browser slows timers down (a background tab).
+  A style set within one second of the call always prevents that: the worker then runs on until that style has loaded,
+  however slowly. A style that never finishes loading is not detected: call `map.removeLayer(id)` before setting it, or
+  `layer.onRemove(map, map.getCanvas().getContext("webgl2"))` afterwards. A removed layer can be added again.
 - **Range defaults.** Scalar sources default to `range: "auto"` (viewport P2–P98). `rgb: true` without a range
   defaults to `[0, 255]`. `setSource` keeps an explicit scalar stretch, resets to `[0, 255]` when switching into RGB,
   and returns to auto when leaving RGB.
