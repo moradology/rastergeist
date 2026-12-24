@@ -1516,7 +1516,8 @@ impl Plan {
             needed: usize::MAX,
             budget: budget_bytes,
         };
-        let mut resident: BTreeMap<BlockKey, usize> = BTreeMap::new();
+        // Size and next use of each block held. A use between now and then would update it.
+        let mut resident: BTreeMap<BlockKey, (usize, usize)> = BTreeMap::new();
         let mut resident_bytes = 0usize;
         let mut peak_decoded_bytes = 0usize;
         let mut fetches = 0usize;
@@ -1539,7 +1540,9 @@ impl Plan {
 
             let needed = unit.block_keys();
             for &key in &needed {
-                if resident.contains_key(&key) {
+                let next_use = self.next_use_after(key, unit.order_idx);
+                if let Some(held) = resident.get_mut(&key) {
+                    held.1 = next_use;
                     continue;
                 }
                 let size = self.blocks[&key]
@@ -1548,14 +1551,14 @@ impl Plan {
                     .map_err(|_| overflow())?;
                 while size > unit_budget.saturating_sub(resident_bytes) {
                     let victim = resident
-                        .keys()
-                        .filter(|k| !needed.contains(k))
-                        .max_by_key(|k| self.next_use_after(**k, unit.order_idx))
-                        .copied();
+                        .iter()
+                        .filter(|(k, _)| !needed.contains(k))
+                        .max_by_key(|(_, (_, next_use))| *next_use)
+                        .map(|(k, _)| *k);
                     let Some(v) = victim else {
                         break;
                     };
-                    if let Some(sz) = resident.remove(&v) {
+                    if let Some((sz, _)) = resident.remove(&v) {
                         resident_bytes -= sz;
                     }
                 }
@@ -1572,7 +1575,7 @@ impl Plan {
                         budget: budget_bytes,
                     });
                 }
-                resident.insert(key, size);
+                resident.insert(key, (size, next_use));
                 resident_bytes = resident_bytes.checked_add(size).ok_or_else(overflow)?;
                 peak_decoded_bytes = peak_decoded_bytes.max(resident_bytes);
                 if !fetched_once.insert(key) {
@@ -1583,26 +1586,25 @@ impl Plan {
             if unit.is_stencil() {
                 while resident_bytes > unit_budget {
                     let victim = resident
-                        .keys()
-                        .filter(|k| !needed.contains(k))
-                        .max_by_key(|k| self.next_use_after(**k, unit.order_idx))
-                        .copied();
+                        .iter()
+                        .filter(|(k, _)| !needed.contains(k))
+                        .max_by_key(|(_, (_, next_use))| *next_use)
+                        .map(|(k, _)| *k);
                     let Some(v) = victim else {
                         return Err(PlanError::BudgetInfeasible {
                             needed: resident_bytes.saturating_add(unit_scratch),
                             budget: budget_bytes,
                         });
                     };
-                    if let Some(sz) = resident.remove(&v) {
+                    if let Some((sz, _)) = resident.remove(&v) {
                         resident_bytes -= sz;
                     }
                 }
             }
             for &key in &needed {
-                if self.next_use_after(key, unit.order_idx) == usize::MAX {
-                    if let Some(sz) = resident.remove(&key) {
-                        resident_bytes -= sz;
-                    }
+                if let Some(&(sz, usize::MAX)) = resident.get(&key) {
+                    resident.remove(&key);
+                    resident_bytes -= sz;
                 }
             }
         }
@@ -1622,10 +1624,65 @@ impl Plan {
 
     /// Next `order_idx > after` that uses `key`, or `usize::MAX` if no future use exists.
     pub fn next_use_after(&self, key: BlockKey, after: usize) -> usize {
+        #[cfg(test)]
+        min_sim_tests::LOOKUPS.with(|n| n.set(n.get() + 1));
         let Some(pb) = self.blocks.get(&key) else {
             return usize::MAX;
         };
         let pos = pb.use_positions.partition_point(|&idx| idx <= after);
         pb.use_positions.get(pos).copied().unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod min_sim_tests {
+    use super::*;
+    use rg_format::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use std::cell::Cell;
+
+    thread_local!(pub(super) static LOOKUPS: Cell<usize> = const { Cell::new(0) });
+
+    #[test]
+    fn a_full_arena_does_not_look_up_every_held_block_again() {
+        // One-row strips, shown first and reduced afterwards.
+        let rows = 1_000;
+        let ifd = IfdMetaBuilder::new(64, rows)
+            .tile_size(64, 1)
+            .bbox([0., 0., 64., 1_000.])
+            .offsets_and_counts(vec![4096; rows as usize], vec![64; rows as usize])
+            .build();
+        let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+        let sources = BTreeMap::from([(SourceId(1), cog.into())]);
+        let inputs = [InputBinding::auto(SourceId(1), 0)];
+        let mut planner = NativeRowPlanner::new(&sources, 64, PixelFormat::R32ui, 1 << 30);
+        for mode in [NativeTileMode::Display, NativeTileMode::HistogramOnly] {
+            for ty in 0..rows {
+                let tile = NativeTileSpec {
+                    tile_id: ty,
+                    primary_ifd: 0,
+                    tx: 0,
+                    ty,
+                    valid_rect: Rect::new(0, ty, 64, ty + 1),
+                };
+                planner.push(&inputs, tile, mode).unwrap();
+            }
+        }
+        let plan = planner.finish();
+        assert_eq!(plan.units.len(), 2 * rows as usize);
+        let size = plan
+            .blocks
+            .values()
+            .next()
+            .unwrap()
+            .spec
+            .total_decoded_bytes()
+            .unwrap();
+        LOOKUPS.with(|n| n.set(0));
+        let sim = plan.simulate_min(100 * size).unwrap();
+        // A hundred strips stay for their second use, and the others are read twice.
+        assert_eq!(sim.peak_decoded_bytes, 100 * size);
+        assert_eq!(sim.predicted_refetches, rows as usize - 100);
+        let lookups = LOOKUPS.with(Cell::get);
+        assert!(lookups <= 2 * plan.units.len(), "{lookups}");
     }
 }
