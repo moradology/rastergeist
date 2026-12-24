@@ -2,6 +2,9 @@
 //! in its interior, but may bisect a boundary edge only on that edge's evidence.
 use super::*;
 
+/// Longest edge of a guarded face in framebuffer pixels: f32 holds it to 1/64 px.
+const FAR_PX: f64 = 262_144.;
+
 impl Builder<'_, '_> {
     fn cap_side(&self, p: Sample) -> i8 {
         if p.world.is_none() && self.proj.src.is_geographic() {
@@ -13,6 +16,16 @@ impl Builder<'_, '_> {
             return if lat > 0. { 1 } else { -1 };
         }
         side(p)
+    }
+
+    /// A chord across the limb of a projection drops what lies beyond it, and next to a pole
+    /// that is a lot of screen. Guarded cells follow the limb closely before they cut there.
+    fn crosses_limb(&self, a: Sample, b: Sample) -> bool {
+        let r = self.draft.tile.valid_rect;
+        !self.guard.is_empty()
+            && (self.cap_side(a) == 2 || self.cap_side(b) == 2)
+            && ((b.uv[0] - a.uv[0]).abs() * 128. > f64::from(r.width())
+                || (b.uv[1] - a.uv[1]).abs() * 128. > f64::from(r.height()))
     }
 
     fn split_edge(&mut self, a: Sample, b: Sample, mid: Sample) -> bool {
@@ -33,11 +46,18 @@ impl Builder<'_, '_> {
             // Bracket the domain boundary before measuring the finite edge.
             // Subdivision above already isolates an invalid midpoint between
             // two valid endpoints, or a valid midpoint between two invalid ones.
-            return false;
+            return self.crosses_limb(a, b);
         };
         let pb = [wrap_near(pb[0], pa[0], WORLD), pb[1]];
         // Keep a one-percent margin from the ambiguous half-world unwrap.
         if (pb[0] - pa[0]).abs() >= 0.99 * CAP {
+            return true;
+        }
+        // The GPU places vertices in f32 around the camera, so far ones move a straight edge.
+        if !self.guard.is_empty()
+            && ((pb[0] - pa[0]) / self.resolution[0]).hypot((pb[1] - pa[1]) / self.resolution[1])
+                > FAR_PX
+        {
             return true;
         }
         for (t, p) in [
@@ -121,17 +141,49 @@ impl Builder<'_, '_> {
         p
     }
 
-    pub(super) fn adaptive(&mut self, t: [Sample; 3], depth: u8) -> Result<(), PlanError> {
-        self.check_work()?;
-        // Beyond 24 bisections another split can round to the same f32 UV.
-        if depth >= 24 {
-            return Err(PlanError::GeometryLimit);
+    /// Whether a face stays clear of the guarded camera. Its probes, padded by their whole
+    /// extent, enclose it only while it spans a small part of the globe.
+    fn unseen(&self, probes: impl Iterator<Item = Sample>) -> bool {
+        if self.guard.is_empty() {
+            return false;
         }
+        let mut b = EMPTY;
+        for p in probes {
+            let Some([x, y]) = p.world else { return false };
+            let near = if b[0] > b[2] { x } else { b[0] };
+            extend(&mut b, [wrap_near(x, near, WORLD), y]);
+        }
+        let [dx, dy] = [b[2] - b[0], b[3] - b[1]];
+        dx < WORLD / 8. && !meets(self.guard, [b[0] - dx, b[1] - dy, b[2] + dx, b[3] + dy])
+    }
+
+    /// Refine the pending faces in depth-first order until `pause` projections.
+    pub(super) fn refine(&mut self, pause: u64) -> Result<(), PlanError> {
+        while self.proj.points.get() < pause
+            && let Some((t, depth)) = self.pending.pop()
+        {
+            self.adaptive(t, depth)?;
+            while let Some(part) = self.parts.pop() {
+                self.pending.push((part, depth + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit a face, or divide it into `parts`.
+    fn adaptive(&mut self, t: [Sample; 3], depth: u8) -> Result<(), PlanError> {
+        self.check_work()?;
         let mid = std::array::from_fn::<_, 3, _>(|i| self.middle(t[i], t[(i + 1) % 3]));
         let center = self.centroid(t);
-        if beyond_cap(t.into_iter().chain(mid).chain([center])) {
+        let probes = t.into_iter().chain(mid).chain([center]);
+        let limb = (0..3).any(|i| self.crosses_limb(t[i], t[(i + 1) % 3]));
+        if beyond_cap(probes.clone()) && !limb || self.unseen(probes) {
             self.discard_area();
             return Ok(());
+        }
+        // Some 24 bisections of an edge exhaust its f32 UVs, and not every split bisects each edge.
+        if depth >= 32 {
+            return Err(PlanError::GeometryLimit);
         }
         let marked: [bool; 3] =
             std::array::from_fn(|i| self.split_edge(t[i], t[(i + 1) % 3], mid[i]));
@@ -140,25 +192,16 @@ impl Builder<'_, '_> {
             // Rotate the template so ab is the sole marked edge (one split)
             // or the sole unmarked edge (two splits).
             let i = marked.iter().position(|&s| s == (count == 1)).unwrap_or(0);
-            let [a, b, c] = [0, 1, 2].map(|j| t[(i + j) % 3]);
-            let [ab, bc, ca] = [0, 1, 2].map(|j| mid[(i + j) % 3]);
-            let mut recurse = |sub| self.adaptive(sub, depth + 1);
-            match count {
-                1 => {
-                    recurse([a, ab, c])?;
-                    recurse([ab, b, c])?;
-                }
-                2 => {
-                    recurse([a, b, bc])?;
-                    recurse([a, bc, ca])?;
-                    recurse([ca, bc, c])?;
-                }
-                _ => {
-                    recurse([a, ab, ca])?;
-                    recurse([ab, b, bc])?;
-                    recurse([ca, bc, c])?;
-                    recurse([ab, bc, ca])?;
-                }
+            // a, b, c, ab, bc and ca.
+            let p = [&t, &mid].map(|p| [0, 1, 2].map(|j| p[(i + j) % 3]));
+            let p = p.as_flattened();
+            let parts: &[[usize; 3]] = match count {
+                1 => &[[0, 3, 2], [3, 1, 2]],
+                2 => &[[0, 1, 4], [0, 4, 5], [5, 4, 2]],
+                _ => &[[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]],
+            };
+            for part in parts {
+                self.parts.push(part.map(|i| p[i]));
             }
             return Ok(());
         }
@@ -192,7 +235,7 @@ impl Builder<'_, '_> {
                 return Err(PlanError::GeometryLimit);
             }
             for i in 2..poly.len() {
-                self.adaptive([poly[0], poly[i - 1], poly[i]], depth + 1)?;
+                self.parts.push([poly[0], poly[i - 1], poly[i]]);
             }
             return Ok(());
         }
@@ -211,7 +254,7 @@ impl Builder<'_, '_> {
             })
         {
             for i in 0..3 {
-                self.adaptive([t[i], t[(i + 1) % 3], center], depth + 1)?;
+                self.parts.push([t[i], t[(i + 1) % 3], center]);
             }
             return Ok(());
         }

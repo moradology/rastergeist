@@ -2,7 +2,7 @@
 use rg_core::SourceId;
 use rg_format::SourceIndex;
 use rg_kernel::ResampleMode;
-use rg_plan::{InputBinding, NativeView, PageCamera, PlanError, SceneMesh};
+use rg_plan::{InputBinding, NativeView, PageCamera, PlanError, SceneFit, SceneMesh};
 use std::collections::{BTreeMap, VecDeque};
 
 const MAX_ENTRIES: usize = 256;
@@ -75,14 +75,16 @@ impl SceneFits {
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
     }
 
-    pub(super) fn fit(
+    /// The cached fit, or one step of a new one. `None` asks for another step.
+    pub(super) fn advance(
         &mut self,
+        fit: &mut SceneFit,
         sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         display: PageCamera,
         masks: bool,
         resample: ResampleMode,
-    ) -> Result<Fit, PlanError> {
+    ) -> Result<Option<Fit>, PlanError> {
         let camera = display.camera;
         let key = ViewKey {
             bounds: camera.bounds.map(f64::to_bits),
@@ -106,16 +108,18 @@ impl SceneFits {
             self.entries.push_back(entry);
             // Projection work is per query, not part of the geometry.
             fit.0.proj_points = 0;
-            return Ok(fit);
+            return Ok(Some(fit));
         }
+        let Some(fit) = fit.step(sources, inputs, camera, masks)? else {
+            return Ok(None);
+        };
         #[cfg(test)]
         {
             self.fits += 1;
         }
-        let fit = rg_plan::plan_paged_scene_with_masks(sources, inputs, camera, masks)?;
         let bytes = weight(inputs, &fit);
         if bytes > self.budget {
-            return Ok(fit);
+            return Ok(Some(fit));
         }
         while self.bytes > self.budget - bytes || self.entries.len() == MAX_ENTRIES {
             self.bytes -= self.entries.pop_front().unwrap().bytes;
@@ -128,7 +132,24 @@ impl SceneFits {
             bytes,
         }));
         self.bytes += bytes;
-        Ok(result)
+        Ok(Some(result))
+    }
+
+    #[cfg(test)]
+    fn fit(
+        &mut self,
+        sources: &BTreeMap<SourceId, SourceIndex>,
+        inputs: &[InputBinding],
+        display: PageCamera,
+        masks: bool,
+        resample: ResampleMode,
+    ) -> Result<Fit, PlanError> {
+        let mut fit = SceneFit::default();
+        loop {
+            if let Some(done) = self.advance(&mut fit, sources, inputs, display, masks, resample)? {
+                return Ok(done);
+            }
+        }
     }
 }
 
@@ -327,6 +348,85 @@ mod tests {
             assert!(matches!(action, Action::Yield), "{action:?}");
         }
         panic!("no geometry");
+    }
+
+    #[test]
+    fn one_hard_scene_yields_between_steps_and_can_be_replaced() {
+        // Australia and the south polar cap, whose mesh alone takes most of a million projections.
+        let side = 4096;
+        let level = IfdMetaBuilder::new(side, side)
+            .tile_size(256, 256)
+            .bbox([-5_000_000., -9_000_000., 6_000_000., 1_000_000.])
+            .offsets_and_counts(vec![4096; 256], vec![256 * 256; 256])
+            .build();
+        let index = || {
+            CogIndexBuilder::from_ifds(vec![level.clone()])
+                .epsg(3577)
+                .build()
+        };
+        let world = |res: f64| Camera3857 {
+            bounds: [
+                16_000_000. - 720. * res,
+                -10_000_000. - 450. * res,
+                16_000_000. + 720. * res,
+                -10_000_000. + 450. * res,
+            ],
+            width: 1440,
+            height: 900,
+        };
+        let program = || Program::compile(&Expr::band(0)).unwrap();
+        let histogram = Some((0., 255., 32));
+        for mosaic in [false, true] {
+            let mut engine = Engine::new(Config {
+                gpu_expr: false,
+                ..Default::default()
+            });
+            engine.set_ledger_residency(true);
+            engine.set_paged_native(true, 256);
+            engine.register_source_index(SourceId(1), index());
+            let inputs = vec![InputBinding::auto(SourceId(1), 0)];
+            let submit = |engine: &mut Engine, camera| {
+                if mosaic {
+                    let bounds = None;
+                    let scenes = vec![MosaicScene {
+                        inputs: inputs.clone(),
+                        bounds,
+                    }];
+                    let (have, program) = (Default::default(), program());
+                    engine.submit_native_mosaic_with_sketch(
+                        scenes, camera, program, have, true, histogram,
+                    )
+                } else {
+                    let (have, program) = (vec![], program());
+                    let inputs = inputs.clone();
+                    engine
+                        .submit_native_camera_with_sketch(inputs, camera, program, have, histogram)
+                }
+            };
+            let plan = |engine: &mut Engine| {
+                let mut yields = 0;
+                loop {
+                    match engine.poll(WorkBudget(1_000_000)) {
+                        Action::Yield => yields += 1,
+                        Action::NativeView(bytes) => return (yields, bytes),
+                        other => panic!("{other:?}"),
+                    }
+                }
+            };
+            // Leave one fit half done: the next query starts its own.
+            submit(&mut engine, world(39_136.));
+            assert!(matches!(engine.poll(WorkBudget(1_000_000)), Action::Yield));
+            submit(&mut engine, world(19_568.));
+            let (yields, bytes) = plan(&mut engine);
+            assert!(yields >= 3, "{yields} yields");
+            let drawn = &manifest_v4::decode(&bytes).unwrap().scenes[0];
+            let sources = BTreeMap::from([(SourceId(1), index().into())]);
+            let whole =
+                rg_plan::plan_paged_scene_with_masks(&sources, &inputs, world(19_568.), true);
+            let mesh = whole.unwrap().1.unwrap();
+            assert_eq!(drawn.vertices.len(), mesh.vertices.len());
+            assert_eq!(drawn.indices.len(), mesh.indices.len());
+        }
     }
 
     #[test]

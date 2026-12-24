@@ -1435,6 +1435,8 @@ pub struct StepOutcome {
 enum PlannerStage {
     Paged {
         remaining: Vec<usize>,
+        /// Fit of the next remaining scene, once started.
+        fit: SceneFit,
         layout: MosaicLayout,
     },
     Fit(MosaicFit),
@@ -1465,8 +1467,8 @@ pub struct MosaicPlanner {
 /// Charge of one projection made while fitting a scene, in native pixels: a sample costs
 /// about as much as decoding this many.
 const PROJECTION_COST: u64 = 64;
-/// Charge of one overlap batch: a full poll slice, so every batch yields cleanly.
-const OVERLAP_STEP_COST: u64 = 1_000_000;
+/// Charge of one overlap batch or unfinished scene fit: a full poll slice, so each yields cleanly.
+pub const FULL_STEP_COST: u64 = 1_000_000;
 
 impl MosaicPlanner {
     pub fn new(
@@ -1519,6 +1521,7 @@ impl MosaicPlanner {
             overlap: false,
             stage: PlannerStage::Paged {
                 remaining,
+                fit: SceneFit::default(),
                 layout: assemble(Vec::new(), CompositeKind::FirstValid),
             },
         }
@@ -1580,8 +1583,8 @@ impl MosaicPlanner {
         scenes: &[MosaicScene],
         budget: u64,
     ) -> Result<StepOutcome, PlanError> {
-        self.step_paged_with(sources, scenes, budget, |inputs, camera, analytics| {
-            plan_paged_scene_with_masks(sources, inputs, camera, analytics)
+        self.step_paged_with(sources, scenes, budget, |fit, inputs, camera, analytics| {
+            fit.step(sources, inputs, camera, analytics)
         })
     }
 
@@ -1593,10 +1596,11 @@ impl MosaicPlanner {
         scenes: &[MosaicScene],
         budget: u64,
         fit: impl FnMut(
+            &mut SceneFit,
             &[InputBinding],
             Camera3857,
             bool,
-        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+        ) -> Result<Option<(NativeView, Option<SceneMesh>)>, PlanError>,
     ) -> Result<StepOutcome, PlanError> {
         self.step_paged_cached(sources, scenes, budget, None, fit)
     }
@@ -1610,19 +1614,22 @@ impl MosaicPlanner {
         budget: u64,
         mut cache: Option<&mut MaskCache>,
         mut fit: impl FnMut(
+            &mut SceneFit,
             &[InputBinding],
             Camera3857,
             bool,
-        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+        ) -> Result<Option<(NativeView, Option<SceneMesh>)>, PlanError>,
     ) -> Result<StepOutcome, PlanError> {
         let mut cost = 0u64;
         loop {
             let scene_step = matches!(self.stage, PlannerStage::Paged { .. });
             let (unit, fitted, ready) =
                 match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
-                    PlannerStage::Paged { remaining, layout } => {
-                        self.paged_unit(remaining, layout, sources, scenes, &mut fit)?
-                    }
+                    PlannerStage::Paged {
+                        remaining,
+                        fit: started,
+                        layout,
+                    } => self.paged_unit(remaining, started, layout, sources, scenes, &mut fit)?,
                     PlannerStage::Masks {
                         mut layout,
                         mut job,
@@ -1707,17 +1714,28 @@ impl MosaicPlanner {
     fn paged_unit(
         &mut self,
         mut remaining: Vec<usize>,
+        mut started: SceneFit,
         mut layout: MosaicLayout,
         sources: &BTreeMap<SourceId, SourceIndex>,
         scenes: &[MosaicScene],
         fit: &mut impl FnMut(
+            &mut SceneFit,
             &[InputBinding],
             Camera3857,
             bool,
-        ) -> Result<(NativeView, Option<SceneMesh>), PlanError>,
+        ) -> Result<Option<(NativeView, Option<SceneMesh>)>, PlanError>,
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         if let Some(id) = remaining.pop() {
-            let (view, mesh) = fit(&scenes[id].inputs, self.camera, self.analytics)?;
+            let inputs = &scenes[id].inputs;
+            let Some((view, mesh)) = fit(&mut started, inputs, self.camera, self.analytics)? else {
+                remaining.push(id);
+                self.stage = PlannerStage::Paged {
+                    remaining,
+                    fit: started,
+                    layout,
+                };
+                return Ok((FULL_STEP_COST, false, None));
+            };
             let step_cost = view
                 .proj_points
                 .saturating_mul(PROJECTION_COST)
@@ -1738,7 +1756,11 @@ impl MosaicPlanner {
                     layout.view.tiles.push(tile);
                 }
             }
-            self.stage = PlannerStage::Paged { remaining, layout };
+            self.stage = PlannerStage::Paged {
+                remaining,
+                fit: SceneFit::default(),
+                layout,
+            };
             return Ok((step_cost.max(1), false, None));
         }
         recompute_paged_flags(&mut layout);
@@ -1761,14 +1783,17 @@ impl MosaicPlanner {
     ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
         match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
             PlannerStage::Finished => panic!("MosaicPlanner::step after completion"),
-            PlannerStage::Paged { remaining, layout } => self.paged_unit(
+            PlannerStage::Paged {
                 remaining,
+                fit,
+                layout,
+            } => self.paged_unit(
+                remaining,
+                fit,
                 layout,
                 sources,
                 scenes,
-                &mut |inputs, camera, analytics| {
-                    plan_paged_scene_with_masks(sources, inputs, camera, analytics)
-                },
+                &mut |fit, inputs, camera, analytics| fit.step(sources, inputs, camera, analytics),
             ),
             PlannerStage::Fit(mut fit) => {
                 let advanced = fit.advance_with_resident_pixels(sources, scenes, have, pixels)?;
@@ -1810,7 +1835,7 @@ impl MosaicPlanner {
                 if builder.advance(&layout.view.tiles) {
                     let overlap = builder.finish();
                     Ok((
-                        OVERLAP_STEP_COST,
+                        FULL_STEP_COST,
                         false,
                         Some(MosaicReady {
                             layout,
@@ -1824,7 +1849,7 @@ impl MosaicPlanner {
                         masks,
                         builder,
                     };
-                    Ok((OVERLAP_STEP_COST, false, None))
+                    Ok((FULL_STEP_COST, false, None))
                 }
             }
         }

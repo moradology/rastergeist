@@ -18,7 +18,7 @@ pub use geoparquet::{
     StacSceneCandidate, bbox_4326_to_3857,
 };
 pub use mosaic::{
-    DrawRequirements, MaskCache, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner,
+    DrawRequirements, FULL_STEP_COST, MaskCache, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner,
     MosaicReady, MosaicResidency, MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder,
     ResidentPixels, ScreenMask, Step, StepOutcome, same_grid,
 };

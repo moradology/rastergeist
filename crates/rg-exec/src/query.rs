@@ -205,6 +205,8 @@ pub(crate) struct PlanStage {
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     pub(crate) staged: Option<StagedView>,
+    /// The paged scene fit of a single view or composite, between two polls.
+    pub(crate) fit: rg_plan::SceneFit,
     /// Manifest tile id -> display rows the host already holds: a partial
     /// prefix to resume, or the full height of a complete texture whose words
     /// the host supplies for viewport analytics.
@@ -225,6 +227,7 @@ impl PlanStage {
         Self {
             target,
             staged: None,
+            fit: Default::default(),
             retained_rows: BTreeMap::new(),
             paged: None,
             deferred_scenes: None,

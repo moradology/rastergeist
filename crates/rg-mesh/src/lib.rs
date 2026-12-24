@@ -21,7 +21,7 @@ mod mesh;
 pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileCoverage, TileMesh};
 mod scene;
 pub use scene::{
-    SceneLevel, SceneMesh, plan_paged_scene, plan_paged_scene_with_masks, plan_scene_mesh,
+    SceneFit, SceneLevel, SceneMesh, plan_paged_scene, plan_paged_scene_with_masks, plan_scene_mesh,
 };
 #[cfg(feature = "pixel-grid")]
 mod pixel;
@@ -44,11 +44,18 @@ impl Camera3857 {
         if !b.iter().all(|x| x.is_finite()) || b[2] < b[0] || b[3] < b[1] {
             return Err(PlanError::InvalidCamera);
         }
-        Ok(self.pieces()?.iter().any(|p| {
-            b[1] <= p[3]
-                && b[3] >= p[1]
-                && ((p[0] - b[2]) / WORLD).ceil() <= ((p[2] - b[0]) / WORLD).floor()
-        }))
+        Ok(meets(&self.pieces()?, b))
+    }
+
+    /// The camera widened by an eighth to three eighths of its span on every side, onto a
+    /// lattice of quarter spans: short pans keep a guarded mesh and stay inside it.
+    fn guard(mut self) -> Self {
+        for i in 0..2 {
+            let step = (self.bounds[i + 2] - self.bounds[i]) * 0.25;
+            self.bounds[i] = (self.bounds[i] / step - 0.5).floor() * step;
+            self.bounds[i + 2] = (self.bounds[i + 2] / step + 0.5).ceil() * step;
+        }
+        self
     }
 
     pub(crate) fn resolution(self) -> Point {
@@ -108,6 +115,15 @@ impl Camera3857 {
         }
         Ok(out)
     }
+}
+
+/// Whether any periodic copy of `b` touches one of the camera `pieces`.
+fn meets(pieces: &[Bounds], b: Bounds) -> bool {
+    pieces.iter().any(|p| {
+        b[1] <= p[3]
+            && b[3] >= p[1]
+            && ((p[0] - b[2]) / WORLD).ceil() <= ((p[2] - b[0]) / WORLD).floor()
+    })
 }
 
 /// Display projection of one resolved IFD. Public so `rg-plan`'s occlusion pass can classify
@@ -380,7 +396,7 @@ enum LevelOutcome {
         cells: u32,
         skips: ResidentSkips,
     },
-    /// The level needs more GPU bytes than were offered.
+    /// The level needs more GPU bytes, or projections, than were offered.
     OverBudget,
     /// No tile of this level intersects the camera.
     Empty,
@@ -440,7 +456,7 @@ impl LevelSearch<'_> {
             (idx == 0).then_some(self.footprints),
             role,
             paired,
-            false,
+            None,
             budget,
             self.occlusion,
         )
@@ -655,8 +671,9 @@ fn level_meshes(
     traced: Option<&[Footprint]>,
     role: MeshLevel,
     refine_perimeter: bool,
-    // Try adaptive cells, like the scene mesh, where uniform ones fall short.
-    adaptive: bool,
+    // A paged scene's projection limit. Its tiles may use adaptive cells, like the scene
+    // mesh, where uniform ones fall short.
+    max_points: Option<u64>,
     budget: u64,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<LevelOutcome, PlanError> {
@@ -697,10 +714,18 @@ fn level_meshes(
     {
         return Ok(LevelOutcome::Empty);
     }
+    // The coarsest grid alone takes over 400 projections per tile.
+    let count: u64 = regions
+        .iter()
+        .map(|(xs, ys)| xs.len() as u64 * ys.len() as u64)
+        .sum();
+    if max_points.is_some_and(|limit| count * 400 > limit) {
+        return Ok(LevelOutcome::OverBudget);
+    }
     let mut domain = mesh::Domain::for_ifd(proj);
     for cells in [8, 16, 32, 1] {
         if cells == 1 {
-            let Some(refined) = domain.refined(proj).filter(|_| adaptive) else {
+            let Some(refined) = domain.refined(proj).filter(|_| max_points.is_some()) else {
                 break;
             };
             domain = refined;
@@ -711,11 +736,7 @@ fn level_meshes(
             refine_perimeter,
             camera,
             pieces,
-            max_points: if adaptive {
-                scene::MAX_SCENE_POINTS
-            } else {
-                u64::MAX
-            },
+            max_points: max_points.unwrap_or(u64::MAX),
         };
         let mut tiles = vec![];
         let mut err = 0f64;
@@ -735,7 +756,11 @@ fn level_meshes(
             mesh::build(proj, tile, &domain, config)
         };
         for (ty, tx) in candidates.clone() {
-            if let Some((m, refinement_error)) = build(tx, ty)? {
+            let built = build(tx, ty);
+            if max_points.is_some_and(|limit| proj.points.get() > limit) {
+                return Ok(LevelOutcome::OverBudget);
+            }
+            if let Some((m, refinement_error)) = built? {
                 // Cull and charge only after accounting for the projection
                 // tolerance of this tessellation, including hidden tiles.
                 err = err.max(refinement_error);
