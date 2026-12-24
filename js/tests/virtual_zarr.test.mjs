@@ -348,12 +348,14 @@ test("dedicated browser worker publishes the same pixels to a transferred canvas
       worker.postMessage({type:"init",features:["format-virtual-zarr"],canvas:off},[off]);
     });
     const ctx = new OffscreenCanvas(8,8).getContext("2d");
-    // Canvas presentation can lag the engine's terminal event.
+    // Canvas presentation can lag the engine's terminal event, so an early frame may still miss the
+    // block that arrived last. Wait for the last pixel of all four blocks; verify() checks the rest.
+    const lastPixels = [[27,25],[31,65],[59,115],[63,201]];
     for (let frame=0;frame<120;frame++) {
       await new Promise(requestAnimationFrame);
       ctx.drawImage(canvas,0,0);
       const rgba = ctx.getImageData(0,0,8,8).data;
-      if (rgba[0] === 10 && rgba[252] === 201) return [...rgba];
+      if (lastPixels.every(([i,v]) => rgba[i*4] === v)) return [...rgba];
     }
     throw Error("No complete frame presented");
   }, render);
