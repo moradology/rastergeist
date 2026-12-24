@@ -140,11 +140,32 @@ fn scene_level(
     ifd: u16,
     rect: Rect,
 ) -> Option<SceneLevel> {
+    // Rounding can put one side of a raster as wide as the world a turn away from the other.
+    // Points inside it still tell where both sides of a north-up one are.
+    let insets = [0., 0.25];
+    let north_up = reference.pixel_to_crs.d == 0.;
+    insets[..=usize::from(north_up)]
+        .iter()
+        .find_map(|&inset| level_map(cog, reference, level, src, ifd, rect, inset))
+}
+
+/// [`scene_level`] from points this share of the width inside `rect`.
+fn level_map(
+    cog: &SourceIndex,
+    reference: &GeoGrid,
+    level: &GeoGrid,
+    src: &CrsModel,
+    ifd: u16,
+    rect: Rect,
+    inset: f64,
+) -> Option<SceneLevel> {
     let anchor = [f64::from(rect.x0), f64::from(rect.y0)];
     let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
-    let at = to_level(reference, level, src, anchor);
-    let dx = to_level(reference, level, src, [anchor[0] + w, anchor[1]]);
-    let dy = to_level(reference, level, src, [anchor[0], anchor[1] + h]);
+    let left = anchor[0] + w * inset;
+    let w = w * (1. - 2. * inset);
+    let mut at = to_level(reference, level, src, [left, anchor[1]]);
+    let dx = to_level(reference, level, src, [left + w, anchor[1]]);
+    let dy = to_level(reference, level, src, [left, anchor[1] + h]);
     let finite = |p: Point| p.iter().all(|v| v.is_finite());
     if !(finite(at) && finite(dx) && finite(dy)) {
         return None;
@@ -156,6 +177,7 @@ fn scene_level(
     if !scale.iter().all(|s| s.is_finite() && *s > 0.) {
         return None;
     }
+    at[0] -= (left - anchor[0]) * scale[0];
     let whole = at.map(f64::floor);
     if whole.iter().any(|v| v.abs() > f64::from(i32::MAX)) {
         return None;
